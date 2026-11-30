@@ -55,6 +55,8 @@ struct MockDaemon {
     probe_result: Mutex<Result<TestTranslationProviderResult, ClientError>>,
     cancelled_jobs: Mutex<Vec<String>>,
     invoke_count: AtomicUsize,
+    active_invokes: AtomicUsize,
+    peak_invokes: AtomicUsize,
 }
 
 impl MockDaemon {
@@ -93,6 +95,8 @@ impl MockDaemon {
             })),
             cancelled_jobs: Mutex::new(Vec::new()),
             invoke_count: AtomicUsize::new(0),
+            active_invokes: AtomicUsize::new(0),
+            peak_invokes: AtomicUsize::new(0),
         })
     }
 
@@ -130,6 +134,15 @@ impl DaemonTranslationClient for MockDaemon {
         request: &InvokeTranslationRequest,
     ) -> Result<InvokeTranslationResult, ClientError> {
         self.invoke_count.fetch_add(1, Ordering::SeqCst);
+        let cur = self.active_invokes.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_invokes.fetch_max(cur, Ordering::SeqCst);
+        struct Guard<'a>(&'a AtomicUsize);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _guard = Guard(&self.active_invokes);
         let delay = *self.invoke_delay.lock().unwrap();
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -898,4 +911,130 @@ fn capabilities_main_json_build_rs_and_generate_handler_are_consistent() {
             "capabilities/main.json missing permission {perm}"
         );
     }
+}
+
+#[tokio::test]
+async fn accurate_multi_batch_and_cache_hit_progress_plus_shared_external_backpressure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::new();
+    let mut ext_info = MockDaemon::sample_external_info(1, "ext-v1");
+    ext_info.max_batch_items = 2;
+    ext_info.max_concurrency = 2;
+    *daemon.providers_result.lock().unwrap() = Ok(TranslationProvidersResult {
+        generation: 1,
+        providers: vec![ext_info],
+    });
+
+    let mgr = Arc::new(make_manager(&tmp, Arc::clone(&daemon)));
+    mgr.sync_external_providers_from_daemon().await.unwrap();
+    mgr.save_preference(TranslationPreferenceUpdate {
+        expected_revision: None,
+        active_provider_id: "org.example.translator".into(),
+        display_mode: DisplayMode::Bilingual,
+        target_lang: "zh-CN".into(),
+        detect_banner_enabled: true,
+        auto_translate: false,
+        auto_translate_provider_id: None,
+        ignored_languages: vec![],
+        openai_compatible: None,
+    })
+    .unwrap();
+
+    // 1. Multi-batch plain-text translation (subject + 5 paragraphs = 6 blocks -> 3 batches of 2):
+    //    completion progress MUST report `(3, 3)` (NOT hardcoded `1 / 1`)!
+    let mut events = Vec::new();
+    let res = mgr
+        .translate_plain_text(
+            "Progress Subject",
+            "Para 1.\n\nPara 2.\n\nPara 3.\n\nPara 4.\n\nPara 5.",
+            None,
+            None,
+            false,
+            |ev| events.push(ev),
+        )
+        .await
+        .unwrap();
+    assert!(!res.from_cache);
+    let completed = events.last().expect("completed progress event");
+    assert_eq!(completed.status, "completed");
+    assert_eq!(completed.completed_batches, 3);
+    assert_eq!(completed.total_batches, 3);
+
+    // 2. Cache hit reports `(0, 0)` network batches on completion!
+    let mut cached_events = Vec::new();
+    let cached = mgr
+        .translate_plain_text(
+            "Progress Subject",
+            "Para 1.\n\nPara 2.\n\nPara 3.\n\nPara 4.\n\nPara 5.",
+            None,
+            None,
+            false,
+            |ev| cached_events.push(ev),
+        )
+        .await
+        .unwrap();
+    assert!(cached.from_cache);
+    assert_eq!(cached_events.len(), 1);
+    assert_eq!(cached_events[0].status, "completed");
+    assert_eq!(cached_events[0].completed_batches, 0);
+    assert_eq!(cached_events[0].total_batches, 0);
+
+    // 3. Shared client-side in-flight budget caps two concurrent jobs to provider's max_concurrency (2)!
+    daemon.peak_invokes.store(0, Ordering::SeqCst);
+    *daemon.invoke_delay.lock().unwrap() = Duration::from_millis(60);
+
+    let m1 = Arc::clone(&mgr);
+    let m2 = Arc::clone(&mgr);
+    let t1 = tokio::spawn(async move {
+        m1.translate_plain_text(
+            "Job A",
+            "A1.\n\nA2.\n\nA3.\n\nA4.\n\nA5.",
+            None,
+            None,
+            true,
+            |_| {},
+        )
+        .await
+    });
+    let t2 = tokio::spawn(async move {
+        m2.translate_plain_text(
+            "Job B",
+            "B1.\n\nB2.\n\nB3.\n\nB4.\n\nB5.",
+            None,
+            None,
+            true,
+            |_| {},
+        )
+        .await
+    });
+    t1.await.unwrap().unwrap();
+    t2.await.unwrap().unwrap();
+    assert_eq!(
+        daemon.peak_invokes.load(Ordering::SeqCst),
+        2,
+        "shared external budget must run up to 2 concurrent IPC calls and never exceed max_concurrency (2)"
+    );
+
+    // 4. Daemon `PROVIDER_BUSY_CODE` triggers backpressure without HTTP-429 retry storm!
+    *daemon.invoke_delay.lock().unwrap() = Duration::ZERO;
+    let hits_before = daemon.invoke_count.load(Ordering::SeqCst);
+    *daemon.invoke_handler.lock().unwrap() = Box::new(|_| {
+        Err(ClientError {
+            kind: ErrorKind::Rpc,
+            message: "queue full".into(),
+            rpc_code: Some(PROVIDER_BUSY_CODE),
+            rpc_data: None,
+        })
+    });
+    let err = mgr
+        .translate_plain_text("Busy", "Single para.", None, None, true, |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, UiErrorCode::Limit);
+    assert_eq!(err.reason, "translation_provider_busy");
+    assert_eq!(
+        daemon.invoke_count.load(Ordering::SeqCst) - hits_before,
+        1,
+        "daemon busy must NOT trigger IPC retry storm"
+    );
 }

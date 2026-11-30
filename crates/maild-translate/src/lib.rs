@@ -51,7 +51,8 @@ pub use endpoint::{
 };
 pub use engine::{
     TranslateDocumentRequest, TranslateDocumentResult, TranslationEngine,
-    CHUNKER_AND_PLACEHOLDER_VERSION, PROMPT_VERSION,
+    CHUNKER_AND_PLACEHOLDER_VERSION, DEFAULT_BATCH_ACTIVE_BUDGET, DEFAULT_NO_PROGRESS_WATCHDOG,
+    DEFAULT_WHOLE_EMAIL_BACKSTOP, PROMPT_VERSION,
 };
 pub use error::{sanitize_http_status, sanitize_reqwest_error, TranslateError};
 pub use html_blocks::{
@@ -59,18 +60,26 @@ pub use html_blocks::{
     ExtractedHtmlBlocks, RenderedHtmlTranslation, TRUSTED_TR_ATTR, TRUSTED_TR_VALUE,
 };
 pub use openai::{
-    OpenAiCompatibleProvider, OpenAiHttpLimits, ProxySnapshotOutcome, DEFAULT_CONNECT_TIMEOUT,
+    parse_retry_after, parse_retry_after_at, shared_endpoint_scheduler, EndpointScheduler,
+    EndpointSchedulerSnapshot, OpenAiCompatibleProvider, OpenAiHttpLimits, ProxySnapshotOutcome,
+    BUILTIN_LOCAL_MAX_CONCURRENCY, BUILTIN_OPENAI_BATCH_LIMITS,
+    BUILTIN_PUBLIC_INITIAL_CONCURRENCY, BUILTIN_PUBLIC_MAX_CONCURRENCY, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_PROBE_DEADLINE, DEFAULT_TOTAL_DEADLINE,
+    MAX_BATCH_RATE_LIMIT_RETRIES, MAX_JOB_RATE_LIMIT_RETRIES,
 };
 pub use plain_text::{
     extract_plain_text, render_plain_text, ExtractedPlainText, PlainTextBlockView,
     RenderedPlainText,
 };
 pub use types::{
-    plan_batches, validate_batch_response, AnchorSlot, BatchLimits, ChunkPlan, ContentKind,
-    DisplayMode, PlannedBatch, ProbeResult, ProbeStage, ProviderCapabilities, ProviderKind,
-    ProviderMetadata, TextBlock, TranslatedBlock, TranslationBatchRequest,
-    TranslationBatchResponse, TranslationProvider, TranslationRegistry, BUILTIN_OPENAI_PROVIDER_ID,
-    BUILTIN_PROVIDER_PREFIX, DEFAULT_MAX_EXPANSION_RATIO, HOST_DEFAULT_BATCH_LIMITS,
+    compute_builtin_soft_limits, plan_batches, plan_batches_for_builtin, validate_batch_response,
+    AnchorSlot, BatchExecutionContext, BatchLimits, ChunkPlan, ContentKind, DisplayMode,
+    PlannedBatch, ProbeResult, ProbeStage, ProviderCapabilities, ProviderKind, ProviderMetadata,
+    TextBlock, TranslatedBlock, TranslationBatchRequest, TranslationBatchResponse,
+    TranslationProvider, TranslationRegistry, BUILTIN_LONG_SOFT_BATCH_CHARS,
+    BUILTIN_LONG_SOFT_BATCH_ITEMS, BUILTIN_NORMAL_EMAIL_MAX_BLOCKS,
+    BUILTIN_NORMAL_EMAIL_MAX_CHARS, BUILTIN_NORMAL_SOFT_BATCH_CHARS,
+    BUILTIN_NORMAL_SOFT_BATCH_ITEMS, BUILTIN_OPENAI_PROVIDER_ID, BUILTIN_PROVIDER_PREFIX,
+    BUILTIN_SHORT_EMAIL_MAX_CHARS, DEFAULT_MAX_EXPANSION_RATIO, HOST_DEFAULT_BATCH_LIMITS,
     HOST_MAX_BATCH_LIMITS, MAX_SINGLE_BLOCK_BYTES, MIN_TRANSLATED_ITEM_BYTES,
 };
