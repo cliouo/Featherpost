@@ -150,8 +150,18 @@ host_ui="$bundle/Contents/MacOS/$ui_name"
 app_icon="$bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 agent_plist="$bundle/$agent_rel/Contents/Info.plist"
 agent_icon="$bundle/$agent_rel/Contents/Resources/$BRAND_ICON_NAME.icns"
+menu_plist="$bundle/$menu_rel/Contents/Info.plist"
+menu_icon="$bundle/$menu_rel/Contents/Resources/$BRAND_ICON_NAME.icns"
 ui_plist="$payload/$BRAND_UI_BUNDLE/Contents/Info.plist"
 ui_icon="$payload/$BRAND_UI_BUNDLE/Contents/Resources/$BRAND_ICON_NAME.icns"
+for versioned_plist in "$bundle/Contents/Info.plist" "$agent_plist" "$menu_plist" "$ui_plist"; do
+    [ "$(plutil -extract CFBundleShortVersionString raw "$versioned_plist")" = 2.3.4 ] ||
+        fail "non-default CFBundleShortVersionString did not propagate: $versioned_plist"
+    [ "$(plutil -extract CFBundleVersion raw "$versioned_plist")" = "$build_version_value" ] ||
+        fail "non-default CFBundleVersion did not propagate: $versioned_plist"
+    [ "$(plutil -extract NSHighResolutionCapable raw -expect bool "$versioned_plist")" = true ] ||
+        fail "NSHighResolutionCapable is not true: $versioned_plist"
+done
 cmp -s "$work/bin/$ui_name" "$host_ui" ||
     fail 'single-host UI executable was not copied byte-for-byte'
 [ "$(stat -f '%Lp' "$host_ui")" = 755 ] || fail 'single-host UI executable is not 0755'
@@ -164,6 +174,10 @@ cmp -s "$app_icon" "$agent_icon" || fail 'Agent icon differs from the applicatio
 [ "$(stat -f '%Lp' "$agent_icon")" = 644 ] || fail 'Agent icon is not 0644'
 [ "$(plutil -extract CFBundleIconFile raw "$agent_plist")" = "$BRAND_ICON_NAME" ] ||
     fail "Agent CFBundleIconFile is not $BRAND_ICON_NAME"
+cmp -s "$app_icon" "$menu_icon" || fail 'Menu icon differs from the application icon'
+[ "$(stat -f '%Lp' "$menu_icon")" = 644 ] || fail 'Menu icon is not 0644'
+[ "$(plutil -extract CFBundleIconFile raw "$menu_plist")" = "$BRAND_ICON_NAME" ] ||
+    fail "Menu CFBundleIconFile is not $BRAND_ICON_NAME"
 cmp -s "$app_icon" "$ui_icon" || fail 'UI icon differs from the application icon'
 [ "$(stat -f '%Lp' "$ui_icon")" = 644 ] || fail 'UI icon is not 0644'
 [ "$(plutil -extract CFBundleIconFile raw "$ui_plist")" = "$BRAND_ICON_NAME" ] ||
@@ -418,7 +432,8 @@ mv -- "$agent_icon" "$work/agent-icon-original.icns"
 if "$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null 2>&1; then
     fail "verifier accepted a bundle without the Agent icon"
 fi
-if "$packaging_dir/verify-bundle.sh" --allow-missing-agent-icon "$bundle" >/dev/null 2>&1; then
+if "$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$bundle" >/dev/null 2>&1 ||
+    "$packaging_dir/verify-bundle.sh" --allow-missing-agent-icon "$bundle" >/dev/null 2>&1; then
     fail 'legacy verification accepted an incomplete Agent icon'
 fi
 mv -- "$work/agent-icon-original.icns" "$agent_icon"
@@ -426,11 +441,69 @@ plutil -replace CFBundleIconFile -string "$BRAND_ICON_NAME-drift" "$agent_plist"
 if "$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null 2>&1; then
     fail 'verifier accepted a drifted Agent CFBundleIconFile'
 fi
-if "$packaging_dir/verify-bundle.sh" --allow-missing-agent-icon "$bundle" >/dev/null 2>&1; then
+if "$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$bundle" >/dev/null 2>&1 ||
+    "$packaging_dir/verify-bundle.sh" --allow-missing-agent-icon "$bundle" >/dev/null 2>&1; then
     fail 'legacy verification accepted a drifted Agent CFBundleIconFile'
 fi
 plutil -replace CFBundleIconFile -string "$BRAND_ICON_NAME" "$agent_plist"
 "$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null
+
+# Menu icon: missing file, symlink, byte drift, or drifted CFBundleIconFile is rejected.
+mv -- "$menu_icon" "$work/menu-icon-original.icns"
+if "$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null 2>&1; then
+    fail 'verifier accepted a bundle without the Menu icon'
+fi
+if "$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$bundle" >/dev/null 2>&1 ||
+    "$packaging_dir/verify-bundle.sh" --allow-missing-agent-icon "$bundle" >/dev/null 2>&1; then
+    fail 'legacy verification accepted an incomplete Menu icon'
+fi
+ln -s -- "$work/menu-icon-original.icns" "$menu_icon"
+if "$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null 2>&1; then
+    fail 'verifier accepted a symlinked Menu icon'
+fi
+rm -- "$menu_icon"
+printf 'drifted-menu-icon\n' >"$menu_icon"
+if "$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null 2>&1; then
+    fail 'verifier accepted a Menu icon whose bytes differ from the application icon'
+fi
+rm -- "$menu_icon"
+mv -- "$work/menu-icon-original.icns" "$menu_icon"
+plutil -replace CFBundleIconFile -string "$BRAND_ICON_NAME-drift" "$menu_plist"
+if "$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null 2>&1; then
+    fail 'verifier accepted a drifted Menu CFBundleIconFile'
+fi
+if "$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$bundle" >/dev/null 2>&1 ||
+    "$packaging_dir/verify-bundle.sh" --allow-missing-agent-icon "$bundle" >/dev/null 2>&1; then
+    fail 'legacy verification accepted a drifted Menu CFBundleIconFile'
+fi
+plutil -replace CFBundleIconFile -string "$BRAND_ICON_NAME" "$menu_plist"
+"$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null
+
+# Legacy pre-upgrade bundle compatibility: bundles built before Menu (or both Agent and Menu)
+# icons existed fail default strict verification, but pass with the explicit legacy flag.
+legacy_helper_bundle="$work/output/legacy-helper-icons/$BRAND_APP_BUNDLE"
+mkdir -p -- "$(dirname -- "$legacy_helper_bundle")"
+ditto --noqtn --noextattr --noacl "$bundle" "$legacy_helper_bundle"
+rm -- "$legacy_helper_bundle/$menu_rel/Contents/Resources/$BRAND_ICON_NAME.icns"
+rmdir -- "$legacy_helper_bundle/$menu_rel/Contents/Resources"
+plutil -remove CFBundleIconFile "$legacy_helper_bundle/$menu_rel/Contents/Info.plist"
+if "$packaging_dir/verify-bundle.sh" "$legacy_helper_bundle" >/dev/null 2>&1; then
+    fail 'default strict verifier accepted a legacy bundle without a Menu icon'
+fi
+"$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$legacy_helper_bundle" >/dev/null ||
+    fail 'legacy verifier rejected a pre-upgrade bundle without a Menu icon'
+"$packaging_dir/verify-bundle.sh" --allow-missing-agent-icon "$legacy_helper_bundle" >/dev/null ||
+    fail 'legacy alias --allow-missing-agent-icon rejected a pre-upgrade bundle without a Menu icon'
+rm -- "$legacy_helper_bundle/$agent_rel/Contents/Resources/$BRAND_ICON_NAME.icns"
+rmdir -- "$legacy_helper_bundle/$agent_rel/Contents/Resources"
+plutil -remove CFBundleIconFile "$legacy_helper_bundle/$agent_rel/Contents/Info.plist"
+if "$packaging_dir/verify-bundle.sh" "$legacy_helper_bundle" >/dev/null 2>&1; then
+    fail 'default strict verifier accepted a legacy bundle without Agent and Menu icons'
+fi
+"$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$legacy_helper_bundle" >/dev/null ||
+    fail 'legacy verifier rejected a pre-upgrade bundle without Agent and Menu icons'
+"$packaging_dir/verify-bundle.sh" --allow-missing-agent-icon "$legacy_helper_bundle" >/dev/null ||
+    fail 'legacy alias --allow-missing-agent-icon rejected a pre-upgrade bundle without Agent and Menu icons'
 
 touch "$bundle/Contents/unexpected"
 if "$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null 2>&1; then
@@ -551,6 +624,7 @@ for path in \
     "Contents/Library/LoginItems/Quill & Ink Agent.app/Contents/MacOS/quill-agent" \
     "Contents/Library/LoginItems/Quill & Ink Agent.app/Contents/Resources/Quill Ink.icns" \
     "Contents/Library/Helpers/Quill & Ink Menu.app/Contents/MacOS/quill-menu" \
+    "Contents/Library/Helpers/Quill & Ink Menu.app/Contents/Resources/Quill Ink.icns" \
     "Contents/Resources/frontends/org.example.quill.ui/Quill & Ink UI.app/Contents/MacOS/quill-ui" \
     "Contents/Resources/frontends/org.example.quill.ui/Quill & Ink UI.app/Contents/Resources/Quill Ink.icns"; do
     [ -f "$rebrand_bundle/$path" ] || fail "alternate brand bundle is missing $path"

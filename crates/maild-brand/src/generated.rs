@@ -33,9 +33,9 @@ pub const ICON_NAME: &str = "Featherpost";
 /// Main app bundle identifier.
 pub const APP_BUNDLE_ID: &str = "dev.featherpost.desktop";
 /// Agent bundle identifier.
-pub const AGENT_BUNDLE_ID: &str = "dev.featherpost.agent";
+pub const AGENT_BUNDLE_ID: &str = "dev.featherpost.mail-agent";
 /// Menu-bar bundle identifier.
-pub const MENU_BUNDLE_ID: &str = "dev.featherpost.menu";
+pub const MENU_BUNDLE_ID: &str = "dev.featherpost.mail-menu";
 /// Default frontend bundle identifier.
 pub const UI_BUNDLE_ID: &str = "dev.featherpost.studio";
 /// Frontend package id of the bundled default UI (= `UI_BUNDLE_ID`).
@@ -111,7 +111,7 @@ macro_rules! bin_exe_agent {
 #[macro_export]
 macro_rules! agent_id_contract {
     () => {
-        "\0maild-agent-bundle-id:dev.featherpost.agent\0"
+        "\0maild-agent-bundle-id:dev.featherpost.mail-agent\0"
     };
 }
 
@@ -119,7 +119,7 @@ macro_rules! agent_id_contract {
 #[macro_export]
 macro_rules! menu_id_contract {
     () => {
-        "\0maild-menu-bundle-id:dev.featherpost.menu\0"
+        "\0maild-menu-bundle-id:dev.featherpost.mail-menu\0"
     };
 }
 

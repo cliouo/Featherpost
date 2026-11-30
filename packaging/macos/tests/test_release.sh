@@ -148,6 +148,7 @@ swap_dev_form_host_ui() {
     chmod 0755 "$1/$host_ui_rel"
 }
 drop_app_icon() { rm -- "$1/$icon_rel"; }
+drop_menu_icon() { rm -- "$1/$menu_rel/$icon_rel"; }
 reject_signed_variant tampered-host-ui "a tampered $host_ui_rel" tamper_host_ui
 reject_signed_variant unsigned-host-ui "an unsigned $host_ui_rel" unsign_host_ui
 reject_signed_variant dev-form-host-ui "a substituted non-embedded $ui_name" \
@@ -163,6 +164,65 @@ if env "${versions[@]}" \
     >/dev/null 2>&1; then
     fail "structural verifier accepted a signed bundle without $BRAND_ICON_NAME.icns"
 fi
+reject_signed_variant missing-menu-icon "a removed $menu_rel/$icon_rel" drop_menu_icon
+if env "${versions[@]}" \
+    "$packaging_dir/verify-bundle.sh" "$work/output/missing-menu-icon/$app_bundle" \
+    >/dev/null 2>&1; then
+    fail "structural verifier accepted a signed bundle without $menu_rel/$icon_rel"
+fi
+
+# Non-default short-version + monotonic build-version (preview CI pattern) propagates into all 4
+# plists and passes verify-bundle.sh only when the matching version pair is supplied.
+preview_versioned="$work/output/preview-versioned/$app_bundle"
+env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=0.4.0" \
+    "${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION=123" \
+    "$packaging_dir/build-bundle.sh" \
+        --launcher-bin "$work/bin/$launcher_name" \
+        --agent-bin "$work/bin/$agent_name" \
+        --output "$preview_versioned" >/dev/null
+for plist in \
+    "$preview_versioned/Contents/Info.plist" \
+    "$preview_versioned/$agent_rel/Contents/Info.plist" \
+    "$preview_versioned/$menu_rel/Contents/Info.plist" \
+    "$preview_versioned/$ui_rel/Contents/Info.plist"; do
+    [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = 0.4.0 ] ||
+        fail "preview short version did not propagate to $plist"
+    [ "$(plutil -extract CFBundleVersion raw "$plist")" = 123 ] ||
+        fail "preview monotonic build version did not propagate to $plist"
+done
+env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=0.4.0" \
+    "${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION=123" \
+    "$packaging_dir/verify-bundle.sh" "$preview_versioned" >/dev/null
+if env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=0.4.0" \
+    "${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION=1" \
+    "$packaging_dir/verify-bundle.sh" "$preview_versioned" >/dev/null 2>&1; then
+    fail 'verifier accepted a preview bundle under a mismatched build version'
+fi
+
+# Legacy pre-upgrade bundle without Menu icon: verify-release.sh rejects it by default, and
+# forwards --allow-missing-helper-icons (and legacy --allow-missing-agent-icon) to verify-bundle.sh.
+legacy_no_menu="$work/output/legacy-no-menu/$app_bundle"
+mkdir -p -- "$(dirname -- "$legacy_no_menu")"
+ditto --noqtn --noextattr --noacl "$bundle" "$legacy_no_menu"
+rm -- "$legacy_no_menu/$menu_rel/$icon_rel"
+rmdir -- "$legacy_no_menu/$menu_rel/Contents/Resources"
+plutil -remove CFBundleIconFile "$legacy_no_menu/$menu_rel/Contents/Info.plist"
+if "$packaging_dir/verify-release.sh" --app "$legacy_no_menu" --version 0.4.0 \
+    >/dev/null 2>"$work/legacy-strict.stderr"; then
+    fail 'release verifier accepted a bundle without Menu icon by default'
+fi
+grep -F 'provisional App bundle identifier cannot be released' \
+    "$work/legacy-strict.stderr" >/dev/null &&
+    fail 'strict release verifier skipped missing Menu icon check'
+for legacy_flag in --allow-missing-helper-icons --allow-missing-agent-icon; do
+    if "$packaging_dir/verify-release.sh" --app "$legacy_no_menu" --version 0.4.0 "$legacy_flag" \
+        >/dev/null 2>"$work/legacy-allowed.stderr"; then
+        fail "release verifier accepted provisional bundle with $legacy_flag"
+    fi
+    grep -F 'provisional App bundle identifier cannot be released' \
+        "$work/legacy-allowed.stderr" >/dev/null ||
+        fail "release verifier with $legacy_flag did not pass verify-bundle.sh"
+done
 
 bad_order="$work/output/bad-order/$app_bundle"
 mkdir -p -- "$(dirname -- "$bad_order")"

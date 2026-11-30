@@ -1,1 +1,1 @@
-dev.featherpost.agent
+dev.featherpost.mail-agent

@@ -28,7 +28,7 @@ The embedded $BRAND_UI_BIN is installed twice: as the single-host main window at
 Contents/MacOS/$BRAND_UI_BIN (exec'd in place by $BRAND_LAUNCHER_BIN) and as the
 recovery copy at Contents/Resources/frontends/$BRAND_UI_BUNDLE_ID with a rendered
 manifest and recovery.sha256. assets/AppIcon.icns becomes
-Contents/Resources/$BRAND_ICON_NAME.icns in the top-level app, Agent, and recovery
+Contents/Resources/$BRAND_ICON_NAME.icns in the top-level app, Agent, Menu, and recovery
 UI bundles. Versions come from
 ${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION / ${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION (legacy
 MAILD_BUNDLE_* is still read as a fallback). The command never overwrites an
@@ -406,12 +406,15 @@ chmod 0755 \
     "$menu_bundle/Contents/MacOS/$BRAND_MENU_BIN" \
     "$ui_bundle/Contents/MacOS/$BRAND_UI_BIN"
 
-mkdir -p -- "$bundle/Contents/Resources" "$agent_bundle/Contents/Resources" "$ui_bundle/Contents/Resources"
+mkdir -p -- "$bundle/Contents/Resources" "$agent_bundle/Contents/Resources" \
+    "$menu_bundle/Contents/Resources" "$ui_bundle/Contents/Resources"
 cp -X -- "$icon_source" "$bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 cp -X -- "$icon_source" "$agent_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
+cp -X -- "$icon_source" "$menu_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 cp -X -- "$icon_source" "$ui_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 chmod 0644 "$bundle/Contents/Resources/$BRAND_ICON_NAME.icns" \
     "$agent_bundle/Contents/Resources/$BRAND_ICON_NAME.icns" \
+    "$menu_bundle/Contents/Resources/$BRAND_ICON_NAME.icns" \
     "$ui_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 render_template "$script_dir/templates/App.Info.plist.in" xml >"$bundle/Contents/Info.plist"
 render_template "$script_dir/templates/Agent.Info.plist.in" xml >"$agent_bundle/Contents/Info.plist"

@@ -49,14 +49,21 @@ jobs:
         run: |
           set -euo pipefail
           . packaging/macos/brand.env
+          SHORT_VERSION="${VERSION%%[-+]*}"
+          BUILD_VERSION="${GITHUB_RUN_NUMBER}"
           package_dir="$RUNNER_TEMP/$BRAND_SLUG-preview-package"
           app="$package_dir/$BRAND_APP_BUNDLE"
           dmg="$package_dir/$BRAND_SLUG-$VERSION-macos-universal.dmg"
           mkdir -p "$package_dir"
           chmod 0700 "$package_dir"
           pnpm install --frozen-lockfile
-          packaging/macos/build-universal.sh --output "$app"
-          packaging/macos/verify-bundle.sh "$app"
+          packaging/macos/build-universal.sh \
+            --short-version "$SHORT_VERSION" \
+            --build-version "$BUILD_VERSION" \
+            --output "$app"
+          env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=$SHORT_VERSION" \
+            "${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION=$BUILD_VERSION" \
+            packaging/macos/verify-bundle.sh "$app"
           packaging/macos/build-preview-dmg.sh --app "$app" --output "$dmg"
           hdiutil verify "$dmg"
           (cd "$package_dir" && shasum -a 256 "$(basename "$dmg")" >"$(basename "$dmg").sha256")

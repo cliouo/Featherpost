@@ -20,8 +20,8 @@ ui_bundle_name = "Featherpost Studio.app"
 icon_name = "Featherpost"
 
 app_bundle_id = "dev.featherpost.desktop"
-agent_bundle_id = "dev.featherpost.agent"
-menu_bundle_id = "dev.featherpost.menu"
+agent_bundle_id = "dev.featherpost.mail-agent"
+menu_bundle_id = "dev.featherpost.mail-menu"
 ui_bundle_id = "dev.featherpost.studio"
 
 uri_scheme = "featherpost-mail"
