@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use maild_client::{
@@ -34,12 +34,12 @@ use maild_paths::{AppPaths, ConfigSource};
 use maild_proxy::{detect_system_proxy, ProxyConfig, SystemProxySnapshot};
 use maild_translate::{
     detect_language, extract_html_blocks, extract_plain_text, render_html_translation,
-    render_plain_text, BatchLimits, CacheClearReport, CacheStats, ContentKind, DetectedLanguage,
-    OpenAiCompatibleProvider, OpenAiConfigUpdate, OpenAiHttpLimits, PlainTextBlockView,
-    ProbeResult, ProbeStage, ProviderCapabilities, ProviderKind, ProviderMetadata,
-    TranslateDocumentRequest, TranslateError, TranslatedBlock, TranslationBatchRequest,
-    TranslationBatchResponse, TranslationCache, TranslationConfigStore, TranslationEngine,
-    TranslationPreferenceUpdate, TranslationPreferenceView, TranslationProvider,
+    render_plain_text, BatchExecutionContext, BatchLimits, CacheClearReport, CacheStats,
+    ContentKind, DetectedLanguage, OpenAiCompatibleProvider, OpenAiConfigUpdate, OpenAiHttpLimits,
+    PlainTextBlockView, ProbeResult, ProbeStage, ProviderCapabilities, ProviderKind,
+    ProviderMetadata, TranslateDocumentRequest, TranslateError, TranslatedBlock,
+    TranslationBatchRequest, TranslationBatchResponse, TranslationCache, TranslationConfigStore,
+    TranslationEngine, TranslationPreferenceUpdate, TranslationPreferenceView, TranslationProvider,
     TranslationRegistry, BUILTIN_OPENAI_PROVIDER_ID, BUILTIN_PROVIDER_PREFIX,
     DEFAULT_TOTAL_DEADLINE, HOST_DEFAULT_BATCH_LIMITS,
 };
@@ -296,6 +296,295 @@ pub fn is_legacy_translation_unsupported(error: &ClientError, compat: UiCompat) 
     false
 }
 
+/// Matches `maild`'s per-session in-flight IPC cap (`MAX_SESSION_INFLIGHT = 8`).
+const EXTERNAL_SESSION_INFLIGHT_LIMIT: usize = 8;
+/// Matches `maild`'s hard upper clamp on per-batch `timeout_ms` (`MAX_TRANSLATE_TIMEOUT_MS = 60_000`).
+const DAEMON_MAX_TRANSLATE_TIMEOUT_MS: u64 = 60_000;
+/// Brief backpressure pause when daemon returns `PROVIDER_BUSY_CODE` (never retried as HTTP 429).
+const EXTERNAL_BUSY_BACKPRESSURE_PAUSE: Duration = Duration::from_millis(500);
+
+struct ExternalProviderThrottleState {
+    max_concurrency: usize,
+    window: usize,
+    in_flight: usize,
+    clean_completions: usize,
+    backpressure_until: Option<Instant>,
+}
+
+struct ExternalProviderThrottle {
+    state: Mutex<ExternalProviderThrottleState>,
+    notify: tokio::sync::Notify,
+}
+
+impl ExternalProviderThrottle {
+    fn new(max_concurrency: usize) -> Self {
+        let cap = max_concurrency.max(1);
+        Self {
+            state: Mutex::new(ExternalProviderThrottleState {
+                max_concurrency: cap,
+                window: cap,
+                in_flight: 0,
+                clean_completions: 0,
+                backpressure_until: None,
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn update_cap(&self, max_concurrency: usize) {
+        let cap = max_concurrency.max(1);
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.max_concurrency = cap;
+        if g.window > cap {
+            g.window = cap;
+        }
+        drop(g);
+        self.notify.notify_waiters();
+    }
+
+    fn current_window(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .window
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancel_flag: Option<&AtomicBool>,
+        cancel_notify: Option<&tokio::sync::Notify>,
+    ) -> Result<ExternalProviderPermit, TranslateError> {
+        loop {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                return Err(TranslateError::Cancelled);
+            }
+
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+
+            let wait_until = {
+                let mut g = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = Instant::now();
+                let mut blocked = None;
+                if let Some(until) = g.backpressure_until {
+                    if until > now {
+                        blocked = Some(until);
+                    } else {
+                        g.backpressure_until = None;
+                    }
+                }
+                if blocked.is_none() && g.in_flight < g.window {
+                    g.in_flight += 1;
+                    return Ok(ExternalProviderPermit {
+                        throttle: Arc::clone(self),
+                        released: false,
+                    });
+                }
+                blocked
+            };
+
+            if Instant::now() >= deadline {
+                return Err(TranslateError::Timeout);
+            }
+
+            let wake_at = wait_until.map_or(deadline, |u| u.min(deadline));
+            let cancel_wait = async {
+                match cancel_notify {
+                    Some(n) => {
+                        let fut = n.notified();
+                        tokio::pin!(fut);
+                        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                            return;
+                        }
+                        fut.await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                () = cancel_wait => return Err(TranslateError::Cancelled),
+                () = &mut notified => {}
+                () = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => {}
+            }
+        }
+    }
+
+    fn complete_success(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.in_flight = g.in_flight.saturating_sub(1);
+        if g.window < g.max_concurrency {
+            g.clean_completions += 1;
+            if g.clean_completions >= 2 {
+                g.clean_completions = 0;
+                g.window = (g.window + 1).min(g.max_concurrency);
+            }
+        }
+        drop(g);
+        self.notify.notify_waiters();
+    }
+
+    fn complete_busy(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.in_flight = g.in_flight.saturating_sub(1);
+        g.window = 1;
+        g.clean_completions = 0;
+        let target = Instant::now() + EXTERNAL_BUSY_BACKPRESSURE_PAUSE;
+        g.backpressure_until = Some(match g.backpressure_until {
+            Some(existing) if existing > target => existing,
+            _ => target,
+        });
+        drop(g);
+        self.notify.notify_waiters();
+    }
+
+    fn release_neutral(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.in_flight = g.in_flight.saturating_sub(1);
+        drop(g);
+        self.notify.notify_waiters();
+    }
+}
+
+struct ExternalProviderPermit {
+    throttle: Arc<ExternalProviderThrottle>,
+    released: bool,
+}
+
+impl ExternalProviderPermit {
+    fn record_success(mut self) {
+        self.released = true;
+        self.throttle.complete_success();
+    }
+
+    fn record_busy(mut self) {
+        self.released = true;
+        self.throttle.complete_busy();
+    }
+
+    fn release_neutral(mut self) {
+        self.released = true;
+        self.throttle.release_neutral();
+    }
+}
+
+impl Drop for ExternalProviderPermit {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.throttle.release_neutral();
+        }
+    }
+}
+
+/// Shared client-side in-flight budget across all concurrent external-plugin translation jobs on
+/// this daemon IPC session, honoring daemon's per-session (`8`) and per-endpoint (`1..=4`) caps
+/// and treating daemon `busy` as backpressure rather than HTTP 429 retry storms.
+pub struct ExternalClientBudget {
+    session_semaphore: Arc<tokio::sync::Semaphore>,
+    providers: Mutex<HashMap<String, Arc<ExternalProviderThrottle>>>,
+}
+
+impl Default for ExternalClientBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExternalClientBudget {
+    pub fn new() -> Self {
+        Self {
+            session_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                EXTERNAL_SESSION_INFLIGHT_LIMIT,
+            )),
+            providers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn throttle_for(&self, provider_id: &str, max_concurrency: usize) -> Arc<ExternalProviderThrottle> {
+        let mut map = self
+            .providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = map.get(provider_id) {
+            existing.update_cap(max_concurrency);
+            return Arc::clone(existing);
+        }
+        let throttle = Arc::new(ExternalProviderThrottle::new(max_concurrency));
+        map.insert(provider_id.to_string(), Arc::clone(&throttle));
+        throttle
+    }
+
+    fn desired_concurrency(&self, provider_id: &str, max_concurrency: usize) -> usize {
+        self.throttle_for(provider_id, max_concurrency)
+            .current_window()
+            .clamp(1, max_concurrency.max(1))
+    }
+
+    async fn acquire(
+        &self,
+        provider_id: &str,
+        max_concurrency: usize,
+        deadline: Instant,
+        cancel_flag: Option<&AtomicBool>,
+        cancel_notify: Option<&tokio::sync::Notify>,
+    ) -> Result<(tokio::sync::OwnedSemaphorePermit, ExternalProviderPermit), TranslateError> {
+        let throttle = self.throttle_for(provider_id, max_concurrency);
+        let provider_permit = throttle.acquire(deadline, cancel_flag, cancel_notify).await?;
+
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err(TranslateError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(TranslateError::Timeout);
+        }
+
+        let cancel_wait = async {
+            match cancel_notify {
+                Some(n) => {
+                    let fut = n.notified();
+                    tokio::pin!(fut);
+                    if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                        return;
+                    }
+                    fut.await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        let session_permit = tokio::select! {
+            biased;
+            () = cancel_wait => return Err(TranslateError::Cancelled),
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                return Err(TranslateError::Timeout);
+            }
+            acquired = Arc::clone(&self.session_semaphore).acquire_owned() => {
+                acquired.map_err(|_| TranslateError::ProviderUnavailable("session_closed".into()))?
+            }
+        };
+
+        Ok((session_permit, provider_permit))
+    }
+}
+
 /// Adapter bridging a registered external Cordis translation plugin over daemon IPC into
 /// `maild-translate::TranslationProvider`.
 ///
@@ -305,12 +594,21 @@ pub struct ExternalTranslationProviderAdapter {
     daemon: Arc<dyn DaemonTranslationClient>,
     meta: ProviderMetadata,
     raw_variant_revision: String,
+    budget: Arc<ExternalClientBudget>,
 }
 
 impl ExternalTranslationProviderAdapter {
     pub fn from_info(
         daemon: Arc<dyn DaemonTranslationClient>,
         info: &TranslationProviderInfo,
+    ) -> Self {
+        Self::from_info_with_budget(daemon, info, Arc::new(ExternalClientBudget::new()))
+    }
+
+    pub fn from_info_with_budget(
+        daemon: Arc<dyn DaemonTranslationClient>,
+        info: &TranslationProviderInfo,
+        budget: Arc<ExternalClientBudget>,
     ) -> Self {
         let raw_variant_revision = info.variant_revision.clone();
         let composite_variant = if raw_variant_revision.is_empty() {
@@ -341,6 +639,7 @@ impl ExternalTranslationProviderAdapter {
             daemon,
             meta,
             raw_variant_revision,
+            budget,
         }
     }
 }
@@ -351,21 +650,50 @@ impl TranslationProvider for ExternalTranslationProviderAdapter {
         self.meta.clone()
     }
 
+    fn desired_concurrency(&self) -> usize {
+        self.budget
+            .desired_concurrency(&self.meta.id, self.meta.capabilities.limits.max_concurrency)
+    }
+
     async fn translate_batch(
         &self,
         request: TranslationBatchRequest,
     ) -> Result<TranslationBatchResponse, TranslateError> {
-        let timeout_ms = match request.deadline {
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    return Err(TranslateError::Timeout);
-                }
-                let rem = dl.saturating_duration_since(now).as_millis() as u64;
-                Some(rem.max(1))
-            }
-            None => Some(DEFAULT_TOTAL_DEADLINE.as_millis() as u64),
-        };
+        self.translate_batch_with_context(request, BatchExecutionContext::default())
+            .await
+    }
+
+    async fn translate_batch_with_context(
+        &self,
+        request: TranslationBatchRequest,
+        context: BatchExecutionContext,
+    ) -> Result<TranslationBatchResponse, TranslateError> {
+        let batch_deadline = request
+            .deadline
+            .or_else(|| context.active_budget.map(|b| Instant::now() + b))
+            .unwrap_or_else(|| Instant::now() + DEFAULT_TOTAL_DEADLINE);
+
+        let (_session_permit, provider_permit) = self
+            .budget
+            .acquire(
+                &self.meta.id,
+                self.meta.capabilities.limits.max_concurrency,
+                batch_deadline,
+                context.cancel_flag.as_deref(),
+                context.cancel_notify.as_deref(),
+            )
+            .await?;
+
+        let now = Instant::now();
+        if now >= batch_deadline {
+            provider_permit.release_neutral();
+            return Err(TranslateError::Timeout);
+        }
+        let rem_ms = batch_deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(u128::from(DAEMON_MAX_TRANSLATE_TIMEOUT_MS)) as u64;
+        let timeout_ms = Some(rem_ms.max(1));
 
         let wire_req = InvokeTranslationRequest {
             provider_id: self.meta.id.clone(),
@@ -389,14 +717,22 @@ impl TranslationProvider for ExternalTranslationProviderAdapter {
                 .collect(),
         };
 
-        let resp = self
-            .daemon
-            .invoke_translation(&wire_req)
-            .await
-            .map_err(|err| map_daemon_invoke_error(&err, self.daemon.compat()))?;
+        let resp = match self.daemon.invoke_translation(&wire_req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err.rpc_code == Some(PROVIDER_BUSY_CODE) {
+                    // Treat daemon `busy` as client-side backpressure — NEVER retry like HTTP 429.
+                    provider_permit.record_busy();
+                } else {
+                    provider_permit.release_neutral();
+                }
+                return Err(map_daemon_invoke_error(&err, self.daemon.compat()));
+            }
+        };
 
         // Fail closed if daemon returned a different provider, generation, or variant_revision.
         if resp.provider_id != self.meta.id || resp.generation != self.meta.generation {
+            provider_permit.release_neutral();
             return Err(TranslateError::ProviderUnavailable(
                 "provider_generation_changed".into(),
             ));
@@ -405,10 +741,13 @@ impl TranslationProvider for ExternalTranslationProviderAdapter {
             && !self.raw_variant_revision.is_empty()
             && resp.variant_revision != self.raw_variant_revision
         {
+            provider_permit.release_neutral();
             return Err(TranslateError::ProviderUnavailable(
                 "provider_variant_changed".into(),
             ));
         }
+
+        provider_permit.record_success();
 
         Ok(TranslationBatchResponse {
             items: resp
@@ -869,6 +1208,7 @@ pub struct TranslationManager {
     registry: Arc<TranslationRegistry>,
     engine: Arc<TranslationEngine>,
     daemon: Arc<dyn DaemonTranslationClient>,
+    external_budget: Arc<ExternalClientBudget>,
     proxy_sync: Mutex<ProxySyncTracker>,
     external_catalog: RwLock<ExternalCatalogState>,
     active_jobs: Mutex<HashMap<String, ActiveManagerJob>>,
@@ -908,6 +1248,7 @@ impl TranslationManager {
             registry,
             engine,
             daemon,
+            external_budget: Arc::new(ExternalClientBudget::new()),
             proxy_sync: Mutex::new(ProxySyncTracker::default()),
             external_catalog: RwLock::new(ExternalCatalogState::default()),
             active_jobs: Mutex::new(HashMap::new()),
@@ -1026,9 +1367,10 @@ impl TranslationManager {
                 continue;
             }
             if info.enabled && info.registered && info.generation > 0 {
-                let adapter = Arc::new(ExternalTranslationProviderAdapter::from_info(
+                let adapter = Arc::new(ExternalTranslationProviderAdapter::from_info_with_budget(
                     Arc::clone(&self.daemon),
                     info,
+                    Arc::clone(&self.external_budget),
                 ));
                 if self.registry.register_external(adapter).is_ok() {
                     active_ids.insert(info.id.clone());
@@ -1430,17 +1772,22 @@ impl TranslationManager {
         );
         engine_req.expected_generation = Some(expected_generation);
         engine_req.force_refresh = request.force_refresh;
-        engine_req.total_deadline = Some(DEFAULT_TOTAL_DEADLINE);
+        // Let TranslationEngine enforce per-batch 45s active budget + 90s no-progress watchdog +
+        // 15-minute whole-email backstop (never override with a single 45s wall-clock deadline).
         engine_req.cancel_flag = Some(Arc::clone(&cancel_flag));
 
         let token_for_progress = request.token.clone();
         let job_id_for_progress = job_id.clone();
+        let mut last_completed_batches = 0usize;
+        let mut last_total_batches = 0usize;
         let engine_res = self
             .engine
             .translate_document_with_progress(
                 engine_req,
                 Some(Arc::clone(&cancel_notify)),
                 |completed, total| {
+                    last_completed_batches = completed;
+                    last_total_batches = total;
                     on_progress(UiTranslationProgress {
                         job_id: job_id_for_progress.clone(),
                         token: Some(token_for_progress.clone()),
@@ -1466,8 +1813,8 @@ impl TranslationManager {
                 on_progress(UiTranslationProgress {
                     job_id: job_id.clone(),
                     token: Some(request.token.clone()),
-                    completed_batches: 0,
-                    total_batches: 0,
+                    completed_batches: last_completed_batches,
+                    total_batches: last_total_batches,
                     status,
                 });
                 return Err(translate_error_to_ui(err));
@@ -1480,8 +1827,8 @@ impl TranslationManager {
             on_progress(UiTranslationProgress {
                 job_id: job_id.clone(),
                 token: Some(request.token.clone()),
-                completed_batches: 0,
-                total_batches: 0,
+                completed_batches: last_completed_batches,
+                total_batches: last_total_batches,
                 status: "cancelled",
             });
             return Err(translate_error_to_ui(TranslateError::Cancelled));
@@ -1511,11 +1858,16 @@ impl TranslationManager {
             return Err(translate_error_to_ui(TranslateError::Cancelled));
         };
 
+        let final_total = if tr_result.from_cache {
+            0
+        } else {
+            last_total_batches
+        };
         on_progress(UiTranslationProgress {
             job_id: job_id.clone(),
             token: Some(request.token.clone()),
-            completed_batches: 1,
-            total_batches: 1,
+            completed_batches: final_total,
+            total_batches: final_total,
             status: "completed",
         });
 
@@ -1599,16 +1951,21 @@ impl TranslationManager {
         );
         engine_req.expected_generation = Some(expected_generation);
         engine_req.force_refresh = force_refresh;
-        engine_req.total_deadline = Some(DEFAULT_TOTAL_DEADLINE);
+        // Let TranslationEngine enforce per-batch 45s active budget + 90s no-progress watchdog +
+        // 15-minute whole-email backstop (never override with a single 45s wall-clock deadline).
         engine_req.cancel_flag = Some(Arc::clone(&cancel_flag));
 
         let job_id_for_progress = job_id.clone();
+        let mut last_completed_batches = 0usize;
+        let mut last_total_batches = 0usize;
         let engine_res = self
             .engine
             .translate_document_with_progress(
                 engine_req,
                 Some(Arc::clone(&cancel_notify)),
                 |completed, total| {
+                    last_completed_batches = completed;
+                    last_total_batches = total;
                     on_progress(UiTranslationProgress {
                         job_id: job_id_for_progress.clone(),
                         token: None,
@@ -1633,8 +1990,8 @@ impl TranslationManager {
                 on_progress(UiTranslationProgress {
                     job_id: job_id.clone(),
                     token: None,
-                    completed_batches: 0,
-                    total_batches: 0,
+                    completed_batches: last_completed_batches,
+                    total_batches: last_total_batches,
                     status,
                 });
                 return Err(translate_error_to_ui(err));
@@ -1644,11 +2001,16 @@ impl TranslationManager {
         let rendered =
             render_plain_text(&extracted, &tr_result.items).map_err(translate_error_to_ui)?;
 
+        let final_total = if tr_result.from_cache {
+            0
+        } else {
+            last_total_batches
+        };
         on_progress(UiTranslationProgress {
             job_id: job_id.clone(),
             token: None,
-            completed_batches: 1,
-            total_batches: 1,
+            completed_batches: final_total,
+            total_batches: final_total,
             status: "completed",
         });
 
