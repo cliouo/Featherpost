@@ -217,7 +217,7 @@ validate_bundle() {
 }
 
 validate_existing_bundle() {
-    validate_bundle "$1" --allow-missing-agent-icon
+    validate_bundle "$1" --allow-missing-helper-icons
 }
 
 bundle_app_id() {

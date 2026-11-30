@@ -35,7 +35,7 @@ packaging/macos/build-universal.sh --output "$PWD/dist/macos/<app_bundle_name>"
 | `launcher_bin` / `agent_bin` / `menu_bin` / `ui_bin` | `featherpost-launcher` / `-agent` / `-menu` / `-studio` | App 内四个可执行文件（`CFBundleExecutable`）与对应 `[[bin]]` 名 |
 | `app_bundle_name` / `agent_bundle_name` / `menu_bundle_name` / `ui_bundle_name` | `Featherpost.app` / `Featherpost Agent.app` / `Featherpost Menu.app` / `Featherpost Studio.app` | 顶层与内嵌 bundle 目录名；安装位 `~/Applications/<app_bundle_name>` |
 | `icon_name` | `Featherpost` | `Contents/Resources/<icon_name>.icns` 与 `CFBundleIconFile` |
-| `app_bundle_id` / `agent_bundle_id` / `menu_bundle_id` / `ui_bundle_id` | `dev.featherpost.desktop` / `.agent` / `.menu` / `.studio` | plist `CFBundleIdentifier`、`SMAppService` 登录项、`UNUserNotificationCenter` 通知身份、编译期 identity contract、内置前端包 id 与 `frontends/<ui_bundle_id>/`、Tauri `identifier` |
+| `app_bundle_id` / `agent_bundle_id` / `menu_bundle_id` / `ui_bundle_id` | `dev.featherpost.desktop` / `.mail-agent` / `.mail-menu` / `.studio` | plist `CFBundleIdentifier`、`SMAppService` 登录项、`UNUserNotificationCenter` 通知身份、编译期 identity contract、内置前端包 id 与 `frontends/<ui_bundle_id>/`、Tauri `identifier` |
 | `uri_scheme` | `featherpost-mail` | HTML 阅读器隔离文档的自定义协议，同步进 Tauri CSP `frame-src` |
 | `keychain_service` | `featherpost.account.credentials.v1` | macOS Keychain 中账户凭据的 service 名 |
 

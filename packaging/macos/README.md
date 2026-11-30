@@ -15,7 +15,7 @@
 | `BRAND_APP_BUNDLE` | `Featherpost.app` | 顶层 App，输出末级名称 |
 | `BRAND_AGENT_BUNDLE` / `BRAND_MENU_BUNDLE` / `BRAND_UI_BUNDLE` | `Featherpost Agent.app` / `Featherpost Menu.app` / `Featherpost Studio.app` | 内嵌 bundle |
 | `BRAND_LAUNCHER_BIN` / `BRAND_AGENT_BIN` / `BRAND_MENU_BIN` / `BRAND_UI_BIN` | `featherpost-launcher` / `featherpost-agent` / `featherpost-menu` / `featherpost-studio` | `CFBundleExecutable` 与 Cargo `[[bin]]` 名 |
-| `BRAND_APP_BUNDLE_ID` / `BRAND_AGENT_BUNDLE_ID` / `BRAND_MENU_BUNDLE_ID` / `BRAND_UI_BUNDLE_ID` | `dev.featherpost.desktop` / `.agent` / `.menu` / `.studio` | plist、签名 identifier、前端包目录 |
+| `BRAND_APP_BUNDLE_ID` / `BRAND_AGENT_BUNDLE_ID` / `BRAND_MENU_BUNDLE_ID` / `BRAND_UI_BUNDLE_ID` | `dev.featherpost.desktop` / `.mail-agent` / `.mail-menu` / `.studio` | plist、签名 identifier、前端包目录 |
 | `BRAND_ICON_NAME` | `Featherpost` | `Contents/Resources/Featherpost.icns` 与 `CFBundleIconFile` |
 | `BRAND_SLUG` / `BRAND_ENV_PREFIX` | `featherpost` / `FEATHERPOST` | 数据目录、临时目录前缀 / 环境变量前缀 |
 
@@ -33,7 +33,7 @@
 `APP_BUNDLE_ID`、`AGENT_BUNDLE_ID`、`MENU_BUNDLE_ID`、`UI_BUNDLE_ID`、`APP_BUNDLE`、`AGENT_BUNDLE`、
 `MENU_BUNDLE`、`UI_BUNDLE`、`UI_DISPLAY_NAME`、`BUNDLE_SHORT_VERSION`、`BUNDLE_BUILD_VERSION`。渲染后残留任何
 `__BRAND_*__` / `__MAILD_*__` 都会直接失败。应用图标源文件是 [`assets/AppIcon.icns`](assets/AppIcon.icns)
-（`sync-brand.sh --icons` 从 `assets/brand/icon-artwork.jpg` 重新渲染），复制为顶层 App、Agent 与恢复副本 UI 的
+（`sync-brand.sh --icons` 从 `assets/brand/icon-artwork.jpg` 重新渲染），复制为顶层 App、Agent、Menu 与恢复副本 UI 的
 `Contents/Resources/${BRAND_ICON_NAME}.icns`。
 
 编译期 identity 扫描前缀 `maild-agent-bundle-id:`、`maild-menu-bundle-id:`、`maild-ui-embedded:` 是
@@ -52,7 +52,7 @@ Featherpost.app/
     │   └── featherpost-studio     embedded 形态内置前端（与恢复副本同源），单宿主 → Dock 只有一个图标
     ├── Library/
     │   ├── LoginItems/Featherpost Agent.app/Contents/{Info.plist,MacOS/featherpost-agent,Resources/Featherpost.icns}
-    │   └── Helpers/Featherpost Menu.app/Contents/{Info.plist,MacOS/featherpost-menu}
+    │   └── Helpers/Featherpost Menu.app/Contents/{Info.plist,MacOS/featherpost-menu,Resources/Featherpost.icns}
     └── Resources/
         ├── Featherpost.icns       CFBundleIconFile = Featherpost；源文件 assets/AppIcon.icns
         └── frontends/
@@ -208,7 +208,10 @@ workflow 仅上传 Actions artifact，不创建 GitHub Release。签名身份与
 正常 universal2 包以 `dev.featherpost.studio` 为唯一内置前端与原生修复目标（ADR-0049），按管理式前端的首次预装标记安装、随包升级；同版本重签也会同步，新于随包版本的安装不会被降级。已退役的 `dev.featherpost.ui` 会在读取 `.default.json` 与配置时无缝映射到 `dev.featherpost.studio`，不会改写用户手动编辑过的配置，也不会静默删除磁盘上残留的 `frontends/dev.featherpost.ui/`。
 
 公开仓库的 `.github/workflows/release-macos-preview.yml` 在推送 `v*` tag 时自动构建 universal DMG，
-也可通过 `workflow_dispatch` 的 `tag` 输入重建已有 tag。它在标准 `macos-15` runner 上运行，不使用
+也可通过 `workflow_dispatch` 的 `tag` 输入重建已有 tag。workflow 会把 `SHORT_VERSION="${VERSION%%[-+]*}"` 与单调递增的
+`BUILD_VERSION="${GITHUB_RUN_NUMBER}"` 传给 `build-universal.sh --short-version ... --build-version ...` 并以对应
+`${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION` / `_BUILD_VERSION` 变量调用 `verify-bundle.sh`，避免不同预览版停留在相同的
+`CFBundleVersion = 1` 导致 LaunchServices 优先解析旧副本。它在标准 `macos-15` runner 上运行，不使用
 Actions cache 或 artifact，直接将 `${BRAND_SLUG}-<version>-macos-universal.dmg` 和 `.sha256` 上传到
 对应的 GitHub Release（同名文件覆盖）；Release 不存在时创建，版本含 `-` 时标记为 prerelease。
 这些体验包仅 ad-hoc 签名、未经公证，不代替正式的 Developer ID 发布流程；私有仓库会跳过该 job。

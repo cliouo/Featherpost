@@ -8,6 +8,8 @@
 	<string>__BRAND_PRODUCT_NAME__ Menu</string>
 	<key>CFBundleExecutable</key>
 	<string>__BRAND_MENU_BIN__</string>
+	<key>CFBundleIconFile</key>
+	<string>__BRAND_ICON_NAME__</string>
 	<key>CFBundleIdentifier</key>
 	<string>__BRAND_MENU_BUNDLE_ID__</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -23,6 +25,8 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>
 </plist>

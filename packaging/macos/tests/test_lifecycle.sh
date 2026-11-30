@@ -33,6 +33,7 @@ launcher_rel="Contents/MacOS/$BRAND_LAUNCHER_BIN"
 host_ui_rel="Contents/MacOS/$BRAND_UI_BIN"
 icon_rel="Contents/Resources/$BRAND_ICON_NAME.icns"
 agent_bundle_rel="Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
+menu_bundle_rel="Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
 lock_fd_env="${BRAND_ENV_PREFIX}_MAINTENANCE_LOCK_FD"
 validator_env="${BRAND_ENV_PREFIX}_MAINTENANCE_VALIDATOR"
 mkdir -p -- "$work/bin" "$work/sources" "$work/home/.Trash"
@@ -148,6 +149,13 @@ remove_agent_icon() {
     plutil -remove CFBundleIconFile "$bundle/$agent_bundle_rel/Contents/Info.plist"
 }
 
+remove_menu_icon() {
+    local bundle=$1
+    rm -- "$bundle/$menu_bundle_rel/$icon_rel"
+    rmdir -- "$bundle/$menu_bundle_rel/Contents/Resources"
+    plutil -remove CFBundleIconFile "$bundle/$menu_bundle_rel/Contents/Info.plist"
+}
+
 manage() {
     HOME="$work/home" "$packaging_dir/manage-app.sh" --development "$@"
 }
@@ -172,6 +180,11 @@ cmp -s "$v1/$host_ui_rel" "$target/$host_ui_rel" ||
     fail 'install did not publish the single-host UI executable'
 cmp -s "$v1/$icon_rel" "$target/$icon_rel" ||
     fail 'install did not publish the application icon'
+cmp -s "$v1/$icon_rel" "$target/$menu_bundle_rel/$icon_rel" ||
+    fail 'install did not publish the Menu icon'
+remove_menu_icon "$target"
+manage inventory >/dev/null ||
+    fail 'inventory rejected a legacy installed bundle without a Menu icon'
 remove_agent_icon "$target"
 rollback="$work/home/Applications/.$app_stem.rollback.app"
 transaction="$work/home/Applications/.$app_stem.transaction"
@@ -219,6 +232,13 @@ remove_agent_icon "$pre_icon_candidate"
 if manage upgrade --source "$pre_icon_candidate" --confirm-unregistered >/dev/null 2>&1; then
     fail 'upgrade accepted a candidate without an Agent icon'
 fi
+pre_menu_icon_candidate="$work/sources/pre-menu-icon-candidate/$BRAND_APP_BUNDLE"
+mkdir -p -- "$(dirname -- "$pre_menu_icon_candidate")"
+cp -R -- "$v2" "$pre_menu_icon_candidate"
+remove_menu_icon "$pre_menu_icon_candidate"
+if manage upgrade --source "$pre_menu_icon_candidate" --confirm-unregistered >/dev/null 2>&1; then
+    fail 'upgrade accepted a candidate without a Menu icon'
+fi
 [ "$("$target/$launcher_rel")" = v1 ] && [ ! -e "$transaction" ] ||
     fail 'rejected upgrade changed the pre-icon install'
 HOME="$work/home" env "${BRAND_ENV_PREFIX}_MANAGE_TEST_PAUSE_AFTER_LEASE=1" \
@@ -242,6 +262,8 @@ wait "$hostile_agent_pid"
     fail 'upgrade lost the single-host UI or application icon'
 cmp -s "$target/$icon_rel" "$target/$agent_bundle_rel/$icon_rel" ||
     fail 'upgrade did not publish the Agent icon'
+cmp -s "$target/$icon_rel" "$target/$menu_bundle_rel/$icon_rel" ||
+    fail 'upgrade did not publish the Menu icon'
 [ "$("$rollback/$launcher_rel")" = v1 ] || fail 'upgrade lost old bundle'
 "$target/$agent_rel" maintenance-probe || fail 'maintenance lock remained held after transaction exit'
 if manage upgrade --source "$v1" --confirm-unregistered >/dev/null 2>&1; then
