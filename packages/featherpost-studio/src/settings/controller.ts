@@ -34,6 +34,8 @@ import type {
   DiscoveredServers,
   Endpoint,
   NotificationStatus,
+  OAuthStartRequest,
+  OAuthStatusResult,
   PackageChoice,
   PackageKind,
   PackagePreview,
@@ -65,6 +67,8 @@ import {
   cleanSecret,
   domainOf,
   guessServers,
+  isOAuthPreset,
+  isValidUuid,
   matchProvider,
   portForSecurity,
   providerById,
@@ -98,6 +102,44 @@ export const newDraft = (): AccountDraft => ({
     credential: "incoming",
   },
 });
+export type OAuthWizardPhase =
+  | "idle"
+  | "starting"
+  | "pending"
+  | "exchanging"
+  | "authorized"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export interface OAuthWizardState {
+  phase: OAuthWizardPhase;
+  provider: string;
+  flowId: string | null;
+  expiresAt: number | null;
+  authorizedEmail: string | null;
+  accountKind: string | null;
+  emailResolvedNotice: "filled" | "updated" | "missing" | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  clientIdOverride: string;
+  clientIdError: string | null;
+}
+
+export const blankOAuthState = (provider = "microsoft"): OAuthWizardState => ({
+  phase: "idle",
+  provider,
+  flowId: null,
+  expiresAt: null,
+  authorizedEmail: null,
+  accountKind: null,
+  emailResolvedNotice: null,
+  errorCode: null,
+  errorMessage: null,
+  clientIdOverride: "",
+  clientIdError: null,
+});
+
 /** 添加账户向导的界面状态；不参与「未保存」判断，也不含任何秘密。 */
 export interface AccountWizard {
   /** 已选或已匹配的预设 id；`custom` 表示自定义 IMAP；null 表示尚未识别。 */
@@ -111,6 +153,7 @@ export interface AccountWizard {
   secretNotice: string | null;
   discovering: boolean;
   discovered: string | null;
+  oauth: OAuthWizardState;
 }
 export const blankWizard = (): AccountWizard => ({
   provider: null,
@@ -120,7 +163,40 @@ export const blankWizard = (): AccountWizard => ({
   secretNotice: null,
   discovering: false,
   discovered: null,
+  oauth: blankOAuthState(),
 });
+
+export function isOAuthProfile(
+  profile: Pick<AccountProfile, "oauth" | "incoming"> | null | undefined,
+): boolean {
+  return Boolean(profile && (profile.oauth || profile.incoming.auth === "oauth2"));
+}
+
+export function isOAuthEdit(
+  editor: AccountEdit | null | undefined,
+  wizard?: AccountWizard | null,
+  saved?: AccountProfile | null,
+): boolean {
+  if (!editor || editor.draft.incoming.kind !== "imap") return false;
+  if (editor.draft.incoming.auth === "oauth2") return true;
+  if (isOAuthProfile(saved)) return true;
+  return !editor.id && isOAuthPreset(providerById(wizard?.provider));
+}
+
+function stripOAuthGrant(editor: AccountEdit): AccountEdit {
+  if (!editor.oauth_grant_id) return editor;
+  const next = { ...editor };
+  delete next.oauth_grant_id;
+  return next;
+}
+
+function stripOAuthAuth(draft: AccountDraft): AccountDraft {
+  const incoming: Endpoint = { ...draft.incoming };
+  delete incoming.auth;
+  const outgoing: Endpoint | null = draft.outgoing ? { ...draft.outgoing } : null;
+  if (outgoing) delete outgoing.auth;
+  return { ...draft, incoming, outgoing };
+}
 const SERVER_KEYS: readonly (keyof Endpoint)[] = ["server", "port", "security"];
 export interface AddressForm {
   account: string;
@@ -245,6 +321,10 @@ export class SettingsController {
   private translationTestProviderId: string | null = null;
   private translationTestProviderGen = 0;
   private stopTranslationProviders: (() => void) | null = null;
+  private oauthSeq = 0;
+  private oauthPollTimer: ReturnType<typeof setTimeout> | null = null;
+  /** OAuth2 状态轮询间隔（ms）；测试可调小以加速状态机验证。 */
+  oauthPollIntervalMs = 1000;
   private disposed = false;
   private confirmation: (() => void) | null = null;
   private confirmationCancel: (() => void) | null = null;
@@ -314,6 +394,7 @@ export class SettingsController {
     this.translationTestProviderId = null;
     this.translationCatalogGen = 0;
     this.translationCatalogSynced = false;
+    this.stopOAuthFlow({ notifyDaemon: false, nextPhase: "idle", keepClientId: true });
     this.cancelConfirmation();
     this.store.patch({
       online,
@@ -327,7 +408,7 @@ export class SettingsController {
       proxyUrlNotice: null,
       translationTesting: false,
       translationTestResult: null,
-      ...(s.editor ? { editor: { ...s.editor, secrets: {} } } : {}),
+      ...(s.editor ? { editor: stripOAuthGrant({ ...s.editor, secrets: {} }) } : {}),
       ...(s.proxyDraft && s.proxyDraft.password !== ""
         ? { proxyDraft: { ...s.proxyDraft, password: "" } }
         : {}),
@@ -510,7 +591,16 @@ export class SettingsController {
       (p && !p.editable)
     )
       return;
+    this.cancelOAuthIfActive();
     const preset = p ? null : providerById(providerId);
+    const existingOAuth = isOAuthProfile(p);
+    const existingProvider = p
+      ? existingOAuth
+        ? matchProvider(p.address)?.id === "outlook"
+          ? "outlook"
+          : "microsoft_365"
+        : (matchProvider(p.address)?.id ?? null)
+      : null;
     const editor: AccountEdit = p
       ? {
           id: p.id,
@@ -518,8 +608,20 @@ export class SettingsController {
           draft: {
             display_name: p.display_name,
             address: p.address,
-            incoming: copy(p.incoming),
-            outgoing: copy(p.outgoing ?? null),
+            incoming: {
+              ...copy(p.incoming),
+              ...(existingOAuth && p.incoming.kind === "imap"
+                ? { auth: "oauth2" }
+                : {}),
+            },
+            outgoing: p.outgoing
+              ? {
+                  ...copy(p.outgoing),
+                  ...(existingOAuth && p.outgoing.kind === "smtp"
+                    ? { auth: "oauth2", credential: "incoming" }
+                    : {}),
+                }
+              : null,
           },
           secrets: {},
         }
@@ -527,17 +629,20 @@ export class SettingsController {
           id: null,
           revision: null,
           draft: preset
-            ? applyServers(newDraft(), serversFor(preset, null))
+            ? applyServers(newDraft(), serversFor(preset, null), {
+                auth: preset.oauthProvider ? "oauth2" : null,
+              })
             : newDraft(),
           secrets: {},
         };
     const wizard: AccountWizard = p
       ? {
           ...blankWizard(),
-          provider: matchProvider(p.address)?.id ?? null,
+          provider: existingProvider,
           manual: true,
-          expanded: true,
+          expanded: !existingOAuth,
           nameTouched: true,
+          oauth: blankOAuthState(p.oauth?.provider ?? "microsoft"),
         }
       : {
           ...blankWizard(),
@@ -545,6 +650,7 @@ export class SettingsController {
             preset?.id ??
             (providerId === CUSTOM_PROVIDER ? CUSTOM_PROVIDER : null),
           expanded: providerId === CUSTOM_PROVIDER,
+          oauth: blankOAuthState(preset?.oauthProvider ?? "microsoft"),
         };
     this.store.patch({
       editor,
@@ -553,6 +659,33 @@ export class SettingsController {
       wizard,
       error: null,
       notice: null,
+    });
+  }
+  /** 既有 OAuth2 账户一键重新授权：展开对应账户并直接发起绑定到 account_id + expected_revision 的授权。 */
+  beginReauth(p: AccountProfile) {
+    const s = this.store.getSnapshot();
+    if (s.busy || s.closeLocked || !s.online || !p.editable || !isOAuthProfile(p))
+      return;
+    const start = () => {
+      if (this.store.getSnapshot().editor?.id !== p.id) {
+        this.beginAccount(p);
+      }
+      void this.startOAuth();
+    };
+    if (s.editor?.id === p.id) {
+      start();
+    } else {
+      this.runAfterLeave(start);
+    }
+  }
+  /** 关闭当前账户编辑器并清理进行中的 OAuth2 授权流程。 */
+  closeEditor() {
+    this.cancelOAuthIfActive();
+    this.store.patch({
+      editor: null,
+      probe: null,
+      wizard: blankWizard(),
+      error: null,
     });
   }
   /** 从邮箱欢迎页 / 账户提醒进入：先过未保存设置守卫，再切到「账户」分区并打开添加向导。 */
@@ -604,6 +737,10 @@ export class SettingsController {
     if (!e || e.id || s.busy || e.draft.incoming.kind !== "imap") return;
     const preset = providerById(id);
     if (!preset && id !== CUSTOM_PROVIDER) return;
+    const nextProviderId = preset?.id ?? CUSTOM_PROVIDER;
+    if (s.wizard.provider !== nextProviderId) {
+      this.cancelOAuthIfActive();
+    }
     const domain = domainOf(e.draft.address);
     const servers = preset
       ? serversFor(
@@ -611,15 +748,26 @@ export class SettingsController {
           preset.domains.includes(domain ?? "") ? domain : null,
         )
       : null;
+    const nextDraft = servers
+      ? applyServers(e.draft, servers, {
+          auth: preset?.oauthProvider ? "oauth2" : null,
+        })
+      : stripOAuthAuth(e.draft);
+    const baseEditor =
+      s.wizard.provider !== nextProviderId ? stripOAuthGrant(e) : e;
     this.editAccount({
-      ...e,
-      draft: servers ? applyServers(e.draft, servers) : e.draft,
+      ...baseEditor,
+      draft: nextDraft,
+      secrets: preset?.oauthProvider ? {} : baseEditor.secrets,
     });
     this.setWizard({
-      provider: preset?.id ?? CUSTOM_PROVIDER,
+      provider: nextProviderId,
       manual: false,
       expanded: !preset,
       discovered: null,
+      ...(s.wizard.provider !== nextProviderId
+        ? { oauth: blankOAuthState(preset?.oauthProvider ?? "microsoft") }
+        : {}),
     });
   }
   setDisplayName(display_name: string) {
@@ -636,6 +784,7 @@ export class SettingsController {
     const imap = e.draft.incoming.kind === "imap";
     let draft = { ...e.draft, address };
     let wizard = s.wizard;
+    let nextEditor = e;
     if (!e.id && imap) {
       draft = {
         ...draft,
@@ -648,19 +797,42 @@ export class SettingsController {
       if (!wizard.manual) {
         const match = matchProvider(address);
         const preset = match ?? providerById(wizard.provider);
-        if (match && match.id !== wizard.provider)
+        if (match && match.id !== wizard.provider) {
+          const prevOAuth = isOAuthPreset(providerById(wizard.provider));
+          const nextOAuth = isOAuthPreset(match);
+          if (prevOAuth !== nextOAuth) {
+            this.cancelOAuthIfActive();
+            nextEditor = stripOAuthGrant(nextEditor);
+          }
           wizard = {
             ...wizard,
             provider: match.id,
             expanded: false,
             discovered: null,
+            ...(prevOAuth !== nextOAuth
+              ? { oauth: blankOAuthState(match.oauthProvider ?? "microsoft") }
+              : {}),
           };
-        if (preset)
-          draft = applyServers(draft, serversFor(preset, domainOf(address)));
+        }
+        if (preset) {
+          draft = applyServers(draft, serversFor(preset, domainOf(address)), {
+            auth: preset.oauthProvider ? "oauth2" : null,
+          });
+        }
+      }
+      if (wizard.oauth.emailResolvedNotice === "missing" && address.trim()) {
+        wizard = {
+          ...wizard,
+          oauth: { ...wizard.oauth, emailResolvedNotice: null },
+        };
       }
     } else if (!e.id && !wizard.nameTouched)
       draft.display_name = address.trim();
-    this.editAccount({ ...e, draft });
+    this.editAccount({
+      ...nextEditor,
+      draft,
+      ...(draft.incoming.auth === "oauth2" ? { secrets: {} } : {}),
+    });
     if (wizard !== s.wizard) this.store.patch({ wizard });
   }
   /**
@@ -813,18 +985,390 @@ export class SettingsController {
       secrets.incoming = cleanSecret(e.secrets.incoming, strip).value;
     if (e.secrets.outgoing !== undefined)
       secrets.outgoing = cleanSecret(e.secrets.outgoing, strip).value;
-    return { ...e, secrets };
+    const next: AccountEdit = { ...e, secrets };
+    if (!next.oauth_grant_id) delete next.oauth_grant_id;
+    return next;
+  }
+  setOAuthClientIdOverride(value: string) {
+    const s = this.store.getSnapshot();
+    if (!s.editor || s.busy || s.closeLocked) return;
+    const trimmed = value.trim();
+    const clientIdError =
+      trimmed !== "" && !isValidUuid(trimmed)
+        ? m.settings_oauth_client_id_invalid()
+        : null;
+    this.setWizard({
+      oauth: {
+        ...s.wizard.oauth,
+        clientIdOverride: value,
+        clientIdError,
+      },
+    });
+  }
+  private clearOAuthPollTimer() {
+    if (this.oauthPollTimer !== null) {
+      clearTimeout(this.oauthPollTimer);
+      this.oauthPollTimer = null;
+    }
+  }
+  private stopOAuthFlow(options?: {
+    notifyDaemon?: boolean;
+    nextPhase?: OAuthWizardPhase;
+    keepClientId?: boolean;
+  }) {
+    this.oauthSeq++;
+    this.clearOAuthPollTimer();
+    const s = this.store.getSnapshot();
+    const flowId = s.wizard.oauth.flowId;
+    if (options?.notifyDaemon !== false && flowId) {
+      void this.bridge.oauthCancel?.(flowId).catch(() => {});
+    }
+    const base = blankOAuthState(s.wizard.oauth.provider);
+    this.setWizard({
+      oauth: {
+        ...base,
+        phase: options?.nextPhase ?? "idle",
+        clientIdOverride: options?.keepClientId
+          ? s.wizard.oauth.clientIdOverride
+          : "",
+        clientIdError: options?.keepClientId
+          ? s.wizard.oauth.clientIdError
+          : null,
+      },
+    });
+  }
+  cancelOAuth() {
+    this.stopOAuthFlow({
+      notifyDaemon: true,
+      nextPhase: "cancelled",
+      keepClientId: true,
+    });
+  }
+  cancelOAuthIfActive() {
+    const oauth = this.store.getSnapshot().wizard.oauth;
+    if (
+      oauth.flowId ||
+      oauth.phase === "starting" ||
+      oauth.phase === "pending" ||
+      oauth.phase === "exchanging"
+    ) {
+      this.stopOAuthFlow({
+        notifyDaemon: true,
+        nextPhase: "idle",
+        keepClientId: false,
+      });
+    } else {
+      this.oauthSeq++;
+      this.clearOAuthPollTimer();
+    }
+  }
+  async startOAuth() {
+    const s = this.store.getSnapshot();
+    const e = s.editor;
+    if (!e || !s.online || s.busy || s.closeLocked) return;
+    const saved = s.profiles?.find((p) => p.id === e.id) ?? null;
+    const preset = providerById(s.wizard.provider);
+    const provider =
+      saved?.oauth?.provider ?? preset?.oauthProvider ?? s.wizard.oauth.provider ?? "microsoft";
+    const trimmedClientId = s.wizard.oauth.clientIdOverride.trim();
+    if (trimmedClientId !== "" && !isValidUuid(trimmedClientId)) {
+      this.setWizard({
+        oauth: {
+          ...s.wizard.oauth,
+          clientIdError: m.settings_oauth_client_id_invalid(),
+        },
+      });
+      return;
+    }
+    if (!this.bridge.oauthStart || !this.bridge.oauthStatus) {
+      this.setWizard({
+        oauth: {
+          ...blankOAuthState(provider),
+          phase: "failed",
+          errorMessage: m.common_bridge_reason_oauth_unsupported(),
+          clientIdOverride: s.wizard.oauth.clientIdOverride,
+        },
+      });
+      return;
+    }
+    this.stopOAuthFlow({
+      notifyDaemon: true,
+      nextPhase: "starting",
+      keepClientId: true,
+    });
+    const seq = ++this.oauthSeq;
+    const generation = this.generation;
+    const cleanedEditor = stripOAuthGrant({ ...e, secrets: {} });
+    this.store.patch({
+      editor: cleanedEditor,
+      probe: null,
+      error: null,
+      notice: null,
+      wizard: {
+        ...this.store.getSnapshot().wizard,
+        oauth: {
+          ...blankOAuthState(provider),
+          phase: "starting",
+          clientIdOverride: s.wizard.oauth.clientIdOverride,
+        },
+      },
+    });
+    const request: OAuthStartRequest = {
+      provider,
+      ...(e.id ? { account_id: e.id, expected_revision: e.revision } : {}),
+      ...(e.draft.address.trim() ? { email_hint: e.draft.address.trim() } : {}),
+      ...(trimmedClientId ? { client_id_override: trimmedClientId } : {}),
+    };
+    try {
+      const started = await this.bridge.oauthStart(request);
+      if (this.disposed || seq !== this.oauthSeq || generation !== this.generation) {
+        void this.bridge.oauthCancel?.(started.flow_id).catch(() => {});
+        return;
+      }
+      this.setWizard({
+        oauth: {
+          ...this.store.getSnapshot().wizard.oauth,
+          phase: "pending",
+          flowId: started.flow_id,
+          expiresAt: started.expires_at,
+          errorCode: null,
+          errorMessage: null,
+        },
+      });
+      this.scheduleOAuthPoll(seq, generation, started.flow_id);
+    } catch (err) {
+      if (this.disposed || seq !== this.oauthSeq || generation !== this.generation) {
+        return;
+      }
+      this.setWizard({
+        oauth: {
+          ...this.store.getSnapshot().wizard.oauth,
+          phase: "failed",
+          flowId: null,
+          errorCode: null,
+          errorMessage: failure(err),
+        },
+      });
+    }
+  }
+  private scheduleOAuthPoll(seq: number, generation: number, flowId: string) {
+    this.clearOAuthPollTimer();
+    this.oauthPollTimer = setTimeout(() => {
+      this.oauthPollTimer = null;
+      void this.pollOAuthOnce(seq, generation, flowId);
+    }, this.oauthPollIntervalMs);
+  }
+  private async pollOAuthOnce(seq: number, generation: number, flowId: string) {
+    if (this.disposed || seq !== this.oauthSeq || generation !== this.generation) {
+      return;
+    }
+    if (!this.bridge.oauthStatus) return;
+    try {
+      const status = await this.bridge.oauthStatus(flowId);
+      if (this.disposed || seq !== this.oauthSeq || generation !== this.generation) {
+        return;
+      }
+      if (status.status === "pending" || status.status === "exchanging") {
+        this.setWizard({
+          oauth: {
+            ...this.store.getSnapshot().wizard.oauth,
+            phase: status.status,
+            flowId: status.flow_id,
+            expiresAt: status.expires_at,
+          },
+        });
+        this.scheduleOAuthPoll(seq, generation, flowId);
+        return;
+      }
+      if (status.status === "cancelled") {
+        this.setWizard({
+          oauth: {
+            ...this.store.getSnapshot().wizard.oauth,
+            phase: "cancelled",
+            flowId: null,
+            errorCode: null,
+            errorMessage: null,
+          },
+        });
+        return;
+      }
+      if (status.status === "expired") {
+        this.setWizard({
+          oauth: {
+            ...this.store.getSnapshot().wizard.oauth,
+            phase: "expired",
+            flowId: null,
+            errorCode: null,
+            errorMessage: null,
+          },
+        });
+        return;
+      }
+      if (status.status === "failed") {
+        this.setWizard({
+          oauth: {
+            ...this.store.getSnapshot().wizard.oauth,
+            phase: "failed",
+            flowId: null,
+            errorCode: status.code,
+            errorMessage: null,
+          },
+        });
+        return;
+      }
+      await this.handleOAuthAuthorized(seq, generation, status);
+    } catch (err) {
+      if (this.disposed || seq !== this.oauthSeq || generation !== this.generation) {
+        return;
+      }
+      if (err instanceof BridgeError && err.detail.reason === "oauth_flow_not_found") {
+        this.setWizard({
+          oauth: {
+            ...this.store.getSnapshot().wizard.oauth,
+            phase: "expired",
+            flowId: null,
+            errorCode: null,
+            errorMessage: null,
+          },
+        });
+        return;
+      }
+      this.setWizard({
+        oauth: {
+          ...this.store.getSnapshot().wizard.oauth,
+          phase: "failed",
+          flowId: null,
+          errorCode: null,
+          errorMessage: failure(err),
+        },
+      });
+    }
+  }
+  private async handleOAuthAuthorized(
+    seq: number,
+    generation: number,
+    status: Extract<OAuthStatusResult, { status: "authorized" }>,
+  ) {
+    const s = this.store.getSnapshot();
+    const e = s.editor;
+    if (!e || this.disposed || seq !== this.oauthSeq || generation !== this.generation) {
+      return;
+    }
+    const typedAddress = e.draft.address.trim();
+    const resolvedEmail = status.email?.trim() || "";
+    let nextDraft: AccountDraft = {
+      ...e.draft,
+      incoming: {
+        ...e.draft.incoming,
+        kind: "imap",
+        auth: "oauth2",
+        ...(!e.id && status.recommended_imap
+          ? {
+              server: status.recommended_imap.server,
+              port: status.recommended_imap.port,
+              security: status.recommended_imap.security,
+            }
+          : {}),
+      },
+      outgoing:
+        e.draft.outgoing && e.draft.outgoing.kind === "smtp"
+          ? {
+              ...e.draft.outgoing,
+              kind: "smtp",
+              credential: "incoming",
+              auth: "oauth2",
+              ...(!e.id && status.recommended_smtp
+                ? {
+                    server: status.recommended_smtp.server,
+                    port: status.recommended_smtp.port,
+                    security: status.recommended_smtp.security,
+                  }
+                : {}),
+            }
+          : e.draft.outgoing,
+    };
+    let emailResolvedNotice: OAuthWizardState["emailResolvedNotice"] = null;
+    if (!e.id) {
+      if (resolvedEmail) {
+        nextDraft = {
+          ...nextDraft,
+          address: resolvedEmail,
+          display_name:
+            !s.wizard.nameTouched || !nextDraft.display_name.trim()
+              ? resolvedEmail
+              : nextDraft.display_name,
+          incoming: { ...nextDraft.incoming, username: resolvedEmail },
+          outgoing: nextDraft.outgoing
+            ? { ...nextDraft.outgoing, username: resolvedEmail }
+            : null,
+        };
+        if (!typedAddress) {
+          emailResolvedNotice = "filled";
+        } else if (typedAddress.toLowerCase() !== resolvedEmail.toLowerCase()) {
+          emailResolvedNotice = "updated";
+        }
+      } else if (!typedAddress) {
+        emailResolvedNotice = "missing";
+      }
+    }
+    const nextProvider =
+      !e.id && !s.wizard.manual
+        ? status.account_kind === "work_or_school"
+          ? "microsoft_365"
+          : status.account_kind === "personal"
+            ? "outlook"
+            : s.wizard.provider
+        : s.wizard.provider;
+    const nextEditor: AccountEdit = {
+      ...e,
+      draft: nextDraft,
+      secrets: {},
+      oauth_grant_id: status.oauth_grant_id,
+    };
+    this.store.patch({
+      editor: nextEditor,
+      probe: null,
+      error: null,
+      wizard: {
+        ...s.wizard,
+        provider: nextProvider,
+        oauth: {
+          ...s.wizard.oauth,
+          phase: "authorized",
+          provider: status.provider,
+          flowId: null,
+          expiresAt: status.expires_at,
+          authorizedEmail: resolvedEmail || null,
+          accountKind: status.account_kind,
+          emailResolvedNotice,
+          errorCode: null,
+          errorMessage: null,
+        },
+      },
+    });
+    if (nextDraft.address.trim()) {
+      await this.probe();
+    }
   }
   editAccount(editor: AccountEdit) {
     const secrets: AccountEdit["secrets"] = {};
-    if (editor.draft.incoming.kind === "imap" && editor.secrets.incoming)
+    if (
+      editor.draft.incoming.kind === "imap" &&
+      editor.draft.incoming.auth !== "oauth2" &&
+      editor.secrets.incoming
+    )
       secrets.incoming = editor.secrets.incoming;
     if (
       editor.draft.outgoing?.kind === "smtp" &&
+      editor.draft.outgoing.auth !== "oauth2" &&
       editor.draft.outgoing.credential === "separate" &&
       editor.secrets.outgoing
     )
       secrets.outgoing = editor.secrets.outgoing;
+    if (editor.draft.incoming.kind === "plugin") {
+      this.cancelOAuthIfActive();
+      editor = stripOAuthGrant(editor);
+    }
     editor = { ...editor, secrets };
     if (!this.store.getSnapshot().busy && !this.store.getSnapshot().closeLocked)
       this.store.patch({ editor, probe: null, error: null });
@@ -1543,8 +2087,14 @@ export class SettingsController {
     }
   }
   async probe() {
-    const e = this.store.getSnapshot().editor;
+    const s = this.store.getSnapshot();
+    const e = s.editor;
     if (!e) return;
+    const saved = s.profiles?.find((p) => p.id === e.id) ?? null;
+    if (!e.id && isOAuthEdit(e, s.wizard, saved) && !e.oauth_grant_id) {
+      this.store.patch({ error: m.settings_oauth_error_sign_in_required() });
+      return;
+    }
     await this.write(
       () => this.bridge.probe(copy(this.cleaned(e))),
       (probe) => {
@@ -1564,6 +2114,11 @@ export class SettingsController {
     const s = this.store.getSnapshot(),
       e = s.editor;
     if (!e) return;
+    const saved = s.profiles?.find((p) => p.id === e.id) ?? null;
+    if (!e.id && isOAuthEdit(e, s.wizard, saved) && !e.oauth_grant_id) {
+      this.store.patch({ error: m.settings_oauth_error_sign_in_required() });
+      return;
+    }
     if (
       !e.id &&
       (!s.probe?.incoming.ok || (e.draft.outgoing && !s.probe?.outgoing?.ok))
@@ -1576,6 +2131,7 @@ export class SettingsController {
       (p) => {
         // The mutation response is authoritative; a concurrent list read may still
         // contain the previous revision while the daemon refreshes its projection.
+        this.cancelOAuthIfActive();
         const profiles = this.store.getSnapshot().profiles ?? [];
         this.store.patch({
           profiles: profiles.some((profile) => profile.id === p.id)
@@ -1583,6 +2139,7 @@ export class SettingsController {
             : [...profiles, p],
           editor: null,
           probe: null,
+          wizard: blankWizard(),
           notice: m.settings_account_saved({ name: accountLabel(p) }),
         });
         this.changed();
@@ -1590,9 +2147,41 @@ export class SettingsController {
     );
     if (!ok) {
       const now = this.store.getSnapshot().editor;
-      if (now === e)
-        this.store.patch({ editor: { ...e, secrets: {} }, probe: null });
+      if (now === e) {
+        const hadGrant = Boolean(e.oauth_grant_id);
+        this.store.patch({
+          editor: stripOAuthGrant({ ...e, secrets: {} }),
+          probe: null,
+          ...(hadGrant
+            ? {
+                wizard: {
+                  ...this.store.getSnapshot().wizard,
+                  oauth: {
+                    ...blankOAuthState(this.store.getSnapshot().wizard.oauth.provider),
+                    clientIdOverride: this.store.getSnapshot().wizard.oauth.clientIdOverride,
+                  },
+                },
+              }
+            : {}),
+        });
+      }
     }
+  }
+  /** M365 组织禁用 SMTP AUTH 且收信已通过探测时，一键保存为仅收信。 */
+  async saveReceiveOnly() {
+    const s = this.store.getSnapshot();
+    const e = s.editor;
+    if (!e || !s.probe?.incoming.ok || !e.draft.outgoing) return;
+    const nextEditor: AccountEdit = {
+      ...e,
+      draft: { ...e.draft, outgoing: null },
+    };
+    this.store.patch({
+      editor: nextEditor,
+      probe: { incoming: s.probe.incoming, outgoing: null },
+      error: null,
+    });
+    await this.saveAccount();
   }
   confirmAccount(p: AccountProfile, remove: boolean) {
     this.ask(
@@ -1999,6 +2588,7 @@ export class SettingsController {
       this.store.patch({ closeLocked: false });
   }
   discard() {
+    this.cancelOAuthIfActive();
     this.cancelPackage();
     this.translationTestSeq++;
     this.translationTestProviderId = null;

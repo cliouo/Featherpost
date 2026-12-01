@@ -16,7 +16,8 @@ export type CredentialKind =
   | "authorization_code"
   | "app_password"
   | "password"
-  | "bridge_password";
+  | "bridge_password"
+  | "oauth2";
 
 export interface ServerPreset {
   server: string;
@@ -36,6 +37,8 @@ export interface ProviderPreset {
   /** 同一服务商下不同域名使用不同主机（如 126.com → imap.126.com）。 */
   hosts?: Readonly<Record<string, { incoming: string; outgoing: string }>>;
   credential: CredentialKind;
+  /** 若启用 OAuth2 一键登录，指向 daemon 注册的 provider id（如 `"microsoft"`）。 */
+  oauthProvider?: string;
   /** 密码框标签，如「客户端授权码（16 位）」。 */
   secretLabel: string;
   /** 获取凭据的简明步骤。 */
@@ -44,7 +47,7 @@ export interface ProviderPreset {
   helpUrl?: string;
   /** 应用密码常显示为 `xxxx xxxx xxxx xxxx`，粘贴或提交时去掉所有空白。 */
   stripSecretSpaces: boolean;
-  /** 诚实说明的限制（如微软个人账户已停用密码登录）。 */
+  /** 诚实说明的限制（如本机 Bridge 依赖说明）。 */
   caveat?: string;
 }
 
@@ -61,6 +64,9 @@ export const CREDENTIAL_LABEL: Readonly<Record<CredentialKind, string>> = {
   },
   get bridge_password() {
     return m.settings_credential_bridge_password();
+  },
+  get oauth2() {
+    return m.settings_credential_oauth2();
   },
 };
 
@@ -225,7 +231,8 @@ export const PROVIDERS: readonly ProviderPreset[] = [
     domains: ["outlook.com", "hotmail.com", "live.com", "msn.com"],
     incoming: imap("outlook.office365.com"),
     outgoing: smtp("smtp-mail.outlook.com", 587, "starttls"),
-    credential: "app_password",
+    credential: "oauth2",
+    oauthProvider: "microsoft",
     get secretLabel() {
       return m.settings_provider_outlook_secret();
     },
@@ -235,11 +242,32 @@ export const PROVIDERS: readonly ProviderPreset[] = [
         m.settings_provider_outlook_step_2(),
       ];
     },
-    helpUrl: "https://account.microsoft.com/security",
-    stripSecretSpaces: true,
-    get caveat() {
-      return m.settings_provider_outlook_caveat({ product: BRAND.productName });
+    helpUrl: "https://support.microsoft.com/office/pop-imap-and-smtp-settings-for-outlook-com-d088b986-291d-42b8-9564-9c414e2aa040",
+    stripSecretSpaces: false,
+  },
+  {
+    id: "microsoft_365",
+    get name() {
+      return m.settings_provider_m365_name();
     },
+    short: "Microsoft 365",
+    domains: [],
+    incoming: imap("outlook.office365.com"),
+    outgoing: smtp("smtp.office365.com", 587, "starttls"),
+    credential: "oauth2",
+    oauthProvider: "microsoft",
+    get secretLabel() {
+      return m.settings_provider_outlook_secret();
+    },
+    get steps() {
+      return [
+        m.settings_provider_m365_step_1(),
+        m.settings_provider_m365_step_2(),
+        m.settings_provider_m365_step_3(),
+      ];
+    },
+    helpUrl: "https://learn.microsoft.com/exchange/mail-flow-best-practices/how-to-set-up-a-multifunction-device-or-application-to-send-email-using-microsoft-365-or-office-365",
+    stripSecretSpaces: false,
   },
   {
     id: "fastmail",
@@ -331,7 +359,27 @@ export const PROVIDERS: readonly ProviderPreset[] = [
 ];
 
 /** 快捷胶囊顺序；最后一个是「自定义 IMAP」。 */
-export const QUICK_PROVIDERS: readonly string[] = ["qq", "netease", "gmail", "icloud", "exmail", CUSTOM_PROVIDER];
+export const QUICK_PROVIDERS: readonly string[] = [
+  "qq",
+  "netease",
+  "gmail",
+  "outlook",
+  "microsoft_365",
+  "icloud",
+  "exmail",
+  CUSTOM_PROVIDER,
+];
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: string): boolean {
+  return UUID_PATTERN.test(value.trim());
+}
+
+export function isOAuthPreset(preset: ProviderPreset | null | undefined): boolean {
+  return Boolean(preset?.oauthProvider);
+}
 
 export const STANDARD_PORTS = {
   imap: { implicit: 993, starttls: 143 },
@@ -373,6 +421,7 @@ export function guessServers(domain: string): { incoming: ServerPreset; outgoing
 export function applyServers(
   draft: AccountDraft,
   servers: { incoming: ServerPreset; outgoing: ServerPreset },
+  options?: { auth?: "oauth2" | null },
 ): AccountDraft {
   const username = draft.address.trim();
   const incoming: Endpoint = {
@@ -381,19 +430,34 @@ export function applyServers(
     ...servers.incoming,
     username: draft.incoming.username || username,
   };
+  if (options?.auth === "oauth2") {
+    incoming.auth = "oauth2";
+  } else if (options?.auth === null) {
+    delete incoming.auth;
+  }
   const outgoing: Endpoint | null = draft.outgoing
     ? {
         ...draft.outgoing,
         kind: "smtp",
         ...servers.outgoing,
         username: draft.outgoing.username || username,
+        ...(options?.auth === "oauth2" ? { credential: "incoming" } : {}),
       }
     : null;
+  if (outgoing) {
+    if (options?.auth === "oauth2") {
+      outgoing.auth = "oauth2";
+    } else if (options?.auth === null) {
+      delete outgoing.auth;
+    }
+  }
   return { ...draft, incoming, outgoing };
 }
 
 export function applyProvider(draft: AccountDraft, preset: ProviderPreset): AccountDraft {
-  return applyServers(draft, serversFor(preset, domainOf(draft.address)));
+  return applyServers(draft, serversFor(preset, domainOf(draft.address)), {
+    auth: preset.oauthProvider ? "oauth2" : null,
+  });
 }
 
 /**
@@ -442,8 +506,53 @@ export function stageLabel(value: string) {
   return label ? label() : m.settings_probe_stage_unknown();
 }
 
-/** 失败阶段的简明排障建议；服务商有特别说明时优先给出。 */
-export function probeAdvice(stage: string, side: "incoming" | "outgoing", preset: ProviderPreset | null): string {
+const OAUTH_FLOW_ERROR_TEXT: Readonly<Record<string, () => string>> = {
+  access_denied: m.settings_oauth_error_access_denied,
+  consent_required: m.settings_oauth_error_consent_required,
+  provider_error: m.settings_oauth_error_provider_error,
+  provider_unavailable: m.settings_oauth_error_provider_unavailable,
+  rate_limited: m.settings_oauth_error_rate_limited,
+  network_failed: m.settings_oauth_error_network_failed,
+  tls_failed: m.settings_oauth_error_tls_failed,
+  proxy_failed: m.settings_oauth_error_proxy_failed,
+  timeout: m.settings_oauth_error_timeout,
+  redirect_rejected: m.settings_oauth_error_redirect_rejected,
+  response_too_large: m.settings_oauth_error_response_too_large,
+  invalid_response: m.settings_oauth_error_invalid_response,
+  missing_refresh_token: m.settings_oauth_error_missing_refresh_token,
+  missing_scope: m.settings_oauth_error_missing_scope,
+  credential_oversize: m.settings_oauth_error_credential_oversize,
+  id_token_invalid: m.settings_oauth_error_id_token_invalid,
+  account_mismatch: m.settings_oauth_error_account_mismatch,
+};
+
+export function oauthFlowErrorText(code: string | null | undefined): string {
+  if (!code) return m.settings_oauth_error_provider_error();
+  const fn = Object.prototype.hasOwnProperty.call(OAUTH_FLOW_ERROR_TEXT, code)
+    ? OAUTH_FLOW_ERROR_TEXT[code]
+    : undefined;
+  return fn ? fn() : m.settings_oauth_error_provider_error();
+}
+
+/** 失败阶段的简明排障建议；服务商有特别说明或机器码时优先给出。 */
+export function probeAdvice(
+  stage: string,
+  side: "incoming" | "outgoing",
+  preset: ProviderPreset | null,
+  detailCode?: string | null,
+): string {
+  if (detailCode === "oauth_smtp_disabled") {
+    return m.settings_probe_advice_oauth_smtp_disabled();
+  }
+  if (detailCode === "oauth_imap_disabled") {
+    return m.settings_probe_advice_oauth_imap_disabled();
+  }
+  if (detailCode === "oauth_reauth_required") {
+    return m.settings_probe_advice_oauth_reauth_required();
+  }
+  if (detailCode === "oauth_scope_missing") {
+    return m.settings_probe_advice_oauth_scope_missing();
+  }
   const what = side === "incoming" ? "IMAP" : "SMTP";
   switch (stage) {
     case "dns":
@@ -453,7 +562,9 @@ export function probeAdvice(stage: string, side: "incoming" | "outgoing", preset
     case "tls":
       return m.settings_probe_advice_tls();
     case "auth":
-      if (preset?.caveat && preset.id === "outlook") return preset.caveat;
+      if (preset?.oauthProvider) {
+        return m.settings_probe_advice_oauth_reauth_required();
+      }
       return preset
         ? m.settings_probe_advice_auth_provider({
             provider: preset.name,

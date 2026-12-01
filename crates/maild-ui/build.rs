@@ -6,6 +6,9 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "ui_settings_profiles",
+            "ui_oauth_start",
+            "ui_oauth_status",
+            "ui_oauth_cancel",
             "ui_settings_probe",
             "ui_settings_save_account",
             "ui_settings_account_action",

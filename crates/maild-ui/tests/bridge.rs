@@ -1641,3 +1641,83 @@ async fn bridge_search_contacts_enforces_account_isolation_and_param_validation(
     let _ = shutdown.send(());
     task.await.unwrap().unwrap();
 }
+
+
+#[tokio::test(flavor = "current_thread")]
+async fn bridge_oauth_start_status_cancel_over_authenticated_management_ipc() {
+    use maild_ui::settings::{UiOAuthStartRequest, UiOAuthStatusResult};
+    use serde_json::Value;
+
+    let directory = tempfile::tempdir().unwrap();
+    let paths = test_paths(directory.path());
+    write_config(&paths);
+    install_frontend_package(&paths);
+
+    let (mut task, shutdown) = spawn_daemon(&paths);
+    let socket = paths.runtime_dir.join("mail.sock");
+    wait_socket_or_fail(&mut task, &socket).await;
+
+    let bridge = Bridge::spawn(Endpoint::Unix { path: socket }).unwrap();
+    wait_for(&bridge, |s| s.phase == "online").await;
+
+    // 1. Happy start → Rust validates authorize_url and launches browser, JS only sees flow_id/state/expires_at.
+    let mut launched_url = String::new();
+    let started = bridge
+        .oauth_start_with_opener(
+            UiOAuthStartRequest {
+                provider: "microsoft".into(),
+                account_id: None,
+                expected_revision: None,
+                email_hint: Some("alice@outlook.com".into()),
+                client_id_override: None,
+            },
+            |url| {
+                launched_url = url.to_string();
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        launched_url.starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"),
+        "{launched_url}"
+    );
+    assert!(launched_url.contains("code_challenge_method=S256"));
+    assert!(launched_url.contains("login_hint=alice%40outlook.com"));
+
+    let wire: Value = serde_json::to_value(&started).unwrap();
+    let obj = wire.as_object().unwrap();
+    assert_eq!(obj.len(), 3, "must only expose flow_id, state, expires_at: {wire}");
+    assert_eq!(obj["state"], "pending");
+    assert!(obj.get("authorize_url").is_none());
+    assert!(obj.get("redirect_uri").is_none());
+
+    // 2. Poll pending → cancel → poll cancelled
+    let pending = bridge.oauth_status(&started.flow_id).await.unwrap();
+    assert!(matches!(pending, UiOAuthStatusResult::Pending { .. }));
+
+    let cancelled = bridge.oauth_cancel(&started.flow_id).await.unwrap();
+    assert_eq!(cancelled.flow_id, started.flow_id);
+    assert!(cancelled.cancelled);
+
+    let after_cancel = bridge.oauth_status(&started.flow_id).await.unwrap();
+    assert!(matches!(after_cancel, UiOAuthStatusResult::Cancelled { .. }));
+
+    // 3. Browser launch failure cancels the daemon flow and projects browser_failed
+    let browser_err = bridge
+        .oauth_start_with_opener(
+            UiOAuthStartRequest {
+                provider: "microsoft".into(),
+                ..Default::default()
+            },
+            |_| Err("simulated browser error".into()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!((browser_err.code, browser_err.reason), (UiErrorCode::Failed, "browser_failed"));
+
+    bridge.shutdown().await;
+    let _ = shutdown.send(());
+    task.await.unwrap().unwrap();
+}

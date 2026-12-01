@@ -3,7 +3,7 @@ import { useUiLocale } from "@featherpost/i18n/react";
 import { packageText, providerName } from "../i18n";
 import { AccountReason } from "./AccountReason";
 import { Choice } from "./Choice";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   StudioDropdownMenu,
   StudioDropdownMenuItem,
@@ -12,12 +12,18 @@ import {
 } from "../app/DropdownMenu";
 import { useStore } from "../host/hooks";
 import type { AccountProfile, Endpoint, ProbeStage } from "./types";
-import { SettingsController, newDraft } from "./controller";
+import {
+  SettingsController,
+  isOAuthEdit,
+  isOAuthProfile,
+  newDraft,
+} from "./controller";
 import { accountLabel } from "./accountLabel";
 import {
   CREDENTIAL_LABEL,
   QUICK_PROVIDERS,
   domainOf,
+  oauthFlowErrorText,
   probeAdvice,
   providerById,
   serversFor,
@@ -112,7 +118,9 @@ function ProbeLine({
             })}
       </span>
       {!result.ok && (
-        <p className="probe-advice">{probeAdvice(result.stage, side, preset)}</p>
+        <p className="probe-advice">
+          {probeAdvice(result.stage, side, preset, result.detail_code)}
+        </p>
       )}
       {!result.ok && result.detail && (
         <code className="probe-detail" aria-label={m.studio_account_probe_detail({ side: label })}>
@@ -124,6 +132,7 @@ function ProbeLine({
 }
 function Editor({ controller }: { controller: SettingsController }) {
   useUiLocale();
+  useEffect(() => () => controller.cancelOAuthIfActive(), [controller]);
   const s = useStore(controller.store),
     e = s.editor!,
     w = s.wizard;
@@ -141,8 +150,22 @@ function Editor({ controller }: { controller: SettingsController }) {
   const endpoint = (side: "incoming" | "outgoing", patch: Partial<Endpoint>) =>
     controller.editEndpoint(side, patch);
   const saved = s.profiles?.find((p) => p.id === e.id);
+  const isOAuth = isOAuthEdit(e, w, saved);
+  const oauth = w.oauth;
+  const oauthActive =
+    oauth.phase === "starting" ||
+    oauth.phase === "pending" ||
+    oauth.phase === "exchanging";
+  const canSaveReceiveOnly = Boolean(
+    isOAuth &&
+      s.probe?.incoming.ok &&
+      draft.outgoing &&
+      s.probe.outgoing &&
+      !s.probe.outgoing.ok &&
+      s.probe.outgoing.detail_code === "oauth_smtp_disabled",
+  );
   const end = () => {
-    controller.runAfterLeave(() => controller.store.patch({ editor: null }));
+    controller.runAfterLeave(() => controller.closeEditor());
   };
   const secretLabel = preset?.secretLabel ?? m.studio_account_secret_default();
   function SecretInput({
@@ -183,12 +206,17 @@ function Editor({ controller }: { controller: SettingsController }) {
   }
   function Server({ side }: { side: "incoming" | "outgoing" }) {
     const ep = draft[side]!;
+    const lockEndpoint = isOAuth && (ep.kind === "imap" || ep.kind === "smtp");
     return (
       <div className="settings-fields">
-        <Field label={side === "incoming" ? m.studio_account_server_imap() : m.studio_account_server_smtp()}>
+        <Field
+          label={side === "incoming" ? m.studio_account_server_imap() : m.studio_account_server_smtp()}
+          hint={lockEndpoint ? m.studio_account_oauth_endpoint_locked() : undefined}
+        >
           <input
             value={ep.server ?? ""}
             required
+            disabled={lockEndpoint}
             maxLength={255}
             onChange={(v) => endpoint(side, { server: v.target.value.trim() })}
             autoCapitalize="none"
@@ -202,6 +230,7 @@ function Editor({ controller }: { controller: SettingsController }) {
               min={1}
               max={65535}
               required
+              disabled={lockEndpoint}
               value={ep.port ?? ""}
               onChange={(v) => endpoint(side, { port: Number(v.target.value) })}
             />
@@ -210,7 +239,7 @@ function Editor({ controller }: { controller: SettingsController }) {
             label={m.studio_account_security()}
             hint={m.studio_account_security_hint()}
           >
-            <Choice disabled={s.busy || !s.online}
+            <Choice disabled={s.busy || !s.online || lockEndpoint}
               value={ep.security ?? "implicit"}
               onValueChange={(value) => endpoint(side, { security: value })}
             >
@@ -249,7 +278,7 @@ function Editor({ controller }: { controller: SettingsController }) {
               {m.studio_account_idle()}
             </label>
           </>
-        ) : (
+        ) : !isOAuth ? (
           <>
             <Field label={m.studio_account_outgoing_auth()}>
               <Choice disabled={s.busy || !s.online}
@@ -273,7 +302,7 @@ function Editor({ controller }: { controller: SettingsController }) {
                 hint: m.studio_account_outgoing_password_hint(),
               })}
           </>
-        )}
+        ) : null}
       </div>
     );
   }
@@ -326,7 +355,7 @@ function Editor({ controller }: { controller: SettingsController }) {
         <div className="settings-field-pair studio-account-identity">
           <Field label={m.studio_account_display_name()}><input value={draft.display_name} required maxLength={160} onChange={v => controller.setDisplayName(v.target.value)} /></Field>
           <Field label={m.studio_account_address()}><input type="email" value={draft.address} required maxLength={320} autoCapitalize="none" autoComplete="email" spellCheck={false}
-            placeholder={preset ? `name@${preset.domains[0]}` : "name@example.com"} onChange={v => controller.setAddress(v.target.value)} /></Field>
+            placeholder={preset?.domains[0] ? `name@${preset.domains[0]}` : preset?.id === "microsoft_365" ? "name@company.com" : "name@example.com"} onChange={v => controller.setAddress(v.target.value)} /></Field>
         </div>
         {!plugin && !e.id && (
           <div className="provider-status" role="status">
@@ -409,6 +438,159 @@ function Editor({ controller }: { controller: SettingsController }) {
               </button>
             )}
           </>
+        ) : isOAuth ? (
+          <div className="oauth-panel">
+            <div className="oauth-panel-header">
+              <div className="oauth-panel-copy">
+                <strong>
+                  {e.id
+                    ? m.studio_account_oauth_existing_title()
+                    : m.studio_account_oauth_title()}
+                </strong>
+                <p>
+                  {e.id && saved?.runtime.state === "needs_credentials" && oauth.phase === "idle"
+                    ? m.studio_account_oauth_reauth_needed_desc()
+                    : e.id
+                      ? m.studio_account_oauth_existing_desc()
+                      : m.studio_account_oauth_desc()}
+                </p>
+              </div>
+              <div className="oauth-panel-actions">
+                {oauthActive ? (
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={s.busy || s.closeLocked}
+                    onClick={() => controller.cancelOAuth()}
+                  >
+                    {m.studio_account_oauth_cancel()}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className={
+                      oauth.phase === "authorized" && e.oauth_grant_id
+                        ? "secondary"
+                        : "primary"
+                    }
+                    disabled={
+                      !s.online ||
+                      s.busy ||
+                      s.closeLocked ||
+                      Boolean(oauth.clientIdError)
+                    }
+                    onClick={() => void controller.startOAuth()}
+                  >
+                    {e.id
+                      ? m.studio_account_oauth_reauth_microsoft()
+                      : oauth.phase === "authorized" && e.oauth_grant_id
+                        ? m.studio_account_oauth_switch_account()
+                        : m.studio_account_oauth_signin_microsoft()}
+                  </button>
+                )}
+              </div>
+            </div>
+            {oauthActive && (
+              <p className="oauth-status" role="status">
+                <span className="status-dot" aria-hidden="true" />
+                {oauth.phase === "starting"
+                  ? m.studio_account_oauth_status_starting()
+                  : oauth.phase === "exchanging"
+                    ? m.studio_account_oauth_status_exchanging()
+                    : m.studio_account_oauth_status_pending()}
+              </p>
+            )}
+            {oauth.phase === "authorized" && e.oauth_grant_id && (
+              <p className="oauth-status ok" role="status">
+                <span className="status-dot" aria-hidden="true" />
+                {oauth.authorizedEmail
+                  ? m.studio_account_oauth_status_authorized_email({
+                      email: oauth.authorizedEmail,
+                    })
+                  : m.studio_account_oauth_status_authorized()}
+              </p>
+            )}
+            {oauth.emailResolvedNotice === "filled" && draft.address && (
+              <p className="oauth-note" role="status">
+                {m.studio_account_oauth_email_filled({ email: draft.address })}
+              </p>
+            )}
+            {oauth.emailResolvedNotice === "updated" && draft.address && (
+              <p className="oauth-note" role="status">
+                {m.studio_account_oauth_email_updated({ email: draft.address })}
+              </p>
+            )}
+            {oauth.emailResolvedNotice === "missing" && (
+              <p className="oauth-error" role="status">
+                {m.studio_account_oauth_email_missing()}
+              </p>
+            )}
+            {oauth.phase === "cancelled" && (
+              <p className="oauth-note" role="status">
+                {m.studio_account_oauth_status_cancelled()}
+              </p>
+            )}
+            {oauth.phase === "expired" && (
+              <p className="oauth-error" role="status">
+                {m.studio_account_oauth_status_expired()}
+              </p>
+            )}
+            {oauth.phase === "failed" && (
+              <p className="oauth-error" role="alert">
+                {oauth.errorMessage ?? oauthFlowErrorText(oauth.errorCode)}
+              </p>
+            )}
+            <details className="oauth-advanced">
+              <summary>{m.studio_account_oauth_advanced_summary()}</summary>
+              <div className="oauth-advanced-body">
+                <Field
+                  label={m.studio_account_oauth_client_id_label()}
+                  hint={m.studio_account_oauth_client_id_hint()}
+                >
+                  <input
+                    value={oauth.clientIdOverride}
+                    maxLength={64}
+                    placeholder="00000000-0000-0000-0000-000000000000"
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    aria-invalid={Boolean(oauth.clientIdError)}
+                    onChange={(v) =>
+                      controller.setOAuthClientIdOverride(v.target.value)
+                    }
+                  />
+                </Field>
+                {oauth.clientIdError && (
+                  <p className="oauth-error" role="alert">
+                    {oauth.clientIdError}
+                  </p>
+                )}
+              </div>
+            </details>
+            {preset && (
+              <details className="credential-guide" open={false}>
+                <summary>
+                  {m.studio_account_credential_guide({
+                    credential: CREDENTIAL_LABEL[preset.credential],
+                  })}
+                </summary>
+                <ol>
+                  {preset.steps.map((step) => (
+                    <li key={step}>{step}</li>
+                  ))}
+                </ol>
+                {preset.helpUrl && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => void controller.openHelp(preset.helpUrl!)}
+                  >
+                    {m.studio_account_open_help({ provider: preset.short })}
+                  </button>
+                )}
+              </details>
+            )}
+          </div>
         ) : (
           <>
             {SecretInput({
@@ -477,6 +659,9 @@ function Editor({ controller }: { controller: SettingsController }) {
                               ? serversFor(preset, domain).outgoing
                               : {}),
                             username: draft.incoming.username,
+                            ...(isOAuth
+                              ? { auth: "oauth2", credential: "incoming" }
+                              : {}),
                           }
                       : null,
                   })
@@ -486,37 +671,39 @@ function Editor({ controller }: { controller: SettingsController }) {
             </label>
             {draft.outgoing && (
               <>
-                <Field label={m.studio_account_outgoing_method()}>
-                  <Choice disabled={s.busy || !s.online}
-                    value={draft.outgoing.kind}
-                    onValueChange={(value) =>
-                      edit({
-                        outgoing:
-                          value === "smtp"
-                            ? {
-                                ...newDraft().outgoing!,
-                                ...(preset
-                                  ? serversFor(preset, domain).outgoing
-                                  : {}),
-                                username: draft.address,
-                                credential: plugin ? "separate" : "incoming",
-                              }
-                            : {
-                                kind: "plugin",
-                                provider:
-                                  draft.incoming.provider ??
-                                  providers[0]?.id ??
-                                  "",
-                              },
-                      })
-                    }
-                  >
-                    <option value="smtp">{m.studio_account_outgoing_smtp()}</option>
-                    <option value="plugin" disabled={!providers.length}>
-                      {m.studio_account_plugin()}
-                    </option>
-                  </Choice>
-                </Field>
+                {!isOAuth && (
+                  <Field label={m.studio_account_outgoing_method()}>
+                    <Choice disabled={s.busy || !s.online}
+                      value={draft.outgoing.kind}
+                      onValueChange={(value) =>
+                        edit({
+                          outgoing:
+                            value === "smtp"
+                              ? {
+                                  ...newDraft().outgoing!,
+                                  ...(preset
+                                    ? serversFor(preset, domain).outgoing
+                                    : {}),
+                                  username: draft.address,
+                                  credential: plugin ? "separate" : "incoming",
+                                }
+                              : {
+                                  kind: "plugin",
+                                  provider:
+                                    draft.incoming.provider ??
+                                    providers[0]?.id ??
+                                    "",
+                                },
+                        })
+                      }
+                    >
+                      <option value="smtp">{m.studio_account_outgoing_smtp()}</option>
+                      <option value="plugin" disabled={!providers.length}>
+                        {m.studio_account_plugin()}
+                      </option>
+                    </Choice>
+                  </Field>
+                )}
                 {draft.outgoing.kind === "smtp" ? (
                   <>
                     <h3>{m.studio_account_outgoing()}</h3>
@@ -563,17 +750,36 @@ function Editor({ controller }: { controller: SettingsController }) {
             {s.probe.outgoing && (
               <ProbeLine side="outgoing" result={s.probe.outgoing} preset={preset} />
             )}
+            {canSaveReceiveOnly && (
+              <div className="oauth-receive-only" role="note">
+                <p>{m.studio_account_oauth_receive_only_desc()}</p>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={!s.online || s.busy || s.closeLocked || oauthActive}
+                  onClick={() => void controller.saveReceiveOnly()}
+                >
+                  {m.studio_account_oauth_save_receive_only()}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </fieldset>
-        <div className="studio-editor-options"><span>{m.studio_account_probe_needs_password()}</span>{saved && <AccountMore profile={saved} controller={controller} disabled={controller.dirty} />}</div>
+        <div className="studio-editor-options"><span>{isOAuth ? m.studio_account_probe_needs_oauth() : m.studio_account_probe_needs_password()}</span>{saved && <AccountMore profile={saved} controller={controller} disabled={controller.dirty} />}</div>
         <div className="settings-actions studio-account-save">
           <span>{m.studio_account_save_note()}</span>
           <button type="button" className="secondary" disabled={s.busy || s.closeLocked} onClick={end}>{m.studio_account_cancel()}</button>
           <button
             type="button"
             className="secondary"
-            disabled={!s.online || s.busy || s.closeLocked}
+            disabled={
+              !s.online ||
+              s.busy ||
+              s.closeLocked ||
+              oauthActive ||
+              (!e.id && isOAuth && !e.oauth_grant_id)
+            }
             onClick={() => void controller.probe()}
           >
             {m.studio_account_probe()}
@@ -582,9 +788,14 @@ function Editor({ controller }: { controller: SettingsController }) {
             type="submit"
             className="primary"
             disabled={
-              !s.online || s.busy || s.closeLocked || (!e.id &&
-              (!s.probe?.incoming.ok ||
-                (!!draft.outgoing && !s.probe?.outgoing?.ok)))
+              !s.online ||
+              s.busy ||
+              s.closeLocked ||
+              oauthActive ||
+              (!e.id &&
+                ((isOAuth && !e.oauth_grant_id) ||
+                  !s.probe?.incoming.ok ||
+                  (!!draft.outgoing && !s.probe?.outgoing?.ok)))
             }
           >
             {s.busy
@@ -656,22 +867,43 @@ export function Accounts({ controller }: { controller: SettingsController }) {
       {s.editor && (!s.editor.id || !s.profiles?.some(p => p.id === s.editor?.id)) && <Editor key={s.editor.id ?? "new"} controller={controller} />}
       {s.profiles?.map(p => {
         const expanded = s.editor?.id === p.id;
+        const oauthProfile = isOAuthProfile(p);
+        const oauthNeedsReauth =
+          p.editable &&
+          oauthProfile &&
+          (p.runtime.state === "needs_credentials" ||
+            p.runtime.detail_code === "oauth_reauth_required");
         return <article className={`studio-account${expanded ? " expanded" : ""}`} key={p.id}>
           <div className="account-row">
             <span className="account-monogram" aria-hidden="true">{accountLabel(p).slice(0,1).toUpperCase()}</span>
             <div className="account-details">
               <strong>{accountLabel(p)}</strong>{accountLabel(p) !== p.address.trim() && <p>{p.address}</p>}
               {p.incoming.provider && <small>{providerName(s.packages?.plugins, p.incoming.provider)}</small>}
+              {oauthProfile && <small>{m.studio_account_oauth_badge()}</small>}
               {!p.editable && <small>{m.studio_account_readonly()}</small>}
               {needsRepair(p) && <p className="account-alert" role="status">
-                {p.runtime.state === "needs_credentials" ? m.studio_account_alert_credentials() : m.studio_account_alert_error()}
+                {p.runtime.state === "needs_credentials"
+                  ? oauthProfile
+                    ? m.studio_account_alert_oauth_reauth()
+                    : m.studio_account_alert_credentials()
+                  : m.studio_account_alert_error()}
                 <AccountReason source={p.runtime} />
               </p>}
             </div>
             <span className="studio-account-state"><i className={`status-dot${p.runtime.state === "online" ? "" : " warn"}`} />{accountState(p)}</span>
             {p.editable && <div className="settings-actions">
+              {oauthNeedsReauth && !expanded && (
+                <button
+                  type="button"
+                  className="secondary studio-account-reauth"
+                  disabled={!s.online || s.busy || s.closeLocked}
+                  onClick={() => controller.beginReauth(p)}
+                >
+                  {m.studio_account_oauth_reauth_microsoft()}
+                </button>
+              )}
               <button type="button" className="text-button studio-account-manage" aria-expanded={expanded} disabled={!s.online || s.busy || s.closeLocked}
-                onClick={() => change(() => expanded ? controller.store.patch({ editor: null }) : controller.beginAccount(p))}>
+                onClick={() => change(() => expanded ? controller.closeEditor() : controller.beginAccount(p))}>
                 {expanded ? m.studio_account_collapse() : needsRepair(p) ? (p.runtime.state === "needs_credentials" ? m.studio_account_update_credentials() : m.studio_account_repair()) : m.studio_account_manage()}<Icon name="back" />
               </button>
               {!expanded && <AccountMore profile={p} controller={controller} disabled={controller.dirty} />}

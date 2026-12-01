@@ -467,6 +467,12 @@ pub(crate) async fn ui_mailbox_resolve(
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn ui_settings_profiles(state: State<'_, AppState>, ) -> Result<Vec<maild_client::AccountProfileView>, UiError> { state.bridge.settings_profiles().await }
 #[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_oauth_start(state: State<'_, AppState>, request: crate::settings::UiOAuthStartRequest) -> Result<crate::settings::UiOAuthStartResult, UiError> { state.bridge.oauth_start(request).await }
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_oauth_status(state: State<'_, AppState>, flow_id: String) -> Result<crate::settings::UiOAuthStatusResult, UiError> { state.bridge.oauth_status(&flow_id).await }
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_oauth_cancel(state: State<'_, AppState>, flow_id: String) -> Result<crate::settings::UiOAuthCancelResult, UiError> { state.bridge.oauth_cancel(&flow_id).await }
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn ui_settings_probe(state: State<'_, AppState>, request: crate::settings::AccountEdit,) -> Result<maild_client::ProbeReportView, UiError> { state.bridge.settings_probe(request).await }
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn ui_settings_save_account(state: State<'_, AppState>, request: crate::settings::AccountEdit,) -> Result<maild_client::AccountProfileView, UiError> { state.bridge.settings_save_account(request).await }

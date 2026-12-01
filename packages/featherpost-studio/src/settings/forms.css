@@ -326,6 +326,112 @@ body[data-studio-settings] .mail-dialog h4 {
   min-height: 30px;
   padding-inline: 0;
 }
+.oauth-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.oauth-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.oauth-panel-copy {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.oauth-panel-copy strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.oauth-panel-copy p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.oauth-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.oauth-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink);
+}
+.oauth-status.ok {
+  color: var(--accent);
+}
+.oauth-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.oauth-error {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--warning);
+  background: var(--wash);
+  border-radius: var(--r-sm);
+}
+.oauth-advanced {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  font-size: 12px;
+}
+.oauth-advanced > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 500;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+@media (hover: hover) {
+  .oauth-advanced > summary:hover {
+    color: var(--ink);
+  }
+}
+.oauth-advanced-body {
+  padding-top: 4px;
+}
+.oauth-advanced-body .settings-field {
+  margin: 8px 0;
+}
+.oauth-receive-only {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+.oauth-receive-only p {
+  flex: 1 1 260px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink);
+}
 .server-disclosure {
   width: 100%;
   justify-content: flex-start;
