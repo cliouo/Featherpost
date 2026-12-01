@@ -90,6 +90,137 @@ describe("shared motion tokens (#25)", () => {
     expect(incompatible).toEqual([]);
   });
 
+  it("forbids animation and opacity transition on .studio-mail-frame and .letter-view (WKWebView blanking guard)", () => {
+    const extractCssStyleRules = (css: string): Array<{ selector: string; body: string }> => {
+      const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+      const rules: Array<{ selector: string; body: string }> = [];
+
+      const parseBlock = (input: string) => {
+        let i = 0;
+        while (i < input.length) {
+          while (i < input.length && /\s/.test(input[i]!)) i++;
+          if (i >= input.length) break;
+
+          const headerStart = i;
+          let braceIdx = -1;
+          let semiIdx = -1;
+          let quote: string | null = null;
+          while (i < input.length) {
+            const ch = input[i]!;
+            if (quote) {
+              if (ch === "\\" && i + 1 < input.length) {
+                i += 2;
+                continue;
+              }
+              if (ch === quote) quote = null;
+            } else if (ch === '"' || ch === "'") {
+              quote = ch;
+            } else if (ch === "{") {
+              braceIdx = i;
+              break;
+            } else if (ch === ";") {
+              semiIdx = i;
+              break;
+            }
+            i++;
+          }
+
+          if (semiIdx !== -1) {
+            i = semiIdx + 1;
+            continue;
+          }
+          if (braceIdx === -1) break;
+
+          const header = input.slice(headerStart, braceIdx).trim();
+          let depth = 1;
+          const bodyStart = braceIdx + 1;
+          i = bodyStart;
+          quote = null;
+          while (i < input.length && depth > 0) {
+            const ch = input[i]!;
+            if (quote) {
+              if (ch === "\\" && i + 1 < input.length) {
+                i += 2;
+                continue;
+              }
+              if (ch === quote) quote = null;
+            } else if (ch === '"' || ch === "'") {
+              quote = ch;
+            } else if (ch === "{") {
+              depth++;
+            } else if (ch === "}") {
+              depth--;
+            }
+            i++;
+          }
+          const body = input.slice(bodyStart, i - 1);
+
+          if (header.startsWith("@")) {
+            if (/^@(?:media|supports|layer|container|document)\b/i.test(header)) {
+              parseBlock(body);
+            }
+          } else if (header) {
+            rules.push({ selector: header, body });
+          }
+        }
+      };
+
+      parseBlock(stripped);
+      return rules;
+    };
+
+    const guardedSelector =
+      /(?:^|[\s>+~])[^\s>+~]*\.(?:studio-mail-frame|letter-view)(?![\w-])[^\s>+~]*$/;
+
+    const findForbiddenMotion = (css: string): string[] => {
+      const violations: string[] = [];
+      for (const { selector, body } of extractCssStyleRules(css)) {
+        const matched = selector
+          .split(",")
+          .map((part) => part.trim())
+          .filter((part) => guardedSelector.test(part));
+        if (matched.length === 0) continue;
+
+        for (const rawDecl of body.split(";")) {
+          const decl = rawDecl.trim();
+          if (!decl) continue;
+          const colon = decl.indexOf(":");
+          if (colon === -1) continue;
+          const prop = decl.slice(0, colon).trim().toLowerCase();
+          const value = decl.slice(colon + 1).trim();
+
+          if (
+            (prop === "animation" || prop === "animation-name") &&
+            !/^none(?:\s*!important)?$/i.test(value)
+          ) {
+            violations.push(`${matched.join(", ")}: ${prop}: ${value}`);
+          }
+          if (
+            (prop === "transition" || prop === "transition-property") &&
+            /\b(?:opacity|all)\b/i.test(value)
+          ) {
+            violations.push(`${matched.join(", ")}: ${prop}: ${value}`);
+          }
+        }
+      }
+      return violations;
+    };
+
+    // Guard self-check: catches regressions on both selectors (direct, nested, animation, opacity transition)
+    expect(
+      findForbiddenMotion(`
+        .studio-mail-frame { animation: fp-fade-in var(--motion-base) var(--ease-standard); }
+        .letter-view { transition: opacity var(--motion-fast) var(--ease-standard); }
+        @media (prefers-reduced-motion: no-preference) {
+          .letter-view { animation-name: fp-fade-in; }
+        }
+        .letter-heading { animation: fp-fade-in var(--motion-fast) var(--ease-standard); }
+      `),
+    ).toHaveLength(3);
+
+    expect(findForbiddenMotion(stylesheets["studio.css"]!)).toEqual([]);
+  });
+
   it("uses @ui-sdk data-attribute transitions and portal-safe Settings variables without legacy dialog-positioner or Radix variables", () => {
     const studio = stylesheets["studio.css"]!;
     const contextmenu = stylesheets["contextmenu.css"]!;
