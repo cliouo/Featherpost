@@ -13,10 +13,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// 当前目录格式版本。未来版本在任何副作用前拒绝。
-/// v2（M4-05，ADR-0021）：新增委托变体 `kind="plugin"`；读取兼容 v1
-/// （v1 文件禁止 plugin 变体），任何写入一律落盘 v2。
-pub const CATALOG_FORMAT_VERSION: u64 = 2;
-/// 仍可读取的最老目录版本（v1：仅内置 imap/smtp 变体）。
+/// - v1：仅内置 imap/smtp 密码变体；
+/// - v2（M4-05，ADR-0021）：新增委托变体 `kind="plugin"`；
+/// - v3：新增单一共享 OAuth2 凭据引用与按协议 `auth = "password" | "oauth2"`；
+///
+/// 读取兼容 v1/v2/v3，任何写入一律落盘 v3。
+pub const CATALOG_FORMAT_VERSION: u64 = 3;
+/// 仍可读取的最老目录版本（v1：仅内置 imap/smtp 密码变体）。
 pub const MIN_SUPPORTED_FORMAT_VERSION: u64 = 1;
 /// 未归档 profile 数量上限。
 pub const MAX_UNARCHIVED_PROFILES: usize = 64;
@@ -25,8 +28,10 @@ pub const MAX_ADDRESS_BYTES: usize = 320;
 pub const MAX_USERNAME_BYTES: usize = 320;
 pub const MAX_HOST_BYTES: usize = 253;
 pub const MAX_MAILBOX_BYTES: usize = 255;
-/// 单条秘密字节上限。
+/// 密码类角色单条秘密字节上限。
 pub const MAX_SECRET_BYTES: usize = 4096;
+/// OAuth2 refresh token 角色独立字节上限（微软/Entra 刷新令牌可超过 4 KiB）。
+pub const MAX_OAUTH_SECRET_BYTES: usize = 16384;
 /// 凭据库 service 名（不随 bundle ID 改名，见 ADR-0015 §5；取自 `brand.toml` 的
 /// `keychain_service`）。
 pub const CREDENTIAL_SERVICE: &str = maild_brand::KEYCHAIN_SERVICE;
@@ -54,6 +59,47 @@ impl SecurityMode {
     }
 }
 
+/// 邮件协议认证方式（v3 新增；v1/v2 缺省一律按 `Password`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMethod {
+    #[default]
+    Password,
+    OAuth2,
+}
+
+impl AuthMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AuthMethod::Password => "password",
+            AuthMethod::OAuth2 => "oauth2",
+        }
+    }
+}
+
+fn is_password_auth(auth: &AuthMethod) -> bool {
+    *auth == AuthMethod::Password
+}
+
+/// 账户级单一共享 OAuth2 凭据槽的非秘密元数据引用（v3）。
+///
+/// IMAP 与 SMTP 的 `auth = "oauth2"` 共用同一份 `refresh_token`（存在平台凭据库的
+/// `CredentialRole::OAuthRefresh` 角色下，由 `(account_id, oauth_refresh, credential_generation)`
+/// 定位），避免双份 RT 轮换失步。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthAccountRef {
+    /// 通用 OAuth2 provider 稳定 ID（如 `"microsoft"`；扩展 Gmail 无需改本 schema）。
+    pub provider: String,
+    /// 本次授权解析并锁定的 OAuth2 `client_id`（不随环境变量变更重绑旧 RT）。
+    pub client_id: String,
+    /// ID Token 校验得到的稳定租户/签发方 `iss`。
+    pub issuer: String,
+    /// ID Token 校验得到的稳定主体 `sub`（与 `issuer` 共同标识唯一登录主体）。
+    pub subject: String,
+    /// 凭据代号（从 1 起单调递增；普通刷新原位复用同代号，重授权/换 client 递增）。
+    pub credential_generation: u32,
+}
+
 /// 收信 endpoint。运行时始终保存已解析的显式配置，preset 不进入本 schema。
 /// `Plugin`（M4-05，ADR-0021）：收信整体委托给受授权插件，凭据不经过本目录。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -69,6 +115,8 @@ pub enum IncomingSettings {
         idle: bool,
         #[serde(default = "default_poll_secs")]
         poll_secs: u64,
+        #[serde(default, skip_serializing_if = "is_password_auth")]
+        auth: AuthMethod,
     },
     Plugin {
         provider: String,
@@ -108,7 +156,16 @@ impl IncomingSettings {
                 mailbox,
                 idle,
                 poll_secs,
+                ..
             } => Some((server, *port, *security, username, mailbox, *idle, *poll_secs)),
+            IncomingSettings::Plugin { .. } => None,
+        }
+    }
+
+    /// 内置 IMAP 的认证方式；委托变体返回 None。
+    pub fn auth(&self) -> Option<AuthMethod> {
+        match self {
+            IncomingSettings::Imap { auth, .. } => Some(*auth),
             IncomingSettings::Plugin { .. } => None,
         }
     }
@@ -149,6 +206,8 @@ pub enum OutgoingSettings {
         security: SecurityMode,
         username: String,
         credential: CredentialSharing,
+        #[serde(default, skip_serializing_if = "is_password_auth")]
+        auth: AuthMethod,
     },
     Plugin {
         provider: String,
@@ -164,7 +223,16 @@ impl OutgoingSettings {
                 security,
                 username,
                 credential,
+                ..
             } => Some((server, *port, *security, username, *credential)),
+            OutgoingSettings::Plugin { .. } => None,
+        }
+    }
+
+    /// 内置 SMTP 的认证方式；委托变体返回 None。
+    pub fn auth(&self) -> Option<AuthMethod> {
+        match self {
+            OutgoingSettings::Smtp { auth, .. } => Some(*auth),
             OutgoingSettings::Plugin { .. } => None,
         }
     }
@@ -192,12 +260,15 @@ pub struct AccountProfile {
     /// 非空表示已移除（软归档）；不挂载且不得保留有效凭据。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<u64>,
-    /// 当前 IMAP 凭据 item revision。
+    /// 当前 IMAP 密码凭据 item revision（OAuth2 与插件变体必须为空）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incoming_credential_revision: Option<u32>,
-    /// 独立 SMTP 凭据 item revision；复用收件密码时为空。
+    /// 独立 SMTP 密码凭据 item revision；复用收件密码、OAuth2 或插件时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outgoing_credential_revision: Option<u32>,
+    /// 单一共享 OAuth2 凭据槽引用（v3）；非 OAuth2 或已归档账户必须为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthAccountRef>,
     pub incoming: IncomingSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outgoing: Option<OutgoingSettings>,
@@ -227,15 +298,24 @@ impl AccountCatalog {
         self.profiles.iter_mut().find(|p| p.id == id)
     }
 
-    /// 全量校验（保存前与加载后都必须通过）。
+    /// 全量校验（保存前与加载后都必须通过；使用生产内置 OAuth2 provider 注册表）。
     pub fn validate(&self) -> Result<(), CatalogError> {
+        self.validate_with_oauth_registry(&crate::oauth::OAuth2ProviderRegistry::builtin())
+    }
+
+    /// 使用指定 OAuth2 provider 注册表执行全量校验（测试可注入本地/Gmail provider）。
+    pub fn validate_with_oauth_registry(
+        &self,
+        oauth_registry: &crate::oauth::OAuth2ProviderRegistry,
+    ) -> Result<(), CatalogError> {
         if self.format_version != CATALOG_FORMAT_VERSION {
             return Err(CatalogError::FutureVersion(self.format_version));
         }
         let mut ids = std::collections::HashSet::new();
         let mut unarchived = 0usize;
         for profile in &self.profiles {
-            validate_profile(profile).map_err(CatalogError::Invalid)?;
+            validate_profile_with_oauth_registry(profile, oauth_registry)
+                .map_err(CatalogError::Invalid)?;
             if !ids.insert(profile.id.as_str()) {
                 return Err(CatalogError::Invalid(format!(
                     "重复的账户 id: {}",
@@ -257,8 +337,16 @@ impl AccountCatalog {
 
 // —— 校验 ——
 
-/// 校验单个 profile 的字段边界（ADR-0015 §2 的首版上限）。
+/// 校验单个 profile 的字段边界（ADR-0015 §2 + v3 OAuth2 端点与凭据槽约束）。
 pub fn validate_profile(profile: &AccountProfile) -> Result<(), String> {
+    validate_profile_with_oauth_registry(profile, &crate::oauth::OAuth2ProviderRegistry::builtin())
+}
+
+/// 使用指定 OAuth2 provider 注册表校验单个 profile。
+pub fn validate_profile_with_oauth_registry(
+    profile: &AccountProfile,
+    oauth_registry: &crate::oauth::OAuth2ProviderRegistry,
+) -> Result<(), String> {
     validate_account_id(&profile.id)?;
     if profile.revision < 1 {
         return Err(format!("账户 {} revision 必须从 1 开始", profile.id));
@@ -270,11 +358,22 @@ pub fn validate_profile(profile: &AccountProfile) -> Result<(), String> {
     }
     if profile.archived_at.is_some()
         && (profile.incoming_credential_revision.is_some()
-            || profile.outgoing_credential_revision.is_some())
+            || profile.outgoing_credential_revision.is_some()
+            || profile.oauth.is_some())
     {
         return Err(format!("账户 {} 已归档则不得引用有效凭据", profile.id));
     }
-    // 委托方向（ADR-0021）没有本目录凭据；凭据 revision 必须为空。
+
+    let incoming_oauth = profile.incoming.auth() == Some(AuthMethod::OAuth2);
+    let outgoing_oauth = profile
+        .outgoing
+        .as_ref()
+        .and_then(OutgoingSettings::auth)
+        == Some(AuthMethod::OAuth2);
+    let any_plugin = matches!(profile.incoming, IncomingSettings::Plugin { .. })
+        || matches!(profile.outgoing, Some(OutgoingSettings::Plugin { .. }));
+
+    // 委托方向（ADR-0021）没有本目录凭据，也不得与 OAuth2 混用。
     if matches!(profile.incoming, IncomingSettings::Plugin { .. })
         && profile.incoming_credential_revision.is_some()
     {
@@ -283,6 +382,25 @@ pub fn validate_profile(profile: &AccountProfile) -> Result<(), String> {
             profile.id
         ));
     }
+    if any_plugin && (profile.oauth.is_some() || incoming_oauth || outgoing_oauth) {
+        return Err(format!(
+            "账户 {} 委托给插件时不得组合 OAuth2 凭据",
+            profile.id
+        ));
+    }
+    if incoming_oauth && profile.incoming_credential_revision.is_some() {
+        return Err(format!(
+            "账户 {} incoming 使用 OAuth2 时不得保留密码凭据 revision",
+            profile.id
+        ));
+    }
+    if outgoing_oauth && profile.outgoing_credential_revision.is_some() {
+        return Err(format!(
+            "账户 {} outgoing 使用 OAuth2 时不得保留密码凭据 revision",
+            profile.id
+        ));
+    }
+
     match &profile.incoming {
         IncomingSettings::Imap { .. } => {
             let (server, port, _security, username, mailbox, _idle, _poll_secs) =
@@ -302,8 +420,11 @@ pub fn validate_profile(profile: &AccountProfile) -> Result<(), String> {
     }
     match &profile.outgoing {
         Some(OutgoingSettings::Smtp { .. }) => {
-            let (server, port, _security, username, sharing) =
-                profile.outgoing.as_ref().and_then(|o| o.smtp()).expect("Smtp 变体已匹配");
+            let (server, port, _security, username, sharing) = profile
+                .outgoing
+                .as_ref()
+                .and_then(|o| o.smtp())
+                .expect("Smtp 变体已匹配");
             validate_host("outgoing.server", server)?;
             validate_port(port)?;
             validate_username(username)?;
@@ -313,6 +434,18 @@ pub fn validate_profile(profile: &AccountProfile) -> Result<(), String> {
             {
                 return Err(format!(
                     "账户 {} outgoing 复用收件密码要求 incoming 为内置 IMAP",
+                    profile.id
+                ));
+            }
+            if outgoing_oauth && !matches!(sharing, CredentialSharing::Incoming) {
+                return Err(format!(
+                    "账户 {} outgoing 使用 OAuth2 时必须复用账户单一共享 OAuth 凭据槽（credential = \"incoming\"）",
+                    profile.id
+                ));
+            }
+            if !outgoing_oauth && incoming_oauth && matches!(sharing, CredentialSharing::Incoming) {
+                return Err(format!(
+                    "账户 {} outgoing 使用密码认证时不得复用 OAuth2 收信凭据槽",
                     profile.id
                 ));
             }
@@ -329,6 +462,28 @@ pub fn validate_profile(profile: &AccountProfile) -> Result<(), String> {
         }
         None => {}
     }
+
+    // 单一共享 OAuth 凭据槽与批准端点锁定（P0 #3 & #4）。
+    if incoming_oauth || outgoing_oauth {
+        if profile.archived_at.is_none() {
+            let oauth_ref = profile.oauth.as_ref().ok_or_else(|| {
+                format!("账户 {} 启用了 OAuth2 但缺少 oauth 凭据引用", profile.id)
+            })?;
+            crate::oauth::validate_oauth_account_binding(
+                oauth_registry,
+                oauth_ref,
+                &profile.incoming,
+                profile.outgoing.as_ref(),
+            )
+            .map_err(|reason| format!("账户 {} {reason}", profile.id))?;
+        }
+    } else if profile.oauth.is_some() {
+        return Err(format!(
+            "账户 {} 未启用 OAuth2 时不得保留 oauth 凭据引用",
+            profile.id
+        ));
+    }
+
     Ok(())
 }
 
@@ -448,10 +603,11 @@ pub fn generate_account_id() -> String {
 
 // —— 凭据键 ——
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CredentialRole {
     Incoming,
     Outgoing,
+    OAuthRefresh,
 }
 
 impl CredentialRole {
@@ -459,12 +615,21 @@ impl CredentialRole {
         match self {
             CredentialRole::Incoming => "incoming",
             CredentialRole::Outgoing => "outgoing",
+            CredentialRole::OAuthRefresh => "oauth_refresh",
+        }
+    }
+
+    /// 该凭据角色允许的最大秘密字节数（密码类 4096；OAuth2 refresh token 独立 16384）。
+    pub const fn max_secret_bytes(self) -> usize {
+        match self {
+            CredentialRole::Incoming | CredentialRole::Outgoing => MAX_SECRET_BYTES,
+            CredentialRole::OAuthRefresh => MAX_OAUTH_SECRET_BYTES,
         }
     }
 }
 
 /// 平台凭据库中的 item 定位：service 固定，account 为 `<id>/<role>/<revision>`。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CredentialKey {
     pub account_id: String,
     pub role: CredentialRole,
@@ -497,6 +662,7 @@ impl CredentialKey {
         let role = match role {
             "incoming" => CredentialRole::Incoming,
             "outgoing" => CredentialRole::Outgoing,
+            "oauth_refresh" => CredentialRole::OAuthRefresh,
             _ => return None,
         };
         let revision = revision.parse().ok()?;
@@ -513,8 +679,21 @@ impl CredentialKey {
 
 // —— 文件 IO ——
 
+#[derive(Deserialize)]
+struct CatalogVersionHeader {
+    format_version: u64,
+}
+
 /// 加载受管账户目录。文件不存在返回 `Ok(None)`（空安装不制造状态）。
 pub fn load_catalog(path: &Path) -> Result<Option<AccountCatalog>, CatalogError> {
+    load_catalog_with_oauth_registry(path, &crate::oauth::OAuth2ProviderRegistry::builtin())
+}
+
+/// 使用指定 OAuth2 provider 注册表加载受管账户目录（测试可注入自定义/Gmail provider）。
+pub fn load_catalog_with_oauth_registry(
+    path: &Path,
+    oauth_registry: &crate::oauth::OAuth2ProviderRegistry,
+) -> Result<Option<AccountCatalog>, CatalogError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -538,38 +717,84 @@ pub fn load_catalog(path: &Path) -> Result<Option<AccountCatalog>, CatalogError>
     let text = String::from_utf8(bytes).map_err(|_| {
         CatalogError::Invalid("accounts.toml 不是有效的 UTF-8".into())
     })?;
-    let mut catalog: AccountCatalog = toml::from_str(&text)
+
+    // 先辨版本，再解析与校验该版本允许的字段和组合；未知版本在碰 Keychain/网络前 fail-closed。
+    let header: CatalogVersionHeader = toml::from_str(&text)
         .map_err(|error| CatalogError::Parse(error.to_string()))?;
-    // 双读（ADR-0021）：接受 v1 与 v2；v1 文件禁止 plugin 变体（防御手编，
-    // 正常 v1 产物不可能出现）。其余版本在任何副作用前 fail-closed。
     if !matches!(
-        catalog.format_version,
+        header.format_version,
         MIN_SUPPORTED_FORMAT_VERSION..=CATALOG_FORMAT_VERSION
     ) {
-        return Err(CatalogError::FutureVersion(catalog.format_version));
+        return Err(CatalogError::FutureVersion(header.format_version));
     }
-    if catalog.format_version < CATALOG_FORMAT_VERSION {
-        for profile in &catalog.profiles {
-            if matches!(profile.incoming, IncomingSettings::Plugin { .. })
-                || matches!(profile.outgoing, Some(OutgoingSettings::Plugin { .. }))
-            {
-                return Err(CatalogError::Invalid(format!(
-                    "账户 {} 在 format_version 1 下不得使用 plugin 委托变体",
-                    profile.id
-                )));
+
+    let mut catalog: AccountCatalog = toml::from_str(&text)
+        .map_err(|error| CatalogError::Parse(error.to_string()))?;
+    match catalog.format_version {
+        1 => {
+            for profile in &catalog.profiles {
+                if matches!(profile.incoming, IncomingSettings::Plugin { .. })
+                    || matches!(profile.outgoing, Some(OutgoingSettings::Plugin { .. }))
+                {
+                    return Err(CatalogError::Invalid(format!(
+                        "账户 {} 在 format_version 1 下不得使用 plugin 委托变体",
+                        profile.id
+                    )));
+                }
+                if profile.oauth.is_some()
+                    || profile.incoming.auth() == Some(AuthMethod::OAuth2)
+                    || profile
+                        .outgoing
+                        .as_ref()
+                        .and_then(OutgoingSettings::auth)
+                        == Some(AuthMethod::OAuth2)
+                {
+                    return Err(CatalogError::Invalid(format!(
+                        "账户 {} 在 format_version 1 下不得使用 OAuth2 字段",
+                        profile.id
+                    )));
+                }
             }
         }
+        2 => {
+            // v2 合法支持 plugin 委托变体，但尚不支持 OAuth2 字段。
+            for profile in &catalog.profiles {
+                if profile.oauth.is_some()
+                    || profile.incoming.auth() == Some(AuthMethod::OAuth2)
+                    || profile
+                        .outgoing
+                        .as_ref()
+                        .and_then(OutgoingSettings::auth)
+                        == Some(AuthMethod::OAuth2)
+                {
+                    return Err(CatalogError::Invalid(format!(
+                        "账户 {} 在 format_version 2 下不得使用 OAuth2 字段",
+                        profile.id
+                    )));
+                }
+            }
+        }
+        3 => {}
+        other => return Err(CatalogError::FutureVersion(other)),
     }
-    // validate() 只接受当前内存版本；兼容格式完成专属门禁后先归一化，
-    // 后续全量校验与任何写入都按 v2 契约执行。
+    // validate() 只接受当前内存版本；兼容格式完成专属门禁后归一化为 v3。
     catalog.format_version = CATALOG_FORMAT_VERSION;
-    catalog.validate()?;
+    catalog.validate_with_oauth_registry(oauth_registry)?;
     Ok(Some(catalog))
 }
 
 /// 原子发布账户目录：校验 → 同目录临时文件（0600）→ fsync → rename → 父目录 fsync。
 pub fn save_catalog(path: &Path, catalog: &AccountCatalog) -> Result<(), CatalogError> {
-    catalog.validate()?;
+    save_catalog_with_oauth_registry(path, catalog, &crate::oauth::OAuth2ProviderRegistry::builtin())
+}
+
+/// 使用指定 OAuth2 provider 注册表原子发布账户目录（测试缝）。
+pub fn save_catalog_with_oauth_registry(
+    path: &Path,
+    catalog: &AccountCatalog,
+    oauth_registry: &crate::oauth::OAuth2ProviderRegistry,
+) -> Result<(), CatalogError> {
+    catalog.validate_with_oauth_registry(oauth_registry)?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -788,6 +1013,7 @@ mod tests {
             archived_at: None,
             incoming_credential_revision: Some(1),
             outgoing_credential_revision: None,
+            oauth: None,
             incoming: IncomingSettings::Imap {
                 server: "imap.example.test".into(),
                 port: 993,
@@ -796,6 +1022,7 @@ mod tests {
                 mailbox: "INBOX".into(),
                 idle: true,
                 poll_secs: 60,
+                auth: AuthMethod::Password,
             },
             outgoing: None,
         };
@@ -803,9 +1030,9 @@ mod tests {
         catalog.profiles.push(profile);
         save_catalog(&path, &catalog).unwrap();
 
-        let v2 = std::fs::read_to_string(&path).unwrap();
-        let v1 = v2.replacen("format_version = 2", "format_version = 1", 1);
-        assert_ne!(v1, v2);
+        let v3 = std::fs::read_to_string(&path).unwrap();
+        let v1 = v3.replacen("format_version = 3", "format_version = 1", 1);
+        assert_ne!(v1, v3);
         std::fs::write(&path, v1).unwrap();
 
         let loaded = load_catalog(&path).unwrap().unwrap();
@@ -842,6 +1069,7 @@ mod tests {
             archived_at: None,
             incoming_credential_revision: None,
             outgoing_credential_revision: None,
+            oauth: None,
             incoming: IncomingSettings::Plugin {
                 provider: "org.example.transport".into(),
                 poll_secs: 30,
@@ -906,6 +1134,7 @@ provider = "org.example.transport"
             mailbox: "INBOX".into(),
             idle: true,
             poll_secs: 60,
+            auth: AuthMethod::Password,
         }
     }
 
@@ -916,6 +1145,7 @@ provider = "org.example.transport"
             security: SecurityMode::StartTls,
             username: "user@example.test".into(),
             credential: CredentialSharing::Incoming,
+            auth: AuthMethod::Password,
         }
     }
 
@@ -929,6 +1159,7 @@ provider = "org.example.transport"
             archived_at: None,
             incoming_credential_revision: Some(1),
             outgoing_credential_revision: None,
+            oauth: None,
             incoming: imap("imap.example.test"),
             outgoing: Some(smtp()),
         }
@@ -985,6 +1216,7 @@ provider = "org.example.transport"
             mailbox: "INBOX".into(),
             idle: true,
             poll_secs: 60,
+            auth: AuthMethod::Password,
         };
         assert!(validate_profile(&bad).is_err());
     }

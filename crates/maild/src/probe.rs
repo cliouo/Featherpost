@@ -17,12 +17,14 @@ use serde::Serialize;
 use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 
-use crate::account_catalog::SecurityMode;
-use crate::receive::{read_line_exact, Conn};
+use crate::account_catalog::{AuthMethod, SecurityMode};
+use crate::events::AccountDetailCode;
+use crate::receive::{authenticate_imap_xoauth2, read_line_exact, Conn};
 use crate::transport::{
-    build_tls_connector, expect_class, read_reply, read_reply_exact, select_auth_mechanism,
-    smtp_authenticate, write_command, SmtpAuthErrorKind,
+    build_tls_connector, expect_class, read_reply, read_reply_exact,
+    select_auth_mechanism_for_mode, smtp_authenticate, write_command, SmtpAuthErrorKind,
 };
+use zeroize::Zeroizing;
 
 /// 单个解析地址的 TCP 连接上限（双栈 IPv6 黑洞不能吃掉整个探测 deadline）。
 const CONNECT_TIMEOUT_PER_ADDRESS: Duration = Duration::from_secs(5);
@@ -143,6 +145,7 @@ pub struct IncomingProbe<'a> {
     pub mailbox: &'a str,
     /// true 时要求服务器声明 IDLE 能力。
     pub idle: bool,
+    pub auth: AuthMethod,
 }
 
 /// 发信探测参数（与受管 profile 的 outgoing 字段一致）。
@@ -154,6 +157,7 @@ pub struct OutgoingProbe<'a> {
     pub username: &'a str,
     /// None 表示无认证；复用收件密码时由调用方填入同一秘密。
     pub secret: Option<&'a [u8]>,
+    pub auth: AuthMethod,
 }
 
 /// IMAP 全链路探测。总 deadline 内未完成按当前阶段返回超时失败。
@@ -325,7 +329,7 @@ async fn run_incoming(
     };
 
     tracker.set(ProbeStage::Tls);
-    let tls = match establish_tls(
+    let mut tls = match establish_tls(
         stream,
         probe.server,
         probe.port,
@@ -339,20 +343,61 @@ async fn run_incoming(
         Err(outcome) => return outcome,
     };
 
+    // RFC 8314 §3.3 / async-imap 0.9.7：隐式 TLS（993）握手后先消费并校验一次 untagged
+    // greeting，再进入认证（STARTTLS 分支已在明文协商阶段消费过，不可重复读取）。
+    if probe.security == SecurityMode::Implicit {
+        let greeting = match tokio::time::timeout(GREETING_TIMEOUT, read_line_exact(&mut tls)).await
+        {
+            Ok(Ok(greeting)) => greeting,
+            Ok(Err(_)) | Err(_) => {
+                return ProbeOutcome::fail(
+                    ProbeStage::Tls,
+                    with_hint(
+                        "TLS 已建立但未收到 IMAP 欢迎行",
+                        probe.port,
+                        probe.security,
+                    ),
+                )
+            }
+        };
+        if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
+            return ProbeOutcome::fail(ProbeStage::Tls, "IMAP 欢迎行异常");
+        }
+    }
+
     tracker.set(ProbeStage::Auth);
     let client = async_imap::Client::new(Box::new(tls) as Conn);
-    let password = match std::str::from_utf8(probe.secret) {
-        Ok(password) => password.to_string(),
-        Err(_) => return ProbeOutcome::fail(ProbeStage::Auth, "密码不是有效的 UTF-8 文本"),
+    let secret_text = match std::str::from_utf8(probe.secret) {
+        Ok(text) => Zeroizing::new(text.to_string()),
+        Err(_) => return ProbeOutcome::fail(ProbeStage::Auth, "凭据不是有效的 UTF-8 文本"),
     };
-    let mut session = match client.login(probe.username, &password).await {
-        Ok(session) => session,
-        Err((_error, _client)) => {
-            // 不回显服务器认证错误原文。
-            return ProbeOutcome::fail(ProbeStage::Auth, AUTH_REJECTED_DETAIL);
+    let mut session = match probe.auth {
+        AuthMethod::Password => match client.login(probe.username, &secret_text).await {
+            Ok(session) => session,
+            Err((_error, _client)) => {
+                // 不回显服务器认证错误原文。
+                return ProbeOutcome::fail(ProbeStage::Auth, AUTH_REJECTED_DETAIL);
+            }
+        },
+        AuthMethod::OAuth2 => {
+            match authenticate_imap_xoauth2(client, probe.username, &secret_text, GREETING_TIMEOUT)
+                .await
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    let detail = match error.code() {
+                        AccountDetailCode::OAuthImapDisabled => {
+                            "邮箱或组织策略未启用 IMAP 访问（请开启 IMAP 后重试）"
+                        }
+                        AccountDetailCode::LoginTimeout => "IMAP OAuth2 认证超时",
+                        _ => "IMAP OAuth2 认证被拒绝，请重新授权或检查邮箱权限",
+                    };
+                    return ProbeOutcome::fail(ProbeStage::Auth, detail);
+                }
+            }
         }
     };
-    drop(password);
+    drop(secret_text);
 
     tracker.set(ProbeStage::Mailbox);
     if session.select(probe.mailbox).await.is_err() {
@@ -451,19 +496,25 @@ async fn run_outgoing(
     }
 
     if !probe.username.is_empty() {
-        let mechanism = match select_auth_mechanism(&ehlo) {
+        let mechanism = match select_auth_mechanism_for_mode(&ehlo, probe.auth) {
             Ok(mechanism) => mechanism,
             Err(None) => {
-                return ProbeOutcome::fail(
-                    ProbeStage::Capability,
-                    "服务器未声明 AUTH 能力（请确认使用的是邮件提交端口 465 或 587，而非 25）",
-                )
+                let detail = match probe.auth {
+                    AuthMethod::Password => {
+                        "服务器未声明 AUTH 能力（请确认使用的是邮件提交端口 465 或 587，而非 25）"
+                    }
+                    AuthMethod::OAuth2 => "服务器未声明 XOAUTH2 认证能力，拒绝降级为密码认证",
+                };
+                return ProbeOutcome::fail(ProbeStage::Capability, detail);
             }
             Err(Some(_)) => {
-                return ProbeOutcome::fail(
-                    ProbeStage::Capability,
-                    "服务器未提供 PLAIN/LOGIN 认证方式（可能仅支持 OAuth2 登录，暂不支持）",
-                )
+                let detail = match probe.auth {
+                    AuthMethod::Password => {
+                        "服务器未提供 PLAIN/LOGIN 认证方式（可能仅支持 OAuth2 登录，暂不支持）"
+                    }
+                    AuthMethod::OAuth2 => "服务器未声明 XOAUTH2 认证能力，拒绝降级为密码认证",
+                };
+                return ProbeOutcome::fail(ProbeStage::Capability, detail);
             }
         };
         tracker.set(ProbeStage::Auth);
@@ -472,7 +523,7 @@ async fn run_outgoing(
         };
         let password = match std::str::from_utf8(secret) {
             Ok(password) => password,
-            Err(_) => return ProbeOutcome::fail(ProbeStage::Auth, "密码不是有效的 UTF-8 文本"),
+            Err(_) => return ProbeOutcome::fail(ProbeStage::Auth, "凭据不是有效的 UTF-8 文本"),
         };
         if let Err(error) =
             smtp_authenticate(&mut reader, &mut writer, mechanism, probe.username, password).await
@@ -481,7 +532,13 @@ async fn run_outgoing(
             let detail = match error.kind {
                 SmtpAuthErrorKind::Io => "认证过程中连接中断或超时",
                 SmtpAuthErrorKind::Temporary => "认证暂时失败（服务器返回临时错误），请稍后重试",
-                SmtpAuthErrorKind::Rejected => AUTH_REJECTED_DETAIL,
+                SmtpAuthErrorKind::SmtpAuthDisabled => {
+                    "组织或邮箱策略禁用了 SMTP AUTH 发信（可保存为仅收信，或联系管理员开启）"
+                }
+                SmtpAuthErrorKind::Rejected => match probe.auth {
+                    AuthMethod::Password => AUTH_REJECTED_DETAIL,
+                    AuthMethod::OAuth2 => "SMTP OAuth2 认证被拒绝，请重新授权或检查发信权限",
+                },
             };
             return ProbeOutcome::fail(ProbeStage::Auth, detail);
         }

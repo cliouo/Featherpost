@@ -505,6 +505,7 @@ password = "dev"
             archived_at: None,
             incoming_credential_revision: Some(1),
             outgoing_credential_revision: None,
+            oauth: None,
             incoming: IncomingSettings::Imap {
                 server: "127.0.0.1".into(),
                 port: mail_server.imap_addr.port(),
@@ -513,6 +514,7 @@ password = "dev"
                 mailbox: "INBOX".into(),
                 idle: true,
                 poll_secs: 300,
+                auth: AuthMethod::Password,
             },
             outgoing: Some(OutgoingSettings::Smtp {
                 server: "127.0.0.1".into(),
@@ -520,6 +522,7 @@ password = "dev"
                 security: SecurityMode::StartTls,
                 username: "writer@example.test".into(),
                 credential: CredentialSharing::Incoming,
+                auth: AuthMethod::Password,
             }),
         };
         save_catalog(

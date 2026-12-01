@@ -76,7 +76,15 @@ pub struct Ctl {
 #[derive(Clone, Copy, Debug)]
 pub struct AccountDetailTexts {
     pub credential_unavailable: &'static str,
+    pub credential_locked: &'static str,
     pub credential_invalid: &'static str,
+    pub oauth_reauth_required: &'static str,
+    pub oauth_rate_limited: &'static str,
+    pub oauth_provider_unavailable: &'static str,
+    pub oauth_network_failed: &'static str,
+    pub oauth_scope_missing: &'static str,
+    pub oauth_imap_disabled: &'static str,
+    pub oauth_smtp_disabled: &'static str,
     pub connect_failed: &'static str,
     pub connect_timeout: &'static str,
     pub tls_failed: &'static str,
@@ -106,7 +114,15 @@ impl AccountDetailTexts {
     pub fn known(&self, code: &str) -> Option<&'static str> {
         Some(match code {
             "credential_unavailable" => self.credential_unavailable,
+            "credential_locked" => self.credential_locked,
             "credential_invalid" => self.credential_invalid,
+            "oauth_reauth_required" => self.oauth_reauth_required,
+            "oauth_rate_limited" => self.oauth_rate_limited,
+            "oauth_provider_unavailable" => self.oauth_provider_unavailable,
+            "oauth_network_failed" => self.oauth_network_failed,
+            "oauth_scope_missing" => self.oauth_scope_missing,
+            "oauth_imap_disabled" => self.oauth_imap_disabled,
+            "oauth_smtp_disabled" => self.oauth_smtp_disabled,
             "connect_failed" => self.connect_failed,
             "connect_timeout" => self.connect_timeout,
             "tls_failed" => self.tls_failed,
@@ -139,7 +155,15 @@ impl AccountDetailTexts {
 
 const ZH_ACCOUNT_DETAIL: AccountDetailTexts = AccountDetailTexts {
     credential_unavailable: "无法读取已保存的密码",
+    credential_locked: "系统凭据库已锁定，请解锁后重试",
     credential_invalid: "已保存的密码无法使用",
+    oauth_reauth_required: "OAuth 登录授权已过期或被撤销，请重新授权",
+    oauth_rate_limited: "OAuth 令牌服务请求过于频繁，稍后重试",
+    oauth_provider_unavailable: "OAuth 令牌服务暂时不可用",
+    oauth_network_failed: "连接 OAuth 令牌服务失败",
+    oauth_scope_missing: "OAuth 授权缺少邮箱访问权限，请重新授权",
+    oauth_imap_disabled: "该邮箱或组织策略未启用 IMAP 访问",
+    oauth_smtp_disabled: "该邮箱或组织策略禁用了 SMTP 发信",
     connect_failed: "无法连接服务器",
     connect_timeout: "连接服务器超时",
     tls_failed: "无法建立安全连接（TLS）",
@@ -165,7 +189,15 @@ const ZH_ACCOUNT_DETAIL: AccountDetailTexts = AccountDetailTexts {
 
 const EN_ACCOUNT_DETAIL: AccountDetailTexts = AccountDetailTexts {
     credential_unavailable: "Couldn't read the saved password",
+    credential_locked: "The system credential store is locked",
     credential_invalid: "The saved password can't be used",
+    oauth_reauth_required: "OAuth sign-in expired or was revoked; sign in again",
+    oauth_rate_limited: "OAuth token service rate-limited the request",
+    oauth_provider_unavailable: "The OAuth token service is temporarily unavailable",
+    oauth_network_failed: "Couldn't reach the OAuth token service",
+    oauth_scope_missing: "OAuth authorization is missing required mail permissions",
+    oauth_imap_disabled: "IMAP access is disabled for this mailbox or organization",
+    oauth_smtp_disabled: "SMTP AUTH is disabled for this mailbox or organization",
     connect_failed: "Couldn't connect to the server",
     connect_timeout: "Connecting to the server timed out",
     tls_failed: "Couldn't set up a secure (TLS) connection",

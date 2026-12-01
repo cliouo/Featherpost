@@ -44,6 +44,8 @@ pub const BUNDLED_FRONTEND_ID: &str = "dev.featherpost.studio";
 pub const URI_SCHEME: &str = "featherpost-mail";
 /// Keychain service holding account credentials.
 pub const KEYCHAIN_SERVICE: &str = "featherpost.account.credentials.v1";
+/// Official public desktop Microsoft Entra ID OAuth2 client_id.
+pub const OUTLOOK_OAUTH_CLIENT_ID: &str = "305437cf-d1e2-42da-bb81-ac6eb5c4aa87";
 /// Configuration file name.
 pub const CONFIG_FILE_NAME: &str = "featherpost.toml";
 /// SQLite database file name.
@@ -76,6 +78,8 @@ pub const BUNDLE_SHORT_VERSION_ENV: &str = "FEATHERPOST_BUNDLE_SHORT_VERSION";
 pub const BUNDLE_BUILD_VERSION_ENV: &str = "FEATHERPOST_BUNDLE_BUILD_VERSION";
 /// Dev-time origin of the default frontend webview.
 pub const UI_ORIGIN_ENV: &str = "FEATHERPOST_UI_ORIGIN";
+/// Overrides the default Outlook/Microsoft 365 OAuth2 client_id for new authorizations.
+pub const OUTLOOK_CLIENT_ID_ENV: &str = "FEATHERPOST_OUTLOOK_CLIENT_ID";
 /// Stable binary-scan marker before the Agent bundle id.
 pub const AGENT_CONTRACT_PREFIX: &str = "maild-agent-bundle-id:";
 /// Stable binary-scan marker before the menu bundle id.

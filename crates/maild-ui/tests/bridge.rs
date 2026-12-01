@@ -867,6 +867,7 @@ async fn authenticated_compose_upload_and_send_reach_real_smtp_and_survive_resta
         archived_at: None,
         incoming_credential_revision: Some(1),
         outgoing_credential_revision: None,
+        oauth: None,
         incoming: IncomingSettings::Imap {
             server: "127.0.0.1".into(),
             port: server.imap_addr.port(),
@@ -875,6 +876,7 @@ async fn authenticated_compose_upload_and_send_reach_real_smtp_and_survive_resta
             mailbox: "INBOX".into(),
             idle: true,
             poll_secs: 300,
+            auth: AuthMethod::Password,
         },
         outgoing: Some(OutgoingSettings::Smtp {
             server: "127.0.0.1".into(),
@@ -882,6 +884,7 @@ async fn authenticated_compose_upload_and_send_reach_real_smtp_and_survive_resta
             security: SecurityMode::StartTls,
             username: "writer@example.test".into(),
             credential: CredentialSharing::Incoming,
+            auth: AuthMethod::Password,
         }),
     };
     save_catalog(

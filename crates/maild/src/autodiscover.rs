@@ -260,6 +260,18 @@ const PRESETS: &[Preset] = &[
         domains: &["outlook.com", "hotmail.com", "live.com", "msn.com"],
     },
     Preset {
+        id: "microsoft_365",
+        display_name: "Microsoft 365（工作或学校）",
+        incoming: ("outlook.office365.com", 993, Tls),
+        outgoing: ("smtp.office365.com", 587, StartTls),
+        username_format: FullAddress,
+        auth_kind: OAuth2RequiredNotice,
+        strip_secret_spaces: false,
+        notes: "Microsoft 365 工作/学校账户（含自定义组织域名）收信为 outlook.office365.com:993（TLS），发信为 smtp.office365.com:587（STARTTLS）；需 OAuth2 授权，且组织管理员可能禁用 SMTP AUTH。",
+        help_url: Some("https://learn.microsoft.com/exchange/mail-flow-best-practices/how-to-set-up-a-multifunction-device-or-application-to-send-email-using-microsoft-365-or-office-365"),
+        domains: &[],
+    },
+    Preset {
         id: "fastmail",
         display_name: "Fastmail",
         incoming: ("imap.fastmail.com", 993, Tls),
@@ -407,6 +419,50 @@ fn endpoint((server, port, security): (&str, u16, SecurityMode)) -> DiscoveredEn
         server: server.to_string(),
         port,
         security,
+    }
+}
+
+// —— 微软个人版 / Microsoft 365 端点分流元数据 ——
+
+/// 微软账户类别：个人 Outlook/Hotmail/Live 与 Microsoft 365 工作/学校使用不同的 SMTP 提交主机。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicrosoftAccountClass {
+    /// 个人 Outlook.com / Hotmail / Live / MSN（`smtp-mail.outlook.com:587` STARTTLS）。
+    Personal,
+    /// Microsoft 365 工作/学校账户（含自定义域名；`smtp.office365.com:587` STARTTLS）。
+    Microsoft365,
+}
+
+/// 根据账户类别返回微软官方批准的 `(IMAP, SMTP)` 端点元数据。
+pub fn microsoft_endpoints(class: MicrosoftAccountClass) -> (DiscoveredEndpoint, DiscoveredEndpoint) {
+    let imap = DiscoveredEndpoint {
+        server: "outlook.office365.com".to_string(),
+        port: 993,
+        security: SecurityMode::Implicit,
+    };
+    let smtp_host = match class {
+        MicrosoftAccountClass::Personal => "smtp-mail.outlook.com",
+        MicrosoftAccountClass::Microsoft365 => "smtp.office365.com",
+    };
+    let smtp = DiscoveredEndpoint {
+        server: smtp_host.to_string(),
+        port: 587,
+        security: SecurityMode::StartTls,
+    };
+    (imap, smtp)
+}
+
+/// 判断已知消费级微软域名（个人版）；其余自定义域名视为 Microsoft 365 工作/学校候选。
+pub fn classify_microsoft_domain(address_or_domain: &str) -> MicrosoftAccountClass {
+    const CONSUMER_DOMAINS: &[&str] = &["outlook.com", "hotmail.com", "live.com", "msn.com"];
+    let Some(parsed) = parse_input(address_or_domain) else {
+        return MicrosoftAccountClass::Microsoft365;
+    };
+    if CONSUMER_DOMAINS.contains(&parsed.domain.as_str()) {
+        MicrosoftAccountClass::Personal
+    } else {
+        MicrosoftAccountClass::Microsoft365
     }
 }
 

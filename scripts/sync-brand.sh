@@ -100,7 +100,7 @@ KEYS = [
     "cli_daemon", "cli_ctl", "launcher_bin", "agent_bin", "menu_bin", "ui_bin",
     "app_bundle_name", "agent_bundle_name", "menu_bundle_name", "ui_bundle_name", "icon_name",
     "app_bundle_id", "agent_bundle_id", "menu_bundle_id", "ui_bundle_id",
-    "uri_scheme", "keychain_service",
+    "uri_scheme", "keychain_service", "outlook_oauth_client_id",
 ]
 errors = []
 for key in KEYS:
@@ -129,6 +129,11 @@ for key in ("app_bundle_id", "agent_bundle_id", "menu_bundle_id", "ui_bundle_id"
     check(key, r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", "a reverse-DNS bundle identifier")
 check("uri_scheme", r"[a-z][a-z0-9+.-]*", "an RFC 3986 URI scheme")
 check("keychain_service", r"[A-Za-z0-9._-]+", "letters, digits, '.', '_' and '-'")
+check(
+    "outlook_oauth_client_id",
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    "a canonical UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)",
+)
 if errors:
     sys.exit("sync-brand: invalid brand.toml\n  " + "\n  ".join(errors))
 
@@ -159,6 +164,7 @@ consts = [
     ("BUNDLED_FRONTEND_ID", b["ui_bundle_id"], "Frontend package id of the bundled default UI (= `UI_BUNDLE_ID`)."),
     ("URI_SCHEME", b["uri_scheme"], "Isolated mail reader URI scheme."),
     ("KEYCHAIN_SERVICE", b["keychain_service"], "Keychain service holding account credentials."),
+    ("OUTLOOK_OAUTH_CLIENT_ID", b["outlook_oauth_client_id"], "Official public desktop Microsoft Entra ID OAuth2 client_id."),
     ("CONFIG_FILE_NAME", f"{b['slug']}.toml", "Configuration file name."),
     ("DATABASE_FILE_NAME", f"{b['slug']}.sqlite3", "SQLite database file name."),
     ("SOCKET_FILE_NAME", f"{b['slug']}.sock", "Local API socket file name."),
@@ -175,6 +181,7 @@ consts = [
     ("BUNDLE_SHORT_VERSION_ENV", f"{env}_BUNDLE_SHORT_VERSION", "Packaging: CFBundleShortVersionString."),
     ("BUNDLE_BUILD_VERSION_ENV", f"{env}_BUNDLE_BUILD_VERSION", "Packaging: CFBundleVersion."),
     ("UI_ORIGIN_ENV", f"{env}_UI_ORIGIN", "Dev-time origin of the default frontend webview."),
+    ("OUTLOOK_CLIENT_ID_ENV", f"{env}_OUTLOOK_CLIENT_ID", "Overrides the default Outlook/Microsoft 365 OAuth2 client_id for new authorizations."),
     ("AGENT_CONTRACT_PREFIX", "maild-agent-bundle-id:", "Stable binary-scan marker before the Agent bundle id."),
     ("MENU_CONTRACT_PREFIX", "maild-menu-bundle-id:", "Stable binary-scan marker before the menu bundle id."),
     ("UI_EMBEDDED_CONTRACT_PREFIX", "maild-ui-embedded:", "Stable binary-scan marker before the embedded frontend id."),

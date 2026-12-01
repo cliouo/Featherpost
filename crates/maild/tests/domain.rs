@@ -145,6 +145,7 @@ fn receive_config_merge_field_override() {
         tls: "none".into(),
         accept_invalid_certs: false,
         initial_sync_limit: 200,
+        ..Default::default()
     };
     let frag = ReceiveConfig {
         server: "imap.b.com".into(),

@@ -13,7 +13,7 @@
 
 use std::any::TypeId;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +31,9 @@ use mailparse::{parse_mail, MailHeaderMap};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
+use zeroize::Zeroizing;
 
+use crate::account_catalog::AuthMethod;
 use crate::config::Merge;
 use crate::credential::SecretBuffer;
 use crate::events::{
@@ -54,9 +56,21 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::
 
 pub(crate) type Conn = Box<dyn ImapIo>;
 
-/// 每次连接尝试前取回秘密的回调。受管账户经 Keychain 取入短生命周期缓冲，
+/// 每次连接尝试前取回秘密的同步回调。受管密码账户经 Keychain 取入短生命周期缓冲，
 /// 秘密不进入长期 `ReceiveConfig`（ADR-0015 §5）。
 pub type SecretFetcher = Arc<dyn Fn() -> Result<SecretBuffer, ReceiveError> + Send + Sync>;
+
+/// 每次连接尝试前取回秘密的异步回调（OAuth2 账户经有界 HTTPS 刷新获取短期 access_token）。
+pub type AsyncSecretFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<SecretBuffer, ReceiveError>> + Send>,
+>;
+pub type AsyncSecretFetcher = Arc<dyn Fn() -> AsyncSecretFuture + Send + Sync>;
+
+enum CredentialSource {
+    Inline,
+    Sync(SecretFetcher),
+    Async(AsyncSecretFetcher),
+}
 
 /// 收信循环的错误（ADR-0048 L6）：稳定 code + 服务器/系统原文。
 ///
@@ -193,6 +207,9 @@ pub struct ReceiveConfig {
     /// 更早的历史走服务器检索 + [`Receive::fetch_message_by_uid`] 按需拉取。`0` = 不限制。
     #[serde(default = "default_initial_sync_limit")]
     pub initial_sync_limit: usize,
+    /// IMAP 认证方式（默认 Password；OAuth2 走 `AUTHENTICATE XOAUTH2` 且拒绝明文连接）。
+    #[serde(default)]
+    pub auth: AuthMethod,
 }
 
 fn default_port() -> u16 {
@@ -252,6 +269,7 @@ impl Default for ReceiveConfig {
             tls: default_tls(),
             accept_invalid_certs: false,
             initial_sync_limit: default_initial_sync_limit(),
+            auth: AuthMethod::Password,
         }
     }
 }
@@ -297,6 +315,10 @@ impl Merge for ReceiveConfig {
             } else {
                 frag.initial_sync_limit
             },
+            auth: match frag.auth {
+                AuthMethod::Password => self.auth,
+                AuthMethod::OAuth2 => AuthMethod::OAuth2,
+            },
         }
     }
 }
@@ -318,6 +340,9 @@ struct ReceiveInner {
     state: Mutex<AccountStateInfo>,
     online: watch::Sender<bool>,
     shutdown: watch::Sender<bool>,
+    /// OAuth2 撤权/过期挂起标志：置位后停止自动刷新与手工同步，仅等待关断/重授权重挂载。
+    reauth_required: AtomicBool,
+    reauth_wake: watch::Sender<bool>,
     /// 写路径的唤醒计数（ADR-0027 决策 8）：API 只入队 + 敲一下，
     /// 命令的实际执行发生在收信循环里。
     wake: watch::Sender<u64>,
@@ -441,6 +466,7 @@ impl Receive {
     pub(crate) fn new(account: &str) -> Receive {
         let (online, _) = watch::channel(false);
         let (shutdown, _) = watch::channel(false);
+        let (reauth_wake, _) = watch::channel(false);
         let (wake, _) = watch::channel(0);
         // 容量 1：同一时刻只允许一次服务器检索在途，第二次立刻得到明确拒绝而不是排队。
         let (search, search_rx) = mpsc::channel(1);
@@ -460,6 +486,8 @@ impl Receive {
                 state: Mutex::new(AccountStateInfo::plain(account, AccountStateKind::Connecting)),
                 online,
                 shutdown,
+                reauth_required: AtomicBool::new(false),
+                reauth_wake,
             }),
         }
     }
@@ -524,6 +552,25 @@ impl Receive {
         self.cancel_manual_sync();
     }
 
+    pub fn is_reauth_required(&self) -> bool {
+        self.inner.reauth_required.load(Ordering::SeqCst)
+    }
+
+    /// 撤权进入挂起态：仅发一次 `Offline(OAuthReauthRequired)` 通知，挂起后台刷新与手工同步，
+    /// 直至账户重授权后被重挂载或关断。
+    pub(crate) fn halt_for_reauth(&self, ctx: &Context, error: &ReceiveError) {
+        let first = !self.inner.reauth_required.swap(true, Ordering::SeqCst);
+        let _ = self.inner.reauth_wake.send_replace(true);
+        if first {
+            self.set_offline(ctx, error);
+        }
+        self.set_online(false);
+    }
+
+    fn reauth_rx(&self) -> watch::Receiver<bool> {
+        self.inner.reauth_wake.subscribe()
+    }
+
     /// 敲醒收信循环去清写队列。账户离线时是空操作——op 留在库里等下次连接。
     pub fn wake_writes(&self) {
         let next = self.inner.wake.borrow().wrapping_add(1);
@@ -570,6 +617,9 @@ impl Receive {
     /// 打断三种等待：IDLE、轮询间隔、断线退避睡眠——用户点「立即同步」不必等退避倒计时。
     /// 循环正忙于一次同步时，信号会在这次同步结束后立刻生效。
     pub fn trigger_sync(&self) {
+        if self.is_reauth_required() {
+            return;
+        }
         self.inner
             .sync_wake
             .send_modify(|count| *count = count.wrapping_add(1));
@@ -577,6 +627,9 @@ impl Receive {
 
     pub(crate) fn start_manual_sync(&self, folder: Option<String>) -> Result<u64, String> {
         let mut state = self.inner.manual_sync.lock().unwrap();
+        if self.is_reauth_required() {
+            return Err("OAuth 登录授权已过期或被撤销，请重新授权".into());
+        }
         if self.is_shutdown() {
             return Err("账户当前离线，无法同步".into());
         }
@@ -682,6 +735,8 @@ enum BackoffWake {
     Retry,
     /// 代理配置或系统代理变化：应清零退避计数并立刻按新代理重连。
     ProxyChanged,
+    /// OAuth 授权被撤销：立即停止重连循环，等待关断或重授权。
+    ReauthRequired,
     /// 收到关断信号。
     Shutdown,
 }
@@ -691,6 +746,7 @@ enum BackoffWake {
 enum ServeExit {
     Shutdown,
     ProxyChanged,
+    ReauthRequired,
 }
 
 async fn wait_proxy_changed(proxy_rx: &mut Option<watch::Receiver<u64>>) {
@@ -719,9 +775,13 @@ impl Receive {
         proxy_rx: &mut Option<watch::Receiver<u64>>,
     ) -> BackoffWake {
         let mut shutdown_rx = self.shutdown_rx();
+        let mut reauth_rx = self.reauth_rx();
         let mut sync_rx = self.sync_rx();
         if self.is_shutdown() {
             return BackoffWake::Shutdown;
+        }
+        if self.is_reauth_required() {
+            return BackoffWake::ReauthRequired;
         }
         if self.has_queued_manual_sync() {
             return BackoffWake::Retry;
@@ -730,12 +790,24 @@ impl Receive {
             _ = tokio::time::sleep(delay) => BackoffWake::Retry,
             _ = sync_rx.changed() => BackoffWake::Retry,
             _ = wait_proxy_changed(proxy_rx) => BackoffWake::ProxyChanged,
+            _ = reauth_rx.changed() => BackoffWake::ReauthRequired,
             _ = shutdown_rx.changed() => BackoffWake::Shutdown,
         };
         if self.is_shutdown() {
             BackoffWake::Shutdown
+        } else if self.is_reauth_required() {
+            BackoffWake::ReauthRequired
         } else {
             woke
+        }
+    }
+
+    async fn wait_for_shutdown_only(&self) {
+        let mut shutdown_rx = self.shutdown_rx();
+        while !self.is_shutdown() {
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
         }
     }
 
@@ -780,7 +852,7 @@ impl Plugin for ReceivePlugin {
             ctx2,
             receive.clone(),
             scheduler,
-            None,
+            CredentialSource::Inline,
         ));
 
         // 卸载逆：关断信号 → 等任务退出
@@ -801,7 +873,7 @@ async fn run_loop(
     ctx: Context,
     receive: Receive,
     scheduler: Option<Scheduler>,
-    secret_fetcher: Option<SecretFetcher>,
+    credential_source: CredentialSource,
 ) {
     let mut first = true;
     // 连续未能进入 Online 的次数；驱动指数退避（ADR-0041 决策 3）。
@@ -811,6 +883,10 @@ async fn run_loop(
         .map(|service| service.subscribe_generation());
     loop {
         if receive.is_shutdown() {
+            return;
+        }
+        if receive.is_reauth_required() {
+            receive.wait_for_shutdown_only().await;
             return;
         }
         let state = if first {
@@ -829,9 +905,10 @@ async fn run_loop(
         // 钥匙串读取是同步阻塞的系统调用：`SecItemCopyMatching` 要等 securityd，
         // 钥匙串锁定或 Agent 签名变更时还会弹授权窗。守护进程跑在 tokio
         // current_thread 上，直接在这里调用会把整个运行时钉死——连 API socket
-        // 都不再应答（2026-08-28 实测到过一次）。所以移出运行时线程。
-        let fetched: Result<SecretBuffer, ReceiveError> = match &secret_fetcher {
-            Some(fetch) => {
+        // 都不再应答（2026-08-28 实测到过一次）。所以同步 fetcher 移出运行时线程；
+        // OAuth2 异步 fetcher 在内部用 spawn_blocking 读 Keychain 并异步执行 HTTPS 刷新。
+        let fetched: Result<SecretBuffer, ReceiveError> = match &credential_source {
+            CredentialSource::Sync(fetch) => {
                 let fetch = Arc::clone(fetch);
                 tokio::task::spawn_blocking(move || fetch())
                     .await
@@ -842,18 +919,29 @@ async fn run_loop(
                         ))
                     })
             }
-            None => Ok(SecretBuffer::new(cfg.password.clone().into_bytes())),
+            CredentialSource::Async(fetch) => fetch().await,
+            CredentialSource::Inline => Ok(SecretBuffer::new(cfg.password.clone().into_bytes())),
         };
         let secret: SecretBuffer = match fetched {
             Ok(secret) => secret,
             Err(error) => {
-                // 凭据读取失败是可恢复状态：不回滚配置，退避后重试。
+                // OAuth 撤权/需要重新同意：立即挂起自动刷新与手工同步，仅发一次通知，等待重授权或关断。
+                if error.code() == AccountDetailCode::OAuthReauthRequired {
+                    receive.halt_for_reauth(&ctx, &error);
+                    receive.wait_for_shutdown_only().await;
+                    return;
+                }
+                // 其余凭据读取失败（例如钥匙串锁定、429、5xx、网络故障）是可恢复状态：退避后重试。
                 receive.set_offline(&ctx, &error);
                 receive.set_online(false);
                 let delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 match receive.backoff_sleep_with_proxy(delay, &mut proxy_rx).await {
                     BackoffWake::Shutdown => return,
+                    BackoffWake::ReauthRequired => {
+                        receive.wait_for_shutdown_only().await;
+                        return;
+                    }
                     BackoffWake::ProxyChanged => consecutive_failures = 0,
                     BackoffWake::Retry => {}
                 }
@@ -863,6 +951,10 @@ async fn run_loop(
 
         match serve(&cfg, &ctx, &receive, scheduler.as_ref(), secret, &mut proxy_rx).await {
             Ok(ServeExit::Shutdown) => return, // 正常关断
+            Ok(ServeExit::ReauthRequired) => {
+                receive.wait_for_shutdown_only().await;
+                return;
+            }
             Ok(ServeExit::ProxyChanged) => {
                 // 代理偏好或系统代理变化：优雅断开旧连接后立刻重连，不退避。
                 consecutive_failures = 0;
@@ -870,6 +962,11 @@ async fn run_loop(
                 continue;
             }
             Err(e) => {
+                if e.code() == AccountDetailCode::OAuthReauthRequired {
+                    receive.halt_for_reauth(&ctx, &e);
+                    receive.wait_for_shutdown_only().await;
+                    return;
+                }
                 // 这次会话曾经上线 = 网络本身可用，断线是偶发的：退避从头计。
                 if receive.is_online() {
                     consecutive_failures = 0;
@@ -881,6 +978,10 @@ async fn run_loop(
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 match receive.backoff_sleep_with_proxy(delay, &mut proxy_rx).await {
                     BackoffWake::Shutdown => return,
+                    BackoffWake::ReauthRequired => {
+                        receive.wait_for_shutdown_only().await;
+                        return;
+                    }
                     BackoffWake::ProxyChanged => consecutive_failures = 0,
                     BackoffWake::Retry => {}
                 }
@@ -966,12 +1067,21 @@ async fn serve(
         AccountDetailCode::CredentialInvalid,
         "账户密码不是有效的 UTF-8 文本",
     ))?;
-    // 休眠唤醒后的半开连接上，LOGIN 可能永远等不到应答（ADR-0041 决策 3）。
+    // 休眠唤醒后的半开连接上，LOGIN / AUTHENTICATE 可能永远等不到应答（ADR-0041 决策 3）。
     let login_timeout = stage_timeouts().login;
-    let mut session = tokio::time::timeout(login_timeout, client.login(&cfg.username, password))
-        .await
-        .map_err(fixed(AccountDetailCode::LoginTimeout, "IMAP 登录超时"))?
-        .map_err(|(e, _)| ReceiveError::with_detail(AccountDetailCode::LoginFailed, "IMAP 登录失败", e))?;
+    let mut session = match cfg.auth {
+        AuthMethod::Password => {
+            tokio::time::timeout(login_timeout, client.login(&cfg.username, password))
+                .await
+                .map_err(fixed(AccountDetailCode::LoginTimeout, "IMAP 登录超时"))?
+                .map_err(|(e, _)| {
+                    ReceiveError::with_detail(AccountDetailCode::LoginFailed, "IMAP 登录失败", e)
+                })?
+        }
+        AuthMethod::OAuth2 => {
+            authenticate_imap_xoauth2(client, &cfg.username, password, login_timeout).await?
+        }
+    };
     // 认证完成：立即释放秘密缓冲（协议库内部的一次性拷贝由其自身边界负责）。
     // password 是 secret 的借用，NLL 在此之后结束；drop(secret) 清零并释放缓冲。
     drop(secret);
@@ -1021,6 +1131,7 @@ async fn serve(
         selected: None,
     };
     let mut shutdown_rx = receive.shutdown_rx();
+    let mut reauth_rx = receive.reauth_rx();
     let mut wake_rx = receive.wake_rx();
     // 接收端独占到本次连接结束；断线后请求方会收到 oneshot 断开而不是静默丢弃。
     let mut search_rx = receive.inner.search_rx.lock().await;
@@ -1126,6 +1237,13 @@ async fn serve(
                     }
                     return Ok(ServeExit::ProxyChanged);
                 }
+                _ = reauth_rx.changed() => {
+                    drop(stop);
+                    if let Ok(mut session) = finish_idle(idle).await {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+                    }
+                    return Ok(ServeExit::ReauthRequired);
+                }
                 _ = shutdown_rx.changed() => {
                     drop(stop);
                     session = finish_idle(idle).await?;
@@ -1224,6 +1342,10 @@ async fn serve(
                         sync.serve_fetch_by_uid(&mut session, &targets, request).await;
                     }
                     false
+                }
+                _ = reauth_rx.changed() => {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+                    return Ok(ServeExit::ReauthRequired);
                 }
                 _ = wait_proxy_changed(proxy_rx) => {
                     let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
@@ -1736,20 +1858,44 @@ async fn negotiate(cfg: &ReceiveConfig, stream: ProxyStream) -> Result<Client<Co
     match cfg.tls.as_str() {
         "implicit" => {
             let conn = build_tls_connector(cfg)?;
-            let tls = conn
+            let mut tls = conn
                 .connect(&cfg.server, stream)
                 .await
                 .map_err(stage(AccountDetailCode::TlsFailed, "TLS 握手失败"))?;
+            // RFC 8314 §3.3 / async-imap 0.9.7：隐式 TLS 建立后必须先消费并校验一次
+            // untagged greeting，否则 `authenticate("XOAUTH2", ...)` 会因误读欢迎行而永久卡死。
+            let greeting = read_line_exact(&mut tls)
+                .await
+                .map_err(line_stage(AccountDetailCode::GreetingInvalid, "读 greeting 失败"))?;
+            if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
+                if cfg.auth == AuthMethod::OAuth2 {
+                    return Err(ReceiveError::new(
+                        AccountDetailCode::GreetingInvalid,
+                        "IMAP greeting 异常",
+                    ));
+                }
+                return Err(ReceiveError::with_detail(
+                    AccountDetailCode::GreetingInvalid,
+                    "IMAP greeting 异常",
+                    greeting,
+                ));
+            }
             Ok(Client::new(Box::new(tls) as Conn))
         }
         "starttls" => {
             // RFC 2595 §2.2：逐字节读行——OK 之后的 TLS ClientHello 字节
-            // 必须原样交给 TLS 层，不能用缓冲读。
+            // 必须原样交给 TLS 层，不能用缓冲读；升级后不再有第二次 greeting。
             let mut stream = stream;
             let greeting = read_line_exact(&mut stream)
                 .await
                 .map_err(line_stage(AccountDetailCode::GreetingInvalid, "读 greeting 失败"))?;
             if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
+                if cfg.auth == AuthMethod::OAuth2 {
+                    return Err(ReceiveError::new(
+                        AccountDetailCode::GreetingInvalid,
+                        "IMAP greeting 异常",
+                    ));
+                }
                 return Err(ReceiveError::with_detail(
                     AccountDetailCode::GreetingInvalid,
                     "IMAP greeting 异常",
@@ -1764,6 +1910,12 @@ async fn negotiate(cfg: &ReceiveConfig, stream: ProxyStream) -> Result<Client<Co
                 .await
                 .map_err(line_stage(AccountDetailCode::TlsFailed, "读 STARTTLS 响应失败"))?;
             if !resp.starts_with("a0 OK") {
+                if cfg.auth == AuthMethod::OAuth2 {
+                    return Err(ReceiveError::new(
+                        AccountDetailCode::StarttlsUnsupported,
+                        "服务器不支持 STARTTLS",
+                    ));
+                }
                 return Err(ReceiveError::with_detail(
                     AccountDetailCode::StarttlsUnsupported,
                     "服务器不支持 STARTTLS",
@@ -1777,7 +1929,99 @@ async fn negotiate(cfg: &ReceiveConfig, stream: ProxyStream) -> Result<Client<Co
                 .map_err(stage(AccountDetailCode::TlsFailed, "TLS 握手失败"))?;
             Ok(Client::new(Box::new(tls) as Conn))
         }
-        _ => Ok(Client::new(Box::new(stream) as Conn)),
+        _ => {
+            if cfg.auth == AuthMethod::OAuth2 {
+                return Err(ReceiveError::new(
+                    AccountDetailCode::TlsFailed,
+                    "OAuth2 收信拒绝明文 IMAP 连接",
+                ));
+            }
+            Ok(Client::new(Box::new(stream) as Conn))
+        }
+    }
+}
+
+/// 离开作用域即清零的 SASL 原始字节包装（供 `async-imap::Authenticator` 使用）。
+pub(crate) struct ZeroizedBytes(Zeroizing<Vec<u8>>);
+
+impl AsRef<[u8]> for ZeroizedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// IMAP `AUTHENTICATE XOAUTH2` 认证器（receive 与 probe 共享）：
+/// - 返回原始 `user=<mailbox>\x01auth=Bearer <access_token>\x01\x01` 字节（交由 `async-imap 0.9.7`
+///   单次 Base64 编码，严禁双重编码）；
+/// - 凭据最多发送一次；服务端错误质询返回空字节促使服务端发送最终 tagged `NO`/`BAD`。
+pub(crate) struct Xoauth2Authenticator {
+    payload: Zeroizing<Vec<u8>>,
+    sent: bool,
+}
+
+impl Xoauth2Authenticator {
+    pub(crate) fn new(mailbox: &str, access_token: &str) -> Self {
+        let mut raw = Vec::with_capacity(mailbox.len() + access_token.len() + 24);
+        raw.extend_from_slice(b"user=");
+        raw.extend_from_slice(mailbox.as_bytes());
+        raw.push(0x01);
+        raw.extend_from_slice(b"auth=Bearer ");
+        raw.extend_from_slice(access_token.as_bytes());
+        raw.push(0x01);
+        raw.push(0x01);
+        Self {
+            payload: Zeroizing::new(raw),
+            sent: false,
+        }
+    }
+}
+
+impl async_imap::Authenticator for Xoauth2Authenticator {
+    type Response = ZeroizedBytes;
+
+    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
+        if self.sent {
+            ZeroizedBytes(Zeroizing::new(Vec::new()))
+        } else {
+            self.sent = true;
+            ZeroizedBytes(Zeroizing::new(std::mem::take(&mut *self.payload)))
+        }
+    }
+}
+
+/// 执行带 TRACE 屏蔽、总 deadline 与脱敏错误分类的 IMAP `AUTHENTICATE XOAUTH2`。
+/// 调用前必须已完成隐式 TLS（993）的 untagged greeting 消费（STARTTLS 已在升级前消费）。
+pub(crate) async fn authenticate_imap_xoauth2(
+    client: Client<Conn>,
+    username: &str,
+    access_token: &str,
+    timeout: Duration,
+) -> Result<async_imap::Session<Conn>, ReceiveError> {
+    let _trace_guard = crate::oauth::suppress_imap_trace_logging();
+    let authenticator = Xoauth2Authenticator::new(username, access_token);
+    let outcome = tokio::time::timeout(timeout, client.authenticate("XOAUTH2", authenticator))
+        .await
+        .map_err(fixed(AccountDetailCode::LoginTimeout, "IMAP OAuth2 认证超时"))?;
+    match outcome {
+        Ok(session) => Ok(session),
+        Err((error, _client)) => {
+            // 仅在进程内部分类策略错误，绝不把上游原文、质询或 token 透出到事件/日志。
+            let lower = error.to_string().to_ascii_lowercase();
+            if lower.contains("user is authenticated but not connected")
+                || lower.contains("imap is disabled")
+                || lower.contains("imap access is disabled")
+            {
+                Err(ReceiveError::new(
+                    AccountDetailCode::OAuthImapDisabled,
+                    "邮箱或组织策略未启用 IMAP 访问",
+                ))
+            } else {
+                Err(ReceiveError::new(
+                    AccountDetailCode::LoginFailed,
+                    "IMAP OAuth2 认证失败",
+                ))
+            }
+        }
     }
 }
 
@@ -1794,12 +2038,13 @@ fn build_tls_connector(cfg: &ReceiveConfig) -> Result<tokio_native_tls::TlsConne
     Ok(tokio_native_tls::TlsConnector::from(ntls))
 }
 
-/// 逐字节读一行（到 `\n` 为止，剥离 `\r`）。STARTTLS 协商专用：
-/// 不预读任何多余字节（不缓冲），保证 TLS 握手字节完整。
+/// 逐字节读一行（到 `\n` 为止，剥离 `\r`），带 16 KiB 行长上限。
+/// STARTTLS 与隐式 TLS greeting 消费专用：不预读任何多余字节（不缓冲）。
 pub(crate) async fn read_line_exact<S>(stream: &mut S) -> Result<String, tokio::io::Error>
 where
     S: AsyncRead + Unpin,
 {
+    const MAX_IMAP_GREETING_LINE_BYTES: usize = 16 * 1024;
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -1812,6 +2057,12 @@ where
         }
         if byte[0] == b'\n' {
             break;
+        }
+        if line.len() >= MAX_IMAP_GREETING_LINE_BYTES {
+            return Err(tokio::io::Error::new(
+                tokio::io::ErrorKind::InvalidData,
+                "IMAP 响应行超过长度上限",
+            ));
         }
         line.push(byte[0]);
     }
@@ -2817,7 +3068,29 @@ pub fn spawn_managed_receive(
         scoped,
         receive.clone(),
         scheduler,
-        Some(secret_fetcher),
+        CredentialSource::Sync(secret_fetcher),
+    ));
+    Ok((receive, task))
+}
+
+/// 为 OAuth2 受管账户启动异步取票收信循环（每次连接前经单飞令牌服务异步刷新 access_token）。
+pub fn spawn_managed_receive_async(
+    ctx: &Context,
+    realm: RealmId,
+    cfg: ReceiveConfig,
+    secret_fetcher: AsyncSecretFetcher,
+    scheduler: Option<Scheduler>,
+) -> Result<(Receive, tokio::task::JoinHandle<()>), String> {
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| "受管账户收信循环需要在 tokio 运行时内启动".to_string())?;
+    let scoped = ctx.scoped(realm);
+    let receive = Receive::new(&cfg.account);
+    let task = handle.spawn(run_loop(
+        cfg,
+        scoped,
+        receive.clone(),
+        scheduler,
+        CredentialSource::Async(secret_fetcher),
     ));
     Ok((receive, task))
 }
@@ -3325,7 +3598,13 @@ mod tests {
         let cfg = config(port, "none");
         let ctx = Context::new();
         let receive = Receive::new(&cfg.account);
-        let task = tokio::spawn(run_loop(cfg, ctx, receive.clone(), None, None));
+        let task = tokio::spawn(run_loop(
+            cfg,
+            ctx,
+            receive.clone(),
+            None,
+            CredentialSource::Inline,
+        ));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while receive.state().state != AccountStateKind::Offline {
             assert!(tokio::time::Instant::now() < deadline, "应进入离线");
@@ -3434,7 +3713,13 @@ mod tests {
                 "凭据读取失败: 钥匙串已锁定",
             ))
         });
-        let task = tokio::spawn(run_loop(cfg, ctx, receive.clone(), None, Some(fetcher)));
+        let task = tokio::spawn(run_loop(
+            cfg,
+            ctx,
+            receive.clone(),
+            None,
+            CredentialSource::Sync(fetcher),
+        ));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while receive.state().state != AccountStateKind::Offline {
             assert!(tokio::time::Instant::now() < deadline, "应进入离线");
