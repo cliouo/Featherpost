@@ -32,10 +32,14 @@ use crate::notify::{NotifyConfig, NotifyPlugin};
 use crate::oauth::{
     validate_oauth_account_binding, OAuth2ProviderRegistry, OAuthMailScope, OAuthTokenService,
 };
+use crate::oauth_flow::{
+    OAuthFlowError, OAuthFlowManager, OAuthFlowPurpose, OAuthStartOutcome,
+};
 use crate::otp::{OtpConfig, OtpPlugin};
+use crate::plugin_identity::Principal;
 use crate::probe::{
     probe_incoming_with_proxy, probe_outgoing_with_proxy, IncomingProbe, OutgoingProbe,
-    ProbeOutcome,
+    ProbeOutcome, ProbeStage,
 };
 use crate::events::AccountDetailCode;
 use crate::receive::{
@@ -374,6 +378,7 @@ fn mount_account_configs(
 pub enum ManagerError {
     NotFound,
     Conflict(String),
+    Forbidden(String),
     ProbeFailed(ProbeReport),
     Credential(CredentialError),
     Invalid(String),
@@ -389,6 +394,7 @@ impl std::fmt::Display for ManagerError {
         match self {
             ManagerError::NotFound => f.write_str("账户不存在或已不可操作"),
             ManagerError::Conflict(detail) => write!(f, "账户状态冲突: {detail}"),
+            ManagerError::Forbidden(detail) => write!(f, "权限或会话绑定拒绝: {detail}"),
             ManagerError::ProbeFailed(_) => f.write_str("连接探测未通过"),
             ManagerError::Credential(error) => write!(f, "凭据库不可用: {error}"),
             ManagerError::Invalid(detail) => write!(f, "账户参数无效: {detail}"),
@@ -521,6 +527,7 @@ pub struct AccountManager {
     ctx: Context,
     store: Arc<dyn CredentialStore>,
     oauth: Arc<OAuthTokenService>,
+    oauth_flows: Arc<OAuthFlowManager>,
     catalog_path: PathBuf,
     mutation_lock: tokio::sync::Mutex<()>,
     permits: Arc<tokio::sync::Semaphore>,
@@ -571,12 +578,65 @@ impl AccountManager {
             store.clone(),
             ctx.get::<crate::proxy_preference::ProxyService>(),
         ));
+        let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()));
+        Self::start_inner(
+            ctx,
+            options,
+            catalog,
+            accounts,
+            legacy_configs,
+            store,
+            oauth,
+            oauth_flows,
+        )
+    }
+
+    pub fn oauth_service(&self) -> &Arc<OAuthTokenService> {
+        &self.oauth
+    }
+
+    pub fn oauth_flows(&self) -> &Arc<OAuthFlowManager> {
+        &self.oauth_flows
+    }
+
+    /// 测试缝：带自定义 OAuth 流程 TTL 的装配入口（生产始终用默认 TTL）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_store_oauth_and_ttls(
+        ctx: &Context,
+        options: ManagedAccountsOptions,
+        catalog: AccountCatalog,
+        accounts: Arc<Accounts>,
+        legacy_configs: Vec<ReceiveConfig>,
+        store: Arc<dyn CredentialStore>,
+        oauth_registry: Arc<OAuth2ProviderRegistry>,
+        flow_ttl: std::time::Duration,
+        grant_ttl: std::time::Duration,
+    ) -> Result<Arc<Self>, String> {
+        let oauth = Arc::new(OAuthTokenService::new(
+            oauth_registry,
+            store.clone(),
+            ctx.get::<crate::proxy_preference::ProxyService>(),
+        ));
+        let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()).with_ttls(flow_ttl, grant_ttl));
+        Self::start_inner(ctx, options, catalog, accounts, legacy_configs, store, oauth, oauth_flows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        ctx: &Context,
+        options: ManagedAccountsOptions,
+        catalog: AccountCatalog,
+        accounts: Arc<Accounts>,
+        legacy_configs: Vec<ReceiveConfig>,
+        store: Arc<dyn CredentialStore>,
+        oauth: Arc<OAuthTokenService>,
+        oauth_flows: Arc<OAuthFlowManager>,
+    ) -> Result<Arc<Self>, String> {
         let snapshot = accounts.snapshot();
         let legacy = legacy_configs
             .into_iter()
             .filter_map(|cfg| {
                 let name = cfg.account.clone();
-                // mount_account_configs 已把同名句柄放进快照；realm 取自该条目。
                 snapshot
                     .iter()
                     .find(|(entry_name, _, _)| entry_name == &name)
@@ -588,6 +648,7 @@ impl AccountManager {
             ctx: ctx.clone(),
             store,
             oauth,
+            oauth_flows,
             catalog_path: options.catalog_path,
             mutation_lock: tokio::sync::Mutex::new(()),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),
@@ -600,8 +661,6 @@ impl AccountManager {
             shutting_down: AtomicBool::new(false),
         });
 
-        // 绑定账户活跃代号检查与撤权回调：刷新前/写前核对账户未删除且同代号；
-        // 发信侧命中撤权时同步令收信 runtime 挂起并仅发一次状态通知。
         let weak_for_check = Arc::downgrade(&manager);
         manager.oauth.set_active_generation_checker(Arc::new(move |account_id, generation| {
             let Some(mgr) = weak_for_check.upgrade() else {
@@ -638,8 +697,6 @@ impl AccountManager {
             }
         }));
 
-        // 先收敛孤儿凭据与归档账户的地址残留（目录解析成功后才允许
-        // 清理），再挂载启用的账户。
         manager.sweep_orphan_credentials();
         manager.sweep_archived_addresses();
         let enabled: Vec<AccountProfile> = {
@@ -662,17 +719,11 @@ impl AccountManager {
             }
         }
 
-        // 关停逆序：manager 的 effect 最后注册，teardown 最先执行——
-        // 先拒绝新的写请求，再按插入序的逆序释放所有受管 runtime。
         let teardown = manager.clone();
         ctx.effect_async(async move {
             teardown.shutdown_all().await;
         });
         Ok(manager)
-    }
-
-    pub fn oauth_service(&self) -> &Arc<OAuthTokenService> {
-        &self.oauth
     }
 
     /// 孤儿凭据收敛：只删除本 service 下、命名可解析且不被任何当前/归档 profile 引用的 item
@@ -919,9 +970,10 @@ impl AccountManager {
         let _ = tokio::time::timeout(RUNTIME_STOP_TIMEOUT, runtime.task).await;
     }
 
-    /// 关停全部受管 runtime（先拒绝新写请求，再按插入序逆序释放）。
+    /// 关停全部受管 runtime（先拒绝新写请求并关闭所有 OAuth 临时监听/句柄，再按插入序逆序释放）。
     pub async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.oauth_flows.shutdown();
         let runtimes: Vec<ManagedRuntime> = {
             let mut state = self.state.lock().unwrap();
             state
@@ -1028,7 +1080,7 @@ impl AccountManager {
         _state: &ManagerState,
     ) -> ProfileView {
         let incoming_view = match &profile.incoming {
-            IncomingSettings::Imap { .. } => {
+            IncomingSettings::Imap { auth, .. } => {
                 let (server, port, security, username, mailbox, idle, poll_secs) =
                     profile.incoming.imap().expect("Imap 变体已匹配");
                 IncomingView {
@@ -1041,6 +1093,7 @@ impl AccountManager {
                     idle,
                     poll_secs,
                     provider: None,
+                    auth: (*auth == AuthMethod::OAuth2).then(|| auth.as_str().to_string()),
                 }
             }
             IncomingSettings::Plugin { provider, poll_secs } => IncomingView {
@@ -1053,6 +1106,7 @@ impl AccountManager {
                 idle: false,
                 poll_secs: *poll_secs,
                 provider: Some(provider.clone()),
+                auth: None,
             },
         };
         let incoming_key = if profile.incoming.auth() == Some(AuthMethod::OAuth2) {
@@ -1072,7 +1126,7 @@ impl AccountManager {
             CredentialKey::new(profile.id.clone(), CredentialRole::Outgoing, revision)
         });
         let outgoing_view = profile.outgoing.as_ref().map(|outgoing| match outgoing {
-            OutgoingSettings::Smtp { .. } => {
+            OutgoingSettings::Smtp { auth, .. } => {
                 let (server, port, security, username, credential) =
                     outgoing.smtp().expect("Smtp 变体已匹配");
                 (
@@ -1087,6 +1141,7 @@ impl AccountManager {
                             CredentialSharing::Separate => "separate".to_string(),
                         },
                         provider: None,
+                        auth: (*auth == AuthMethod::OAuth2).then(|| auth.as_str().to_string()),
                     },
                     matches!(credential, CredentialSharing::Separate),
                 )
@@ -1100,6 +1155,7 @@ impl AccountManager {
                     username: String::new(),
                     credential: String::new(),
                     provider: Some(provider.clone()),
+                    auth: None,
                 },
                 false,
             ),
@@ -1154,6 +1210,11 @@ impl AccountManager {
             editable: true,
             incoming: incoming_view,
             outgoing: outgoing_view.map(|(view, _)| view),
+            oauth: profile.oauth.as_ref().map(|oauth_ref| OAuthProfileView {
+                provider: oauth_ref.provider.clone(),
+                client_id: oauth_ref.client_id.clone(),
+                issuer: oauth_ref.issuer.clone(),
+            }),
             credentials,
             runtime: RuntimeView::from_info(runtime_state.label(), runtime.as_ref()),
         }
@@ -1324,6 +1385,750 @@ impl AccountManager {
         let report = self.draft_probe_report(id, draft, &credentials.incoming, outgoing_secret.as_deref()).await;
         check_revision()?;
         Ok(report)
+    }
+
+    // —— OAuth2 授权流程与会话绑定 grant（PR 2） ——
+
+    /// `oauthStart`：检查关停/平台凭据库/重授权主体绑定后启动专用回环回调授权流程。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_oauth_flow(
+        &self,
+        session_id: u64,
+        principal: Principal,
+        provider: &str,
+        account_id: Option<&str>,
+        expected_revision: Option<u64>,
+        email_hint: Option<&str>,
+        client_id_override: Option<&str>,
+    ) -> Result<OAuthStartOutcome, ManagerError> {
+        self.reject_if_shutting_down()?;
+        let (purpose, effective_override) = match (account_id, expected_revision) {
+            (None, None) => (
+                OAuthFlowPurpose::Create,
+                client_id_override.map(str::to_string),
+            ),
+            (Some(id), Some(revision)) if !id.is_empty() && revision > 0 => {
+                let profile = self.require_live_profile(id)?;
+                if profile.revision != revision {
+                    return Err(ManagerError::Conflict(format!(
+                        "revision 期望 {revision}，实际 {}",
+                        profile.revision
+                    )));
+                }
+                let (expected_identity, inherited_client_id) = match &profile.oauth {
+                    Some(existing) => {
+                        if existing.provider != provider {
+                            return Err(ManagerError::Invalid(format!(
+                                "重授权服务商 {provider} 与账户既有服务商 {} 不一致",
+                                existing.provider
+                            )));
+                        }
+                        (
+                            Some((existing.issuer.clone(), existing.subject.clone())),
+                            Some(existing.client_id.clone()),
+                        )
+                    }
+                    None => (None, None),
+                };
+                let effective = client_id_override
+                    .map(str::to_string)
+                    .or(inherited_client_id);
+                (
+                    OAuthFlowPurpose::Reauth {
+                        account_id: id.to_string(),
+                        expected_revision: revision,
+                        expected_identity,
+                    },
+                    effective,
+                )
+            }
+            _ => {
+                return Err(ManagerError::Invalid(
+                    "重授权已有账户须同时提供有效的 account_id 与 expected_revision".into(),
+                ));
+            }
+        };
+
+        self.oauth_flows
+            .start_flow(
+                session_id,
+                principal,
+                provider,
+                purpose,
+                email_hint,
+                effective_override.as_deref(),
+            )
+            .await
+            .map_err(oauth_flow_error_to_manager_error)
+    }
+
+    /// 校验携带 `oauth_grant_id` 的账户草稿：拒绝把密码混入 OAuth 侧、拒绝插件混用，
+    /// 并强制按 provider 批准列表锁定 IMAP/SMTP 主机、端口与 TLS 模式。
+    fn validate_oauth_draft(
+        &self,
+        draft: &AccountDraft,
+        credentials: &AccountCredentials,
+        oauth_ref: &OAuthAccountRef,
+    ) -> Result<(), ManagerError> {
+        let incoming_oauth = draft.incoming.auth() == Some(AuthMethod::OAuth2);
+        let outgoing_oauth = draft
+            .outgoing
+            .as_ref()
+            .and_then(OutgoingSettings::auth)
+            == Some(AuthMethod::OAuth2);
+        if !incoming_oauth && !outgoing_oauth {
+            return Err(ManagerError::Invalid(
+                "携带 oauth_grant_id 时至少一侧必须配置为 auth = \"oauth2\"".into(),
+            ));
+        }
+        if incoming_oauth && !credentials.incoming.is_empty() {
+            return Err(ManagerError::Invalid(
+                "OAuth2 收信账户不接受密码凭据".into(),
+            ));
+        }
+        if outgoing_oauth && credentials.outgoing.is_some() {
+            return Err(ManagerError::Invalid(
+                "OAuth2 发信账户不接受独立密码凭据".into(),
+            ));
+        }
+        let delegated_incoming = matches!(draft.incoming, IncomingSettings::Plugin { .. });
+        let candidate = AccountProfile {
+            id: VALIDATION_ONLY_ID.into(),
+            revision: 1,
+            display_name: draft.display_name.clone(),
+            address: draft.address.clone(),
+            enabled: true,
+            archived_at: None,
+            incoming_credential_revision: if delegated_incoming || incoming_oauth {
+                None
+            } else {
+                Some(1)
+            },
+            outgoing_credential_revision: None,
+            oauth: Some(oauth_ref.clone()),
+            incoming: draft.incoming.clone(),
+            outgoing: draft.outgoing.clone(),
+        };
+        account_catalog::validate_profile_with_oauth_registry(&candidate, self.oauth.registry())
+            .map_err(ManagerError::Invalid)?;
+        if !delegated_incoming && !incoming_oauth {
+            validate_secret(&credentials.incoming)?;
+        }
+        if let Some(outgoing) = &draft.outgoing {
+            if !outgoing_oauth
+                && matches!(outgoing.smtp(), Some((_, _, _, _, CredentialSharing::Separate)))
+            {
+                validate_secret(
+                    credentials
+                        .outgoing
+                        .as_deref()
+                        .ok_or_else(|| ManagerError::Invalid("separate 发信凭据缺失".into()))?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 携带 OAuth2 令牌与 scope 的双侧并发探测：缺少某侧 scope 时直接给出结构化
+    /// `oauth_scope_missing`，另一侧仍照常探测（便于 SMTP 被策略/权限拒绝时保存为仅收信）。
+    #[allow(clippy::too_many_arguments)]
+    async fn draft_probe_report_with_oauth(
+        &self,
+        account: &str,
+        draft: &AccountDraft,
+        provider_id: &str,
+        access_token: &[u8],
+        has_imap_scope: bool,
+        has_smtp_scope: bool,
+        credentials: &AccountCredentials,
+    ) -> ProbeReport {
+        let _ = provider_id;
+        let proxy = self
+            .ctx
+            .get::<crate::proxy_preference::ProxyService>()
+            .map(|p| {
+                let mut defaults = maild_proxy::ProxyContextDefaults::mail();
+                if !account.is_empty() {
+                    defaults = defaults.with_account_id(account);
+                }
+                p.connector_with_context(defaults)
+            });
+
+        let incoming_side = async {
+            match &draft.incoming {
+                IncomingSettings::Imap { auth: AuthMethod::OAuth2, .. } => {
+                    if !has_imap_scope {
+                        return ProbeOutcome::fail_with_code(
+                            ProbeStage::Auth,
+                            AccountDetailCode::OAuthScopeMissing,
+                            "OAuth2 授权缺少必需的 IMAP 邮件访问权限范围",
+                        );
+                    }
+                    let (server, port, security, username, mailbox, idle, _) =
+                        draft.incoming.imap().expect("Imap 变体已匹配");
+                    probe_incoming_with_proxy(
+                        IncomingProbe {
+                            server,
+                            port,
+                            security,
+                            username,
+                            secret: access_token,
+                            mailbox,
+                            idle,
+                            auth: AuthMethod::OAuth2,
+                        },
+                        PROBE_DEADLINE,
+                        proxy.as_ref(),
+                    )
+                    .await
+                }
+                IncomingSettings::Imap { .. } => {
+                    let (server, port, security, username, mailbox, idle, _) =
+                        draft.incoming.imap().expect("Imap 变体已匹配");
+                    probe_incoming_with_proxy(
+                        IncomingProbe {
+                            server,
+                            port,
+                            security,
+                            username,
+                            secret: &credentials.incoming,
+                            mailbox,
+                            idle,
+                            auth: AuthMethod::Password,
+                        },
+                        PROBE_DEADLINE,
+                        proxy.as_ref(),
+                    )
+                    .await
+                }
+                IncomingSettings::Plugin { provider, .. } => {
+                    self.provider_probe(provider, account, &draft.address, "incoming")
+                        .await
+                }
+            }
+        };
+
+        let outgoing_side = async {
+            match &draft.outgoing {
+                None => None,
+                Some(OutgoingSettings::Plugin { provider }) => Some(
+                    self.provider_probe(provider, account, &draft.address, "outgoing")
+                        .await,
+                ),
+                Some(outgoing @ OutgoingSettings::Smtp { auth: AuthMethod::OAuth2, .. }) => {
+                    if !has_smtp_scope {
+                        return Some(ProbeOutcome::fail_with_code(
+                            ProbeStage::Auth,
+                            AccountDetailCode::OAuthScopeMissing,
+                            "OAuth2 授权缺少 SMTP 发信权限范围（可保存为仅收信）",
+                        ));
+                    }
+                    let (server, port, security, username, _) =
+                        outgoing.smtp().expect("Smtp 变体已匹配");
+                    Some(
+                        probe_outgoing_with_proxy(
+                            OutgoingProbe {
+                                server,
+                                port,
+                                security,
+                                username,
+                                secret: Some(access_token),
+                                auth: AuthMethod::OAuth2,
+                            },
+                            PROBE_DEADLINE,
+                            proxy.as_ref(),
+                        )
+                        .await,
+                    )
+                }
+                Some(outgoing @ OutgoingSettings::Smtp { .. }) => {
+                    let (server, port, security, username, sharing) =
+                        outgoing.smtp().expect("Smtp 变体已匹配");
+                    let secret = match sharing {
+                        CredentialSharing::Incoming => Some(credentials.incoming.as_slice()),
+                        CredentialSharing::Separate => credentials.outgoing.as_deref(),
+                    };
+                    Some(
+                        probe_outgoing_with_proxy(
+                            OutgoingProbe {
+                                server,
+                                port,
+                                security,
+                                username,
+                                secret,
+                                auth: AuthMethod::Password,
+                            },
+                            PROBE_DEADLINE,
+                            proxy.as_ref(),
+                        )
+                        .await,
+                    )
+                }
+            }
+        };
+
+        let (incoming, outgoing) = tokio::join!(incoming_side, outgoing_side);
+        ProbeReport { incoming, outgoing }
+    }
+
+    /// `probeAccount`（携带 `oauth_grant_id`）：**借用**句柄（不消费），验证批准端点与
+    /// IMAP/SMTP `XOAUTH2` 连通性；IMAP 成功而 SMTP 被策略禁用时分别返回结构化结果。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn probe_account_with_oauth(
+        &self,
+        session_id: u64,
+        principal: &Principal,
+        grant_id: &str,
+        target_account: Option<(&str, u64)>,
+        draft: &AccountDraft,
+        credentials: &AccountCredentials,
+    ) -> Result<ProbeReport, ManagerError> {
+        self.reject_if_shutting_down()?;
+        let borrowed = self
+            .oauth_flows
+            .borrow_grant(session_id, principal, grant_id, target_account)
+            .map_err(oauth_flow_error_to_manager_error)?;
+        let oauth_ref = borrowed.oauth_account_ref(1);
+        self.validate_oauth_draft(draft, credentials, &oauth_ref)?;
+        let spec = self
+            .oauth
+            .registry()
+            .get(&borrowed.provider)
+            .ok_or_else(|| ManagerError::Invalid(format!("不支持的 OAuth2 服务商: {}", borrowed.provider)))?;
+        let has_imap_scope = borrowed.has_scope(spec.required_scope_for(OAuthMailScope::Imap));
+        let has_smtp_scope = borrowed.has_scope(spec.required_scope_for(OAuthMailScope::Smtp));
+
+        let _permit = self.acquire_permit().await?;
+        let check_revision = || -> Result<(), ManagerError> {
+            if let Some((id, expected_revision)) = target_account {
+                let profile = self.require_live_profile(id)?;
+                if profile.revision != expected_revision {
+                    return Err(ManagerError::Conflict("探测期间账户版本已变化".into()));
+                }
+            }
+            Ok(())
+        };
+        check_revision()?;
+        let account_label = target_account.map(|(id, _)| id).unwrap_or("");
+        let report = self
+            .draft_probe_report_with_oauth(
+                account_label,
+                draft,
+                &borrowed.provider,
+                borrowed.access_token.as_bytes(),
+                has_imap_scope,
+                has_smtp_scope,
+                credentials,
+            )
+            .await;
+        check_revision()?;
+        Ok(report)
+    }
+
+    /// `createAccount`（携带 `oauth_grant_id`）：原子认领句柄 → 校验批准端点 → 强制 probe →
+    /// 写入 `OAuthRefresh` generation 1 → 原子发布 `accounts.toml` v3 → 挂载 runtime → 消费句柄。
+    pub async fn create_account_with_oauth(
+        &self,
+        session_id: u64,
+        principal: &Principal,
+        grant_id: &str,
+        draft: AccountDraft,
+        credentials: AccountCredentials,
+    ) -> Result<(AccountProfile, bool), ManagerError> {
+        self.reject_if_shutting_down()?;
+        let claimed = self
+            .oauth_flows
+            .claim_grant(session_id, principal, grant_id, None)
+            .map_err(oauth_flow_error_to_manager_error)?;
+        let oauth_ref = claimed.oauth_account_ref(1);
+        self.validate_oauth_draft(&draft, &credentials, &oauth_ref)?;
+        let spec = self
+            .oauth
+            .registry()
+            .get(&claimed.provider)
+            .ok_or_else(|| ManagerError::Invalid(format!("不支持的 OAuth2 服务商: {}", claimed.provider)))?;
+        let has_imap_scope = claimed.has_scope(spec.required_scope_for(OAuthMailScope::Imap));
+        let has_smtp_scope = claimed.has_scope(spec.required_scope_for(OAuthMailScope::Smtp));
+
+        let _permit = self.acquire_permit().await?;
+        let _serial = self.mutation_lock.lock().await;
+
+        {
+            let state = self.state.lock().unwrap();
+            let unarchived = state
+                .catalog
+                .profiles
+                .iter()
+                .filter(|profile| profile.archived_at.is_none())
+                .count();
+            if unarchived >= account_catalog::MAX_UNARCHIVED_PROFILES {
+                return Err(ManagerError::Conflict(format!(
+                    "未归档账户已达上限 {}",
+                    account_catalog::MAX_UNARCHIVED_PROFILES
+                )));
+            }
+            ensure_plugin_mailbox_binding_available(
+                &state.catalog,
+                &draft.address,
+                &draft.incoming,
+                draft.outgoing.as_ref(),
+                None,
+            )?;
+        }
+
+        // 1. 强制探测（若 SMTP 被策略禁用，返回 ProbeFailed 并释放 claim，用户可改仅收信重试）。
+        let report = self
+            .draft_probe_report_with_oauth(
+                "",
+                &draft,
+                &claimed.provider,
+                claimed.access_token.as_bytes(),
+                has_imap_scope,
+                has_smtp_scope,
+                &credentials,
+            )
+            .await;
+        ensure_probe_ok(&report)?;
+
+        // 2. 分配唯一账户 id 并 stage OAuthRefresh generation 1。
+        let id = loop {
+            let candidate = account_catalog::generate_account_id();
+            let taken = {
+                let state = self.state.lock().unwrap();
+                state.catalog.profile(&candidate).is_some()
+            };
+            if !taken {
+                break candidate;
+            }
+        };
+        let incoming_oauth = draft.incoming.auth() == Some(AuthMethod::OAuth2);
+        let outgoing_oauth = draft
+            .outgoing
+            .as_ref()
+            .and_then(OutgoingSettings::auth)
+            == Some(AuthMethod::OAuth2);
+
+        let mut profile = AccountProfile {
+            id: id.clone(),
+            revision: 1,
+            display_name: draft.display_name.clone(),
+            address: draft.address.clone(),
+            enabled: true,
+            archived_at: None,
+            incoming_credential_revision: if incoming_oauth { None } else { Some(1) },
+            outgoing_credential_revision: None,
+            oauth: Some(oauth_ref),
+            incoming: draft.incoming.clone(),
+            outgoing: draft.outgoing.clone(),
+        };
+
+        let mut staged: Vec<CredentialKey> = Vec::new();
+        let oauth_key = CredentialKey::new(id.clone(), CredentialRole::OAuthRefresh, 1);
+        self.stage_credential(&oauth_key, claimed.refresh_token.as_bytes(), &staged)?;
+        staged.push(oauth_key);
+
+        if !incoming_oauth {
+            let key = CredentialKey::new(id.clone(), CredentialRole::Incoming, 1);
+            self.stage_credential(&key, &credentials.incoming, &staged)?;
+            staged.push(key);
+        }
+        if let Some(outgoing) = &draft.outgoing {
+            if !outgoing_oauth
+                && matches!(outgoing.smtp(), Some((_, _, _, _, CredentialSharing::Separate)))
+            {
+                let secret = credentials
+                    .outgoing
+                    .as_deref()
+                    .ok_or_else(|| ManagerError::Invalid("separate 发信凭据缺失".into()))?;
+                let key = CredentialKey::new(id.clone(), CredentialRole::Outgoing, 1);
+                self.stage_credential(&key, secret, &staged)?;
+                staged.push(key);
+                profile.outgoing_credential_revision = Some(1);
+            }
+        }
+
+        // 3. 原子发布 accounts.toml v3。
+        let previous_catalog = {
+            let result = self
+                .publish_with(|catalog| catalog.profiles.push(profile.clone()))
+                .await;
+            if result.is_err() {
+                for key in &staged {
+                    let _ = self.store.delete(key);
+                }
+            }
+            result?
+        };
+
+        // 4. 预热内存短期 access_token 并挂载 runtime；失败则完整回滚目录与凭据。
+        let account_lock = self.oauth.account_lock(&id);
+        let _account_guard = account_lock.lock().await;
+        self.oauth.seed_access_token_locked(
+            &id,
+            1,
+            claimed.access_token.clone(),
+            claimed.access_token_expires_at,
+            claimed.granted_scopes.clone(),
+        );
+        if let Err(error) = self.mount_runtime(&profile) {
+            self.oauth.clear_account_cache_locked(&id);
+            let _ = self.restore_catalog(previous_catalog);
+            for key in &staged {
+                let _ = self.store.delete(key);
+            }
+            return Err(error);
+        }
+
+        // 5. 全部提交成功后永久消费 grant 句柄。
+        claimed.consume();
+        let active = profile.enabled;
+        Ok((profile, active))
+    }
+
+    /// `updateAccount`（携带 `oauth_grant_id`）：原子认领句柄 → 账户互斥锁 → 校验 revision 与
+    /// 主体绑定 → 强制 probe → stage 新 `credential_generation` → 原子发布 v3 →
+    /// 清空旧缓存/撤权态并重挂载 runtime → 清理旧代号/旧密码 Keychain 项 → 消费句柄。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_account_with_oauth(
+        &self,
+        session_id: u64,
+        principal: &Principal,
+        id: &str,
+        expected_revision: u64,
+        patch: AccountPatch,
+        credentials: Option<AccountCredentials>,
+        grant_id: &str,
+    ) -> Result<ProfileView, ManagerError> {
+        self.reject_if_shutting_down()?;
+        let claimed = self
+            .oauth_flows
+            .claim_grant(session_id, principal, grant_id, Some((id, expected_revision)))
+            .map_err(oauth_flow_error_to_manager_error)?;
+
+        let _permit = self.acquire_permit().await?;
+        let _serial = self.mutation_lock.lock().await;
+        let account_lock = self.oauth.account_lock(id);
+        let _account_guard = account_lock.lock().await;
+
+        let current = {
+            let state = self.state.lock().unwrap();
+            let profile = state.catalog.profile(id).ok_or(ManagerError::NotFound)?;
+            if profile.archived_at.is_some() {
+                return Err(ManagerError::NotFound);
+            }
+            if profile.revision != expected_revision {
+                return Err(ManagerError::Conflict(format!(
+                    "revision 期望 {expected_revision}，实际 {}",
+                    profile.revision
+                )));
+            }
+            profile.clone()
+        };
+
+        // 纵深防御：既有 OAuth 账户重授权严禁静默换号（issuer + sub 必须精确一致）。
+        if let Some(old_ref) = &current.oauth {
+            if old_ref.provider != claimed.provider
+                || old_ref.issuer != claimed.issuer
+                || old_ref.subject != claimed.subject
+            {
+                return Err(ManagerError::Forbidden(
+                    "OAuth2 重授权主体与当前账户不一致，已拒绝静默换号".into(),
+                ));
+            }
+        }
+
+        let mut next = current.clone();
+        if let Some(display_name) = &patch.display_name {
+            next.display_name = display_name.clone();
+        }
+        if let Some(address) = &patch.address {
+            next.address = address.clone();
+        }
+        if let Some(incoming) = &patch.incoming {
+            next.incoming = incoming.clone();
+        }
+        let mut replaced_keys: Vec<CredentialKey> = Vec::new();
+        match &patch.outgoing {
+            None => {}
+            Some(None) => {
+                if let Some(revision) = next.outgoing_credential_revision.take() {
+                    replaced_keys.push(CredentialKey::new(
+                        id.to_string(),
+                        CredentialRole::Outgoing,
+                        revision,
+                    ));
+                }
+                next.outgoing = None;
+            }
+            Some(Some(outgoing)) => {
+                if Some(outgoing) != next.outgoing.as_ref() {
+                    if let Some(revision) = next.outgoing_credential_revision.take() {
+                        replaced_keys.push(CredentialKey::new(
+                            id.to_string(),
+                            CredentialRole::Outgoing,
+                            revision,
+                        ));
+                    }
+                }
+                next.outgoing = Some(outgoing.clone());
+            }
+        }
+
+        let incoming_oauth = next.incoming.auth() == Some(AuthMethod::OAuth2);
+        let outgoing_oauth = next
+            .outgoing
+            .as_ref()
+            .and_then(OutgoingSettings::auth)
+            == Some(AuthMethod::OAuth2);
+        if !incoming_oauth && !outgoing_oauth {
+            return Err(ManagerError::Invalid(
+                "携带 oauth_grant_id 更新账户时至少一侧必须配置为 auth = \"oauth2\"".into(),
+            ));
+        }
+
+        let creds = credentials.unwrap_or_default();
+        if incoming_oauth && !creds.incoming.is_empty() {
+            return Err(ManagerError::Invalid(
+                "OAuth2 收信账户不接受密码凭据".into(),
+            ));
+        }
+        if outgoing_oauth && creds.outgoing.is_some() {
+            return Err(ManagerError::Invalid(
+                "OAuth2 发信账户不接受独立密码凭据".into(),
+            ));
+        }
+
+        // 若从旧密码账户迁移到 OAuth2，标记旧密码 Keychain 条目待发布后清理。
+        if incoming_oauth {
+            if let Some(old_rev) = next.incoming_credential_revision.take() {
+                replaced_keys.push(CredentialKey::new(
+                    id.to_string(),
+                    CredentialRole::Incoming,
+                    old_rev,
+                ));
+            }
+        }
+        if outgoing_oauth {
+            if let Some(old_rev) = next.outgoing_credential_revision.take() {
+                replaced_keys.push(CredentialKey::new(
+                    id.to_string(),
+                    CredentialRole::Outgoing,
+                    old_rev,
+                ));
+            }
+        }
+
+        let next_generation = current
+            .oauth
+            .as_ref()
+            .map(|o| o.credential_generation.saturating_add(1))
+            .unwrap_or(1);
+        if let Some(old_ref) = &current.oauth {
+            replaced_keys.push(CredentialKey::new(
+                id.to_string(),
+                CredentialRole::OAuthRefresh,
+                old_ref.credential_generation,
+            ));
+        }
+        next.oauth = Some(claimed.oauth_account_ref(next_generation));
+
+        account_catalog::validate_profile_with_oauth_registry(&next, self.oauth.registry())
+            .map_err(ManagerError::Invalid)?;
+        {
+            let state = self.state.lock().unwrap();
+            ensure_plugin_mailbox_binding_available(
+                &state.catalog,
+                &next.address,
+                &next.incoming,
+                next.outgoing.as_ref(),
+                Some(id),
+            )?;
+        }
+
+        let spec = self
+            .oauth
+            .registry()
+            .get(&claimed.provider)
+            .ok_or_else(|| ManagerError::Invalid(format!("不支持的 OAuth2 服务商: {}", claimed.provider)))?;
+        let has_imap_scope = claimed.has_scope(spec.required_scope_for(OAuthMailScope::Imap));
+        let has_smtp_scope = claimed.has_scope(spec.required_scope_for(OAuthMailScope::Smtp));
+
+        // 1. 使用新授权令牌执行强制 probe。
+        let draft = AccountDraft {
+            display_name: next.display_name.clone(),
+            address: next.address.clone(),
+            incoming: next.incoming.clone(),
+            outgoing: next.outgoing.clone(),
+        };
+        let report = self
+            .draft_probe_report_with_oauth(
+                id,
+                &draft,
+                &claimed.provider,
+                claimed.access_token.as_bytes(),
+                has_imap_scope,
+                has_smtp_scope,
+                &creds,
+            )
+            .await;
+        ensure_probe_ok(&report)?;
+
+        // 2. 先 stage 新 generation 的 OAuthRefresh Keychain 项（绝不先删后写）。
+        let staged_key =
+            CredentialKey::new(id.to_string(), CredentialRole::OAuthRefresh, next_generation);
+        self.stage_credential(&staged_key, claimed.refresh_token.as_bytes(), &[])?;
+
+        next.revision = current.revision + 1;
+
+        // 3. 原子发布 accounts.toml v3；失败则删除 staged 项。
+        let previous_catalog = {
+            let result = self
+                .publish_with(|catalog| {
+                    if let Some(slot) = catalog.profile_mut(id) {
+                        *slot = next.clone();
+                    }
+                })
+                .await;
+            if result.is_err() {
+                let _ = self.store.delete(&staged_key);
+            }
+            result?
+        };
+
+        // 4. 清空旧缓存与撤权标记、预热新 access_token 并重挂载 runtime。
+        self.oauth.clear_account_cache_locked(id);
+        self.oauth.seed_access_token_locked(
+            id,
+            next_generation,
+            claimed.access_token.clone(),
+            claimed.access_token_expires_at,
+            claimed.granted_scopes.clone(),
+        );
+        if next.enabled {
+            if let Some(old) = self.take_runtime(id) {
+                Self::stop_runtime(old).await;
+                self.accounts.remove(id);
+            }
+            if let Err(error) = self.mount_runtime(&next) {
+                self.oauth.clear_account_cache_locked(id);
+                let _ = self.restore_catalog(previous_catalog);
+                let _ = self.store.delete(&staged_key);
+                let _ = self.mount_runtime(&current);
+                return Err(error);
+            }
+        }
+
+        // 5. 全部成功后清理被替换的旧代号 / 旧密码 Keychain 项并消费 grant 句柄。
+        for key in &replaced_keys {
+            let _ = self.store.delete(key);
+        }
+        claimed.consume();
+
+        Ok(self
+            .profiles_view(true)
+            .into_iter()
+            .find(|view| view.id == id)
+            .expect("刚重授权更新的 profile 必然在视图中"))
     }
 
     /// 发信探测用的秘密：SMTP separate 取独立凭据，复用取收信凭据，
@@ -2952,6 +3757,22 @@ fn oauth_error_to_manager_error(error: crate::oauth::OAuthError) -> ManagerError
     }
 }
 
+fn oauth_flow_error_to_manager_error(error: OAuthFlowError) -> ManagerError {
+    match error {
+        OAuthFlowError::UnsupportedPlatform(_) => {
+            ManagerError::Credential(CredentialError::unsupported(std::env::consts::OS))
+        }
+        OAuthFlowError::Invalid(msg) => ManagerError::Invalid(msg),
+        OAuthFlowError::NotFound(_) => ManagerError::NotFound,
+        OAuthFlowError::Forbidden(msg) => ManagerError::Forbidden(msg),
+        OAuthFlowError::Conflict(msg) | OAuthFlowError::TooManyActive(msg) => {
+            ManagerError::Conflict(msg)
+        }
+        OAuthFlowError::Unavailable(msg) => ManagerError::Unavailable(msg),
+        OAuthFlowError::Internal(msg) => ManagerError::Internal(msg),
+    }
+}
+
 fn ensure_probe_ok(report: &ProbeReport) -> Result<(), ManagerError> {
     if !report.incoming.ok {
         return Err(ManagerError::ProbeFailed(report.clone()));
@@ -2967,6 +3788,13 @@ fn ensure_probe_ok(report: &ProbeReport) -> Result<(), ManagerError> {
 // —— 视图 DTO ——
 
 #[derive(Clone, Debug, Serialize)]
+pub struct OAuthProfileView {
+    pub provider: String,
+    pub client_id: String,
+    pub issuer: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ProfileView {
     pub id: String,
     pub revision: u64,
@@ -2978,6 +3806,8 @@ pub struct ProfileView {
     pub editable: bool,
     pub incoming: IncomingView,
     pub outgoing: Option<OutgoingView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthProfileView>,
     pub credentials: CredentialsView,
     pub runtime: RuntimeView,
 }
@@ -2995,6 +3825,9 @@ pub struct IncomingView {
     /// kind=plugin 时的受托插件 id（ADR-0021）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// 认证方式：OAuth2 账户返回 `"oauth2"`；密码账户省略保持向后兼容。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3008,6 +3841,9 @@ pub struct OutgoingView {
     /// kind=plugin 时的受托插件 id（ADR-0021）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// 认证方式：OAuth2 账户返回 `"oauth2"`；密码账户省略保持向后兼容。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3092,8 +3928,10 @@ fn legacy_view(
             idle: cfg.idle,
             poll_secs: cfg.poll_secs,
             provider: None,
+            auth: None,
         },
         outgoing: None,
+        oauth: None,
         credentials: CredentialsView {
             incoming: "embedded".into(),
             outgoing: None,
@@ -3127,10 +3965,12 @@ mod tests {
             store.clone(),
             None,
         ));
+        let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()));
         ctx.provide(Arc::new(AccountManager {
             ctx: ctx.clone(),
             store,
             oauth,
+            oauth_flows,
             catalog_path: PathBuf::new(),
             mutation_lock: Default::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),

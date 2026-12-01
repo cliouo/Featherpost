@@ -687,7 +687,9 @@ fn method_policy(method: &str) -> MethodPolicy {
         // 受托管理面（ADR-0030 决策 4/5）：仅前端 manifest 可声明，external plugin 词表不含
         // 它们——后台插件没有理由改账户配置，更没有理由装下一个插件。
         "listAccountProfiles" | "probeAccount" | "createAccount" | "updateAccount"
-        | "setAccountEnabled" | "removeAccount" => MethodPolicy::Capability("accounts_manage"),
+        | "setAccountEnabled" | "removeAccount" | "oauthStart" | "oauthStatus" | "oauthCancel" => {
+            MethodPolicy::Capability("accounts_manage")
+        }
         // ADR-0042：服务商自动发现是添加账户向导的一步；可选的公网探测只在调用方显式
         // `allow_network = true` 时发生，且受域名公网校验约束。与 probeAccount 同域。
         "discoverEmailProvider" | "listEmailPresets" => {
@@ -917,9 +919,12 @@ pub async fn dispatch_with_session(
         "setPluginEnabled" => set_plugin_enabled(ctx, &request.params).await,
         "refreshPlugins" => refresh_plugins(ctx, &request.params).await,
         "listAccountProfiles" => list_account_profiles(ctx, &request.params).await,
-        "probeAccount" => probe_account_rpc(ctx, origin, &request.params).await,
-        "createAccount" => create_account_rpc(ctx, origin, &request.params).await,
-        "updateAccount" => update_account_rpc(ctx, origin, &request.params).await,
+        "oauthStart" => oauth_start_rpc(ctx, origin, session, &request.params).await,
+        "oauthStatus" => oauth_status_rpc(ctx, origin, session, &request.params).await,
+        "oauthCancel" => oauth_cancel_rpc(ctx, origin, session, &request.params).await,
+        "probeAccount" => probe_account_rpc(ctx, origin, session, &request.params).await,
+        "createAccount" => create_account_rpc(ctx, origin, session, &request.params).await,
+        "updateAccount" => update_account_rpc(ctx, origin, session, &request.params).await,
         "setAccountEnabled" => set_account_enabled_rpc(ctx, &request.params).await,
         "removeAccount" => remove_account_rpc(ctx, &request.params).await,
         "sendFromAccount" => send_from_account_rpc(ctx, &request.params).await,
@@ -3454,16 +3459,25 @@ fn account_error(error: crate::accounts::ManagerError) -> JsonRpcError {
             message: detail,
             data: None,
         },
+        ManagerError::Forbidden(detail) => JsonRpcError {
+            code: METHOD_NOT_PERMITTED,
+            message: detail,
+            data: None,
+        },
         ManagerError::ProbeFailed(report) => JsonRpcError {
             code: ACCOUNT_PROBE_FAILED,
             message: "account probe failed".into(),
             data: serde_json::to_value(report).ok(),
         },
-        ManagerError::Credential(error) => JsonRpcError {
-            code: CREDENTIAL_UNAVAILABLE,
-            message: error.to_string(),
-            data: None,
-        },
+        ManagerError::Credential(error) => {
+            let data = (error.kind() == crate::credential::CredentialErrorKind::Unsupported)
+                .then(|| json!({ "code": "unsupported_platform" }));
+            JsonRpcError {
+                code: CREDENTIAL_UNAVAILABLE,
+                message: error.to_string(),
+                data,
+            }
+        }
         ManagerError::Invalid(detail) => invalid_params(&detail),
         ManagerError::Unavailable(detail) => JsonRpcError {
             code: SERVICE_UNAVAILABLE,
@@ -4048,26 +4062,176 @@ async fn list_account_profiles(ctx: &Context, params: &Value) -> HandlerResult {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OAuthStartParams {
+    provider: String,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    email_hint: Option<String>,
+    #[serde(default)]
+    client_id_override: Option<String>,
+}
+
+async fn oauth_start_rpc(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session: &SessionAuth,
+    params: &Value,
+) -> HandlerResult {
+    ensure_secret_origin(origin)?;
+    let params: OAuthStartParams =
+        serde_json::from_value(params.clone()).map_err(|_| invalid_params("oauthStart 参数无效"))?;
+    let manager = require_manager(ctx)?;
+    let outcome = manager
+        .start_oauth_flow(
+            session.session_id(),
+            session.principal(),
+            &params.provider,
+            params.account_id.as_deref(),
+            params.expected_revision,
+            params.email_hint.as_deref(),
+            params.client_id_override.as_deref(),
+        )
+        .await
+        .map_err(account_error)?;
+    serde_json::to_value(outcome).map_err(|_| internal("oauthStart 结果序列化失败".into()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OAuthFlowIdParams {
+    flow_id: String,
+}
+
+fn oauth_flow_rpc_error(error: crate::oauth_flow::OAuthFlowError) -> JsonRpcError {
+    use crate::oauth_flow::OAuthFlowError;
+    match error {
+        OAuthFlowError::UnsupportedPlatform(message) => JsonRpcError {
+            code: CREDENTIAL_UNAVAILABLE,
+            message,
+            data: Some(json!({ "code": "unsupported_platform" })),
+        },
+        OAuthFlowError::Invalid(message) => invalid_params(&message),
+        OAuthFlowError::NotFound(message) => JsonRpcError {
+            code: ACCOUNT_NOT_FOUND,
+            message,
+            data: None,
+        },
+        OAuthFlowError::Forbidden(message) => JsonRpcError {
+            code: METHOD_NOT_PERMITTED,
+            message,
+            data: None,
+        },
+        OAuthFlowError::Conflict(message) | OAuthFlowError::TooManyActive(message) => JsonRpcError {
+            code: ACCOUNT_CONFLICT,
+            message,
+            data: None,
+        },
+        OAuthFlowError::Unavailable(message) => JsonRpcError {
+            code: SERVICE_UNAVAILABLE,
+            message,
+            data: None,
+        },
+        OAuthFlowError::Internal(message) => internal(message),
+    }
+}
+
+async fn oauth_status_rpc(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session: &SessionAuth,
+    params: &Value,
+) -> HandlerResult {
+    ensure_secret_origin(origin)?;
+    let params: OAuthFlowIdParams =
+        serde_json::from_value(params.clone()).map_err(|_| invalid_params("oauthStatus 参数无效"))?;
+    if params.flow_id.is_empty() {
+        return Err(invalid_params("flow_id 不能为空"));
+    }
+    let manager = require_manager(ctx)?;
+    let status = manager
+        .oauth_flows()
+        .flow_status(session.session_id(), &session.principal(), &params.flow_id)
+        .map_err(oauth_flow_rpc_error)?;
+    serde_json::to_value(status).map_err(|_| internal("oauthStatus 结果序列化失败".into()))
+}
+
+async fn oauth_cancel_rpc(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session: &SessionAuth,
+    params: &Value,
+) -> HandlerResult {
+    ensure_secret_origin(origin)?;
+    let params: OAuthFlowIdParams =
+        serde_json::from_value(params.clone()).map_err(|_| invalid_params("oauthCancel 参数无效"))?;
+    if params.flow_id.is_empty() {
+        return Err(invalid_params("flow_id 不能为空"));
+    }
+    let manager = require_manager(ctx)?;
+    let cancelled = manager
+        .oauth_flows()
+        .cancel_flow(session.session_id(), &session.principal(), &params.flow_id)
+        .map_err(oauth_flow_rpc_error)?;
+    Ok(json!({ "flow_id": params.flow_id, "cancelled": cancelled }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProbeAccountParams {
     draft: crate::accounts::AccountDraft,
+    #[serde(default)]
     credentials: crate::accounts::AccountCredentials,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     expected_revision: Option<u64>,
+    #[serde(default)]
+    oauth_grant_id: Option<String>,
 }
 
-async fn probe_account_rpc(ctx: &Context, origin: RequestOrigin, params: &Value) -> HandlerResult {
+async fn probe_account_rpc(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session: &SessionAuth,
+    params: &Value,
+) -> HandlerResult {
     ensure_secret_origin(origin)?;
     let params: ProbeAccountParams =
         serde_json::from_value(params.clone()).map_err(|_| invalid_params("draft/credentials 参数无效"))?;
     let manager = require_manager(ctx)?;
-    let report = match (params.id.as_deref(), params.expected_revision) {
-        (None, None) => manager.probe_account(&params.draft, &params.credentials).await,
-        (Some(id), Some(revision)) if !id.is_empty() && revision > 0 =>
-            manager.probe_existing_account(id, revision, &params.draft, &params.credentials).await,
+    let target = match (params.id.as_deref(), params.expected_revision) {
+        (None, None) => None,
+        (Some(id), Some(revision)) if !id.is_empty() && revision > 0 => Some((id, revision)),
         _ => return Err(invalid_params("已有账户探测须同时提供 id 和 expected_revision")),
-    }.map_err(account_error)?;
+    };
+    let report = if let Some(grant_id) = params.oauth_grant_id.as_deref() {
+        if grant_id.is_empty() {
+            return Err(invalid_params("oauth_grant_id 不能为空"));
+        }
+        manager
+            .probe_account_with_oauth(
+                session.session_id(),
+                &session.principal(),
+                grant_id,
+                target,
+                &params.draft,
+                &params.credentials,
+            )
+            .await
+    } else {
+        match target {
+            None => manager.probe_account(&params.draft, &params.credentials).await,
+            Some((id, revision)) => {
+                manager
+                    .probe_existing_account(id, revision, &params.draft, &params.credentials)
+                    .await
+            }
+        }
+    }
+    .map_err(account_error)?;
     serde_json::to_value(report).map_err(|_| internal("探测结果序列化失败".into()))
 }
 
@@ -4075,22 +4239,41 @@ async fn probe_account_rpc(ctx: &Context, origin: RequestOrigin, params: &Value)
 #[serde(deny_unknown_fields)]
 struct CreateAccountParams {
     draft: crate::accounts::AccountDraft,
+    #[serde(default)]
     credentials: crate::accounts::AccountCredentials,
+    #[serde(default)]
+    oauth_grant_id: Option<String>,
 }
 
 async fn create_account_rpc(
     ctx: &Context,
     origin: RequestOrigin,
+    session: &SessionAuth,
     params: &Value,
 ) -> HandlerResult {
     ensure_secret_origin(origin)?;
     let params: CreateAccountParams =
         serde_json::from_value(params.clone()).map_err(|_| invalid_params("draft/credentials 参数无效"))?;
     let manager = require_manager(ctx)?;
-    let (profile, active) = manager
-        .create_account(params.draft, params.credentials)
-        .await
-        .map_err(account_error)?;
+    let (profile, active) = if let Some(grant_id) = params.oauth_grant_id.as_deref() {
+        if grant_id.is_empty() {
+            return Err(invalid_params("oauth_grant_id 不能为空"));
+        }
+        manager
+            .create_account_with_oauth(
+                session.session_id(),
+                &session.principal(),
+                grant_id,
+                params.draft,
+                params.credentials,
+            )
+            .await
+    } else {
+        manager
+            .create_account(params.draft, params.credentials)
+            .await
+    }
+    .map_err(account_error)?;
     let view = manager
         .profiles_view(true)
         .into_iter()
@@ -4109,29 +4292,49 @@ struct UpdateAccountParams {
     patch: crate::accounts::AccountPatch,
     #[serde(default)]
     credentials: Option<crate::accounts::AccountCredentials>,
+    #[serde(default)]
+    oauth_grant_id: Option<String>,
 }
 
 async fn update_account_rpc(
     ctx: &Context,
     origin: RequestOrigin,
+    session: &SessionAuth,
     params: &Value,
 ) -> HandlerResult {
     let params: UpdateAccountParams =
         serde_json::from_value(params.clone()).map_err(|_| invalid_params("update 参数无效"))?;
-    // 只有携带新秘密的更新受传输限制；纯资料编辑走任意本地传输。
-    if params.credentials.is_some() {
+    // 携带新密码或 OAuth2 授权句柄的更新一律受同用户 secret origin 限制；纯资料编辑走任意本地传输。
+    if params.credentials.is_some() || params.oauth_grant_id.is_some() {
         ensure_secret_origin(origin)?;
     }
     let manager = require_manager(ctx)?;
-    let view = manager
-        .update_account(
-            &params.id,
-            params.expected_revision,
-            params.patch,
-            params.credentials,
-        )
-        .await
-        .map_err(account_error)?;
+    let view = if let Some(grant_id) = params.oauth_grant_id.as_deref() {
+        if grant_id.is_empty() {
+            return Err(invalid_params("oauth_grant_id 不能为空"));
+        }
+        manager
+            .update_account_with_oauth(
+                session.session_id(),
+                &session.principal(),
+                &params.id,
+                params.expected_revision,
+                params.patch,
+                params.credentials,
+                grant_id,
+            )
+            .await
+    } else {
+        manager
+            .update_account(
+                &params.id,
+                params.expected_revision,
+                params.patch,
+                params.credentials,
+            )
+            .await
+    }
+    .map_err(account_error)?;
     serde_json::to_value(view).map_err(|_| internal("profile 序列化失败".into()))
 }
 
@@ -5572,6 +5775,10 @@ async fn serve_with_shutdown<R, W, F>(
     {
         tr_registry.cancel_session(session.session_id());
     }
+    // OAuth2（PR 2）：IPC 会话断开 → 立即取消该会话活跃授权流程、关闭回环监听并丢弃未消费句柄。
+    if let Some(manager) = ctx.get::<crate::accounts::AccountManager>() {
+        manager.oauth_flows().cancel_session(session.session_id());
+    }
     if tokio::time::timeout(Duration::from_millis(500), async {
         while long_tasks.join_next().await.is_some() {}
     })
@@ -6457,6 +6664,9 @@ mod tests {
             ("updateAccount", Capability("accounts_manage")),
             ("setAccountEnabled", Capability("accounts_manage")),
             ("removeAccount", Capability("accounts_manage")),
+            ("oauthStart", Capability("accounts_manage")),
+            ("oauthStatus", Capability("accounts_manage")),
+            ("oauthCancel", Capability("accounts_manage")),
             ("listAddresses", Capability("addresses_manage")),
             ("createAddress", Capability("addresses_manage")),
             ("updateAddress", Capability("addresses_manage")),

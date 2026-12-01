@@ -77,6 +77,10 @@ pub struct ProbeOutcome {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// 可选的稳定机器可读原因码（如 `oauth_smtp_disabled` / `oauth_imap_disabled` / `oauth_scope_missing`），
+    /// 供向导与 CLI 区分组织策略禁用 SMTP AUTH 与凭据错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_code: Option<AccountDetailCode>,
 }
 
 impl ProbeOutcome {
@@ -85,6 +89,7 @@ impl ProbeOutcome {
             stage,
             ok: true,
             detail: String::new(),
+            detail_code: None,
         }
     }
 
@@ -94,6 +99,21 @@ impl ProbeOutcome {
             stage,
             ok: false,
             detail: sanitize_with_limit(&detail.into(), MAX_FIXED_DETAIL_BYTES),
+            detail_code: None,
+        }
+    }
+
+    /// 带稳定机器码的固定文案失败（用于 OAuth 策略/权限分类）。
+    pub fn fail_with_code(
+        stage: ProbeStage,
+        code: AccountDetailCode,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            stage,
+            ok: false,
+            detail: sanitize_with_limit(&detail.into(), MAX_FIXED_DETAIL_BYTES),
+            detail_code: Some(code),
         }
     }
 
@@ -105,12 +125,14 @@ impl ProbeOutcome {
                 stage: ProbeStage::Provider,
                 ok: true,
                 detail: String::new(),
+                detail_code: None,
             }
         } else {
             Self {
                 stage: ProbeStage::Provider,
                 ok: false,
                 detail: sanitize_detail(&detail.into()),
+                detail_code: None,
             }
         }
     }
@@ -385,14 +407,24 @@ async fn run_incoming(
             {
                 Ok(session) => session,
                 Err(error) => {
-                    let detail = match error.code() {
-                        AccountDetailCode::OAuthImapDisabled => {
-                            "邮箱或组织策略未启用 IMAP 访问（请开启 IMAP 后重试）"
-                        }
-                        AccountDetailCode::LoginTimeout => "IMAP OAuth2 认证超时",
-                        _ => "IMAP OAuth2 认证被拒绝，请重新授权或检查邮箱权限",
+                    let (code, detail) = match error.code() {
+                        AccountDetailCode::OAuthImapDisabled => (
+                            Some(AccountDetailCode::OAuthImapDisabled),
+                            "邮箱或组织策略未启用 IMAP 访问（请开启 IMAP 后重试）",
+                        ),
+                        AccountDetailCode::LoginTimeout => (
+                            Some(AccountDetailCode::LoginTimeout),
+                            "IMAP OAuth2 认证超时",
+                        ),
+                        _ => (
+                            Some(AccountDetailCode::OAuthReauthRequired),
+                            "IMAP OAuth2 认证被拒绝，请重新授权或检查邮箱权限",
+                        ),
                     };
-                    return ProbeOutcome::fail(ProbeStage::Auth, detail);
+                    return match code {
+                        Some(c) => ProbeOutcome::fail_with_code(ProbeStage::Auth, c, detail),
+                        None => ProbeOutcome::fail(ProbeStage::Auth, detail),
+                    };
                 }
             }
         }
@@ -529,18 +561,28 @@ async fn run_outgoing(
             smtp_authenticate(&mut reader, &mut writer, mechanism, probe.username, password).await
         {
             // 只按分类给固定文案，绝不回显服务器原文或秘密。
-            let detail = match error.kind {
-                SmtpAuthErrorKind::Io => "认证过程中连接中断或超时",
-                SmtpAuthErrorKind::Temporary => "认证暂时失败（服务器返回临时错误），请稍后重试",
-                SmtpAuthErrorKind::SmtpAuthDisabled => {
-                    "组织或邮箱策略禁用了 SMTP AUTH 发信（可保存为仅收信，或联系管理员开启）"
+            return match error.kind {
+                SmtpAuthErrorKind::Io => {
+                    ProbeOutcome::fail(ProbeStage::Auth, "认证过程中连接中断或超时")
                 }
+                SmtpAuthErrorKind::Temporary => ProbeOutcome::fail(
+                    ProbeStage::Auth,
+                    "认证暂时失败（服务器返回临时错误），请稍后重试",
+                ),
+                SmtpAuthErrorKind::SmtpAuthDisabled => ProbeOutcome::fail_with_code(
+                    ProbeStage::Auth,
+                    AccountDetailCode::OAuthSmtpDisabled,
+                    "组织或邮箱策略禁用了 SMTP AUTH 发信（可保存为仅收信，或联系管理员开启）",
+                ),
                 SmtpAuthErrorKind::Rejected => match probe.auth {
-                    AuthMethod::Password => AUTH_REJECTED_DETAIL,
-                    AuthMethod::OAuth2 => "SMTP OAuth2 认证被拒绝，请重新授权或检查发信权限",
+                    AuthMethod::Password => ProbeOutcome::fail(ProbeStage::Auth, AUTH_REJECTED_DETAIL),
+                    AuthMethod::OAuth2 => ProbeOutcome::fail_with_code(
+                        ProbeStage::Auth,
+                        AccountDetailCode::OAuthReauthRequired,
+                        "SMTP OAuth2 认证被拒绝，请重新授权或检查发信权限",
+                    ),
                 },
             };
-            return ProbeOutcome::fail(ProbeStage::Auth, detail);
         }
     }
 

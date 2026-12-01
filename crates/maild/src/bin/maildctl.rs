@@ -9,9 +9,9 @@ use clap::{ArgGroup, Parser, Subcommand};
 use maild_client::{
     discover_endpoint, generate_token, validate_draft_input, AccountDraftInput, ClientError,
     CompatVerdict, CustomProxyUpdate, DiscoveryOptions, ErrorKind, IncomingInput,
-    LocalePreferenceResult, LocalePreferenceUpdate, OutgoingInput, PluginPackageKind,
-    ProxyConfigResult, ProxyConfigUpdate, RpcClient, TestProxyRequest, TestProxyResult,
-    UpdatePatchInput, PROTOCOL_VERSION,
+    LocalePreferenceResult, LocalePreferenceUpdate, OAuthStartRequest, OAuthStatusResult,
+    OutgoingInput, PluginPackageKind, ProxyConfigResult, ProxyConfigUpdate, RpcClient,
+    StreamConnection, TestProxyRequest, TestProxyResult, UpdatePatchInput, PROTOCOL_VERSION,
 };
 use maild_l10n::{Ctl, Locale};
 use serde_json::{json, Value};
@@ -435,9 +435,27 @@ enum AccountCommand {
         spec: AccountSpec,
     },
     /// Add an account: probe, save credentials, publish and connect immediately.
+    /// Pass `--oauth outlook` for browser-based Outlook / Microsoft 365 OAuth2 sign-in.
     Add {
         #[command(flatten)]
-        spec: AccountSpec,
+        spec: AccountAddSpec,
+    },
+    /// Re-authorize an existing OAuth2 account (or migrate a password account to OAuth2).
+    Reauth {
+        /// Account id (`acct_…`, see `account list`).
+        id: String,
+        /// OAuth2 provider (`outlook` / `microsoft`; defaults to the account's current provider).
+        #[arg(long)]
+        oauth: Option<String>,
+        /// Optional OAuth2 application client_id override (UUID).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Print the authorization URL instead of launching the system browser.
+        #[arg(long)]
+        no_open: bool,
+        /// Maximum seconds to wait for browser authorization.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_secs: u64,
     },
     /// Probe a plugin-backed account without prompting for transport credentials.
     ProviderTest {
@@ -504,7 +522,7 @@ enum AccountCommand {
     },
 }
 
-/// Shared endpoint specification for `add` / `test`.
+/// Shared endpoint specification for `test`.
 #[derive(clap::Args)]
 struct AccountSpec {
     #[arg(long)]
@@ -520,6 +538,61 @@ struct AccountSpec {
     imap_security: String,
     #[arg(long)]
     imap_username: String,
+    #[arg(long, default_value = "INBOX")]
+    imap_mailbox: String,
+    /// Disable IDLE and poll every --imap-poll-secs instead.
+    #[arg(long)]
+    no_imap_idle: bool,
+    #[arg(long, default_value_t = 60)]
+    imap_poll_secs: u64,
+    #[arg(long)]
+    smtp_host: Option<String>,
+    #[arg(long, default_value_t = 587)]
+    smtp_port: u16,
+    /// implicit | starttls
+    #[arg(long, default_value = "starttls")]
+    smtp_security: String,
+    #[arg(long)]
+    smtp_username: Option<String>,
+    /// incoming (reuse IMAP password) | separate
+    #[arg(long, default_value = "incoming")]
+    smtp_credential: String,
+}
+
+/// Account specification for `add` (supports both password accounts and `--oauth outlook`).
+#[derive(clap::Args)]
+struct AccountAddSpec {
+    /// Sign in with OAuth2 instead of password (e.g. `outlook` / `microsoft` / `m365`).
+    #[arg(long, value_name = "PROVIDER")]
+    oauth: Option<String>,
+    /// Optional OAuth2 application client_id override (UUID; requires `--oauth`).
+    #[arg(long, requires = "oauth")]
+    client_id: Option<String>,
+    /// Optional email hint / mailbox address for OAuth2 sign-in (requires `--oauth`).
+    #[arg(long, requires = "oauth")]
+    email: Option<String>,
+    /// Save OAuth2 account as receive-only without SMTP (requires `--oauth`).
+    #[arg(long, requires = "oauth")]
+    receive_only: bool,
+    /// Print the OAuth2 authorization URL instead of launching the system browser (requires `--oauth`).
+    #[arg(long, requires = "oauth")]
+    no_open: bool,
+    /// Maximum seconds to wait for browser OAuth2 authorization (requires `--oauth`).
+    #[arg(long, default_value_t = 300, requires = "oauth", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    timeout_secs: u64,
+    #[arg(long, required_unless_present = "oauth")]
+    display_name: Option<String>,
+    #[arg(long, required_unless_present = "oauth")]
+    address: Option<String>,
+    #[arg(long, required_unless_present = "oauth")]
+    imap_host: Option<String>,
+    #[arg(long, default_value_t = 993)]
+    imap_port: u16,
+    /// implicit | starttls
+    #[arg(long, default_value = "implicit")]
+    imap_security: String,
+    #[arg(long, required_unless_present = "oauth")]
+    imap_username: Option<String>,
     #[arg(long, default_value = "INBOX")]
     imap_mailbox: String,
     /// Disable IDLE and poll every --imap-poll-secs instead.
@@ -2152,20 +2225,67 @@ async fn run_account(
             }
         }
         AccountCommand::Add { spec } => {
-            let (draft, incoming, outgoing) = collect_draft(&spec, m)?;
-            let result = client
-                .create_account(&draft, &incoming, outgoing.as_deref())
-                .await?;
-            if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string(&result)
-                        .map_err(|e| AppError::rpc(format!("JSON 输出失败: {e}")))?
-                );
+            if let Some(provider_arg) = spec.oauth.as_deref() {
+                run_oauth_add(client, &spec, provider_arg, json_output, m).await?;
             } else {
-                println!("added {} ({})", result.profile.id, result.profile.display_name);
-                println!("state: {}", result.profile.runtime.state);
+                let password_spec = AccountSpec {
+                    display_name: spec
+                        .display_name
+                        .ok_or_else(|| AppError::rpc("缺少 --display-name"))?,
+                    address: spec
+                        .address
+                        .ok_or_else(|| AppError::rpc("缺少 --address"))?,
+                    imap_host: spec
+                        .imap_host
+                        .ok_or_else(|| AppError::rpc("缺少 --imap-host"))?,
+                    imap_port: spec.imap_port,
+                    imap_security: spec.imap_security,
+                    imap_username: spec
+                        .imap_username
+                        .ok_or_else(|| AppError::rpc("缺少 --imap-username"))?,
+                    imap_mailbox: spec.imap_mailbox,
+                    no_imap_idle: spec.no_imap_idle,
+                    imap_poll_secs: spec.imap_poll_secs,
+                    smtp_host: spec.smtp_host,
+                    smtp_port: spec.smtp_port,
+                    smtp_security: spec.smtp_security,
+                    smtp_username: spec.smtp_username,
+                    smtp_credential: spec.smtp_credential,
+                };
+                let (draft, incoming, outgoing) = collect_draft(&password_spec, m)?;
+                let result = client
+                    .create_account(&draft, &incoming, outgoing.as_deref())
+                    .await?;
+                if json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&result)
+                            .map_err(|e| AppError::rpc(format!("JSON 输出失败: {e}")))?
+                    );
+                } else {
+                    println!("added {} ({})", result.profile.id, result.profile.display_name);
+                    println!("state: {}", result.profile.runtime.state);
+                }
             }
+        }
+        AccountCommand::Reauth {
+            id,
+            oauth,
+            client_id,
+            no_open,
+            timeout_secs,
+        } => {
+            run_oauth_reauth(
+                client,
+                &id,
+                oauth.as_deref(),
+                client_id.as_deref(),
+                no_open,
+                timeout_secs,
+                json_output,
+                m,
+            )
+            .await?;
         }
         AccountCommand::ProviderTest { spec } => {
             let draft = collect_provider_draft(&spec)?;
@@ -2359,6 +2479,422 @@ async fn run_account(
     Ok(())
 }
 
+fn normalize_oauth_provider(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "outlook" | "m365" | "office365" | "microsoft" | "microsoft365" => {
+            "microsoft".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn open_oauth_browser(authorize_url: &str) -> Result<(), String> {
+    if !authorize_url.starts_with("https://")
+        || authorize_url.len() > 4096
+        || authorize_url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("授权 URL 格式无效，拒绝拉起浏览器".into());
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(authorize_url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(authorize_url);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", authorize_url]);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("无法自动拉起系统浏览器: {err}"))
+}
+
+struct AuthorizedFlowInfo {
+    oauth_grant_id: String,
+    provider: String,
+    email: Option<String>,
+    account_kind: String,
+    recommended_imap: Option<maild_client::OAuthRecommendedEndpoint>,
+    recommended_smtp: Option<maild_client::OAuthRecommendedEndpoint>,
+}
+
+/// 在单条持久 `StreamConnection` 上轮询 `oauthStatus` 直至终态；Ctrl-C 或本地超时时调用 `oauthCancel`。
+async fn wait_for_oauth_authorization(
+    conn: &mut StreamConnection,
+    flow_id: &str,
+    timeout_secs: u64,
+) -> Result<AuthorizedFlowInfo, AppError> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        match conn.oauth_status(flow_id).await? {
+            OAuthStatusResult::Pending { .. } | OAuthStatusResult::Exchanging { .. } => {}
+            OAuthStatusResult::Authorized {
+                oauth_grant_id,
+                provider,
+                email,
+                account_kind,
+                recommended_imap,
+                recommended_smtp,
+                ..
+            } => {
+                return Ok(AuthorizedFlowInfo {
+                    oauth_grant_id,
+                    provider,
+                    email,
+                    account_kind,
+                    recommended_imap,
+                    recommended_smtp,
+                });
+            }
+            OAuthStatusResult::Failed { code, message, .. } => {
+                return Err(AppError {
+                    code: 4,
+                    kind: "rpc",
+                    message: format!("OAuth2 授权失败 ({code}): {message}"),
+                    rpc_code: None,
+                    rpc_data: Some(json!({ "code": code })),
+                });
+            }
+            OAuthStatusResult::Cancelled { .. } => {
+                return Err(AppError::rpc("OAuth2 授权已取消"));
+            }
+            OAuthStatusResult::Expired { .. } => {
+                return Err(AppError::rpc("OAuth2 授权已过期，请重试"));
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            let _ = conn.oauth_cancel(flow_id).await;
+            return Err(AppError::rpc("等待浏览器 OAuth2 授权超时，已取消本次流程"));
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                let _ = conn.oauth_cancel(flow_id).await;
+                return Err(AppError::rpc("收到中断信号，已取消 OAuth2 授权"));
+            }
+        }
+    }
+}
+
+async fn run_oauth_add(
+    client: RpcClient,
+    spec: &AccountAddSpec,
+    provider_arg: &str,
+    json_output: bool,
+    m: &Ctl,
+) -> Result<(), AppError> {
+    let provider = normalize_oauth_provider(provider_arg);
+    let email_hint = spec.email.as_deref().or(spec.address.as_deref());
+
+    // 关键约束（P0）：整个向导必须复用同一条持久 StreamConnection（同一 IPC session_id），
+    // 确保 oauthStart → oauthStatus → probeAccount → createAccount 绑定同一会话。
+    let mut conn = client.connect_stream().await?;
+    let start = conn
+        .oauth_start(&OAuthStartRequest {
+            provider: provider.clone(),
+            account_id: None,
+            expected_revision: None,
+            email_hint: email_hint.map(str::to_string),
+            client_id_override: spec.client_id.clone(),
+        })
+        .await?;
+
+    eprintln!("authorize_url: {}", start.authorize_url);
+    if !spec.no_open {
+        if let Err(err) = open_oauth_browser(&start.authorize_url) {
+            eprintln!("{}: {err}；请手动在浏览器打开上方链接完成登录", maild_brand::CLI_CTL);
+        } else if !json_output {
+            eprintln!("已在浏览器打开 OAuth2 登录页，等待授权回调 ({})…", start.redirect_uri);
+        }
+    }
+
+    let auth = wait_for_oauth_authorization(&mut conn, &start.flow_id, spec.timeout_secs).await?;
+
+    let address = spec
+        .email
+        .clone()
+        .or_else(|| spec.address.clone())
+        .or(auth.email.clone())
+        .ok_or_else(|| {
+            AppError::rpc("授权身份未包含邮箱地址，请使用 --email <address> 显式指定")
+        })?;
+    let display_name = spec
+        .display_name
+        .clone()
+        .unwrap_or_else(|| address.clone());
+
+    let (imap_host, imap_port, imap_security) = match (&spec.imap_host, &auth.recommended_imap) {
+        (Some(host), _) => (host.clone(), spec.imap_port, spec.imap_security.clone()),
+        (None, Some(ep)) => (ep.server.clone(), ep.port, ep.security.clone()),
+        (None, None) => (
+            "outlook.office365.com".to_string(),
+            993,
+            "implicit".to_string(),
+        ),
+    };
+    let imap_username = spec
+        .imap_username
+        .clone()
+        .unwrap_or_else(|| address.clone());
+
+    let outgoing = if spec.receive_only {
+        None
+    } else {
+        let smtp_ep = match (&spec.smtp_host, &auth.recommended_smtp) {
+            (Some(host), _) => Some((host.clone(), spec.smtp_port, spec.smtp_security.clone())),
+            (None, Some(ep)) => Some((ep.server.clone(), ep.port, ep.security.clone())),
+            (None, None) => None,
+        };
+        smtp_ep.map(|(host, port, security)| {
+            OutgoingInput::smtp_oauth2(
+                host,
+                port,
+                security,
+                spec.smtp_username
+                    .clone()
+                    .unwrap_or_else(|| imap_username.clone()),
+            )
+        })
+    };
+
+    let draft = AccountDraftInput {
+        display_name,
+        address,
+        incoming: IncomingInput::imap_oauth2(
+            imap_host,
+            imap_port,
+            imap_security,
+            imap_username,
+            spec.imap_mailbox.clone(),
+            !spec.no_imap_idle,
+            spec.imap_poll_secs,
+        ),
+        outgoing,
+    };
+    validate_draft_input(&draft).map_err(|error| AppError::rpc(error.to_string()))?;
+
+    // 1. 借用 grant 探测收发连通性（不消费句柄）。
+    let report = conn
+        .probe_account_with_oauth(&draft, &auth.oauth_grant_id, None)
+        .await?;
+    let probe_ok = report.incoming.ok && report.outgoing.as_ref().map(|o| o.ok).unwrap_or(true);
+    if !probe_ok {
+        if !json_output {
+            print_probe("incoming", &report.incoming);
+            if let Some(outgoing_report) = &report.outgoing {
+                print_probe("outgoing", outgoing_report);
+            }
+            if report.incoming.ok
+                && report
+                    .outgoing
+                    .as_ref()
+                    .and_then(|o| o.detail_code.as_deref())
+                    == Some("oauth_smtp_disabled")
+            {
+                eprintln!(
+                    "提示：收信正常，但组织策略禁用了 SMTP AUTH；可追加 --receive-only 保存为仅收信账户。"
+                );
+            }
+        }
+        return Err(AppError {
+            code: 4,
+            kind: "rpc",
+            message: m.probe_failed.to_string(),
+            rpc_code: None,
+            rpc_data: serde_json::to_value(&report).ok(),
+        });
+    }
+
+    // 2. 原子认领并消费 grant 创建账户。
+    let result = conn
+        .create_account_with_oauth(&draft, &auth.oauth_grant_id)
+        .await?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&result)
+                .map_err(|e| AppError::rpc(format!("JSON 输出失败: {e}")))?
+        );
+    } else {
+        println!("added {} ({})", result.profile.id, result.profile.display_name);
+        println!("auth: oauth2 ({}, {})", auth.provider, auth.account_kind);
+        println!("state: {}", result.profile.runtime.state);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_oauth_reauth(
+    client: RpcClient,
+    id: &str,
+    oauth_arg: Option<&str>,
+    client_id_override: Option<&str>,
+    no_open: bool,
+    timeout_secs: u64,
+    json_output: bool,
+    m: &Ctl,
+) -> Result<(), AppError> {
+    let mut conn = client.connect_stream().await?;
+    let profiles = conn.list_account_profiles(false).await?.profiles;
+    let current = profiles
+        .into_iter()
+        .find(|profile| profile.id == id && profile.editable)
+        .ok_or_else(|| {
+            AppError::rpc(format!("找不到可编辑的受管账户 {id}（legacy 账户只读）"))
+        })?;
+
+    let provider = oauth_arg
+        .map(normalize_oauth_provider)
+        .or_else(|| current.oauth.as_ref().map(|o| o.provider.clone()))
+        .unwrap_or_else(|| "microsoft".to_string());
+
+    let start = conn
+        .oauth_start(&OAuthStartRequest {
+            provider: provider.clone(),
+            account_id: Some(current.id.clone()),
+            expected_revision: Some(current.revision),
+            email_hint: Some(current.address.clone()),
+            client_id_override: client_id_override.map(str::to_string),
+        })
+        .await?;
+
+    eprintln!("authorize_url: {}", start.authorize_url);
+    if !no_open {
+        if let Err(err) = open_oauth_browser(&start.authorize_url) {
+            eprintln!("{}: {err}；请手动在浏览器打开上方链接完成重新授权", maild_brand::CLI_CTL);
+        } else if !json_output {
+            eprintln!("已在浏览器打开 OAuth2 登录页，等待重授权回调 ({})…", start.redirect_uri);
+        }
+    }
+
+    let auth = wait_for_oauth_authorization(&mut conn, &start.flow_id, timeout_secs).await?;
+
+    let incoming = if current.incoming.auth.as_deref() == Some("oauth2") {
+        IncomingInput::imap_oauth2(
+            current.incoming.server.clone(),
+            current.incoming.port,
+            current.incoming.security.clone(),
+            current.incoming.username.clone(),
+            current.incoming.mailbox.clone(),
+            current.incoming.idle,
+            current.incoming.poll_secs,
+        )
+    } else if let Some(ep) = &auth.recommended_imap {
+        IncomingInput::imap_oauth2(
+            ep.server.clone(),
+            ep.port,
+            ep.security.clone(),
+            current.address.clone(),
+            if current.incoming.mailbox.is_empty() {
+                "INBOX".to_string()
+            } else {
+                current.incoming.mailbox.clone()
+            },
+            current.incoming.idle,
+            current.incoming.poll_secs.max(1),
+        )
+    } else {
+        IncomingInput::imap_oauth2(
+            current.incoming.server.clone(),
+            current.incoming.port,
+            current.incoming.security.clone(),
+            current.incoming.username.clone(),
+            current.incoming.mailbox.clone(),
+            current.incoming.idle,
+            current.incoming.poll_secs,
+        )
+    };
+
+    let outgoing = current.outgoing.as_ref().map(|existing| {
+        if existing.auth.as_deref() == Some("oauth2") {
+            OutgoingInput::smtp_oauth2(
+                existing.server.clone(),
+                existing.port,
+                existing.security.clone(),
+                existing.username.clone(),
+            )
+        } else if let Some(ep) = &auth.recommended_smtp {
+            OutgoingInput::smtp_oauth2(
+                ep.server.clone(),
+                ep.port,
+                ep.security.clone(),
+                current.address.clone(),
+            )
+        } else {
+            OutgoingInput::smtp_oauth2(
+                existing.server.clone(),
+                existing.port,
+                existing.security.clone(),
+                existing.username.clone(),
+            )
+        }
+    });
+
+    let draft = AccountDraftInput {
+        display_name: current.display_name.clone(),
+        address: current.address.clone(),
+        incoming: incoming.clone(),
+        outgoing: outgoing.clone(),
+    };
+    validate_draft_input(&draft).map_err(|error| AppError::rpc(error.to_string()))?;
+
+    let report = conn
+        .probe_account_with_oauth(&draft, &auth.oauth_grant_id, Some((&current.id, current.revision)))
+        .await?;
+    let probe_ok = report.incoming.ok && report.outgoing.as_ref().map(|o| o.ok).unwrap_or(true);
+    if !probe_ok {
+        if !json_output {
+            print_probe("incoming", &report.incoming);
+            if let Some(outgoing_report) = &report.outgoing {
+                print_probe("outgoing", outgoing_report);
+            }
+        }
+        return Err(AppError {
+            code: 4,
+            kind: "rpc",
+            message: m.probe_failed.to_string(),
+            rpc_code: None,
+            rpc_data: serde_json::to_value(&report).ok(),
+        });
+    }
+
+    let patch = UpdatePatchInput {
+        incoming: Some(incoming),
+        outgoing: Some(outgoing),
+        ..Default::default()
+    };
+    let updated = conn
+        .update_account_with_oauth(&current.id, current.revision, &patch, &auth.oauth_grant_id)
+        .await?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&updated)
+                .map_err(|e| AppError::rpc(format!("JSON 输出失败: {e}")))?
+        );
+    } else {
+        println!("reauthorized {} revision {}", updated.id, updated.revision);
+        println!("state: {}", updated.runtime.state);
+    }
+    Ok(())
+}
+
 async fn current_revision(client: &RpcClient, id: &str) -> Result<u64, AppError> {
     client
         .list_account_profiles(true)
@@ -2485,8 +3021,15 @@ fn read_secret_no_echo(prompt: &str) -> Result<String, AppError> {
 fn print_profiles(profiles: &[maild_client::AccountProfileView], m: &Ctl) {
     println!("profiles: {}", profiles.len());
     for profile in profiles {
+        let auth_tag = match (&profile.incoming.auth, &profile.oauth) {
+            (Some(auth), Some(oauth)) if auth == "oauth2" => {
+                format!(" auth=oauth2({})", terminal_text(&oauth.provider))
+            }
+            (Some(auth), None) => format!(" auth={}", terminal_text(auth)),
+            _ => String::new(),
+        };
         println!(
-            "  {} [{}] {} <{}> rev{} {} credentials={}/{} ",
+            "  {} [{}] {} <{}> rev{} {} credentials={}/{}{} ",
             terminal_text(&profile.id),
             if profile.editable { "managed" } else { "legacy" },
             terminal_text(&profile.display_name),
@@ -2495,6 +3038,7 @@ fn print_profiles(profiles: &[maild_client::AccountProfileView], m: &Ctl) {
             if profile.enabled { "enabled" } else { "disabled" },
             terminal_text(&profile.credentials.incoming),
             terminal_text(profile.credentials.outgoing.as_deref().unwrap_or("-")),
+            auth_tag,
         );
         let reason = account_reason(
             &profile.runtime.detail,

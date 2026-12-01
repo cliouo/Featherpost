@@ -39,6 +39,7 @@ pub mod menu;
 pub mod mime;
 pub mod notify;
 pub mod oauth;
+pub mod oauth_flow;
 pub mod otp;
 pub mod paths;
 pub mod pending;
