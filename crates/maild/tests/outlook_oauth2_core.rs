@@ -814,6 +814,401 @@ async fn bounded_https_client_enforces_tls_proxy_framing_size_timeout_and_no_red
     assert!(proxy_hits.load(Ordering::SeqCst) >= 1);
 }
 
+#[derive(Clone, Copy)]
+enum ScriptedProxyAction {
+    /// Reply `200 Connection established` and immediately close (clean 0-byte EOF).
+    Connect200ThenImmediateEof,
+    /// Reply `200 Connection Established` and tunnel to the requested upstream target.
+    Forward,
+    /// Reply `407 Proxy Authentication Required` and close.
+    AuthRequired407,
+}
+
+async fn spawn_scripted_http_connect_proxy<F>(
+    decide: F,
+) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
+where
+    F: Fn(usize) -> ScriptedProxyAction + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let decide = Arc::new(decide);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits_clone);
+            let decide = Arc::clone(&decide);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if client.read(&mut b).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(b[0]);
+                }
+                let text = String::from_utf8_lossy(&head);
+                let first = text.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let (Some("CONNECT"), Some(target)) = (parts.next(), parts.next()) else {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let attempt = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                match decide(attempt) {
+                    ScriptedProxyAction::Connect200ThenImmediateEof => {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                            .await;
+                        let _ = client.flush().await;
+                        let _ = client.shutdown().await;
+                    }
+                    ScriptedProxyAction::Forward => {
+                        let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                            return;
+                        };
+                        let _ = client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                    ScriptedProxyAction::AuthRequired407 => {
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = client.shutdown().await;
+                    }
+                }
+            });
+        }
+    });
+    (addr, hits, task)
+}
+
+fn loopback_http_proxy_service(port: u16) -> (tempfile::TempDir, ProxyService) {
+    let dir = secure_dir();
+    let proxy_service = ProxyService::open(dir.path().join("proxy.toml"));
+    proxy_service.set_allow_loopback_proxy(true);
+    proxy_service
+        .set(&ProxyConfigUpdate {
+            mode: ProxyMode::Custom,
+            custom: Some(CustomProxyUpdate {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".into(),
+                port,
+                username: None,
+                password: None,
+                clear_password: false,
+                bypass: vec![],
+            }),
+            clear_password: false,
+        })
+        .unwrap();
+    (dir, proxy_service)
+}
+
+#[tokio::test]
+async fn bounded_https_proxy_connect_200_then_zero_byte_eof_classifies_as_proxy_failed_after_retries()
+{
+    let valid_tls = TestTlsMaterial::new(&["oauth.example.test"]);
+    let (proxy_addr, proxy_hits, _proxy_task) =
+        spawn_scripted_http_connect_proxy(|_| ScriptedProxyAction::Connect200ThenImmediateEof).await;
+    let (_dir, proxy_service) = loopback_http_proxy_service(proxy_addr.port());
+
+    let endpoint = OAuthHttpsEndpoint::new("oauth.example.test", 443, "/token")
+        .with_connect_host_override("127.0.0.1");
+    let err = bounded_https_request(
+        &endpoint,
+        Method::POST,
+        None,
+        Some(&proxy_service),
+        Some("acct_proxy_eof_all_attempts"),
+        Some(&valid_tls.ca_der),
+        Duration::from_secs(5),
+        OAuthStage::TokenExchange,
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(err.kind, OAuthErrorKind::ProxyFailed, "unexpected error: {err}");
+    assert_eq!(err.to_detail_code(), AccountDetailCode::ProxyTunnelFailed);
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        3,
+        "must retry pre-request proxy 0-byte EOF up to 3 total attempts"
+    );
+}
+
+#[tokio::test]
+async fn bounded_https_proxy_retries_once_after_connect_200_eof_and_succeeds() {
+    let valid_tls = TestTlsMaterial::new(&["oauth.example.test"]);
+    let server_hits = Arc::new(AtomicUsize::new(0));
+    let server_hits_clone = Arc::clone(&server_hits);
+    let (addr, _srv) = spawn_https_server(valid_tls.acceptor.clone(), move |_head, _body| {
+        server_hits_clone.fetch_add(1, Ordering::SeqCst);
+        let body = r#"{"ok":"retried-after-proxy-eof"}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    })
+    .await;
+
+    let (proxy_addr, proxy_hits, _proxy_task) = spawn_scripted_http_connect_proxy(|attempt| {
+        if attempt == 1 {
+            ScriptedProxyAction::Connect200ThenImmediateEof
+        } else {
+            ScriptedProxyAction::Forward
+        }
+    })
+    .await;
+    let (_dir, proxy_service) = loopback_http_proxy_service(proxy_addr.port());
+
+    let endpoint = OAuthHttpsEndpoint::new("oauth.example.test", addr.port(), "/token")
+        .with_connect_host_override("127.0.0.1");
+    let resp = bounded_https_request(
+        &endpoint,
+        Method::POST,
+        None,
+        Some(&proxy_service),
+        Some("acct_proxy_eof_retry_ok"),
+        Some(&valid_tls.ca_der),
+        Duration::from_secs(5),
+        OAuthStage::TokenExchange,
+    )
+    .await
+    .expect("2nd attempt through proxy must succeed after 1st attempt 0-byte EOF");
+
+    assert_eq!(
+        std::str::from_utf8(&resp.body).unwrap(),
+        r#"{"ok":"retried-after-proxy-eof"}"#
+    );
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(server_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn bounded_https_tls_cert_and_hostname_errors_fail_fast_without_retry() {
+    let wrong_host_tls = TestTlsMaterial::new(&["wrong.example.test"]);
+    let untrusted_tls = TestTlsMaterial::new(&["oauth.example.test"]);
+
+    // Helper: spawn a counting TLS server that counts raw TCP accepts before TLS handshake.
+    async fn spawn_counting_tls_server(
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_clone = Arc::clone(&accepts);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_clone.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+        (addr, accepts, task)
+    }
+
+    // 1. Wrong hostname cert (signed by trusted CA) via proxy -> TlsFailed, ZERO retry.
+    let (wrong_addr, wrong_accepts, _wrong_srv) =
+        spawn_counting_tls_server(wrong_host_tls.acceptor.clone()).await;
+    let (proxy_addr, proxy_hits, _proxy_task) =
+        spawn_scripted_http_connect_proxy(|_| ScriptedProxyAction::Forward).await;
+    let (_dir, proxy_service) = loopback_http_proxy_service(proxy_addr.port());
+
+    let wrong_ep = OAuthHttpsEndpoint::new("oauth.example.test", wrong_addr.port(), "/token")
+        .with_connect_host_override("127.0.0.1");
+    let err = bounded_https_request(
+        &wrong_ep,
+        Method::GET,
+        None,
+        Some(&proxy_service),
+        None,
+        Some(&wrong_host_tls.ca_der),
+        Duration::from_secs(5),
+        OAuthStage::TokenRefresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, OAuthErrorKind::TlsFailed, "wrong hostname via proxy: {err}");
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1, "TlsFailed must never retry");
+    assert_eq!(wrong_accepts.load(Ordering::SeqCst), 1);
+
+    // 2. Wrong hostname cert direct -> TlsFailed, ZERO retry.
+    let err = bounded_https_request(
+        &wrong_ep,
+        Method::GET,
+        None,
+        None,
+        None,
+        Some(&wrong_host_tls.ca_der),
+        Duration::from_secs(5),
+        OAuthStage::TokenRefresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, OAuthErrorKind::TlsFailed, "wrong hostname direct: {err}");
+    assert_eq!(wrong_accepts.load(Ordering::SeqCst), 2, "TlsFailed direct must never retry");
+
+    // 3. Untrusted self-signed cert via proxy -> TlsFailed, ZERO retry.
+    let (untrusted_addr, untrusted_accepts, _untrusted_srv) =
+        spawn_counting_tls_server(untrusted_tls.acceptor.clone()).await;
+    let untrusted_ep =
+        OAuthHttpsEndpoint::new("oauth.example.test", untrusted_addr.port(), "/token")
+            .with_connect_host_override("127.0.0.1");
+    let err = bounded_https_request(
+        &untrusted_ep,
+        Method::GET,
+        None,
+        Some(&proxy_service),
+        None,
+        None,
+        Duration::from_secs(5),
+        OAuthStage::TokenRefresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, OAuthErrorKind::TlsFailed, "untrusted cert via proxy: {err}");
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 2, "untrusted cert via proxy must never retry");
+    assert_eq!(untrusted_accepts.load(Ordering::SeqCst), 1);
+
+    // 4. Untrusted self-signed cert direct -> TlsFailed, ZERO retry.
+    let err = bounded_https_request(
+        &untrusted_ep,
+        Method::GET,
+        None,
+        None,
+        None,
+        None,
+        Duration::from_secs(5),
+        OAuthStage::TokenRefresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, OAuthErrorKind::TlsFailed, "untrusted cert direct: {err}");
+    assert_eq!(untrusted_accepts.load(Ordering::SeqCst), 2, "untrusted cert direct must never retry");
+}
+
+#[tokio::test]
+async fn bounded_https_never_retries_proxy_auth_required_or_post_send_disconnect() {
+    let valid_tls = TestTlsMaterial::new(&["oauth.example.test"]);
+
+    // 1. Proxy 407 AuthRequired -> ProxyFailed on 1st attempt with ZERO retry.
+    let (proxy_addr, proxy_hits, _proxy_task) =
+        spawn_scripted_http_connect_proxy(|_| ScriptedProxyAction::AuthRequired407).await;
+    let (_dir, proxy_service) = loopback_http_proxy_service(proxy_addr.port());
+    let ep = OAuthHttpsEndpoint::new("oauth.example.test", 443, "/token")
+        .with_connect_host_override("127.0.0.1");
+    let err = bounded_https_request(
+        &ep,
+        Method::POST,
+        None,
+        Some(&proxy_service),
+        None,
+        Some(&valid_tls.ca_der),
+        Duration::from_secs(5),
+        OAuthStage::TokenExchange,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, OAuthErrorKind::ProxyFailed);
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1, "AuthRequired must never retry");
+
+    // 2. Post-send disconnect (server accepts TLS, receives request bytes, then closes without response)
+    // -> NetworkFailed on 1st attempt with ZERO retry.
+    let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drop_port = drop_listener.local_addr().unwrap().port();
+    let post_send_hits = Arc::new(AtomicUsize::new(0));
+    let post_send_hits_clone = Arc::clone(&post_send_hits);
+    let drop_tls = valid_tls.acceptor.clone();
+    let _drop_srv = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = drop_listener.accept().await else {
+                break;
+            };
+            let tls = drop_tls.clone();
+            let hits = Arc::clone(&post_send_hits_clone);
+            tokio::spawn(async move {
+                if let Ok(mut stream) = tls.accept(tcp).await {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+    let drop_ep = OAuthHttpsEndpoint::new("oauth.example.test", drop_port, "/token")
+        .with_connect_host_override("127.0.0.1");
+    let err = bounded_https_request(
+        &drop_ep,
+        Method::POST,
+        None,
+        None,
+        None,
+        Some(&valid_tls.ca_der),
+        Duration::from_secs(5),
+        OAuthStage::TokenExchange,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, OAuthErrorKind::NetworkFailed);
+    assert_eq!(
+        post_send_hits.load(Ordering::SeqCst),
+        1,
+        "errors after send_request must never retry"
+    );
+
+    // 3. Direct 0-byte EOF before TLS ServerHello -> NetworkFailed (NOT TlsFailed, NOT ProxyFailed)
+    // after bounded retries (3 attempts).
+    let eof_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let eof_port = eof_listener.local_addr().unwrap().port();
+    let eof_hits = Arc::new(AtomicUsize::new(0));
+    let eof_hits_clone = Arc::clone(&eof_hits);
+    let _eof_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = eof_listener.accept().await else {
+                break;
+            };
+            eof_hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = tcp.shutdown().await;
+        }
+    });
+    let eof_ep = OAuthHttpsEndpoint::new("oauth.example.test", eof_port, "/token")
+        .with_connect_host_override("127.0.0.1");
+    let err = bounded_https_request(
+        &eof_ep,
+        Method::GET,
+        None,
+        None,
+        None,
+        Some(&valid_tls.ca_der),
+        Duration::from_secs(5),
+        OAuthStage::TokenRefresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, OAuthErrorKind::NetworkFailed);
+    assert_eq!(eof_hits.load(Ordering::SeqCst), 3);
+}
+
 // =========================================================================
 // 4. JWKS ID Token Verification
 // =========================================================================

@@ -18,7 +18,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -28,11 +32,13 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
 use maild_proxy::{
-    ConnectOptions, ProxyConnector, ProxyContextDefaults, ProxyErrorKind, ProxyTarget, TargetScheme,
+    ConnectOptions, ProxyConnector, ProxyContextDefaults, ProxyErrorKind, ProxyStream, ProxyTarget,
+    ResolvedRoute, TargetScheme,
 };
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::Deserialize;
 use subtle::ConstantTimeEq as _;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zeroize::Zeroizing;
 
 use crate::account_catalog::{
@@ -720,6 +726,251 @@ fn validate_subject_shape(subject: &str) -> Result<(), String> {
 
 // —— 有界 Hyper 1.11 HTTPS 客户端（ProxyConnector + 严格 native-tls） ——
 
+/// 请求发送前（TCP/代理隧道/TLS 握手阶段）可重试瞬态错误的退避序列（共最多 3 次尝试：初次 + 50ms + 150ms）。
+const PRE_REQUEST_RETRY_BACKOFFS: [Duration; 2] =
+    [Duration::from_millis(50), Duration::from_millis(150)];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HandshakeIoSnapshot {
+    bytes_read: usize,
+    saw_eof: bool,
+    io_error_kind: Option<io::ErrorKind>,
+}
+
+impl HandshakeIoSnapshot {
+    fn is_transport_disconnect(self) -> bool {
+        (self.saw_eof && self.bytes_read == 0)
+            || self
+                .io_error_kind
+                .is_some_and(is_handshake_disconnect_io_error)
+    }
+}
+
+fn is_handshake_disconnect_io_error(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+    )
+}
+
+fn classify_tls_handshake_failure(
+    route: &ResolvedRoute,
+    snapshot: HandshakeIoSnapshot,
+) -> OAuthErrorKind {
+    if snapshot.is_transport_disconnect() {
+        match route {
+            ResolvedRoute::Proxy(_) => OAuthErrorKind::ProxyFailed,
+            ResolvedRoute::Direct => OAuthErrorKind::NetworkFailed,
+        }
+    } else {
+        OAuthErrorKind::TlsFailed
+    }
+}
+
+fn classify_proxy_connect_error(kind: ProxyErrorKind) -> (OAuthErrorKind, bool) {
+    match kind {
+        ProxyErrorKind::DirectConnectTimeout | ProxyErrorKind::ProxyTimeout => {
+            (OAuthErrorKind::Timeout, false)
+        }
+        ProxyErrorKind::AuthRequired | ProxyErrorKind::InvalidConfig => {
+            (OAuthErrorKind::ProxyFailed, false)
+        }
+        ProxyErrorKind::ProxyConnectFailed | ProxyErrorKind::TunnelFailed => {
+            (OAuthErrorKind::ProxyFailed, true)
+        }
+        ProxyErrorKind::DirectConnectFailed => (OAuthErrorKind::NetworkFailed, true),
+    }
+}
+
+#[derive(Clone)]
+struct HandshakeIoHandle {
+    state: Arc<Mutex<HandshakeIoSnapshot>>,
+    tracking: Arc<AtomicBool>,
+}
+
+impl HandshakeIoHandle {
+    fn finish_handshake(&self) {
+        self.tracking.store(false, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> HandshakeIoSnapshot {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// 包装传入 `tls_connector.connect` 的底层流，仅在 TLS 握手期间记录已读字节数、0 字节 EOF 与底层 socket 错误，
+/// 以便区分“代理/网络提前断开隧道”与“真实源站 TLS 证书/主机名/协议错误”。
+struct HandshakeIoTracker<S> {
+    inner: S,
+    state: Arc<Mutex<HandshakeIoSnapshot>>,
+    tracking: Arc<AtomicBool>,
+}
+
+impl<S> HandshakeIoTracker<S> {
+    fn new(inner: S) -> (Self, HandshakeIoHandle) {
+        let state = Arc::new(Mutex::new(HandshakeIoSnapshot::default()));
+        let tracking = Arc::new(AtomicBool::new(true));
+        let handle = HandshakeIoHandle {
+            state: Arc::clone(&state),
+            tracking: Arc::clone(&tracking),
+        };
+        (
+            Self {
+                inner,
+                state,
+                tracking,
+            },
+            handle,
+        )
+    }
+
+    fn record_io_error(&self, kind: io::ErrorKind) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.io_error_kind.is_none() {
+            state.io_error_kind = Some(kind);
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for HandshakeIoTracker<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.tracking.load(Ordering::Relaxed) {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        let had_capacity = buf.remaining() > 0;
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(result) = &poll {
+            match result {
+                Ok(()) => {
+                    let read = buf.filled().len().saturating_sub(before);
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if read > 0 {
+                        state.bytes_read = state.bytes_read.saturating_add(read);
+                    } else if had_capacity {
+                        state.saw_eof = true;
+                    }
+                }
+                Err(err) => {
+                    self.record_io_error(err.kind());
+                }
+            }
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for HandshakeIoTracker<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if !self.tracking.load(Ordering::Relaxed) {
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Err(err)) = &poll {
+            self.record_io_error(err.kind());
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if !self.tracking.load(Ordering::Relaxed) {
+            return Pin::new(&mut self.inner).poll_flush(cx);
+        }
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        if let Poll::Ready(Err(err)) = &poll {
+            self.record_io_error(err.kind());
+        }
+        poll
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if !self.tracking.load(Ordering::Relaxed) {
+            return Pin::new(&mut self.inner).poll_shutdown(cx);
+        }
+        let poll = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if let Poll::Ready(Err(err)) = &poll {
+            self.record_io_error(err.kind());
+        }
+        poll
+    }
+}
+
+type OAuthHttp1Io = TokioIo<tokio_native_tls::TlsStream<HandshakeIoTracker<ProxyStream>>>;
+
+async fn establish_oauth_http1_connection(
+    connector: &ProxyConnector,
+    tls_connector: &tokio_native_tls::TlsConnector,
+    connect_host: &str,
+    endpoint: &OAuthHttpsEndpoint,
+    remaining: Duration,
+    stage: OAuthStage,
+) -> Result<
+    (
+        hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        hyper::client::conn::http1::Connection<OAuthHttp1Io, Full<Bytes>>,
+    ),
+    (OAuthError, bool),
+> {
+    let target = ProxyTarget::new(connect_host, endpoint.port, TargetScheme::Https);
+    let opts = ConnectOptions {
+        connect_per_addr: remaining.min(Duration::from_secs(10)),
+        connect_total: remaining,
+        proxy_handshake: remaining,
+        tcp_nodelay: true,
+        tcp_keepalive: false,
+    };
+    let (stream, route) = connector.connect(&target, opts).await.map_err(|err| {
+        let (kind, retryable) = classify_proxy_connect_error(err.kind);
+        (OAuthError::new(stage, kind), retryable)
+    })?;
+
+    let (tracked, tracker_handle) = HandshakeIoTracker::new(stream);
+    let tls_stream = match tls_connector.connect(&endpoint.host, tracked).await {
+        Ok(tls_stream) => {
+            tracker_handle.finish_handshake();
+            tls_stream
+        }
+        Err(_) => {
+            let snapshot = tracker_handle.snapshot();
+            let kind = classify_tls_handshake_failure(&route, snapshot);
+            let retryable = matches!(
+                kind,
+                OAuthErrorKind::ProxyFailed | OAuthErrorKind::NetworkFailed
+            );
+            return Err((OAuthError::new(stage, kind), retryable));
+        }
+    };
+
+    let io = TokioIo::new(tls_stream);
+    hyper::client::conn::http1::Builder::new()
+        .max_headers(MAX_OAUTH_HTTP_HEADERS)
+        .max_buf_size(16 * 1024)
+        .handshake(io)
+        .await
+        .map_err(|_| (OAuthError::new(stage, OAuthErrorKind::NetworkFailed), true))
+}
+
 #[derive(Debug)]
 pub struct BoundedHttpsResponse {
     pub status: StatusCode,
@@ -754,78 +1005,76 @@ pub async fn bounded_https_request(
         .map(|service| service.connector_with_context(defaults))
         .unwrap_or_else(ProxyConnector::direct_only);
 
+    // 严格源站 TLS：绝不读取 MAILD_TEST_ACCEPT_INVALID_CERTS，绝不禁用证书/主机名校验。
+    let mut tls_builder = native_tls::TlsConnector::builder();
+    if let Some(der) = extra_root_ca_der {
+        let cert = native_tls::Certificate::from_der(der)
+            .map_err(|_| OAuthError::new(stage, OAuthErrorKind::TlsFailed))?;
+        tls_builder.add_root_certificate(cert);
+    }
+    let native_connector = tls_builder
+        .build()
+        .map_err(|_| OAuthError::new(stage, OAuthErrorKind::TlsFailed))?;
+    let tls_connector = tokio_native_tls::TlsConnector::from(native_connector);
+
+    let body_bytes: Bytes = match form_body {
+        Some(buf) => Bytes::copy_from_slice(&buf),
+        None => Bytes::new(),
+    };
+    let mut req_builder = Request::builder()
+        .method(method)
+        .uri(&endpoint.path)
+        .header(HOST, endpoint.host_header())
+        .header(ACCEPT, "application/json")
+        .header(CONNECTION, "close");
+    if !body_bytes.is_empty() {
+        req_builder = req_builder
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(CONTENT_LENGTH, body_bytes.len().to_string());
+    }
+    let request = req_builder
+        .body(Full::new(body_bytes))
+        .map_err(|_| OAuthError::new(stage, OAuthErrorKind::ConfigErrorFallback()))?;
+
     let fut = async {
-        let remaining = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .max(Duration::from_millis(1));
-        let target = ProxyTarget::new(connect_host, endpoint.port, TargetScheme::Https);
-        let opts = ConnectOptions {
-            connect_per_addr: remaining.min(Duration::from_secs(10)),
-            connect_total: remaining,
-            proxy_handshake: remaining,
-            tcp_nodelay: true,
-            tcp_keepalive: false,
-        };
-        let (stream, _route) = connector.connect(&target, opts).await.map_err(|err| {
-            let kind = match err.kind {
-                ProxyErrorKind::DirectConnectTimeout | ProxyErrorKind::ProxyTimeout => {
-                    OAuthErrorKind::Timeout
+        // 仅在尚未发送任何 HTTP 请求字节前对瞬态隧道/网络失败做有界重试（最多 3 次尝试，
+        // 50ms / 150ms 退避，严格受同一个总 deadline 约束）；绝不重试 TlsFailed、Timeout、
+        // ProxyErrorKind::AuthRequired / InvalidConfig 或 send_request 之后的任何错误。
+        let (mut sender, conn) = {
+            let mut attempt = 0usize;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(OAuthError::new(stage, OAuthErrorKind::Timeout));
                 }
-                ProxyErrorKind::AuthRequired
-                | ProxyErrorKind::ProxyConnectFailed
-                | ProxyErrorKind::TunnelFailed
-                | ProxyErrorKind::InvalidConfig => OAuthErrorKind::ProxyFailed,
-                ProxyErrorKind::DirectConnectFailed => OAuthErrorKind::NetworkFailed,
-            };
-            OAuthError::new(stage, kind)
-        })?;
-
-        // 严格源站 TLS：绝不读取 MAILD_TEST_ACCEPT_INVALID_CERTS，绝不禁用证书/主机名校验。
-        let mut tls_builder = native_tls::TlsConnector::builder();
-        if let Some(der) = extra_root_ca_der {
-            let cert = native_tls::Certificate::from_der(der)
-                .map_err(|_| OAuthError::new(stage, OAuthErrorKind::TlsFailed))?;
-            tls_builder.add_root_certificate(cert);
-        }
-        let native_connector = tls_builder
-            .build()
-            .map_err(|_| OAuthError::new(stage, OAuthErrorKind::TlsFailed))?;
-        let tls_connector = tokio_native_tls::TlsConnector::from(native_connector);
-        let tls_stream = tls_connector
-            .connect(&endpoint.host, stream)
-            .await
-            .map_err(|_| OAuthError::new(stage, OAuthErrorKind::TlsFailed))?;
-
-        let io = TokioIo::new(tls_stream);
-        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-            .max_headers(MAX_OAUTH_HTTP_HEADERS)
-            .max_buf_size(16 * 1024)
-            .handshake(io)
-            .await
-            .map_err(|_| OAuthError::new(stage, OAuthErrorKind::NetworkFailed))?;
+                match establish_oauth_http1_connection(
+                    &connector,
+                    &tls_connector,
+                    connect_host,
+                    endpoint,
+                    remaining,
+                    stage,
+                )
+                .await
+                {
+                    Ok(pair) => break pair,
+                    Err((err, retryable)) => {
+                        if !retryable {
+                            return Err(err);
+                        }
+                        let Some(&backoff) = PRE_REQUEST_RETRY_BACKOFFS.get(attempt) else {
+                            return Err(err);
+                        };
+                        attempt += 1;
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        };
 
         let conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });
-
-        let body_bytes: Bytes = match form_body {
-            Some(buf) => Bytes::copy_from_slice(&buf),
-            None => Bytes::new(),
-        };
-        let mut req_builder = Request::builder()
-            .method(method)
-            .uri(&endpoint.path)
-            .header(HOST, endpoint.host_header())
-            .header(ACCEPT, "application/json")
-            .header(CONNECTION, "close");
-        if !body_bytes.is_empty() {
-            req_builder = req_builder
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(CONTENT_LENGTH, body_bytes.len().to_string());
-        }
-        let request = req_builder
-            .body(Full::new(body_bytes))
-            .map_err(|_| OAuthError::new(stage, OAuthErrorKind::ConfigErrorFallback()))?;
 
         let response = match sender.send_request(request).await {
             Ok(resp) => resp,
@@ -2042,4 +2291,183 @@ fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maild_proxy::{ProxyEndpoint, ProxyProtocol};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn sample_proxy_route() -> ResolvedRoute {
+        ResolvedRoute::Proxy(ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            username: None,
+            password: None,
+        })
+    }
+
+    #[test]
+    fn classify_tls_handshake_failure_distinguishes_disconnect_from_tls_errors() {
+        let proxy_route = sample_proxy_route();
+        let direct_route = ResolvedRoute::Direct;
+
+        // 0-byte EOF -> ProxyFailed on Proxy route, NetworkFailed on Direct route.
+        let zero_eof = HandshakeIoSnapshot {
+            bytes_read: 0,
+            saw_eof: true,
+            io_error_kind: None,
+        };
+        assert_eq!(
+            classify_tls_handshake_failure(&proxy_route, zero_eof),
+            OAuthErrorKind::ProxyFailed
+        );
+        assert_eq!(
+            classify_tls_handshake_failure(&direct_route, zero_eof),
+            OAuthErrorKind::NetworkFailed
+        );
+
+        // Socket-level disconnect kinds -> ProxyFailed / NetworkFailed.
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::TimedOut,
+        ] {
+            let snap = HandshakeIoSnapshot {
+                bytes_read: 0,
+                saw_eof: false,
+                io_error_kind: Some(kind),
+            };
+            assert_eq!(
+                classify_tls_handshake_failure(&proxy_route, snap),
+                OAuthErrorKind::ProxyFailed,
+                "proxy disconnect {kind:?}"
+            );
+            assert_eq!(
+                classify_tls_handshake_failure(&direct_route, snap),
+                OAuthErrorKind::NetworkFailed,
+                "direct disconnect {kind:?}"
+            );
+        }
+
+        // Real TLS cert/hostname/protocol errors (handshake bytes received, no disconnect IO error)
+        // strictly stay TlsFailed on both Proxy and Direct routes.
+        let cert_err = HandshakeIoSnapshot {
+            bytes_read: 1024,
+            saw_eof: false,
+            io_error_kind: None,
+        };
+        assert_eq!(
+            classify_tls_handshake_failure(&proxy_route, cert_err),
+            OAuthErrorKind::TlsFailed
+        );
+        assert_eq!(
+            classify_tls_handshake_failure(&direct_route, cert_err),
+            OAuthErrorKind::TlsFailed
+        );
+
+        // Alert bytes read followed by clean EOF still stays TlsFailed (bytes_read > 0).
+        let alert_then_eof = HandshakeIoSnapshot {
+            bytes_read: 7,
+            saw_eof: true,
+            io_error_kind: None,
+        };
+        assert_eq!(
+            classify_tls_handshake_failure(&proxy_route, alert_then_eof),
+            OAuthErrorKind::TlsFailed
+        );
+        assert_eq!(
+            classify_tls_handshake_failure(&direct_route, alert_then_eof),
+            OAuthErrorKind::TlsFailed
+        );
+
+        // Non-disconnect IO error kind (e.g. Other) with no 0-byte EOF stays TlsFailed.
+        let other_err = HandshakeIoSnapshot {
+            bytes_read: 128,
+            saw_eof: false,
+            io_error_kind: Some(io::ErrorKind::Other),
+        };
+        assert_eq!(
+            classify_tls_handshake_failure(&proxy_route, other_err),
+            OAuthErrorKind::TlsFailed
+        );
+    }
+
+    #[test]
+    fn classify_proxy_connect_error_retryability() {
+        assert_eq!(
+            classify_proxy_connect_error(ProxyErrorKind::ProxyConnectFailed),
+            (OAuthErrorKind::ProxyFailed, true)
+        );
+        assert_eq!(
+            classify_proxy_connect_error(ProxyErrorKind::TunnelFailed),
+            (OAuthErrorKind::ProxyFailed, true)
+        );
+        assert_eq!(
+            classify_proxy_connect_error(ProxyErrorKind::DirectConnectFailed),
+            (OAuthErrorKind::NetworkFailed, true)
+        );
+        assert_eq!(
+            classify_proxy_connect_error(ProxyErrorKind::AuthRequired),
+            (OAuthErrorKind::ProxyFailed, false)
+        );
+        assert_eq!(
+            classify_proxy_connect_error(ProxyErrorKind::InvalidConfig),
+            (OAuthErrorKind::ProxyFailed, false)
+        );
+        assert_eq!(
+            classify_proxy_connect_error(ProxyErrorKind::ProxyTimeout),
+            (OAuthErrorKind::Timeout, false)
+        );
+        assert_eq!(
+            classify_proxy_connect_error(ProxyErrorKind::DirectConnectTimeout),
+            (OAuthErrorKind::Timeout, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_io_tracker_records_eof_bytes_and_stops_after_handshake() {
+        let (mut server, client) = tokio::io::duplex(64);
+        let (mut tracked, handle) = HandshakeIoTracker::new(client);
+
+        // Zero-length read buffer must NOT count as EOF even when inner returns Ready(Ok(())).
+        server.write_all(b"hello").await.unwrap();
+        let mut empty = [];
+        let n = tracked.read(&mut empty).await.unwrap();
+        assert_eq!(n, 0);
+        assert!(!handle.snapshot().saw_eof);
+
+        // Read handshake bytes.
+        let mut buf = [0u8; 16];
+        let n = tracked.read(&mut buf).await.unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(handle.snapshot().bytes_read, 5);
+        assert!(!handle.snapshot().saw_eof);
+
+        // After finish_handshake, subsequent EOF is not tracked.
+        handle.finish_handshake();
+        drop(server);
+        let n = tracked.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0);
+        assert!(!handle.snapshot().saw_eof);
+
+        // Clean 0-byte EOF during handshake IS tracked.
+        let (eof_server, eof_client) = tokio::io::duplex(64);
+        let (mut eof_tracked, eof_handle) = HandshakeIoTracker::new(eof_client);
+        drop(eof_server);
+        let n = eof_tracked.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(
+            eof_handle.snapshot(),
+            HandshakeIoSnapshot {
+                bytes_read: 0,
+                saw_eof: true,
+                io_error_kind: None,
+            }
+        );
+    }
 }
