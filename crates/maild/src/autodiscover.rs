@@ -255,7 +255,7 @@ const PRESETS: &[Preset] = &[
         username_format: FullAddress,
         auth_kind: OAuth2RequiredNotice,
         strip_secret_spaces: false,
-        notes: "微软已对个人版 Outlook/Hotmail 停用基础密码认证（需 OAuth2，当前版本暂不支持），个人账户大概率无法用密码登录；企业版或仍支持应用密码的账户可继续填入应用密码连接。",
+        notes: "个人版 Outlook / Hotmail / Live 账户使用 OAuth2 登录（收信 outlook.office365.com:993 TLS，发信 smtp-mail.outlook.com:587 STARTTLS）。",
         help_url: Some("https://support.microsoft.com/office/pop-imap-and-smtp-settings-for-outlook-com-d088b986-291d-42b8-9564-9c414e2aa040"),
         domains: &["outlook.com", "hotmail.com", "live.com", "msn.com"],
     },

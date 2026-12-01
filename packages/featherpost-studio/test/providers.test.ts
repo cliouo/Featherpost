@@ -65,7 +65,15 @@ describe("服务商预设：按 @domain 自动识别", () => {
       expect(p.steps.length).toBeGreaterThan(0);
       if (p.helpUrl) expect(p.helpUrl).toMatch(/^https:\/\//);
     }
-    expect(providerById("outlook")?.caveat).toContain("OAuth");
+    expect(providerById("outlook")?.caveat).toBeUndefined();
+    expect(providerById("outlook")?.oauthProvider).toBe("microsoft");
+    expect(providerById("outlook")?.credential).toBe("oauth2");
+    expect(providerById("microsoft_365")?.oauthProvider).toBe("microsoft");
+    expect(providerById("microsoft_365")?.outgoing).toEqual({
+      server: "smtp.office365.com",
+      port: 587,
+      security: "starttls",
+    });
     expect(providerById("gmail")?.stripSecretSpaces).toBe(true);
     expect(providerById("icloud")?.stripSecretSpaces).toBe(true);
     expect(providerById("qq")?.stripSecretSpaces).toBe(true);
@@ -276,7 +284,11 @@ describe("界面语言（ADR-0048 决策 8）：文案与服务商名称随语�
       "The server rejected the sign-in. Gmail / Google needs your app password, not your web sign-in password. Make sure IMAP/SMTP is turned on, then generate a new one.",
     );
     expect(probeAdvice("dns", "outgoing", null)).toContain("Can't find the SMTP server");
-    expect(providerById("outlook")?.caveat).toContain("only OAuth is accepted");
+    expect(providerById("outlook")?.secretLabel).toBe("Microsoft OAuth2 sign-in");
+    expect(providerById("microsoft_365")?.name).toBe("Microsoft 365 (Work or school)");
+    expect(probeAdvice("auth", "outgoing", providerById("microsoft_365"), "oauth_smtp_disabled")).toContain(
+      "Receive-Only",
+    );
     applyEffectiveLocales([]);
     expect(stageLabel("tls")).toBe("加密连接");
   });

@@ -122,7 +122,11 @@ const tauriTranslation: TranslationBridge = {
 
 export const tauriBridge: MailBridge = {
   settings: {
-    profiles:()=>call('ui_settings_profiles'),probe:request=>call('ui_settings_probe',{request}),
+    profiles:()=>call('ui_settings_profiles'),
+    oauthStart:request=>call('ui_oauth_start',{request}),
+    oauthStatus:flowId=>call('ui_oauth_status',{flow_id:flowId}),
+    oauthCancel:flowId=>call('ui_oauth_cancel',{flow_id:flowId}),
+    probe:request=>call('ui_settings_probe',{request}),
     saveAccount:request=>call('ui_settings_save_account',{request}),accountAction:request=>call('ui_settings_account_action',{request}),
     rules:()=>call('ui_settings_rules'),saveRules:patch=>call('ui_settings_rules',{patch}),
     notification:(request=false)=>call('ui_settings_notification',{request}),

@@ -22,6 +22,7 @@ Featherpost 的文档按“入口、架构、设计、状态、路线、运维�
 | [plugins/README.md](plugins/README.md) | 外部 frontend package v1：受管目录、manifest、生命周期和安全边界 | manifest schema、安装规则或外部 capability 变化时更新 |
 | [plugins/translation-provider.md](plugins/translation-provider.md) | 第三方热插拔翻译插件（`translation_provider`）从零开发指南、JSON-RPC 契约与 Rust/Python 骨架 | 翻译插件协议、占位符规则、限额或安装流程变化时更新 |
 | [translation.md](translation.md) | 邮件翻译使用与隐私指南（内置 OpenAI 兼容/Ollama、第三方插件、本地缓存与自动外发边界） | 翻译配置、缓存策略或阅读区交互变化时更新 |
+| [outlook-oauth2.md](outlook-oauth2.md) | Outlook / Hotmail 与 Microsoft 365 OAuth2 登录指南（一键授权、自定义工作域、仅收信、重授权与自定义 Client ID） | OAuth2 账户向导、端点或自定义 `client_id` 规则变化时更新 |
 | [operations/README.md](operations/README.md) | 启动、健康、关闭、恢复、资源边界、发布 workflow 仓库配置与可选国内 crates.io 镜像 | 运行行为或限制变化时更新 |
 | [BRANDING.md](BRANDING.md) | 品牌切换指南：`brand.toml` 字段、`scripts/sync-brand.sh` 派生文件、改名代价与 CI 门禁 | `brand.toml` 字段或派生文件集合变化时更新 |
 | [testing/README.md](testing/README.md) | 真实服务、平台兼容性、外部验证记录与 release 守护进程资源实测基线 | 每次真实环境验证或基准复测后追加证据 |

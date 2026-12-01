@@ -7,6 +7,9 @@
   ],
   "permissions": [
     "allow-ui-settings-profiles",
+    "allow-ui-oauth-start",
+    "allow-ui-oauth-status",
+    "allow-ui-oauth-cancel",
     "allow-ui-settings-probe",
     "allow-ui-settings-save-account",
     "allow-ui-settings-account-action",

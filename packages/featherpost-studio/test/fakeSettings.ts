@@ -5,6 +5,10 @@ import type {
   AccountAction,
   Rules,
   NotificationStatus,
+  OAuthCancelResult,
+  OAuthStartRequest,
+  OAuthStartResult,
+  OAuthStatusResult,
   AddressPage,
   AddressAction,
   Packages,
@@ -77,6 +81,17 @@ export class FakeSettings implements SettingsBridge {
   profileRows = [account()];
   catalog: Packages = { default: BRAND.bundledFrontendId, frontends: [], plugins: [] };
   accountWrites: AccountEdit[] = [];
+  oauthStarts: OAuthStartRequest[] = [];
+  oauthStatuses: string[] = [];
+  oauthCancels: string[] = [];
+  oauthStartResult: OAuthStartResult = {
+    flow_id: "oauth_flow_1",
+    state: "pending",
+    expires_at: 1_900_000_000,
+  };
+  oauthStatusQueue: OAuthStatusResult[] = [];
+  oauthStartError: Error | null = null;
+  oauthStatusError: Error | null = null;
   accountActions: AccountAction[] = [];
   addressWrites: AddressAction[] = [];
   packageWrites: PackageAction[] = [];
@@ -118,6 +133,27 @@ export class FakeSettings implements SettingsBridge {
   translation: FakeTranslation = new FakeTranslation();
   async profiles() {
     return structuredClone(this.profileRows);
+  }
+  async oauthStart(request: OAuthStartRequest): Promise<OAuthStartResult> {
+    this.oauthStarts.push(structuredClone(request));
+    if (this.oauthStartError) throw this.oauthStartError;
+    return structuredClone(this.oauthStartResult);
+  }
+  async oauthStatus(flowId: string): Promise<OAuthStatusResult> {
+    this.oauthStatuses.push(flowId);
+    if (this.oauthStatusError) throw this.oauthStatusError;
+    if (this.oauthStatusQueue.length > 0) {
+      return structuredClone(this.oauthStatusQueue.shift()!);
+    }
+    return {
+      status: "pending",
+      flow_id: flowId,
+      expires_at: this.oauthStartResult.expires_at,
+    };
+  }
+  async oauthCancel(flowId: string): Promise<OAuthCancelResult> {
+    this.oauthCancels.push(flowId);
+    return { flow_id: flowId, cancelled: true };
   }
   async probe(request: AccountEdit): Promise<Probe> {
     this.probes.push(request);

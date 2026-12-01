@@ -14,6 +14,13 @@ export interface Endpoint {
   poll_secs?: number;
   provider?: string;
   credential?: string;
+  /** 认证方式：OAuth2 账户为 `"oauth2"`；密码账户省略。 */
+  auth?: string;
+}
+export interface OAuthProfileView {
+  provider: string;
+  client_id: string;
+  issuer: string;
 }
 export interface AccountProfile {
   id: string;
@@ -25,6 +32,7 @@ export interface AccountProfile {
   editable: boolean;
   incoming: Endpoint;
   outgoing?: Endpoint | null;
+  oauth?: OAuthProfileView | null;
   credentials: { incoming: string; outgoing?: string | null };
   /** Tauri 桥不传中文整句 `detail`；离线原因按 `detail_code` 成文，`server_detail` 是服务器原文（ADR-0048 L6）。 */
   runtime: { state: string; detail: string; detail_code?: string | null; server_detail?: string };
@@ -40,12 +48,53 @@ export interface AccountEdit {
   revision: number | null;
   draft: AccountDraft;
   secrets: { incoming?: string; outgoing?: string };
+  oauth_grant_id?: string | null;
 }
 export interface ProbeStage {
   ok: boolean;
   stage: string;
   /** 后端诊断原文（服务器回应摘要）。旧后端会清空或省略。 */
   detail?: string | null;
+  /** 后端稳定机器码（如 `oauth_smtp_disabled`、`oauth_imap_disabled`、`oauth_reauth_required`）。 */
+  detail_code?: string | null;
+}
+export interface OAuthStartRequest {
+  provider: string;
+  account_id?: string | null;
+  expected_revision?: number | null;
+  email_hint?: string | null;
+  client_id_override?: string | null;
+}
+export interface OAuthStartResult {
+  flow_id: string;
+  state: string;
+  expires_at: number;
+}
+export interface OAuthRecommendedEndpoint {
+  server: string;
+  port: number;
+  security: string;
+}
+export type OAuthStatusResult =
+  | { status: "pending"; flow_id: string; expires_at: number }
+  | { status: "exchanging"; flow_id: string; expires_at: number }
+  | {
+      status: "authorized";
+      flow_id: string;
+      oauth_grant_id: string;
+      provider: string;
+      email?: string | null;
+      account_kind: string;
+      recommended_imap?: OAuthRecommendedEndpoint | null;
+      recommended_smtp?: OAuthRecommendedEndpoint | null;
+      expires_at: number;
+    }
+  | { status: "failed"; flow_id: string; code: string }
+  | { status: "cancelled"; flow_id: string }
+  | { status: "expired"; flow_id: string };
+export interface OAuthCancelResult {
+  flow_id: string;
+  cancelled: boolean;
 }
 export interface Probe {
   incoming: ProbeStage;
@@ -233,6 +282,9 @@ export interface TestProxyResult {
 }
 export interface SettingsBridge {
   profiles(): Promise<AccountProfile[]>;
+  oauthStart?(request: OAuthStartRequest): Promise<OAuthStartResult>;
+  oauthStatus?(flowId: string): Promise<OAuthStatusResult>;
+  oauthCancel?(flowId: string): Promise<OAuthCancelResult>;
   probe(request: AccountEdit): Promise<Probe>;
   saveAccount(request: AccountEdit): Promise<AccountProfile>;
   accountAction(request: AccountAction): Promise<void>;

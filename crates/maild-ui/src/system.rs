@@ -46,6 +46,92 @@ pub fn validate_web_url(url: &str) -> Result<String, String> {
     Ok(parsed.to_string())
 }
 
+const MAX_OAUTH_AUTHORIZE_URL_BYTES: usize = 4096;
+
+/// OAuth2 授权跳转 URL 的严格 Rust 侧白名单校验（P1）：
+/// 不复用宽泛的 `validate_web_url`，而是锁定 provider 批准的固定 HTTPS 源站、端口与路径，
+/// 以及 PKCE S256 与本机 `http://127.0.0.1:<port>` 根路径回调，防止恶意或异常 daemon 重定向到任意站点。
+pub fn validate_oauth_authorize_url(provider: &str, url: &str) -> Result<String, String> {
+    if url.is_empty()
+        || url.len() > MAX_OAUTH_AUTHORIZE_URL_BYTES
+        || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("OAuth 授权链接长度或字符无效".into());
+    }
+    let parsed = tauri::Url::parse(url).map_err(|_| "OAuth 授权链接无法解析".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("OAuth 授权链接必须是 https".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("OAuth 授权链接不得携带用户信息".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("OAuth 授权链接不得包含 fragment".into());
+    }
+    let (expected_host, expected_path) = match provider.trim().to_ascii_lowercase().as_str() {
+        "microsoft" => ("login.microsoftonline.com", "/common/oauth2/v2.0/authorize"),
+        _ => return Err("不支持的 OAuth 服务商".into()),
+    };
+    if parsed.host_str() != Some(expected_host) {
+        return Err("OAuth 授权链接主机不在白名单内".into());
+    }
+    if parsed.port_or_known_default() != Some(443) || !matches!(parsed.port(), None | Some(443)) {
+        return Err("OAuth 授权链接端口无效".into());
+    }
+    if parsed.path() != expected_path {
+        return Err("OAuth 授权链接路径不在白名单内".into());
+    }
+
+    let mut response_type: Option<String> = None;
+    let mut client_id: Option<String> = None;
+    let mut redirect_uri: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut code_challenge: Option<String> = None;
+    let mut code_challenge_method: Option<String> = None;
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "response_type" => response_type = Some(value.into_owned()),
+            "client_id" => client_id = Some(value.into_owned()),
+            "redirect_uri" => redirect_uri = Some(value.into_owned()),
+            "state" => state = Some(value.into_owned()),
+            "code_challenge" => code_challenge = Some(value.into_owned()),
+            "code_challenge_method" => code_challenge_method = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    if response_type.as_deref() != Some("code")
+        || code_challenge_method.as_deref() != Some("S256")
+        || client_id.as_deref().is_none_or(str::is_empty)
+        || state.as_deref().is_none_or(str::is_empty)
+        || code_challenge.as_deref().is_none_or(str::is_empty)
+    {
+        return Err("OAuth 授权链接缺少必需的授权或 PKCE 参数".into());
+    }
+    let redirect = redirect_uri
+        .as_deref()
+        .ok_or_else(|| "OAuth 授权链接缺少 redirect_uri".to_string())?;
+    let parsed_redirect =
+        tauri::Url::parse(redirect).map_err(|_| "OAuth redirect_uri 无效".to_string())?;
+    if parsed_redirect.scheme() != "http"
+        || parsed_redirect.host_str() != Some("127.0.0.1")
+        || parsed_redirect.port().is_none()
+        || !parsed_redirect.username().is_empty()
+        || parsed_redirect.password().is_some()
+        || parsed_redirect.query().is_some()
+        || parsed_redirect.fragment().is_some()
+        || !matches!(parsed_redirect.path(), "" | "/")
+    {
+        return Err("OAuth redirect_uri 必须是本机 127.0.0.1 临时端口根路径".into());
+    }
+    Ok(parsed.to_string())
+}
+
+/// 校验并直接由 Rust 拉起系统浏览器访问 OAuth2 授权页；URL 绝不回传给 WebView。
+pub fn open_oauth_authorize_url(provider: &str, url: &str) -> Result<(), String> {
+    let validated = validate_oauth_authorize_url(provider, url)?;
+    open_external(&validated)
+}
+
 #[cfg(target_os = "macos")]
 fn launcher(url: &str) -> Command {
     let mut command = Command::new("open");
@@ -148,6 +234,44 @@ mod tests {
             "mailto:a@b.c",
         ] {
             assert!(validate_web_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn oauth_authorize_url_validation_locks_origin_path_pkce_and_loopback_redirect() {
+        let valid = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=305437cf-d1e2-42da-bb81-ac6eb5c4aa87&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&response_mode=query&scope=openid&state=abc123&code_challenge=xyz456&code_challenge_method=S256";
+        assert!(validate_oauth_authorize_url("microsoft", valid).is_ok());
+
+        let valid_explicit_443 = "https://login.microsoftonline.com:443/common/oauth2/v2.0/authorize?client_id=305437cf-d1e2-42da-bb81-ac6eb5c4aa87&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2F&state=abc123&code_challenge=xyz456&code_challenge_method=S256";
+        assert!(validate_oauth_authorize_url("microsoft", valid_explicit_443).is_ok());
+
+        assert!(validate_oauth_authorize_url("google", valid).is_err());
+        assert!(validate_oauth_authorize_url("", valid).is_err());
+
+        for bad in [
+            // Non-HTTPS
+            "http://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&state=s&code_challenge=c&code_challenge_method=S256",
+            // Unexpected host / lookalike host
+            "https://evil.example/common/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&state=s&code_challenge=c&code_challenge_method=S256",
+            "https://login.microsoftonline.com.evil.example/common/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&state=s&code_challenge=c&code_challenge_method=S256",
+            // Unexpected port
+            "https://login.microsoftonline.com:8443/common/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&state=s&code_challenge=c&code_challenge_method=S256",
+            // Unexpected path
+            "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&state=s&code_challenge=c&code_challenge_method=S256",
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize/extra?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&state=s&code_challenge=c&code_challenge_method=S256",
+            // Userinfo or fragment
+            "https://user@login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&state=s&code_challenge=c&code_challenge_method=S256",
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&state=s&code_challenge=c&code_challenge_method=S256#frag",
+            // Missing S256 / plain PKCE
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210&state=s&code_challenge=c&code_challenge_method=plain",
+            // Non-loopback or non-root redirect_uri
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=https%3A%2F%2Fevil.example&state=s&code_challenge=c&code_challenge_method=S256",
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=a&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcallback&state=s&code_challenge=c&code_challenge_method=S256",
+        ] {
+            assert!(
+                validate_oauth_authorize_url("microsoft", bad).is_err(),
+                "must reject {bad}"
+            );
         }
     }
 

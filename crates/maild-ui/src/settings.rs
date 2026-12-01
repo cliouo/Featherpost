@@ -2,7 +2,8 @@
 use crate::{Bridge, UiError, UiErrorCode};
 use maild_client::{
     AccountDraftInput, AccountProfileView, AddressView, CustomProxyConfig, CustomProxyUpdate,
-    NotificationStatus, PackagePreview, ProbeReportView, ProfilesResult, ProxyConfig,
+    NotificationStatus, OAuthCancelResult, OAuthRecommendedEndpoint, OAuthStartResult,
+    OAuthStatusResult, PackagePreview, ProbeReportView, ProfilesResult, ProxyConfig,
     ProxyConfigResult, ProxyConfigUpdate, ProxyEndpointInfo, ProxyPreferenceChanged, QuietHours,
     SystemProxySnapshot, TestProxyRequest, TestProxyResult,
 };
@@ -24,6 +25,8 @@ pub struct AccountEdit {
     pub revision: Option<u64>,
     pub draft: AccountDraftInput,
     pub secrets: Secrets,
+    #[serde(default)]
+    pub oauth_grant_id: Option<String>,
 }
 impl AccountEdit {
     fn params(&self) -> Result<Value, UiError> {
@@ -41,6 +44,21 @@ impl AccountEdit {
                 credentials[role] = json!(secret);
             }
         }
+        let oauth_grant_id = match self.oauth_grant_id.as_deref() {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 256
+                    || trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+                {
+                    return Err(UiError::invalid("oauth_grant_invalid", "OAuth2 授权凭据句柄无效。"));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        };
         let mut draft = json!(self.draft);
         // A full editor can explicitly remove SMTP; omission means unchanged in the core API.
         if self.draft.outgoing.is_none() {
@@ -55,9 +73,16 @@ impl AccountEdit {
             if credentials.as_object().is_some_and(|c| !c.is_empty()) {
                 p["credentials"] = credentials;
             }
+            if let Some(grant_id) = oauth_grant_id {
+                p["oauth_grant_id"] = json!(grant_id);
+            }
             Ok(p)
         } else {
-            Ok(json!({"draft":draft,"credentials":credentials}))
+            let mut p = json!({"draft":draft,"credentials":credentials});
+            if let Some(grant_id) = oauth_grant_id {
+                p["oauth_grant_id"] = json!(grant_id);
+            }
+            Ok(p)
         }
     }
 }
@@ -674,6 +699,20 @@ pub(crate) fn proxy_error(method: &str, error: maild_client::ClientError) -> UiE
 /// Never log server text here: probe responses and errors can contain credentials echoed by peers.
 pub(crate) fn management_error(error: maild_client::ClientError) -> UiError {
     use maild_client::ErrorKind;
+    let is_unsupported_platform = error.rpc_code == Some(-32013)
+        && error
+            .rpc_data
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str)
+            == Some("unsupported_platform");
+    if is_unsupported_platform {
+        return UiError {
+            code: UiErrorCode::Failed,
+            reason: "oauth_platform_unsupported",
+            message: "当前平台暂不支持 OAuth2 凭据安全存储。".into(),
+        };
+    }
     let (code, reason, message) = match (error.kind, error.rpc_code) {
         (ErrorKind::Connection, _) => (
             UiErrorCode::Offline,
@@ -727,6 +766,375 @@ pub(crate) fn management_error(error: maild_client::ClientError) -> UiError {
         message: message.into(),
     }
 }
+
+// —— OAuth2 授权流程桥接（PR 3：严禁向 WebView 暴露令牌或原始 authorize_url） ——
+
+const MAX_OAUTH_FLOW_ID_BYTES: usize = 128;
+const MAX_OAUTH_EMAIL_HINT_BYTES: usize = 320;
+
+/// WebView 提交的 OAuth2 授权启动参数。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiOAuthStartRequest {
+    pub provider: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub email_hint: Option<String>,
+    #[serde(default)]
+    pub client_id_override: Option<String>,
+}
+
+/// `ui_oauth_start` 返回给 WebView 的安全结果：只含 `flow_id`、`state` 与 `expires_at`；
+/// `authorize_url` 由 Rust 侧严格校验并直接拉起系统浏览器，绝不下发给 JS。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiOAuthStartResult {
+    pub flow_id: String,
+    pub state: &'static str,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiOAuthRecommendedEndpoint {
+    pub server: String,
+    pub port: u16,
+    pub security: String,
+}
+
+impl From<OAuthRecommendedEndpoint> for UiOAuthRecommendedEndpoint {
+    fn from(ep: OAuthRecommendedEndpoint) -> Self {
+        Self {
+            server: ep.server,
+            port: ep.port,
+            security: ep.security,
+        }
+    }
+}
+
+/// `ui_oauth_status` 返回给 WebView 的安全状态视图：绝不含令牌、授权码或上游原始错误文本。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum UiOAuthStatusResult {
+    Pending {
+        flow_id: String,
+        expires_at: u64,
+    },
+    Exchanging {
+        flow_id: String,
+        expires_at: u64,
+    },
+    Authorized {
+        flow_id: String,
+        oauth_grant_id: String,
+        provider: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
+        account_kind: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recommended_imap: Option<UiOAuthRecommendedEndpoint>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recommended_smtp: Option<UiOAuthRecommendedEndpoint>,
+        expires_at: u64,
+    },
+    Failed {
+        flow_id: String,
+        code: String,
+    },
+    Cancelled {
+        flow_id: String,
+    },
+    Expired {
+        flow_id: String,
+    },
+}
+
+fn sanitize_oauth_flow_error_code(code: &str) -> String {
+    match code {
+        "access_denied"
+        | "consent_required"
+        | "provider_error"
+        | "provider_unavailable"
+        | "rate_limited"
+        | "network_failed"
+        | "tls_failed"
+        | "proxy_failed"
+        | "timeout"
+        | "redirect_rejected"
+        | "response_too_large"
+        | "invalid_response"
+        | "missing_refresh_token"
+        | "missing_scope"
+        | "credential_oversize"
+        | "id_token_invalid"
+        | "account_mismatch" => code.to_string(),
+        _ => "provider_error".to_string(),
+    }
+}
+
+fn sanitize_oauth_account_kind(kind: &str) -> String {
+    match kind {
+        "personal" | "work_or_school" | "generic" => kind.to_string(),
+        _ => "generic".to_string(),
+    }
+}
+
+fn sanitize_oauth_email(email: Option<String>) -> Option<String> {
+    let raw = email?;
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+        .take(MAX_OAUTH_EMAIL_HINT_BYTES)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+impl From<OAuthStatusResult> for UiOAuthStatusResult {
+    fn from(status: OAuthStatusResult) -> Self {
+        match status {
+            OAuthStatusResult::Pending {
+                flow_id,
+                expires_at,
+            } => Self::Pending {
+                flow_id,
+                expires_at,
+            },
+            OAuthStatusResult::Exchanging {
+                flow_id,
+                expires_at,
+            } => Self::Exchanging {
+                flow_id,
+                expires_at,
+            },
+            OAuthStatusResult::Authorized {
+                flow_id,
+                oauth_grant_id,
+                provider,
+                email,
+                account_kind,
+                recommended_imap,
+                recommended_smtp,
+                expires_at,
+                ..
+            } => Self::Authorized {
+                flow_id,
+                oauth_grant_id,
+                provider,
+                email: sanitize_oauth_email(email),
+                account_kind: sanitize_oauth_account_kind(&account_kind),
+                recommended_imap: recommended_imap.map(UiOAuthRecommendedEndpoint::from),
+                recommended_smtp: recommended_smtp.map(UiOAuthRecommendedEndpoint::from),
+                expires_at,
+            },
+            OAuthStatusResult::Failed { flow_id, code, .. } => Self::Failed {
+                flow_id,
+                code: sanitize_oauth_flow_error_code(&code),
+            },
+            OAuthStatusResult::Cancelled { flow_id } => Self::Cancelled { flow_id },
+            OAuthStatusResult::Expired { flow_id } => Self::Expired { flow_id },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiOAuthCancelResult {
+    pub flow_id: String,
+    pub cancelled: bool,
+}
+
+impl From<OAuthCancelResult> for UiOAuthCancelResult {
+    fn from(result: OAuthCancelResult) -> Self {
+        Self {
+            flow_id: result.flow_id,
+            cancelled: result.cancelled,
+        }
+    }
+}
+
+pub(crate) fn is_valid_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_oauth_flow_id(flow_id: &str) -> Result<String, UiError> {
+    let trimmed = flow_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_OAUTH_FLOW_ID_BYTES
+        || trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(UiError::invalid(
+            "oauth_params_invalid",
+            "OAuth2 请求参数无效。",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_oauth_start_request(request: &UiOAuthStartRequest) -> Result<(String, Value), UiError> {
+    let provider = request.provider.trim().to_ascii_lowercase();
+    if provider != "microsoft" {
+        return Err(UiError::invalid(
+            "oauth_provider_unsupported",
+            "当前不支持该 OAuth2 服务商。",
+        ));
+    }
+    let mut params = json!({ "provider": provider });
+    match (request.account_id.as_deref(), request.expected_revision) {
+        (None, None) => {}
+        (Some(id), Some(rev)) if !id.trim().is_empty() && rev > 0 => {
+            let trimmed_id = id.trim();
+            if trimmed_id.len() > 128
+                || trimmed_id
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace())
+            {
+                return Err(UiError::invalid(
+                    "oauth_params_invalid",
+                    "OAuth2 请求参数无效。",
+                ));
+            }
+            params["account_id"] = json!(trimmed_id);
+            params["expected_revision"] = json!(rev);
+        }
+        _ => {
+            return Err(UiError::invalid(
+                "account_revision_missing",
+                "账户版本缺失，请重新载入。",
+            ));
+        }
+    }
+    if let Some(raw_hint) = request.email_hint.as_deref() {
+        let hint = raw_hint.trim();
+        if !hint.is_empty() {
+            if hint.len() > MAX_OAUTH_EMAIL_HINT_BYTES
+                || hint.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            {
+                return Err(UiError::invalid(
+                    "oauth_params_invalid",
+                    "OAuth2 请求参数无效。",
+                ));
+            }
+            params["email_hint"] = json!(hint);
+        }
+    }
+    if let Some(raw_client_id) = request.client_id_override.as_deref() {
+        let client_id = raw_client_id.trim();
+        if !client_id.is_empty() {
+            if !is_valid_uuid(client_id) {
+                return Err(UiError::invalid(
+                    "oauth_client_id_invalid",
+                    "自定义 Client ID 必须是有效的 UUID。",
+                ));
+            }
+            params["client_id_override"] = json!(client_id);
+        }
+    }
+    Ok((provider, params))
+}
+
+/// OAuth2 RPC 错误投影：绝不打印 `error.message`（防回显敏感信息），只记录安全元信息；
+/// 同时识别旧版 daemon（`-32601` 或对未知方法 fail-closed 的 `-32016 仅限用户主体`）与不支持凭据库的平台。
+pub(crate) fn oauth_error(method: &str, error: maild_client::ClientError) -> UiError {
+    use maild_client::ErrorKind;
+    eprintln!(
+        "[maild-ui] {method} 失败: kind={}, code={:?}",
+        error.kind.as_str(),
+        error.rpc_code
+    );
+    let unsupported_daemon = error.rpc_code == Some(-32601)
+        || (error.rpc_code == Some(-32016) && error.message.contains("仅限用户主体"));
+    if unsupported_daemon {
+        return UiError {
+            code: UiErrorCode::Failed,
+            reason: "oauth_unsupported",
+            message: "后台版本不支持 OAuth2 登录，请更新后台后重试。".into(),
+        };
+    }
+    let unsupported_platform = error.rpc_code == Some(-32013)
+        && error
+            .rpc_data
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str)
+            == Some("unsupported_platform");
+    if unsupported_platform {
+        return UiError {
+            code: UiErrorCode::Failed,
+            reason: "oauth_platform_unsupported",
+            message: "当前平台暂不支持 OAuth2 凭据安全存储。".into(),
+        };
+    }
+    let (code, reason, message) = match (error.kind, error.rpc_code) {
+        (ErrorKind::Connection, _) => (
+            UiErrorCode::Offline,
+            "management_offline",
+            "后台连接不可用。若刚提交过变更，请先刷新确认结果，不要重复提交。",
+        ),
+        (_, Some(-32016)) => (
+            UiErrorCode::Denied,
+            "management_denied",
+            "当前前端没有管理这项功能的授权。",
+        ),
+        (_, Some(-32010)) => {
+            if method == "oauthStart" {
+                (
+                    UiErrorCode::NotFound,
+                    "account_missing",
+                    "账户已不存在或已移除，请刷新列表。",
+                )
+            } else {
+                (
+                    UiErrorCode::NotFound,
+                    "oauth_flow_not_found",
+                    "OAuth2 授权流程已失效或不存在，请重新发起。",
+                )
+            }
+        }
+        (_, Some(-32011)) => (
+            UiErrorCode::Conflict,
+            "oauth_flow_conflict",
+            "OAuth2 授权请求冲突或正在进行的授权过多，请刷新或稍后重试。",
+        ),
+        (_, Some(-32013)) => (
+            UiErrorCode::Failed,
+            "credential_store_locked",
+            "无法访问系统凭据库，请解锁后重试。",
+        ),
+        (_, Some(-32001)) => (
+            UiErrorCode::Failed,
+            "oauth_unavailable",
+            "OAuth2 授权服务暂时不可用，请稍后重试。",
+        ),
+        (_, Some(-32602)) => (
+            UiErrorCode::Invalid,
+            "oauth_params_invalid",
+            "OAuth2 请求参数无效。",
+        ),
+        _ => (
+            UiErrorCode::Failed,
+            "oauth_failed",
+            "OAuth2 授权操作未完成，请稍后重试。",
+        ),
+    };
+    UiError {
+        code,
+        reason,
+        message: message.into(),
+    }
+}
 /// 账户页只拿成文所需的部分：daemon 拼的中文整句 `detail` 照旧不过桥；离线原因的稳定 code 与
 /// 服务器原文（ADR-0048 L6）过桥，原文同探测诊断一样再去控制字符、限长。
 fn profile(mut p: AccountProfileView) -> AccountProfileView {
@@ -752,6 +1160,78 @@ impl Bridge {
             .management_call("listAccountProfiles", json!({}))
             .await?;
         Ok(r.profiles.into_iter().map(profile).collect())
+    }
+    /// 经已鉴权 management IPC 启动 OAuth2 授权，在 Rust 侧严格校验源站与路径后直接拉起系统浏览器，
+    /// 仅向 WebView 返回 `{ flow_id, state, expires_at }`（绝不暴露令牌或原始 authorize_url）。
+    pub async fn oauth_start(
+        &self,
+        request: UiOAuthStartRequest,
+    ) -> Result<UiOAuthStartResult, UiError> {
+        self.oauth_start_with_opener(request, crate::system::open_external)
+            .await
+    }
+
+    pub async fn oauth_start_with_opener(
+        &self,
+        request: UiOAuthStartRequest,
+        open_browser: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<UiOAuthStartResult, UiError> {
+        let (provider, params) = validate_oauth_start_request(&request)?;
+        self.guard("oauthStart")?;
+        let started: OAuthStartResult = self
+            .handle()
+            .request_typed("oauthStart", params)
+            .await
+            .map_err(|error| oauth_error("oauthStart", error))?;
+        let validated_url =
+            match crate::system::validate_oauth_authorize_url(&provider, &started.authorize_url) {
+                Ok(url) => url,
+                Err(_) => {
+                    eprintln!("[maild-ui] oauthStart 授权链接未通过源站白名单校验，已取消本次流程");
+                    let _ = self.oauth_cancel(&started.flow_id).await;
+                    return Err(UiError {
+                        code: UiErrorCode::Failed,
+                        reason: "oauth_authorize_url_rejected",
+                        message: "后台返回的 OAuth2 授权链接未通过安全校验，已中止。".into(),
+                    });
+                }
+            };
+        if open_browser(&validated_url).is_err() {
+            eprintln!("[maild-ui] oauthStart 无法打开系统浏览器，已取消本次流程");
+            let _ = self.oauth_cancel(&started.flow_id).await;
+            return Err(UiError {
+                code: UiErrorCode::Failed,
+                reason: "browser_failed",
+                message: "无法打开系统浏览器。".into(),
+            });
+        }
+        Ok(UiOAuthStartResult {
+            flow_id: started.flow_id,
+            state: "pending",
+            expires_at: started.expires_at,
+        })
+    }
+
+    pub async fn oauth_status(&self, flow_id: &str) -> Result<UiOAuthStatusResult, UiError> {
+        let flow_id = validate_oauth_flow_id(flow_id)?;
+        self.guard("oauthStatus")?;
+        let status: OAuthStatusResult = self
+            .handle()
+            .request_typed("oauthStatus", json!({ "flow_id": flow_id }))
+            .await
+            .map_err(|error| oauth_error("oauthStatus", error))?;
+        Ok(UiOAuthStatusResult::from(status))
+    }
+
+    pub async fn oauth_cancel(&self, flow_id: &str) -> Result<UiOAuthCancelResult, UiError> {
+        let flow_id = validate_oauth_flow_id(flow_id)?;
+        self.guard("oauthCancel")?;
+        let result: OAuthCancelResult = self
+            .handle()
+            .request_typed("oauthCancel", json!({ "flow_id": flow_id }))
+            .await
+            .map_err(|error| oauth_error("oauthCancel", error))?;
+        Ok(UiOAuthCancelResult::from(result))
     }
     pub async fn settings_probe(
         &self,
@@ -1310,5 +1790,243 @@ mod tests {
             ..Default::default()
         })
         .is_ok());
+    }
+
+    #[test]
+    fn account_edit_passes_oauth_grant_id_and_rejects_invalid_values() {
+        let draft = maild_client::AccountDraftInput {
+            display_name: "Outlook".into(),
+            address: "alice@outlook.com".into(),
+            incoming: maild_client::IncomingInput::imap_oauth2(
+                "outlook.office365.com",
+                993,
+                "implicit",
+                "alice@outlook.com",
+                "INBOX",
+                true,
+                60,
+            ),
+            outgoing: Some(maild_client::OutgoingInput::smtp_oauth2(
+                "smtp-mail.outlook.com",
+                587,
+                "starttls",
+                "alice@outlook.com",
+            )),
+        };
+
+        let create = AccountEdit {
+            id: None,
+            revision: None,
+            draft: draft.clone(),
+            secrets: Secrets::default(),
+            oauth_grant_id: Some("oauth_grant_abc123".into()),
+        };
+        let create_params = create.params().unwrap();
+        assert_eq!(create_params["oauth_grant_id"], "oauth_grant_abc123");
+
+        let update = AccountEdit {
+            id: Some("acct_1".into()),
+            revision: Some(3),
+            draft: draft.clone(),
+            secrets: Secrets::default(),
+            oauth_grant_id: Some("oauth_grant_xyz789".into()),
+        };
+        let update_params = update.params().unwrap();
+        assert_eq!(update_params["id"], "acct_1");
+        assert_eq!(update_params["expected_revision"], 3);
+        assert_eq!(update_params["oauth_grant_id"], "oauth_grant_xyz789");
+
+        let no_grant = AccountEdit {
+            id: None,
+            revision: None,
+            draft: draft.clone(),
+            secrets: Secrets::default(),
+            oauth_grant_id: None,
+        };
+        assert!(no_grant.params().unwrap().get("oauth_grant_id").is_none());
+
+        let bad_grant = AccountEdit {
+            id: None,
+            revision: None,
+            draft,
+            secrets: Secrets::default(),
+            oauth_grant_id: Some("bad\ngrant".into()),
+        };
+        assert_eq!(bad_grant.params().unwrap_err().reason, "oauth_grant_invalid");
+    }
+
+    #[test]
+    fn oauth_start_validation_checks_provider_uuid_and_reauth_pair() {
+        let ok = validate_oauth_start_request(&UiOAuthStartRequest {
+            provider: "microsoft".into(),
+            account_id: None,
+            expected_revision: None,
+            email_hint: Some("alice@contoso.com".into()),
+            client_id_override: Some("305437cf-d1e2-42da-bb81-ac6eb5c4aa87".into()),
+        })
+        .unwrap();
+        assert_eq!(ok.0, "microsoft");
+        assert_eq!(ok.1["email_hint"], "alice@contoso.com");
+        assert_eq!(
+            ok.1["client_id_override"],
+            "305437cf-d1e2-42da-bb81-ac6eb5c4aa87"
+        );
+
+        assert_eq!(
+            validate_oauth_start_request(&UiOAuthStartRequest {
+                provider: "gmail".into(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .reason,
+            "oauth_provider_unsupported"
+        );
+        assert_eq!(
+            validate_oauth_start_request(&UiOAuthStartRequest {
+                provider: "microsoft".into(),
+                client_id_override: Some("not-a-uuid".into()),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .reason,
+            "oauth_client_id_invalid"
+        );
+        assert_eq!(
+            validate_oauth_start_request(&UiOAuthStartRequest {
+                provider: "microsoft".into(),
+                account_id: Some("acct_1".into()),
+                expected_revision: None,
+                ..Default::default()
+            })
+            .unwrap_err()
+            .reason,
+            "account_revision_missing"
+        );
+    }
+
+    #[test]
+    fn oauth_errors_handle_old_daemon_unsupported_platform_and_redact_upstream_text() {
+        let rpc = |code: i64, msg: &str, data: Option<Value>| maild_client::ClientError {
+            kind: maild_client::ErrorKind::Rpc,
+            message: msg.into(),
+            rpc_code: Some(code),
+            rpc_data: data,
+        };
+        // Old daemon: -32601 or fail-closed -32016 "该方法仅限用户主体"
+        let old1 = oauth_error("oauthStart", rpc(-32601, "Method not found", None));
+        assert_eq!((old1.code, old1.reason), (UiErrorCode::Failed, "oauth_unsupported"));
+        let old2 = oauth_error(
+            "oauthStart",
+            rpc(-32016, "该方法仅限用户主体 (secret-leak-marker)", None),
+        );
+        assert_eq!((old2.code, old2.reason), (UiErrorCode::Failed, "oauth_unsupported"));
+        assert!(!old2.message.contains("secret-leak-marker"));
+
+        // Genuine permission denial
+        let denied = oauth_error("oauthStart", rpc(-32016, "missing accounts_manage", None));
+        assert_eq!((denied.code, denied.reason), (UiErrorCode::Denied, "management_denied"));
+
+        // Platform credential store unsupported (Windows/Linux)
+        let platform = oauth_error(
+            "oauthStart",
+            rpc(-32013, "unsupported", Some(json!({ "code": "unsupported_platform" }))),
+        );
+        assert_eq!(
+            (platform.code, platform.reason),
+            (UiErrorCode::Failed, "oauth_platform_unsupported")
+        );
+        let mgmt_platform = management_error(rpc(
+            -32013,
+            "unsupported",
+            Some(json!({ "code": "unsupported_platform" })),
+        ));
+        assert_eq!(mgmt_platform.reason, "oauth_platform_unsupported");
+
+        // Keychain locked
+        let locked = oauth_error("oauthStart", rpc(-32013, "keychain locked", None));
+        assert_eq!(
+            (locked.code, locked.reason),
+            (UiErrorCode::Failed, "credential_store_locked")
+        );
+
+        // Flow missing vs account missing
+        assert_eq!(
+            oauth_error("oauthStatus", rpc(-32010, "missing", None)).reason,
+            "oauth_flow_not_found"
+        );
+        assert_eq!(
+            oauth_error("oauthStart", rpc(-32010, "missing", None)).reason,
+            "account_missing"
+        );
+        assert_eq!(
+            oauth_error("oauthStart", rpc(-32011, "conflict", None)).reason,
+            "oauth_flow_conflict"
+        );
+        assert_eq!(
+            oauth_error("oauthStart", rpc(-32001, "shutting down", None)).reason,
+            "oauth_unavailable"
+        );
+        assert_eq!(
+            oauth_error("oauthStart", rpc(-32602, "bad", None)).reason,
+            "oauth_params_invalid"
+        );
+        assert_eq!(
+            oauth_error("oauthStart", maild_client::ClientError::connection("down")).reason,
+            "management_offline"
+        );
+    }
+
+    #[test]
+    fn oauth_status_projection_never_leaks_raw_messages_or_unknown_codes() {
+        let failed = UiOAuthStatusResult::from(OAuthStatusResult::Failed {
+            flow_id: "oauth_flow_1".into(),
+            code: "unknown_upstream_code".into(),
+            message: "raw upstream secret_token=xyz".into(),
+        });
+        let json_str = serde_json::to_string(&failed).unwrap();
+        assert!(!json_str.contains("secret_token"), "{json_str}");
+        assert!(!json_str.contains("raw upstream"), "{json_str}");
+        assert!(json_str.contains("\"code\":\"provider_error\""), "{json_str}");
+
+        let start = UiOAuthStartResult {
+            flow_id: "oauth_flow_1".into(),
+            state: "pending",
+            expires_at: 1_760_000_000,
+        };
+        let start_val = serde_json::to_value(&start).unwrap();
+        assert_eq!(
+            start_val,
+            json!({
+                "flow_id": "oauth_flow_1",
+                "state": "pending",
+                "expires_at": 1_760_000_000_u64,
+            })
+        );
+    }
+
+    #[test]
+    fn oauth_commands_are_wired_in_build_rs_lib_rs_and_main_window_capability_only() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let build_rs = std::fs::read_to_string(manifest_dir.join("build.rs")).unwrap();
+        let lib_rs = std::fs::read_to_string(manifest_dir.join("src/lib.rs")).unwrap();
+        let main_cap: Value = serde_json::from_str(
+            &std::fs::read_to_string(manifest_dir.join("capabilities/main.json")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(main_cap["windows"], json!(["main"]));
+        let perms = main_cap["permissions"].as_array().unwrap();
+        for (cmd, perm) in [
+            ("ui_oauth_start", "allow-ui-oauth-start"),
+            ("ui_oauth_status", "allow-ui-oauth-status"),
+            ("ui_oauth_cancel", "allow-ui-oauth-cancel"),
+        ] {
+            assert!(build_rs.contains(&format!("\"{cmd}\"")), "build.rs missing {cmd}");
+            assert!(lib_rs.contains(&format!("commands::{cmd}")), "lib.rs missing {cmd}");
+            assert!(
+                perms.iter().any(|p| p.as_str() == Some(perm)),
+                "capabilities/main.json missing {perm}"
+            );
+        }
     }
 }

@@ -186,6 +186,9 @@ pub fn run_with_launch_options(
         })
         .invoke_handler(tauri::generate_handler![
             commands::ui_settings_profiles,
+            commands::ui_oauth_start,
+            commands::ui_oauth_status,
+            commands::ui_oauth_cancel,
             commands::ui_settings_probe,
             commands::ui_settings_save_account,
             commands::ui_settings_account_action,

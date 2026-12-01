@@ -58,7 +58,9 @@ footprint_bench`），完整口径与原始数据见 [docs/testing/README.md](do
 
 ### 日常收发
 
-- **10 秒添加邮箱**：内置主流服务商知识库（Gmail、Outlook、iCloud、QQ、163 等）零网络给出 IMAP/SMTP 配置，
+- **10 秒添加邮箱**：内置主流服务商知识库（Gmail、Outlook / Microsoft 365、iCloud、QQ、163 等）零网络给出 IMAP/SMTP 配置，
+  内置 **Outlook / Hotmail 与 Microsoft 365 一键 OAuth2 登录**（支持自定义工作/学校域、组织禁用 SMTP AUTH 时的仅收信模式、
+  过期一键重授权与高级自定义 `client_id` 覆盖，见 [docs/outlook-oauth2.md](docs/outlook-oauth2.md)）；
   自定义域名才做有界探测，并拒绝 IP 字面量与内网目标（[ADR-0042](docs/decisions/0042-smtp-implicit-tls-auth-and-autodiscovery.md)）。
 - **智能验证码**：结合上下文识别验证码，通知里一键复制；新邮件通知按账户限流、敏感内容可脱敏
   （[ADR-0043](docs/decisions/0043-persistent-rules-and-smart-notifications.md)）。
