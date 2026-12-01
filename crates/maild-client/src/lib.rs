@@ -3731,6 +3731,137 @@ impl StreamConnection {
         .map(|_| ())
     }
 
+    /// 在本长连接上发送请求并将 `result` 反序列化为目标类型（忽略中途推送通知）。
+    pub async fn call_typed<T: serde::de::DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, ClientError> {
+        let value = self.call(method, params, |_| {}).await?;
+        serde_json::from_value(value)
+            .map_err(|error| ClientError::rpc(format!("{method} 响应解码失败: {error}")))
+    }
+
+    /// 在同一长连接上查询账户列表。
+    pub async fn list_account_profiles(
+        &mut self,
+        include_archived: bool,
+    ) -> Result<ProfilesResult, ClientError> {
+        let result: ProfilesResult = self
+            .call_typed(
+                "listAccountProfiles",
+                json!({ "include_archived": include_archived }),
+            )
+            .await?;
+        validate_profiles_result(&result)
+            .map_err(|error| ClientError::rpc(format!("listAccountProfiles 响应无效: {error}")))?;
+        Ok(result)
+    }
+
+    /// 在本长连接会话上发起 OAuth2 授权流程（返回 `flow_id` 与安全授权 URL，不含任何令牌）。
+    pub async fn oauth_start(
+        &mut self,
+        req: &OAuthStartRequest,
+    ) -> Result<OAuthStartResult, ClientError> {
+        if req.provider.trim().is_empty() {
+            return Err(ClientError::rpc("provider 不能为空"));
+        }
+        let params = serde_json::to_value(req)
+            .map_err(|error| ClientError::rpc(format!("oauthStart 参数编码失败: {error}")))?;
+        self.call_typed("oauthStart", params).await
+    }
+
+    /// 查询本长连接会话发起的 OAuth2 授权状态。
+    pub async fn oauth_status(&mut self, flow_id: &str) -> Result<OAuthStatusResult, ClientError> {
+        if flow_id.is_empty() {
+            return Err(ClientError::rpc("flow_id 不能为空"));
+        }
+        self.call_typed("oauthStatus", json!({ "flow_id": flow_id }))
+            .await
+    }
+
+    /// 取消本长连接会话发起的 OAuth2 授权流程。
+    pub async fn oauth_cancel(&mut self, flow_id: &str) -> Result<OAuthCancelResult, ClientError> {
+        if flow_id.is_empty() {
+            return Err(ClientError::rpc("flow_id 不能为空"));
+        }
+        self.call_typed("oauthCancel", json!({ "flow_id": flow_id }))
+            .await
+    }
+
+    /// 在同一长连接上借用 `oauth_grant_id` 探测收发连通性（不消费句柄）。
+    pub async fn probe_account_with_oauth(
+        &mut self,
+        draft: &AccountDraftInput,
+        oauth_grant_id: &str,
+        target: Option<(&str, u64)>,
+    ) -> Result<ProbeReportView, ClientError> {
+        validate_draft_input(draft).map_err(|error| ClientError::rpc(error.to_string()))?;
+        if oauth_grant_id.is_empty() {
+            return Err(ClientError::rpc("oauth_grant_id 不能为空"));
+        }
+        let mut params = json!({
+            "draft": draft,
+            "credentials": {},
+            "oauth_grant_id": oauth_grant_id,
+        });
+        if let Some((id, expected_revision)) = target {
+            if id.is_empty() || expected_revision < 1 {
+                return Err(ClientError::rpc("id/expected_revision 无效"));
+            }
+            params["id"] = json!(id);
+            params["expected_revision"] = json!(expected_revision);
+        }
+        self.call_typed("probeAccount", params).await
+    }
+
+    /// 在同一长连接上原子认领并消费 `oauth_grant_id` 创建新账户。
+    pub async fn create_account_with_oauth(
+        &mut self,
+        draft: &AccountDraftInput,
+        oauth_grant_id: &str,
+    ) -> Result<CreateAccountResult, ClientError> {
+        validate_draft_input(draft).map_err(|error| ClientError::rpc(error.to_string()))?;
+        if oauth_grant_id.is_empty() {
+            return Err(ClientError::rpc("oauth_grant_id 不能为空"));
+        }
+        self.call_typed(
+            "createAccount",
+            json!({
+                "draft": draft,
+                "credentials": {},
+                "oauth_grant_id": oauth_grant_id,
+            }),
+        )
+        .await
+    }
+
+    /// 在同一长连接上原子认领并消费 `oauth_grant_id` 重授权或更新既有账户。
+    pub async fn update_account_with_oauth(
+        &mut self,
+        id: &str,
+        expected_revision: u64,
+        patch: &UpdatePatchInput,
+        oauth_grant_id: &str,
+    ) -> Result<AccountProfileView, ClientError> {
+        if id.is_empty() || expected_revision < 1 {
+            return Err(ClientError::rpc("id/expected_revision 无效"));
+        }
+        if oauth_grant_id.is_empty() {
+            return Err(ClientError::rpc("oauth_grant_id 不能为空"));
+        }
+        self.call_typed(
+            "updateAccount",
+            json!({
+                "id": id,
+                "expected_revision": expected_revision,
+                "patch": patch,
+                "oauth_grant_id": oauth_grant_id,
+            }),
+        )
+        .await
+    }
+
     async fn call_request<F>(
         &mut self,
         request: Value,
@@ -4102,6 +4233,9 @@ pub struct IncomingView {
     /// kind=plugin 时的受托插件 id。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// 认证方式：OAuth2 账户为 `"oauth2"`；密码账户省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 fn default_view_poll_secs() -> u64 {
@@ -4125,6 +4259,16 @@ pub struct OutgoingView {
     /// incoming | separate | <unknown>；委托态缺省为空。
     #[serde(default)]
     pub credential: String,
+    /// 认证方式：OAuth2 账户为 `"oauth2"`；密码账户省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct OAuthProfileView {
+    pub provider: String,
+    pub client_id: String,
+    pub issuer: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -4162,6 +4306,8 @@ pub struct AccountProfileView {
     pub incoming: IncomingView,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outgoing: Option<OutgoingView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthProfileView>,
     pub credentials: CredentialsView,
     pub runtime: RuntimeView,
 }
@@ -4178,6 +4324,87 @@ pub struct ProbeOutcomeView {
     pub ok: bool,
     #[serde(default)]
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_code: Option<String>,
+}
+
+// —— OAuth2 授权流程 DTO（PR 2） ——
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+pub struct OAuthStartRequest {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_override: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct OAuthStartResult {
+    pub flow_id: String,
+    pub provider: String,
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct OAuthRecommendedEndpoint {
+    pub server: String,
+    pub port: u16,
+    pub security: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum OAuthStatusResult {
+    Pending {
+        flow_id: String,
+        expires_at: u64,
+    },
+    Exchanging {
+        flow_id: String,
+        expires_at: u64,
+    },
+    Authorized {
+        flow_id: String,
+        oauth_grant_id: String,
+        provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
+        issuer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject_hint: Option<String>,
+        account_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recommended_imap: Option<OAuthRecommendedEndpoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recommended_smtp: Option<OAuthRecommendedEndpoint>,
+        expires_at: u64,
+    },
+    Failed {
+        flow_id: String,
+        code: String,
+        #[serde(default)]
+        message: String,
+    },
+    Cancelled {
+        flow_id: String,
+    },
+    Expired {
+        flow_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct OAuthCancelResult {
+    pub flow_id: String,
+    pub cancelled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -4214,6 +4441,8 @@ pub enum IncomingInput {
         mailbox: String,
         idle: bool,
         poll_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
     },
     Plugin {
         provider: String,
@@ -4239,6 +4468,28 @@ impl IncomingInput {
             mailbox: mailbox.into(),
             idle,
             poll_secs,
+            auth: None,
+        }
+    }
+
+    pub fn imap_oauth2(
+        server: impl Into<String>,
+        port: u16,
+        security: impl Into<String>,
+        username: impl Into<String>,
+        mailbox: impl Into<String>,
+        idle: bool,
+        poll_secs: u64,
+    ) -> Self {
+        Self::Imap {
+            server: server.into(),
+            port,
+            security: security.into(),
+            username: username.into(),
+            mailbox: mailbox.into(),
+            idle,
+            poll_secs,
+            auth: Some("oauth2".into()),
         }
     }
 
@@ -4260,6 +4511,8 @@ pub enum OutgoingInput {
         username: String,
         /// incoming | separate
         credential: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
     },
     Plugin {
         provider: String,
@@ -4280,6 +4533,23 @@ impl OutgoingInput {
             security: security.into(),
             username: username.into(),
             credential: credential.into(),
+            auth: None,
+        }
+    }
+
+    pub fn smtp_oauth2(
+        server: impl Into<String>,
+        port: u16,
+        security: impl Into<String>,
+        username: impl Into<String>,
+    ) -> Self {
+        Self::Smtp {
+            server: server.into(),
+            port,
+            security: security.into(),
+            username: username.into(),
+            credential: "incoming".into(),
+            auth: Some("oauth2".into()),
         }
     }
 
@@ -4369,6 +4639,15 @@ fn validate_bounded_text(
     Ok(())
 }
 
+fn validate_auth_method(field: &'static str, auth: Option<&str>) -> Result<(), AccountValidationError> {
+    if let Some(value) = auth {
+        if !matches!(value, "password" | "oauth2") {
+            return Err(account_error(field, "只允许 password 或 oauth2"));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_incoming_input(incoming: &IncomingInput) -> Result<(), AccountValidationError> {
     match incoming {
         IncomingInput::Imap {
@@ -4378,6 +4657,7 @@ pub fn validate_incoming_input(incoming: &IncomingInput) -> Result<(), AccountVa
             username,
             mailbox,
             poll_secs,
+            auth,
             ..
         } => {
             validate_bounded_text("incoming.server", server, MAX_ACCOUNT_HOST_BYTES)?;
@@ -4393,6 +4673,7 @@ pub fn validate_incoming_input(incoming: &IncomingInput) -> Result<(), AccountVa
             if *poll_secs < 1 {
                 return Err(account_error("incoming.poll_secs", "必须 ≥ 1"));
             }
+            validate_auth_method("incoming.auth", auth.as_deref())?;
         }
         IncomingInput::Plugin {
             provider,
@@ -4415,6 +4696,7 @@ pub fn validate_outgoing_input(outgoing: &OutgoingInput) -> Result<(), AccountVa
             security,
             username,
             credential,
+            auth,
         } => {
             validate_bounded_text("outgoing.server", server, MAX_ACCOUNT_HOST_BYTES)?;
             if server.chars().any(|c| c.is_whitespace()) {
@@ -4426,6 +4708,13 @@ pub fn validate_outgoing_input(outgoing: &OutgoingInput) -> Result<(), AccountVa
             validate_security_mode(security)?;
             validate_bounded_text("outgoing.username", username, MAX_ACCOUNT_USERNAME_BYTES)?;
             validate_credential_sharing(credential)?;
+            validate_auth_method("outgoing.auth", auth.as_deref())?;
+            if auth.as_deref() == Some("oauth2") && credential != "incoming" {
+                return Err(account_error(
+                    "outgoing.credential",
+                    "OAuth2 发信必须复用共享凭据（credential = incoming）",
+                ));
+            }
         }
         OutgoingInput::Plugin { provider } => {
             validate_provider_id("outgoing.provider", provider)?;
@@ -4459,6 +4748,11 @@ pub fn account_credentials_input(
 ) -> Result<Value, ClientError> {
     let mut credentials = json!({});
     match &draft.incoming {
+        IncomingInput::Imap { auth, .. } if auth.as_deref() == Some("oauth2") => {
+            if !incoming_secret.is_empty() {
+                return Err(ClientError::rpc("OAuth2 收信账户不接受密码凭据"));
+            }
+        }
         IncomingInput::Imap { .. } => {
             validate_account_secret("incoming", incoming_secret)
                 .map_err(|error| ClientError::rpc(error.to_string()))?;
@@ -4470,6 +4764,11 @@ pub fn account_credentials_input(
         IncomingInput::Plugin { .. } => {}
     }
     match &draft.outgoing {
+        Some(OutgoingInput::Smtp { auth, .. }) if auth.as_deref() == Some("oauth2") => {
+            if outgoing_secret.is_some() {
+                return Err(ClientError::rpc("OAuth2 发信账户不接受独立密码凭据"));
+            }
+        }
         Some(OutgoingInput::Smtp { credential, .. }) if credential == "separate" => {
             let secret =
                 outgoing_secret.ok_or_else(|| ClientError::rpc("separate 发信凭据缺失"))?;

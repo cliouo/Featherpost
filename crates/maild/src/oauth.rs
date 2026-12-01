@@ -557,6 +557,43 @@ impl OAuth2ProviderSpec {
             OAuthMailScope::Smtp => &self.required_smtp_scope,
         }
     }
+
+    /// 构造严格固定源站与路径的 OAuth2 授权跳转 URL（PKCE S256 + state + nonce）。
+    pub fn build_authorize_url(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        state: &str,
+        code_challenge: &str,
+        nonce: &str,
+        login_hint: Option<&str>,
+    ) -> Result<String, OAuthError> {
+        self.validate_client_id(client_id)?;
+        let scope_str = self.scopes.join(" ");
+        let mut pairs: Vec<(&str, &str)> = vec![
+            ("client_id", client_id),
+            ("response_type", "code"),
+            ("redirect_uri", redirect_uri),
+            ("response_mode", "query"),
+            ("scope", &scope_str),
+            ("state", state),
+            ("code_challenge", code_challenge),
+            ("code_challenge_method", "S256"),
+            ("nonce", nonce),
+            ("prompt", "select_account"),
+        ];
+        if let Some(hint) = login_hint.filter(|h| !h.is_empty()) {
+            pairs.push(("login_hint", hint));
+        }
+        let query = encode_form_body(&pairs);
+        let query_str = std::str::from_utf8(&query)
+            .map_err(|_| OAuthError::new(OAuthStage::Config, OAuthErrorKind::InvalidResponse))?;
+        let authority = self.authorize_endpoint.host_header();
+        Ok(format!(
+            "https://{}{}?{}",
+            authority, self.authorize_endpoint.path, query_str
+        ))
+    }
 }
 
 /// OAuth2 Provider 注册表（生产仅包含内置 `microsoft`；测试可注入自定义/Gmail spec）。
@@ -1468,6 +1505,18 @@ impl OAuthTokenService {
         &self.registry
     }
 
+    pub fn store(&self) -> &Arc<dyn CredentialStore> {
+        &self.store
+    }
+
+    pub fn proxy(&self) -> Option<&Arc<ProxyService>> {
+        self.proxy.as_ref()
+    }
+
+    pub fn http_timeout(&self) -> Duration {
+        self.http_timeout
+    }
+
     pub fn set_active_generation_checker(&self, checker: ActiveGenerationChecker) {
         *self.active_checker.lock().unwrap() = Some(checker);
     }
@@ -1546,6 +1595,42 @@ impl OAuthTokenService {
     pub fn clear_account_cache_locked(&self, account_id: &str) {
         self.access_cache.lock().unwrap().remove(account_id);
         self.revoked_generations.lock().unwrap().remove(account_id);
+    }
+
+    /// 调用方已持有 `account_lock(account_id)` 且完成凭据持久化与目录发布后，
+    /// 将刚换取的短期 `access_token` 写入有界内存缓存，避免首次连接立刻重复刷新。
+    pub fn seed_access_token_locked(
+        &self,
+        account_id: &str,
+        credential_generation: u32,
+        access_token: Zeroizing<String>,
+        expires_at: Instant,
+        granted_scopes: Vec<String>,
+    ) {
+        let now = Instant::now();
+        if now + EARLY_REFRESH_WINDOW >= expires_at {
+            return;
+        }
+        let mut cache = self.access_cache.lock().unwrap();
+        if cache.len() >= MAX_CACHED_ACCESS_TOKENS && !cache.contains_key(account_id) {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            account_id.to_string(),
+            CachedAccessToken {
+                credential_generation,
+                access_token,
+                expires_at,
+                granted_scopes,
+                inserted_at: now,
+            },
+        );
     }
 
     /// 校验 OAuth2 ID Token（含签名/算法、租户 `iss` + JWK `issuer`、`aud == client_id`、
