@@ -24,8 +24,115 @@ describe('DocumentController', () => {
     expect(bridge.prepareRequests).toHaveLength(1);
     expect(bridge.released).toEqual([]);
 
-    detail.patch({ detail: htmlMail('1') });
+    detail.patch({ detail: htmlMail('1', { html_bytes: 200 }) });
     expect(bridge.prepareRequests).toHaveLength(2);
+  });
+
+  it('skips redundant prepareHtml for structurally equal fresh details, while re-preparing on real content or remote-policy changes', async () => {
+    const bridge = new FakeBridge();
+    const documents = new DocumentController(bridge);
+    const makeDetail = (extra: Partial<UiMessage> = {}): UiMessage =>
+      htmlMail('42', {
+        seen: false,
+        body: 'hello world',
+        html_bytes: 512,
+        attachments: [
+          {
+            part_index: 1,
+            filename: 'logo.png',
+            mime_type: 'image/png',
+            content_id: 'logo@example',
+            inline: true,
+            size: 1200,
+            stored: false,
+          },
+        ],
+        remote_content: { decision: 'block', reason: 'default' },
+        ...extra,
+      });
+
+    const detail = new Store<{ detail: UiMessage | null }>({ detail: makeDetail() });
+    documents.bindTo(detail);
+    expect(bridge.prepareRequests).toHaveLength(1);
+
+    // Cached detail is still preparing when fresh bridge.message() resolves with identical content (distinct JS refs).
+    detail.patch({ detail: makeDetail({ seen: true }) });
+    expect(bridge.prepareRequests).toHaveLength(1);
+    expect(bridge.released).toEqual([]);
+
+    bridge.prepareRequests[0]!.d.resolve(doc('t-initial'));
+    await flush();
+    expect(documents.store.getSnapshot().document?.token).toBe('t-initial');
+
+    // Fresh deserialized copy arriving after ready must NOT rotate the token or re-run prepareHtml.
+    detail.patch({ detail: makeDetail({ seen: true, flagged: true }) });
+    expect(documents.store.getSnapshot().document?.token).toBe('t-initial');
+    expect(bridge.prepareRequests).toHaveLength(1);
+    expect(bridge.released).toEqual([]);
+
+    // Real attachment metadata change (e.g. inline cid attachment becomes stored) MUST re-prepare.
+    const storedAttachments = [
+      {
+        part_index: 1,
+        filename: 'logo.png',
+        mime_type: 'image/png',
+        content_id: 'logo@example',
+        inline: true,
+        size: 1200,
+        stored: true,
+      },
+    ];
+    detail.patch({
+      detail: makeDetail({
+        seen: true,
+        attachments: storedAttachments.map((a) => ({ ...a })),
+      }),
+    });
+    expect(bridge.prepareRequests).toHaveLength(2);
+    expect(bridge.released).toEqual(['t-initial']);
+    bridge.prepareRequests[1]!.d.resolve(doc('t-stored'));
+    await flush();
+
+    // Real text/body content change MUST re-prepare.
+    detail.patch({
+      detail: makeDetail({
+        seen: true,
+        body: 'hello world (updated)',
+        attachments: storedAttachments.map((a) => ({ ...a })),
+      }),
+    });
+    expect(bridge.prepareRequests).toHaveLength(3);
+    expect(bridge.released).toEqual(['t-initial', 't-stored']);
+    bridge.prepareRequests[2]!.d.resolve(doc('t-body'));
+    await flush();
+
+    // Real remote_content policy change MUST re-prepare with allowRemote=true.
+    detail.patch({
+      detail: makeDetail({
+        seen: true,
+        body: 'hello world (updated)',
+        attachments: storedAttachments.map((a) => ({ ...a })),
+        remote_content: { decision: 'allow', reason: 'trusted_address' },
+      }),
+    });
+    expect(bridge.prepareRequests).toHaveLength(4);
+    expect(bridge.prepareRequests[3]!.allowRemote).toBe(true);
+    expect(bridge.released).toEqual(['t-initial', 't-stored', 't-body']);
+
+    // If prepareHtml fails, a subsequent structurally equal fresh detail MUST retry.
+    bridge.prepareRequests[3]!.d.reject(offlineError());
+    await flush();
+    expect(documents.store.getSnapshot().status).toBe('failed');
+
+    detail.patch({
+      detail: makeDetail({
+        seen: true,
+        body: 'hello world (updated)',
+        attachments: storedAttachments.map((a) => ({ ...a })),
+        remote_content: { decision: 'allow', reason: 'trusted_address' },
+      }),
+    });
+    expect(bridge.prepareRequests).toHaveLength(5);
   });
 
   it('prepares a document for html mail with the kernel decision and releases it on switch', async () => {

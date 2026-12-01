@@ -1,8 +1,44 @@
 import { m } from '@featherpost/i18n/messages';
-import type { MailBridge, MessageIdentity, UiDocument, UiLink, UiMessage } from '../bridge/types';
+import type { MailBridge, MessageIdentity, UiAttachment, UiDocument, UiLink, UiMessage } from '../bridge/types';
 import { errorCode } from '../bridge/errors';
 import { Store } from '../host/store';
 import { RequestGeneration, messageKey } from './controller';
+
+function sameAttachment(a: UiAttachment, b: UiAttachment): boolean {
+  return (
+    a.part_index === b.part_index &&
+    a.filename === b.filename &&
+    a.mime_type === b.mime_type &&
+    a.content_id === b.content_id &&
+    a.inline === b.inline &&
+    a.size === b.size &&
+    a.stored === b.stored
+  );
+}
+
+/**
+ * 判断两份详情在隔离文档准备语义上是否一致（同一封信、HTML/纯文本正文、远程内容策略结论及附件元数据相同）。
+ * 用于避免缓存详情紧接着被 `bridge.message` 返回的全新反序列化对象覆盖时无谓释放旧令牌并重跑 `prepareHtml`。
+ */
+function sameDocumentDetail(a: UiMessage, b: UiMessage): boolean {
+  if (
+    a.account !== b.account ||
+    a.folder !== b.folder ||
+    a.uid !== b.uid ||
+    a.has_html !== b.has_html ||
+    a.html_bytes !== b.html_bytes ||
+    a.body !== b.body ||
+    a.remote_content.decision !== b.remote_content.decision ||
+    a.remote_content.reason !== b.remote_content.reason ||
+    a.attachments.length !== b.attachments.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.attachments.length; i++) {
+    if (!sameAttachment(a.attachments[i]!, b.attachments[i]!)) return false;
+  }
+  return true;
+}
 
 /**
  * 正文如何呈现的真值表（ADR-0033 决策 7）。`html` 只在文档准备成功后成立；其余都是纯文本。
@@ -96,7 +132,8 @@ export class DocumentController {
   }
 
   /**
-   * 换信或重取详情就重新准备，清了就释放；单独更新已读状态不影响正文。
+   * 换信或正文/远程内容/附件语义变化时重新准备，清了就释放；
+   * 仅更新状态标志（如已读）或缓存命中后收到内容等价的反序列化详情，不重复 `prepareHtml`。
    */
   bindTo(store: Store<{ detail: UiMessage | null }>): () => void {
     let last: UiMessage | null = null;
@@ -105,10 +142,12 @@ export class DocumentController {
       if (detail === last) return;
       const previous = last;
       last = detail;
-      if (
-        detail && previous && detail.seen !== previous.seen &&
-        (Object.keys(detail) as (keyof UiMessage)[]).every((key) => key === 'seen' || detail[key] === previous[key])
-      ) return;
+      if (detail && previous && sameDocumentDetail(detail, previous)) {
+        const state = this.store.getSnapshot();
+        if (state.key === messageKey(detail) && (state.status === 'preparing' || state.status === 'ready')) {
+          return;
+        }
+      }
       if (detail) this.show(detail);
       else this.clear();
     };

@@ -1512,7 +1512,8 @@ kbd {
   margin: 0 auto;
   padding: 30px calc(30px - var(--scrollbar-size, 10px)) 32px 30px;
 }
-.letter-view {
+/* Keep `.letter-view` un-animated so no opacity-animated ancestor wraps `.studio-mail-frame`. */
+.letter-heading {
   animation: fp-fade-in var(--motion-fast) var(--ease-standard);
 }
 .letter-heading h2 {
@@ -1585,7 +1586,9 @@ kbd {
   border: 0;
   background: var(--studio-surface);
   display: block;
-  animation: fp-fade-in var(--motion-base) var(--ease-standard);
+  /* Avoid opacity animation/transition here: animating opacity on a sandboxed iframe
+     inside an overflowing scroll container triggers macOS WKWebView layer
+     de-compositing blanking when the animation ends. */
 }
 .body-loading {
   padding: 28px 0;
