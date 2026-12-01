@@ -27,20 +27,29 @@ maild-brand = { path = "../maild-brand" }
 cordis = { path = "../cordis" }
 # ADR-0032：附件字节分块 base64 走既有 JSON-RPC 帧
 base64 = "0.22"
+bytes = "1"
 async-imap = { version = "0.9", default-features = false, features = ["runtime-tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4.6.6", features = ["derive", "env"] }
 futures = "0.3"
 getrandom = "0.4.3"
+http = "1"
+http-body-util = "0.1"
+# OAuth2 HTTPS 换票与 JWKS 拉取走低层 HTTP/1.1 + ProxyConnector + native-tls，不引入 reqwest（ADR-0041）
+hyper = { version = "1.11", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+log = "0.4"
 maild-client = { path = "../maild-client" }
 # ADR-0048 决策 6/7：内核界面文案（通知）与回复/转发引用块的文案目录
 maild-l10n = { path = "../maild-l10n" }
 maild-paths = { path = "../maild-paths" }
 maild-proxy = { path = "../maild-proxy" }
 mailparse = "0.16"
+percent-encoding = "2"
 plist = "1"
 native-tls = "0.2"
 regex = "1"
+ring = "0.17"
 rusqlite = { version = "0.37", features = ["backup", "bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

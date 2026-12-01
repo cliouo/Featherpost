@@ -153,6 +153,39 @@ pub trait CredentialStore: Send + Sync {
             Err(error) => Err(error),
         }
     }
+
+    /// 当前凭据存储后端是否已实现（macOS Keychain / 测试内存库为 true；Windows/Linux 占位为 false）。
+    fn is_supported(&self) -> bool {
+        true
+    }
+
+    /// 启动 OAuth 授权前显式检查平台凭据库能力，避免浏览器走完流程才在落盘时失败。
+    fn check_oauth_storage_supported(&self) -> Result<(), CredentialError> {
+        if self.is_supported() {
+            Ok(())
+        } else {
+            Err(CredentialError::unsupported(std::env::consts::OS))
+        }
+    }
+}
+
+fn check_secret_budget(key: &CredentialKey, secret: &[u8], require_non_empty: bool) -> Result<(), CredentialError> {
+    let limit = key.role.max_secret_bytes();
+    if require_non_empty && secret.is_empty() {
+        return Err(CredentialError::invalid(format!(
+            "{} 秘密长度必须在 1..={limit} 字节",
+            key.role.as_str()
+        )));
+    }
+    if secret.len() > limit {
+        return Err(CredentialError::invalid(match key.role {
+            crate::account_catalog::CredentialRole::OAuthRefresh => {
+                format!("OAuth refresh token 超过 {limit} 字节上限")
+            }
+            _ => format!("秘密超过 {limit} 字节上限"),
+        }));
+    }
+    Ok(())
 }
 
 // —— hermetic 内存 provider ——
@@ -162,6 +195,7 @@ pub trait CredentialStore: Send + Sync {
 pub struct MemoryCredentialStore {
     items: Mutex<HashMap<String, Vec<u8>>>,
     fail_saves: AtomicBool,
+    fail_loads: Mutex<Option<CredentialErrorKind>>,
 }
 
 impl MemoryCredentialStore {
@@ -169,9 +203,14 @@ impl MemoryCredentialStore {
         Self::default()
     }
 
-    /// 注入保存失败点（模拟 Keychain 写入失败的事务回滚路径）。
+    /// 注入保存失败点（模拟 Keychain 写入失败的事务回滚路径，不破坏既有条目）。
     pub fn set_save_failure(&self, enabled: bool) {
         self.fail_saves.store(enabled, Ordering::SeqCst);
+    }
+
+    /// 注入读取失败点（例如 `Some(CredentialErrorKind::Unavailable)` 模拟钥匙串锁定）。
+    pub fn set_load_failure(&self, kind: Option<CredentialErrorKind>) {
+        *self.fail_loads.lock().unwrap() = kind;
     }
 
     fn attr(key: &CredentialKey) -> String {
@@ -181,12 +220,9 @@ impl MemoryCredentialStore {
 
 impl CredentialStore for MemoryCredentialStore {
     fn save(&self, key: &CredentialKey, secret: &[u8]) -> Result<(), CredentialError> {
-        if secret.len() > crate::account_catalog::MAX_SECRET_BYTES {
-            return Err(CredentialError::invalid(format!(
-                "秘密超过 {} 字节上限",
-                crate::account_catalog::MAX_SECRET_BYTES
-            )));
-        }
+        let require_non_empty =
+            key.role == crate::account_catalog::CredentialRole::OAuthRefresh;
+        check_secret_budget(key, secret, require_non_empty)?;
         if self.fail_saves.load(Ordering::SeqCst) {
             return Err(CredentialError::new(
                 CredentialErrorKind::Unavailable,
@@ -194,14 +230,17 @@ impl CredentialStore for MemoryCredentialStore {
                 "注入的保存失败",
             ));
         }
-        self.items
-            .lock()
-            .unwrap()
-            .insert(Self::attr(key), secret.to_vec());
+        let mut items = self.items.lock().unwrap();
+        if let Some(mut previous) = items.insert(Self::attr(key), secret.to_vec()) {
+            previous.zeroize();
+        }
         Ok(())
     }
 
     fn load(&self, key: &CredentialKey) -> Result<SecretBuffer, CredentialError> {
+        if let Some(kind) = *self.fail_loads.lock().unwrap() {
+            return Err(CredentialError::new(kind, None, "注入的读取失败"));
+        }
         let attr = Self::attr(key);
         self.items
             .lock()
@@ -219,7 +258,13 @@ impl CredentialStore for MemoryCredentialStore {
     }
 
     fn delete(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
-        Ok(self.items.lock().unwrap().remove(&Self::attr(key)).is_some())
+        let removed = self.items.lock().unwrap().remove(&Self::attr(key));
+        if let Some(mut secret) = removed {
+            secret.zeroize();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn list_attrs(&self) -> Result<Vec<String>, CredentialError> {
@@ -255,13 +300,9 @@ impl MacosKeychainStore {
 #[cfg(target_os = "macos")]
 impl CredentialStore for MacosKeychainStore {
     fn save(&self, key: &CredentialKey, secret: &[u8]) -> Result<(), CredentialError> {
-        if secret.is_empty() || secret.len() > crate::account_catalog::MAX_SECRET_BYTES {
-            return Err(CredentialError::invalid(format!(
-                "秘密长度必须在 1..={} 字节",
-                crate::account_catalog::MAX_SECRET_BYTES
-            )));
-        }
+        check_secret_budget(key, secret, true)?;
         // label 只含产品名（展示名在 store 层不可得），绝不含服务器错误或秘密。
+        // set_generic_password_options 对已存在项做原位更新，绝不先删后写。
         let mut options =
             security_framework::passwords_options::PasswordOptions::new_generic_password(
                 CREDENTIAL_SERVICE,
@@ -341,6 +382,10 @@ impl CredentialStore for UnsupportedCredentialStore {
 
     fn list_attrs(&self) -> Result<Vec<String>, CredentialError> {
         Err(CredentialError::unsupported("当前平台"))
+    }
+
+    fn is_supported(&self) -> bool {
+        false
     }
 }
 

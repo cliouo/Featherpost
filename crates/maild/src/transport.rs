@@ -20,9 +20,14 @@ use tokio::io::{
 };
 use zeroize::Zeroizing;
 
+use crate::account_catalog::AuthMethod;
+
 const MAX_MAILBOX_BYTES: usize = 320;
 const MAX_SUBJECT_BYTES: usize = 998;
 const MAX_BODY_BYTES: usize = 512 * 1024;
+/// 单次 SMTP 多行应答最大行数与单行最大字节数（防恶意服务端耗尽内存）。
+const MAX_SMTP_REPLY_LINES: usize = 64;
+const MAX_SMTP_REPLY_LINE_BYTES: usize = 8192;
 
 /// DNS 解析上限。
 const SMTP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,15 +38,16 @@ pub(crate) const SMTP_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// DATA 结束符之后等待最终响应的上限（服务器常在此阶段做内容扫描，RFC 5321 建议 10 分钟）。
 const SMTP_DATA_ACCEPT_TIMEOUT: Duration = Duration::from_secs(180);
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TransportConfig {
     #[serde(default)]
     pub server: String,
     #[serde(default = "default_port")]
     pub port: u16,
-    /// 空 = 无认证；非空按 EHLO 宣告协商 AUTH PLAIN / AUTH LOGIN（ADR-0042）。
+    /// 空 = 无认证；密码模式按 EHLO 协商 PLAIN/LOGIN，OAuth2 模式仅允许 XOAUTH2。
     #[serde(default)]
     pub username: String,
+    /// 密码模式为密码；OAuth2 模式为短期 access_token（由调用方现取现放，Debug 绝不回显）。
     #[serde(default)]
     pub password: String,
     /// "none"（默认，明文）| "starttls"（EHLO 后原连接升级）| "implicit"（465 风格隐式 TLS）。
@@ -50,6 +56,23 @@ pub struct TransportConfig {
     /// 跳过证书校验（仅测试/自签场景；生产必须 false，走系统根证书）。
     #[serde(default)]
     pub accept_invalid_certs: bool,
+    /// 认证方式（默认 Password；OAuth2 严格要求 TLS 且仅允许 XOAUTH2）。
+    #[serde(default)]
+    pub auth: AuthMethod,
+}
+
+impl std::fmt::Debug for TransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransportConfig")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .field("tls", &self.tls)
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .field("auth", &self.auth)
+            .finish()
+    }
 }
 
 fn default_port() -> u16 {
@@ -77,6 +100,7 @@ impl Default for TransportConfig {
             password: String::new(),
             tls: default_tls(),
             accept_invalid_certs: false,
+            auth: AuthMethod::Password,
         }
     }
 }
@@ -91,6 +115,7 @@ impl Service for TransportConfig {
 pub struct Transport {
     cfg: TransportConfig,
     proxy: Option<Arc<crate::proxy_preference::ProxyService>>,
+    account_id: Option<String>,
 }
 
 impl Service for Transport {
@@ -108,7 +133,11 @@ pub struct DeliveryFailure {
 impl Transport {
     /// 用任意参数构造发送器（per-account 发信复用同一实现）。
     pub fn from_config(cfg: TransportConfig) -> Self {
-        Self { cfg, proxy: None }
+        Self {
+            cfg,
+            proxy: None,
+            account_id: None,
+        }
     }
 
     /// 构造带全局代理服务的发送器。
@@ -116,7 +145,24 @@ impl Transport {
         cfg: TransportConfig,
         proxy: Option<Arc<crate::proxy_preference::ProxyService>>,
     ) -> Self {
-        Self { cfg, proxy }
+        Self {
+            cfg,
+            proxy,
+            account_id: None,
+        }
+    }
+
+    /// 构造带账户作用域代理上下文的发送器。
+    pub fn from_config_with_proxy_and_account(
+        cfg: TransportConfig,
+        proxy: Option<Arc<crate::proxy_preference::ProxyService>>,
+        account_id: Option<String>,
+    ) -> Self {
+        Self {
+            cfg,
+            proxy,
+            account_id,
+        }
     }
 
     /// 发一封纯文本邮件。错误包含失败阶段和响应码，不回显可能携带凭据的服务端文本。
@@ -186,11 +232,20 @@ impl Transport {
                 self.cfg.tls
             ));
         }
+        if self.cfg.auth == AuthMethod::OAuth2 && self.cfg.tls == "none" {
+            return Err("OAuth2 发信拒绝明文 SMTP 连接".into());
+        }
 
         let connector = self
             .proxy
             .as_ref()
-            .map(|p| p.connector_with_context(maild_proxy::ProxyContextDefaults::mail()))
+            .map(|p| {
+                let mut defaults = maild_proxy::ProxyContextDefaults::mail();
+                if let Some(account_id) = self.account_id.as_deref().filter(|s| !s.is_empty()) {
+                    defaults = defaults.with_account_id(account_id);
+                }
+                p.connector_with_context(defaults)
+            })
             .unwrap_or_else(ProxyConnector::direct_only);
         let scheme = if self.cfg.tls == "implicit" {
             TargetScheme::Smtps
@@ -290,8 +345,18 @@ impl Transport {
         expect_class(&ehlo, ehlo_phase, 2)?;
 
         if !self.cfg.username.is_empty() {
-            // 未宣告 AUTH 时保留既有行为（直接尝试 PLAIN，由服务器裁决）。
-            let mechanism = select_auth_mechanism(&ehlo).unwrap_or(AuthMechanism::Plain);
+            let mechanism = match self.cfg.auth {
+                AuthMethod::Password => {
+                    // 密码账户未宣告 AUTH 时保留既有行为（直接尝试 PLAIN，由服务器裁决）。
+                    select_auth_mechanism(&ehlo).unwrap_or(AuthMechanism::Plain)
+                }
+                AuthMethod::OAuth2 => {
+                    // OAuth 账户必须在 TLS 后第二次 EHLO 明确宣告 XOAUTH2，严禁回落 PLAIN/LOGIN。
+                    select_auth_mechanism_for_mode(&ehlo, AuthMethod::OAuth2).map_err(|_| {
+                        "SMTP 服务器未声明 XOAUTH2 认证能力，拒绝降级为密码认证".to_string()
+                    })?
+                }
+            };
             smtp_authenticate(
                 &mut reader,
                 &mut w,
@@ -412,9 +477,10 @@ impl SmtpReply {
 pub(crate) enum AuthMechanism {
     Plain,
     Login,
+    Xoauth2,
 }
 
-/// 按 EHLO 宣告选择认证机制：
+/// 按 EHLO 宣告选择密码账户的认证机制：
 /// - 宣告了 PLAIN，或只有裸 `AUTH` 未列子机制 → PLAIN；
 /// - 未宣告 PLAIN 但宣告了 LOGIN → LOGIN；
 /// - 完全未宣告 AUTH → `Err(None)`（由调用方决定是否硬试）；
@@ -430,6 +496,29 @@ pub(crate) fn select_auth_mechanism(ehlo: &SmtpReply) -> Result<AuthMechanism, O
         Ok(AuthMechanism::Login)
     } else {
         Err(Some(mechanisms))
+    }
+}
+
+/// 按账户认证方式选择 SMTP SASL 机制：
+/// - `Password`：复用 [`select_auth_mechanism`]；
+/// - `OAuth2`：仅当 EHLO 明确宣告 `XOAUTH2` 时返回 `Ok(AuthMechanism::Xoauth2)`，严禁回落 PLAIN/LOGIN。
+pub(crate) fn select_auth_mechanism_for_mode(
+    ehlo: &SmtpReply,
+    mode: AuthMethod,
+) -> Result<AuthMechanism, Option<Vec<String>>> {
+    match mode {
+        AuthMethod::Password => select_auth_mechanism(ehlo),
+        AuthMethod::OAuth2 => {
+            if !ehlo.advertises_auth() {
+                return Err(None);
+            }
+            let mechanisms = ehlo.auth_mechanisms();
+            if mechanisms.iter().any(|m| m == "XOAUTH2") {
+                Ok(AuthMechanism::Xoauth2)
+            } else {
+                Err(Some(mechanisms))
+            }
+        }
     }
 }
 
@@ -449,10 +538,25 @@ pub(crate) enum SmtpAuthErrorKind {
     Temporary,
     /// 服务器给了 5xx 或非预期响应码（凭据被拒）。
     Rejected,
+    /// 组织或邮箱策略禁用了 SMTP AUTH（如 Exchange Online `535 5.7.139`）。
+    SmtpAuthDisabled,
+}
+
+/// 内部识别 Exchange Online / M365 组织策略禁用 SMTP AUTH（绝不透传服务器原文）。
+fn is_smtp_auth_disabled_reply(reply: &SmtpReply) -> bool {
+    if reply.code != 535 {
+        return false;
+    }
+    reply.lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("5.7.139")
+            || lower.contains("smtpclientauthentication is disabled")
+            || lower.contains("smtp client authentication is disabled")
+    })
 }
 
 /// 执行一次 SMTP 认证。所有含秘密的临时缓冲（明文拼接、base64、命令行）用
-/// [`Zeroizing`] 包裹，写出后立即清零释放。
+/// [`Zeroizing`] 包裹，写出后立即清零释放。普通发信、富消息发信与 probe 共用本实现。
 pub(crate) async fn smtp_authenticate<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -499,7 +603,65 @@ where
             let reply = auth_read(reader, "AUTH LOGIN 密码").await?;
             auth_expect(&reply, "AUTH", 2)
         }
+        AuthMechanism::Xoauth2 => {
+            // 采用微软两步式：先发 `AUTH XOAUTH2`，兼容 `334 ` 与裸三字节 `334`，
+            // 再发单行无折行 Base64（支持超过 512 字节的长 JWT），仅 `235` 视为成功。
+            auth_write(writer, b"AUTH XOAUTH2\r\n", "AUTH XOAUTH2").await?;
+            let initial = auth_read(reader, "AUTH XOAUTH2").await?;
+            if initial.code != 334 {
+                return Err(xoauth2_rejected(&initial, "AUTH XOAUTH2"));
+            }
+
+            let response_line = {
+                let mut raw = Zeroizing::new(Vec::with_capacity(
+                    username.len() + password.len() + 24,
+                ));
+                raw.extend_from_slice(b"user=");
+                raw.extend_from_slice(username.as_bytes());
+                raw.push(0x01);
+                raw.extend_from_slice(b"auth=Bearer ");
+                raw.extend_from_slice(password.as_bytes());
+                raw.push(0x01);
+                raw.push(0x01);
+                let encoded = Zeroizing::new(b64_encode(&raw));
+                let mut line = Zeroizing::new(Vec::with_capacity(encoded.len() + 2));
+                line.extend_from_slice(encoded.as_bytes());
+                line.extend_from_slice(b"\r\n");
+                line
+            };
+            auth_write(writer, &response_line, "AUTH XOAUTH2 凭据").await?;
+            drop(response_line);
+
+            let reply = auth_read(reader, "AUTH XOAUTH2 凭据").await?;
+            if reply.code == 235 {
+                return Ok(());
+            }
+            if reply.code == 334 {
+                // 服务端给出错误质询（Base64 JSON）：按协议回一次空 CRLF 并读完最终 535；
+                // 若再次收到 334 则立即断开，绝不陷入质询循环。
+                auth_write(writer, b"\r\n", "AUTH XOAUTH2 错误确认").await?;
+                let final_reply = auth_read(reader, "AUTH XOAUTH2 错误确认").await?;
+                if final_reply.code == 334 {
+                    return Err(SmtpAuthError {
+                        kind: SmtpAuthErrorKind::Rejected,
+                        detail: "SMTP AUTH XOAUTH2 收到重复 334 质询，已断开".into(),
+                    });
+                }
+                return Err(xoauth2_rejected(&final_reply, "AUTH XOAUTH2"));
+            }
+            Err(xoauth2_rejected(&reply, "AUTH XOAUTH2"))
+        }
     }
+}
+
+fn xoauth2_rejected(reply: &SmtpReply, phase: &str) -> SmtpAuthError {
+    if is_smtp_auth_disabled_reply(reply) {
+        return SmtpAuthError {
+            kind: SmtpAuthErrorKind::SmtpAuthDisabled,
+            detail: format!("SMTP {phase} 被组织或邮箱策略禁用（收到 {}）", reply.code),
+        };
+    }
+    auth_rejected(reply, phase)
 }
 
 async fn auth_write<W>(writer: &mut W, bytes: &[u8], phase: &str) -> Result<(), SmtpAuthError>
@@ -638,21 +800,49 @@ where
 {
     let mut lines = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("SMTP {phase} 读取响应失败: {e}"))?;
-        if n == 0 {
-            return Err(format!("SMTP {phase} 响应前连接被服务端关闭"));
+        if lines.len() >= MAX_SMTP_REPLY_LINES {
+            return Err(format!("SMTP {phase} 多行响应超过行数上限"));
         }
-        let line = line.trim_end_matches(['\r', '\n']).to_string();
+        let line = read_line_bounded(reader, phase).await?;
         let continued = reply_continues(&line, phase)?;
         lines.push(line);
         if !continued {
             return make_reply(lines, phase);
         }
     }
+}
+
+async fn read_line_bounded<R>(reader: &mut R, phase: &str) -> Result<String, String>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("SMTP {phase} 读取响应失败: {e}"))?;
+        if available.is_empty() {
+            return Err(format!("SMTP {phase} 响应前连接被服务端关闭"));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > MAX_SMTP_REPLY_LINE_BYTES {
+                return Err(format!("SMTP {phase} 单行响应超过长度上限"));
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let chunk_len = available.len();
+        if buf.len().saturating_add(chunk_len) > MAX_SMTP_REPLY_LINE_BYTES {
+            return Err(format!("SMTP {phase} 单行响应超过长度上限"));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+    Ok(String::from_utf8_lossy(&buf)
+        .trim_end_matches('\r')
+        .to_string())
 }
 
 pub(crate) async fn read_reply_exact<S>(stream: &mut S, phase: &str) -> Result<SmtpReply, String>
@@ -670,6 +860,9 @@ where
 {
     let mut lines = Vec::new();
     loop {
+        if lines.len() >= MAX_SMTP_REPLY_LINES {
+            return Err(format!("SMTP {phase} 多行响应超过行数上限"));
+        }
         let line = read_line_exact(stream)
             .await
             .map_err(|e| format!("SMTP {phase} 读取响应失败: {e}"))?;
@@ -682,10 +875,15 @@ where
 }
 
 fn reply_continues(line: &str, phase: &str) -> Result<bool, String> {
-    if line.len() < 4 || !line.as_bytes()[..3].iter().all(u8::is_ascii_digit) {
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_digit) {
         return Err(format!("SMTP {phase} 响应格式无效"));
     }
-    match line.as_bytes()[3] {
+    // RFC 5321 §4.2.1 允许无文本的裸 3 位响应码（如微软 Exchange Online SMTP 的 `334\r\n`）。
+    if bytes.len() == 3 {
+        return Ok(false);
+    }
+    match bytes[3] {
         b'-' => Ok(true),
         b' ' => Ok(false),
         _ => Err(format!("SMTP {phase} 响应格式无效")),
@@ -739,6 +937,12 @@ where
         }
         if byte[0] == b'\n' {
             break;
+        }
+        if line.len() >= MAX_SMTP_REPLY_LINE_BYTES {
+            return Err(tokio::io::Error::new(
+                tokio::io::ErrorKind::InvalidData,
+                "SMTP 响应行超过长度上限",
+            ));
         }
         line.push(byte[0]);
     }
@@ -885,6 +1089,7 @@ impl Plugin for TransportPlugin {
         ctx.provide::<Transport>(Arc::new(Transport {
             cfg: cfg.as_ref().clone(),
             proxy,
+            account_id: None,
         }));
         Ok(())
     }

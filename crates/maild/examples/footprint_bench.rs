@@ -620,6 +620,7 @@ initial_sync_limit = {INITIAL_SYNC_LIMIT}
             password: PASSWORD.into(),
             tls: "implicit".into(),
             accept_invalid_certs: true,
+            ..Default::default()
         })
     }
 

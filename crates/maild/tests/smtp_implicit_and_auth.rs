@@ -34,6 +34,7 @@ fn transport(server: &FakeMail, tls: &str, password: &str) -> Transport {
         password: password.into(),
         tls: tls.into(),
         accept_invalid_certs: true,
+        ..Default::default()
     })
 }
 
@@ -44,6 +45,7 @@ fn probe<'a>(server: &FakeMail, security: SecurityMode, secret: &'a [u8]) -> Out
         security,
         username: USER,
         secret: Some(secret),
+        auth: maild::account_catalog::AuthMethod::Password,
     }
 }
 

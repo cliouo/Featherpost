@@ -18,17 +18,20 @@ use maild_client::{TransportProbeRequest, TransportProbeResponse, TransportSendR
 use serde::{Deserialize, Serialize};
 
 use crate::account_catalog::{
-    self, AccountCatalog, AccountProfile, CatalogError, CredentialKey, CredentialRole,
-    CredentialSharing, IncomingSettings, OutgoingSettings,
+    self, AccountCatalog, AccountProfile, AuthMethod, CatalogError, CredentialKey, CredentialRole,
+    CredentialSharing, IncomingSettings, OAuthAccountRef, OutgoingSettings,
 };
 use crate::api::{ApiConfig, ApiPlugin};
-use crate::credential::{CredentialError, CredentialStore};
+use crate::credential::{CredentialError, CredentialStore, SecretBuffer};
 use crate::external::{ExternalConfig, ExternalPlugin};
 use crate::filters::{FiltersConfig, FiltersPlugin};
 use crate::frontend::{FrontendConfig, FrontendPlugin};
 use crate::loader::{load, plugin_config, Assembly, LoadError, Registry};
 use crate::menu::{MenuConfig, MenuPlugin};
 use crate::notify::{NotifyConfig, NotifyPlugin};
+use crate::oauth::{
+    validate_oauth_account_binding, OAuth2ProviderRegistry, OAuthMailScope, OAuthTokenService,
+};
 use crate::otp::{OtpConfig, OtpPlugin};
 use crate::probe::{
     probe_incoming_with_proxy, probe_outgoing_with_proxy, IncomingProbe, OutgoingProbe,
@@ -36,7 +39,8 @@ use crate::probe::{
 };
 use crate::events::AccountDetailCode;
 use crate::receive::{
-    spawn_managed_receive, Receive, ReceiveConfig, ReceiveError, ReceivePlugin, SecretFetcher,
+    spawn_managed_receive, spawn_managed_receive_async, AsyncSecretFetcher, Receive,
+    ReceiveConfig, ReceiveError, ReceivePlugin, SecretFetcher,
 };
 use crate::rules::{RulesConfig, RulesPlugin};
 use crate::scheduler::{Scheduler, SchedulerConfig, SchedulerPlugin};
@@ -62,6 +66,10 @@ pub struct Accounts {
 
 impl Accounts {
     #[allow(dead_code)]
+    pub fn empty() -> Self {
+        Self::with_entries(Vec::new())
+    }
+
     pub(crate) fn with_entries(entries: Vec<(String, RealmId, Receive)>) -> Self {
         Self {
             entries: Mutex::new(entries),
@@ -512,6 +520,7 @@ struct ManagerState {
 pub struct AccountManager {
     ctx: Context,
     store: Arc<dyn CredentialStore>,
+    oauth: Arc<OAuthTokenService>,
     catalog_path: PathBuf,
     mutation_lock: tokio::sync::Mutex<()>,
     permits: Arc<tokio::sync::Semaphore>,
@@ -536,6 +545,32 @@ impl AccountManager {
         legacy_configs: Vec<ReceiveConfig>,
     ) -> Result<Arc<Self>, String> {
         let store = crate::credential::platform_store_for(&options.catalog_path);
+        Self::start_with_store_and_oauth(
+            ctx,
+            options,
+            catalog,
+            accounts,
+            legacy_configs,
+            store,
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+        )
+    }
+
+    /// 测试与扩展装配缝：允许注入自定义凭据库与 OAuth2 provider 注册表（生产 `start` 始终用内置注册表）。
+    pub fn start_with_store_and_oauth(
+        ctx: &Context,
+        options: ManagedAccountsOptions,
+        catalog: AccountCatalog,
+        accounts: Arc<Accounts>,
+        legacy_configs: Vec<ReceiveConfig>,
+        store: Arc<dyn CredentialStore>,
+        oauth_registry: Arc<OAuth2ProviderRegistry>,
+    ) -> Result<Arc<Self>, String> {
+        let oauth = Arc::new(OAuthTokenService::new(
+            oauth_registry,
+            store.clone(),
+            ctx.get::<crate::proxy_preference::ProxyService>(),
+        ));
         let snapshot = accounts.snapshot();
         let legacy = legacy_configs
             .into_iter()
@@ -552,6 +587,7 @@ impl AccountManager {
         let manager = Arc::new(Self {
             ctx: ctx.clone(),
             store,
+            oauth,
             catalog_path: options.catalog_path,
             mutation_lock: tokio::sync::Mutex::new(()),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),
@@ -563,6 +599,44 @@ impl AccountManager {
             accounts,
             shutting_down: AtomicBool::new(false),
         });
+
+        // 绑定账户活跃代号检查与撤权回调：刷新前/写前核对账户未删除且同代号；
+        // 发信侧命中撤权时同步令收信 runtime 挂起并仅发一次状态通知。
+        let weak_for_check = Arc::downgrade(&manager);
+        manager.oauth.set_active_generation_checker(Arc::new(move |account_id, generation| {
+            let Some(mgr) = weak_for_check.upgrade() else {
+                return false;
+            };
+            let state = mgr.state.lock().unwrap();
+            state.catalog.profile(account_id).is_some_and(|profile| {
+                profile.archived_at.is_none()
+                    && profile.enabled
+                    && profile
+                        .oauth
+                        .as_ref()
+                        .is_some_and(|oauth_ref| oauth_ref.credential_generation == generation)
+            })
+        }));
+
+        let weak_for_reauth = Arc::downgrade(&manager);
+        manager.oauth.set_reauth_required_hook(Arc::new(move |account_id, detail_code| {
+            let Some(mgr) = weak_for_reauth.upgrade() else {
+                return;
+            };
+            let runtime = mgr
+                .accounts
+                .snapshot()
+                .into_iter()
+                .find(|(name, _, _)| name == account_id);
+            if let Some((_, realm, receive)) = runtime {
+                let scoped = mgr.ctx.scoped(realm);
+                let error = ReceiveError::new(
+                    detail_code,
+                    "OAuth 登录授权已过期或被撤销，请重新授权",
+                );
+                receive.halt_for_reauth(&scoped, &error);
+            }
+        }));
 
         // 先收敛孤儿凭据与归档账户的地址残留（目录解析成功后才允许
         // 清理），再挂载启用的账户。
@@ -597,7 +671,12 @@ impl AccountManager {
         Ok(manager)
     }
 
-    /// 孤儿凭据收敛：只删除本 service 下、命名可解析且不被任何当前/归档 profile 引用的 item。
+    pub fn oauth_service(&self) -> &Arc<OAuthTokenService> {
+        &self.oauth
+    }
+
+    /// 孤儿凭据收敛：只删除本 service 下、命名可解析且不被任何当前/归档 profile 引用的 item
+    /// （覆盖 incoming、outgoing 与 oauth_refresh 三种凭据角色）。
     fn sweep_orphan_credentials(&self) {
         let referenced: HashSet<String> = {
             let state = self.state.lock().unwrap();
@@ -620,6 +699,14 @@ impl AccountManager {
                                 profile.id.clone(),
                                 CredentialRole::Outgoing,
                                 revision,
+                            )
+                            .attr_account()
+                        }),
+                        profile.oauth.as_ref().map(|oauth_ref| {
+                            CredentialKey::new(
+                                profile.id.clone(),
+                                CredentialRole::OAuthRefresh,
+                                oauth_ref.credential_generation,
                             )
                             .attr_account()
                         }),
@@ -689,7 +776,7 @@ impl AccountManager {
             server: server.to_string(),
             port,
             username: username.to_string(),
-            password: String::new(), // 秘密经 SecretFetcher 短生命周期获取
+            password: String::new(), // 秘密经 SecretFetcher / OAuthTokenService 短生命周期获取
             mailbox: mailbox.to_string(),
             reconnect_secs: 5,
             idle,
@@ -698,6 +785,7 @@ impl AccountManager {
             tls: security.as_str().to_string(),
             accept_invalid_certs: false,
             initial_sync_limit: crate::receive::DEFAULT_INITIAL_SYNC_LIMIT,
+            auth: profile.incoming.auth().unwrap_or(AuthMethod::Password),
         }
     }
 
@@ -718,14 +806,44 @@ impl AccountManager {
         }))
     }
 
+    fn incoming_oauth_fetcher(
+        &self,
+        profile: &AccountProfile,
+    ) -> Result<AsyncSecretFetcher, ManagerError> {
+        let oauth_ref = profile
+            .oauth
+            .clone()
+            .ok_or_else(|| ManagerError::Invalid("OAuth2 账户缺少 oauth 凭据引用".into()))?;
+        validate_oauth_account_binding(
+            self.oauth.registry(),
+            &oauth_ref,
+            &profile.incoming,
+            profile.outgoing.as_ref(),
+        )
+        .map_err(ManagerError::Invalid)?;
+        let account_id = profile.id.clone();
+        let oauth = self.oauth.clone();
+        Ok(Arc::new(move || {
+            let account_id = account_id.clone();
+            let oauth_ref = oauth_ref.clone();
+            let oauth = oauth.clone();
+            Box::pin(async move {
+                oauth
+                    .get_access_token(&account_id, &oauth_ref, OAuthMailScope::Imap)
+                    .await
+                    .map(|token| SecretBuffer::new(token.as_bytes().to_vec()))
+                    .map_err(|error| ReceiveError::new(error.to_detail_code(), error.fixed_message()))
+            })
+        }))
+    }
+
     /// 挂载（或重挂载）一个受管账户的收信 runtime，并同步 Accounts 快照。
     /// incoming 委托给插件（ADR-0021）时走 provider 轮询循环；否则按 idle/poll
-    /// 选择 IMAP 路径。
+    /// 与认证方式（密码 / OAuth2）选择 IMAP 路径。
     fn mount_runtime(&self, profile: &AccountProfile) -> Result<(), ManagerError> {
         let realm = self.ctx.alloc_realm();
         let (receive, task) = match &profile.incoming {
             IncomingSettings::Imap { .. } => {
-                let fetcher = self.incoming_fetcher(profile)?;
                 let (_, _, _, _, _, idle, _) = profile.incoming.imap().expect("Imap 变体已匹配");
                 let scheduler = if idle {
                     None
@@ -734,14 +852,27 @@ impl AccountManager {
                         ManagerError::Internal("轮询账户需要 scheduler 插件".into())
                     })?.as_ref().clone())
                 };
-                spawn_managed_receive(
-                    &self.ctx,
-                    realm,
-                    Self::build_receive_config(profile),
-                    fetcher,
-                    scheduler,
-                )
-                .map_err(ManagerError::Internal)?
+                if profile.incoming.auth() == Some(AuthMethod::OAuth2) {
+                    let fetcher = self.incoming_oauth_fetcher(profile)?;
+                    spawn_managed_receive_async(
+                        &self.ctx,
+                        realm,
+                        Self::build_receive_config(profile),
+                        fetcher,
+                        scheduler,
+                    )
+                    .map_err(ManagerError::Internal)?
+                } else {
+                    let fetcher = self.incoming_fetcher(profile)?;
+                    spawn_managed_receive(
+                        &self.ctx,
+                        realm,
+                        Self::build_receive_config(profile),
+                        fetcher,
+                        scheduler,
+                    )
+                    .map_err(ManagerError::Internal)?
+                }
             }
             IncomingSettings::Plugin { provider, poll_secs } => {
                 crate::receive::spawn_provider_receive(
@@ -832,7 +963,11 @@ impl AccountManager {
             mutate(&mut state.catalog);
             state.catalog.clone()
         };
-        if let Err(error) = account_catalog::save_catalog(&self.catalog_path, &next) {
+        if let Err(error) = account_catalog::save_catalog_with_oauth_registry(
+            &self.catalog_path,
+            &next,
+            self.oauth.registry(),
+        ) {
             // 文件发布失败：回滚内存目录到发布前状态。
             self.state.lock().unwrap().catalog = previous;
             return Err(error.into());
@@ -841,7 +976,12 @@ impl AccountManager {
     }
 
     fn restore_catalog(&self, previous: AccountCatalog) -> Result<(), ManagerError> {
-        account_catalog::save_catalog(&self.catalog_path, &previous).map_err(ManagerError::from)?;
+        account_catalog::save_catalog_with_oauth_registry(
+            &self.catalog_path,
+            &previous,
+            self.oauth.registry(),
+        )
+        .map_err(ManagerError::from)?;
         self.state.lock().unwrap().catalog = previous;
         Ok(())
     }
@@ -915,9 +1055,19 @@ impl AccountManager {
                 provider: Some(provider.clone()),
             },
         };
-        let incoming_key = profile.incoming_credential_revision.map(|revision| {
-            CredentialKey::new(profile.id.clone(), CredentialRole::Incoming, revision)
-        });
+        let incoming_key = if profile.incoming.auth() == Some(AuthMethod::OAuth2) {
+            profile.oauth.as_ref().map(|oauth_ref| {
+                CredentialKey::new(
+                    profile.id.clone(),
+                    CredentialRole::OAuthRefresh,
+                    oauth_ref.credential_generation,
+                )
+            })
+        } else {
+            profile.incoming_credential_revision.map(|revision| {
+                CredentialKey::new(profile.id.clone(), CredentialRole::Incoming, revision)
+            })
+        };
         let outgoing_key = profile.outgoing_credential_revision.map(|revision| {
             CredentialKey::new(profile.id.clone(), CredentialRole::Outgoing, revision)
         });
@@ -965,17 +1115,27 @@ impl AccountManager {
             }),
         };
         let delegated_incoming = matches!(profile.incoming, IncomingSettings::Plugin { .. });
+        let oauth_revoked = profile
+            .oauth
+            .as_ref()
+            .is_some_and(|oauth_ref| {
+                self.oauth
+                    .is_reauth_required(&profile.id, oauth_ref.credential_generation)
+            });
         let runtime_state = match (&runtime, profile.enabled) {
             (None, false) => RuntimeState::Disabled,
             // 委托账户没有凭据语义：无 runtime 信息时按离线展示而非缺凭据。
             (None, true) if delegated_incoming => RuntimeState::Error,
             (None, true) => RuntimeState::NeedsCredentials,
+            (Some(_), true) if oauth_revoked => RuntimeState::NeedsCredentials,
             (Some(info), _) => match info.state {
                 crate::events::AccountStateKind::Connecting => RuntimeState::Connecting,
                 crate::events::AccountStateKind::Online => RuntimeState::Online,
                 crate::events::AccountStateKind::Reconnecting => RuntimeState::Reconnecting,
                 crate::events::AccountStateKind::Offline => {
-                    if !delegated_incoming && credentials.incoming != "saved" {
+                    if info.detail_code == Some(AccountDetailCode::OAuthReauthRequired)
+                        || (!delegated_incoming && credentials.incoming != "saved")
+                    {
                         RuntimeState::NeedsCredentials
                     } else {
                         RuntimeState::Error
@@ -1089,6 +1249,7 @@ impl AccountManager {
                                 security,
                                 username,
                                 secret: outgoing_secret,
+                                auth: outgoing.auth().unwrap_or(AuthMethod::Password),
                             },
                             PROBE_DEADLINE,
                             proxy.as_ref(),
@@ -1112,6 +1273,7 @@ impl AccountManager {
                             secret: incoming_secret,
                             mailbox,
                             idle,
+                            auth: draft.incoming.auth().unwrap_or(AuthMethod::Password),
                         },
                         PROBE_DEADLINE,
                         proxy.as_ref(),
@@ -1213,10 +1375,12 @@ impl AccountManager {
             archived_at: None,
             incoming_credential_revision: if delegated_incoming { None } else { Some(1) },
             outgoing_credential_revision: None,
+            oauth: None,
             incoming: draft.incoming.clone(),
             outgoing: draft.outgoing.clone(),
         };
-        account_catalog::validate_profile(&candidate).map_err(ManagerError::Invalid)?;
+        account_catalog::validate_profile_with_oauth_registry(&candidate, self.oauth.registry())
+            .map_err(ManagerError::Invalid)?;
         if !delegated_incoming {
             validate_secret(&credentials.incoming)?;
         }
@@ -1297,6 +1461,7 @@ impl AccountManager {
             archived_at: None,
             incoming_credential_revision: if delegated_incoming { None } else { Some(1) },
             outgoing_credential_revision: None,
+            oauth: None,
             incoming: draft.incoming.clone(),
             outgoing: draft.outgoing.clone(),
         };
@@ -1474,7 +1639,8 @@ impl AccountManager {
             }
         }
 
-        account_catalog::validate_profile(&next).map_err(ManagerError::Invalid)?;
+        account_catalog::validate_profile_with_oauth_registry(&next, self.oauth.registry())
+            .map_err(ManagerError::Invalid)?;
         {
             let state = self.state.lock().unwrap();
             ensure_plugin_mailbox_binding_available(
@@ -1619,6 +1785,18 @@ impl AccountManager {
         let incoming_secret = match &next.incoming {
             // 委托方向无凭据语义：探测秘密留空（provider 探测不使用它）。
             IncomingSettings::Plugin { .. } => Vec::new(),
+            IncomingSettings::Imap { auth: AuthMethod::OAuth2, .. } => {
+                let oauth_ref = next
+                    .oauth
+                    .as_ref()
+                    .ok_or_else(|| ManagerError::Invalid("OAuth2 账户缺少 oauth 凭据引用".into()))?;
+                self.oauth
+                    .get_access_token(&next.id, oauth_ref, OAuthMailScope::Imap)
+                    .await
+                    .map_err(oauth_error_to_manager_error)?
+                    .as_bytes()
+                    .to_vec()
+            }
             IncomingSettings::Imap { .. } => match credentials {
                 Some(credentials) if !credentials.incoming.is_empty() => {
                     credentials.incoming.clone()
@@ -1643,6 +1821,20 @@ impl AccountManager {
             None => None,
             // 委托方向无凭据。
             Some(OutgoingSettings::Plugin { .. }) => None,
+            Some(OutgoingSettings::Smtp { auth: AuthMethod::OAuth2, .. }) => {
+                let oauth_ref = next
+                    .oauth
+                    .as_ref()
+                    .ok_or_else(|| ManagerError::Invalid("OAuth2 账户缺少 oauth 凭据引用".into()))?;
+                Some(
+                    self.oauth
+                        .get_access_token(&next.id, oauth_ref, OAuthMailScope::Smtp)
+                        .await
+                        .map_err(oauth_error_to_manager_error)?
+                        .as_bytes()
+                        .to_vec(),
+                )
+            }
             Some(outgoing) => match outgoing.smtp().expect("Smtp 变体已匹配").4 {
                 CredentialSharing::Incoming => Some(incoming_secret.clone()),
                 CredentialSharing::Separate => match credentials {
@@ -1747,6 +1939,107 @@ impl AccountManager {
             .expect("刚更新的 profile 必然在视图中"))
     }
 
+    /// 重授权 / 更换 client 或 provider 时的原子 OAuth2 凭据代号轮换：
+    /// 共享账户级异步互斥锁（与后台刷新和删除串行）→ 先 stage 新代号 RT → 原子发布 catalog →
+    /// 清空旧缓存/撤权标记并重挂载 runtime → 最后清理旧代号 Keychain 项。
+    pub async fn rotate_oauth_credential(
+        &self,
+        id: &str,
+        expected_revision: u64,
+        new_oauth: OAuthAccountRef,
+        refresh_token: &[u8],
+    ) -> Result<ProfileView, ManagerError> {
+        self.reject_if_shutting_down()?;
+        let _permit = self.acquire_permit().await?;
+        let _serial = self.mutation_lock.lock().await;
+        let account_lock = self.oauth.account_lock(id);
+        let _account_guard = account_lock.lock().await;
+
+        let current = {
+            let state = self.state.lock().unwrap();
+            let profile = state.catalog.profile(id).ok_or(ManagerError::NotFound)?;
+            if profile.archived_at.is_some() {
+                return Err(ManagerError::NotFound);
+            }
+            if profile.revision != expected_revision {
+                return Err(ManagerError::Conflict(format!(
+                    "revision 期望 {expected_revision}，实际 {}",
+                    profile.revision
+                )));
+            }
+            profile.clone()
+        };
+
+        let old_oauth = current.oauth.clone();
+        let next_generation = old_oauth
+            .as_ref()
+            .map(|o| o.credential_generation.saturating_add(1))
+            .unwrap_or(1)
+            .max(new_oauth.credential_generation);
+
+        let mut next = current.clone();
+        next.oauth = Some(OAuthAccountRef {
+            credential_generation: next_generation,
+            ..new_oauth
+        });
+        next.revision = current.revision + 1;
+        account_catalog::validate_profile_with_oauth_registry(&next, self.oauth.registry())
+            .map_err(ManagerError::Invalid)?;
+
+        // 1. 先 stage 新 generation 的 refresh_token（绝不删旧再写）。
+        let staged_key =
+            CredentialKey::new(id.to_string(), CredentialRole::OAuthRefresh, next_generation);
+        self.stage_credential(&staged_key, refresh_token, &[])?;
+
+        // 2. 原子发布目录；失败则清理 staged 项。
+        let previous_catalog = {
+            let result = self
+                .publish_with(|catalog| {
+                    if let Some(slot) = catalog.profile_mut(id) {
+                        *slot = next.clone();
+                    }
+                })
+                .await;
+            if result.is_err() {
+                let _ = self.store.delete(&staged_key);
+            }
+            result?
+        };
+
+        // 3. 清除旧内存缓存与撤权状态，重挂载 runtime 恢复收信。
+        self.oauth.clear_account_cache_locked(id);
+        if next.enabled {
+            if let Some(old) = self.take_runtime(id) {
+                Self::stop_runtime(old).await;
+                self.accounts.remove(id);
+            }
+            if let Err(error) = self.mount_runtime(&next) {
+                let _ = self.restore_catalog(previous_catalog);
+                let _ = self.store.delete(&staged_key);
+                let _ = self.mount_runtime(&current);
+                return Err(error);
+            }
+        }
+
+        // 4. 目录发布与重挂载均成功后清理旧代号 Keychain 项。
+        if let Some(old_ref) = old_oauth {
+            if old_ref.credential_generation != next_generation {
+                let old_key = CredentialKey::new(
+                    id.to_string(),
+                    CredentialRole::OAuthRefresh,
+                    old_ref.credential_generation,
+                );
+                let _ = self.store.delete(&old_key);
+            }
+        }
+
+        Ok(self
+            .profiles_view(true)
+            .into_iter()
+            .find(|view| view.id == id)
+            .expect("刚重授权的 profile 必然在视图中"))
+    }
+
     // —— remove（软归档） ——
 
     /// removeAccount：停运行时 → 删凭据 → 归档发布。本地邮件一律保留。
@@ -1758,6 +2051,9 @@ impl AccountManager {
         self.reject_if_shutting_down()?;
         let _permit = self.acquire_permit().await?;
         let _serial = self.mutation_lock.lock().await;
+        // 与 OAuth 后台刷新/重授权共用同一账户级异步互斥锁，防止在途刷新复活已删 Keychain 项。
+        let account_lock = self.oauth.account_lock(id);
+        let _account_guard = account_lock.lock().await;
 
         let current = {
             let state = self.state.lock().unwrap();
@@ -1816,6 +2112,17 @@ impl AccountManager {
                 .delete(&CredentialKey::new(id.to_string(), CredentialRole::Outgoing, revision))
                 .unwrap_or(false);
         }
+        if let Some(oauth_ref) = &current.oauth {
+            deleted &= self
+                .store
+                .delete(&CredentialKey::new(
+                    id.to_string(),
+                    CredentialRole::OAuthRefresh,
+                    oauth_ref.credential_generation,
+                ))
+                .unwrap_or(false);
+        }
+        self.oauth.clear_account_cache_locked(id);
 
         let mut next = current.clone();
         next.enabled = false;
@@ -1827,6 +2134,7 @@ impl AccountManager {
         );
         next.incoming_credential_revision = None;
         next.outgoing_credential_revision = None;
+        next.oauth = None;
         next.revision = current.revision + 1;
 
         self.publish_with(|catalog| {
@@ -1915,59 +2223,18 @@ impl AccountManager {
                 .await;
         }
 
-        let (server, port, security, username, sharing) =
-            outgoing.smtp().expect("Smtp 变体已匹配");
-        let secret_bytes = match sharing {
-            CredentialSharing::Incoming => {
-                let revision = profile
-                    .incoming_credential_revision
-                    .ok_or_else(|| ManagerError::Invalid("账户缺少收信凭据引用".into()))?;
-                self.store
-                    .load(&CredentialKey::new(
-                        profile.id.clone(),
-                        CredentialRole::Incoming,
-                        revision,
-                    ))
-                    .map_err(ManagerError::Credential)?
-                    .expose()
-                    .to_vec()
-            }
-            CredentialSharing::Separate => {
-                let revision = profile
-                    .outgoing_credential_revision
-                    .ok_or_else(|| ManagerError::Invalid("账户缺少发信凭据引用".into()))?;
-                self.store
-                    .load(&CredentialKey::new(
-                        profile.id.clone(),
-                        CredentialRole::Outgoing,
-                        revision,
-                    ))
-                    .map_err(ManagerError::Credential)?
-                    .expose()
-                    .to_vec()
-            }
-        };
-        let password = String::from_utf8(secret_bytes)
-            .map_err(|_| ManagerError::Invalid("发信密码不是有效的 UTF-8 文本".into()))?;
-
         crate::transport::validate_message(&sender, to, subject, body)
             .map_err(ManagerError::Invalid)?;
 
-        let config = TransportConfig {
-            server: server.to_string(),
-            port,
-            username: username.to_string(),
-            password,
-            tls: security.as_str().to_string(),
-            accept_invalid_certs: false,
-        };
-        crate::transport::Transport::from_config_with_proxy(
+        let config = self.resolve_smtp_transport_config(&profile, &outgoing).await?;
+        crate::transport::Transport::from_config_with_proxy_and_account(
             config,
             self.ctx.get::<crate::proxy_preference::ProxyService>(),
+            Some(profile.id.clone()),
         )
-            .send(&sender, to, subject, body)
-            .await
-            .map_err(|error| ManagerError::Internal(format!("发送失败: {error}")))
+        .send(&sender, to, subject, body)
+        .await
+        .map_err(|error| ManagerError::Internal(format!("发送失败: {error}")))
     }
 
     /// 富消息发信（ADR-0028）。`draft` 的 `from` 与 `message_id` 由这里覆盖——
@@ -2028,27 +2295,62 @@ impl AccountManager {
             return Ok(crate::compose::assemble(&message));
         }
 
+        let config = self.resolve_smtp_transport_config(&profile, &outgoing).await?;
+        crate::transport::Transport::from_config_with_proxy_and_account(
+            config,
+            self.ctx.get::<crate::proxy_preference::ProxyService>(),
+            Some(profile.id.clone()),
+        )
+        .send_message_checked(&message)
+        .await
+        .map_err(ManagerError::Delivery)
+    }
+
+    /// 普通发信与富消息发信共用的 SMTP 配置与凭据解析入口：
+    /// OAuth2 账户先校验批准端点锁定，再经单飞令牌服务获取短期 `access_token`（已撤权则零网络立即拒绝）。
+    async fn resolve_smtp_transport_config(
+        &self,
+        profile: &AccountProfile,
+        outgoing: &OutgoingSettings,
+    ) -> Result<TransportConfig, ManagerError> {
         let (server, port, security, username, sharing) =
             outgoing.smtp().expect("Smtp 变体已匹配");
-        let secret_bytes = self.outgoing_secret(&profile, sharing)?;
-        let password = String::from_utf8(secret_bytes)
-            .map_err(|_| ManagerError::Invalid("发信密码不是有效的 UTF-8 文本".into()))?;
-
-        let config = TransportConfig {
+        let auth = outgoing.auth().unwrap_or(AuthMethod::Password);
+        let password = match auth {
+            AuthMethod::Password => {
+                let secret_bytes = self.outgoing_secret(profile, sharing)?;
+                String::from_utf8(secret_bytes)
+                    .map_err(|_| ManagerError::Invalid("发信密码不是有效的 UTF-8 文本".into()))?
+            }
+            AuthMethod::OAuth2 => {
+                let oauth_ref = profile
+                    .oauth
+                    .as_ref()
+                    .ok_or_else(|| ManagerError::Invalid("OAuth2 账户缺少 oauth 凭据引用".into()))?;
+                validate_oauth_account_binding(
+                    self.oauth.registry(),
+                    oauth_ref,
+                    &profile.incoming,
+                    Some(outgoing),
+                )
+                .map_err(ManagerError::Invalid)?;
+                let token = self
+                    .oauth
+                    .get_access_token(&profile.id, oauth_ref, OAuthMailScope::Smtp)
+                    .await
+                    .map_err(oauth_error_to_manager_error)?;
+                token.to_string()
+            }
+        };
+        Ok(TransportConfig {
             server: server.to_string(),
             port,
             username: username.to_string(),
             password,
             tls: security.as_str().to_string(),
             accept_invalid_certs: false,
-        };
-        crate::transport::Transport::from_config_with_proxy(
-            config,
-            self.ctx.get::<crate::proxy_preference::ProxyService>(),
-        )
-            .send_message_checked(&message)
-            .await
-            .map_err(ManagerError::Delivery)
+            auth,
+        })
     }
 
     fn outgoing_secret(
@@ -2611,6 +2913,45 @@ fn validate_secret(secret: &[u8]) -> Result<(), ManagerError> {
     Ok(())
 }
 
+fn oauth_error_to_manager_error(error: crate::oauth::OAuthError) -> ManagerError {
+    use crate::oauth::OAuthErrorKind;
+    match error.kind {
+        OAuthErrorKind::ReauthRequired
+        | OAuthErrorKind::CredentialMissing
+        | OAuthErrorKind::MissingScope => ManagerError::Credential(CredentialError::invalid(
+            error.fixed_message(),
+        )),
+        OAuthErrorKind::CredentialLocked | OAuthErrorKind::CredentialStoreFailed => {
+            ManagerError::Unavailable(error.fixed_message().to_string())
+        }
+        OAuthErrorKind::UnsupportedPlatform => {
+            ManagerError::Credential(CredentialError::unsupported(std::env::consts::OS))
+        }
+        OAuthErrorKind::InvalidClientId
+        | OAuthErrorKind::UnknownProvider
+        | OAuthErrorKind::EndpointNotApproved
+        | OAuthErrorKind::CredentialOversize
+        | OAuthErrorKind::MissingRefreshToken => {
+            ManagerError::Invalid(error.fixed_message().to_string())
+        }
+        OAuthErrorKind::AccountInactive => {
+            ManagerError::Conflict(error.fixed_message().to_string())
+        }
+        OAuthErrorKind::RateLimited
+        | OAuthErrorKind::ProviderUnavailable
+        | OAuthErrorKind::RedirectRejected
+        | OAuthErrorKind::ResponseTooLarge
+        | OAuthErrorKind::Timeout
+        | OAuthErrorKind::TlsFailed
+        | OAuthErrorKind::ProxyFailed
+        | OAuthErrorKind::NetworkFailed
+        | OAuthErrorKind::InvalidResponse
+        | OAuthErrorKind::IdTokenInvalid => {
+            ManagerError::Unavailable(error.fixed_message().to_string())
+        }
+    }
+}
+
 fn ensure_probe_ok(report: &ProbeReport) -> Result<(), ManagerError> {
     if !report.incoming.ok {
         return Err(ManagerError::ProbeFailed(report.clone()));
@@ -2779,9 +3120,17 @@ mod tests {
 
     fn notify_ctx(catalog: AccountCatalog, show_sensitive: bool) -> Context {
         let ctx = Context::new();
+        let store: Arc<dyn CredentialStore> =
+            Arc::new(crate::credential::MemoryCredentialStore::default());
+        let oauth = Arc::new(OAuthTokenService::new(
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+            store.clone(),
+            None,
+        ));
         ctx.provide(Arc::new(AccountManager {
             ctx: ctx.clone(),
-            store: Arc::new(crate::credential::MemoryCredentialStore::default()),
+            store,
+            oauth,
             catalog_path: PathBuf::new(),
             mutation_lock: Default::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),
@@ -2830,6 +3179,7 @@ mod tests {
                 archived_at: None,
                 incoming_credential_revision: None,
                 outgoing_credential_revision: None,
+                oauth: None,
                 incoming: IncomingSettings::Plugin {
                     provider: "test.provider".into(),
                     poll_secs: 60,

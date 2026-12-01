@@ -26,3 +26,4 @@ ui_bundle_id = "dev.featherpost.studio"
 
 uri_scheme = "featherpost-mail"
 keychain_service = "featherpost.account.credentials.v1"
+outlook_oauth_client_id = "305437cf-d1e2-42da-bb81-ac6eb5c4aa87"

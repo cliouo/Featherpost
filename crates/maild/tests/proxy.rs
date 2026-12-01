@@ -514,6 +514,7 @@ idle = true
             password: "secret".into(),
             tls: "starttls".into(),
             accept_invalid_certs: true,
+            ..Default::default()
         },
         Some(Arc::clone(&proxy_service)),
     );
@@ -646,6 +647,7 @@ idle = true
             password: "secret".into(),
             tls: "starttls".into(),
             accept_invalid_certs: true,
+            ..Default::default()
         },
         Some(Arc::clone(&proxy_service)),
     );
@@ -696,6 +698,7 @@ async fn probe_and_autodiscover_use_proxy_without_ssrf_regression() {
             secret: b"secret",
             mailbox: "INBOX",
             idle: true,
+            auth: maild::account_catalog::AuthMethod::Password,
         },
         Duration::from_secs(10),
         Some(&socks_connector),
@@ -729,6 +732,7 @@ async fn probe_and_autodiscover_use_proxy_without_ssrf_regression() {
             security: SecurityMode::StartTls,
             username: "alice",
             secret: Some(b"secret"),
+            auth: maild::account_catalog::AuthMethod::Password,
         },
         Duration::from_secs(10),
         Some(&https_connector),

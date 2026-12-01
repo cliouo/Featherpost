@@ -275,10 +275,33 @@ impl AccountStateInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountDetailCode {
-    /// 从凭据库取回秘密失败（钥匙串锁定、条目缺失等）。
+    /// 从凭据库取回秘密失败（条目缺失或通用读取失败）。
     CredentialUnavailable,
+    /// 系统凭据库已锁定或拒绝无交互访问（如 macOS Keychain 锁定）。
+    CredentialLocked,
     /// 取回的秘密不能用于登录（不是 UTF-8 文本）。
     CredentialInvalid,
+    /// OAuth2 授权已被撤销、过期或需重新交互同意（`invalid_grant` / `interaction_required` / `consent_required`）。
+    #[serde(rename = "oauth_reauth_required")]
+    OAuthReauthRequired,
+    /// OAuth2 令牌端点限流（HTTP 429）。
+    #[serde(rename = "oauth_rate_limited")]
+    OAuthRateLimited,
+    /// OAuth2 令牌端点临时不可用（HTTP 5xx）。
+    #[serde(rename = "oauth_provider_unavailable")]
+    OAuthProviderUnavailable,
+    /// OAuth2 刷新或元数据请求发生网络/TLS/超时故障。
+    #[serde(rename = "oauth_network_failed")]
+    OAuthNetworkFailed,
+    /// OAuth2 颁发的令牌缺少所需 IMAP/SMTP 权限范围（scope）。
+    #[serde(rename = "oauth_scope_missing")]
+    OAuthScopeMissing,
+    /// 邮箱或组织策略禁用了 IMAP 访问。
+    #[serde(rename = "oauth_imap_disabled")]
+    OAuthImapDisabled,
+    /// 邮箱或组织策略禁用了 SMTP AUTH 发信。
+    #[serde(rename = "oauth_smtp_disabled")]
+    OAuthSmtpDisabled,
     ConnectFailed,
     ConnectTimeout,
     TlsFailed,
@@ -310,9 +333,17 @@ pub enum AccountDetailCode {
 }
 
 impl AccountDetailCode {
-    pub const ALL: [AccountDetailCode; 22] = [
+    pub const ALL: [AccountDetailCode; 30] = [
         AccountDetailCode::CredentialUnavailable,
+        AccountDetailCode::CredentialLocked,
         AccountDetailCode::CredentialInvalid,
+        AccountDetailCode::OAuthReauthRequired,
+        AccountDetailCode::OAuthRateLimited,
+        AccountDetailCode::OAuthProviderUnavailable,
+        AccountDetailCode::OAuthNetworkFailed,
+        AccountDetailCode::OAuthScopeMissing,
+        AccountDetailCode::OAuthImapDisabled,
+        AccountDetailCode::OAuthSmtpDisabled,
         AccountDetailCode::ConnectFailed,
         AccountDetailCode::ConnectTimeout,
         AccountDetailCode::TlsFailed,
@@ -338,7 +369,15 @@ impl AccountDetailCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             AccountDetailCode::CredentialUnavailable => "credential_unavailable",
+            AccountDetailCode::CredentialLocked => "credential_locked",
             AccountDetailCode::CredentialInvalid => "credential_invalid",
+            AccountDetailCode::OAuthReauthRequired => "oauth_reauth_required",
+            AccountDetailCode::OAuthRateLimited => "oauth_rate_limited",
+            AccountDetailCode::OAuthProviderUnavailable => "oauth_provider_unavailable",
+            AccountDetailCode::OAuthNetworkFailed => "oauth_network_failed",
+            AccountDetailCode::OAuthScopeMissing => "oauth_scope_missing",
+            AccountDetailCode::OAuthImapDisabled => "oauth_imap_disabled",
+            AccountDetailCode::OAuthSmtpDisabled => "oauth_smtp_disabled",
             AccountDetailCode::ConnectFailed => "connect_failed",
             AccountDetailCode::ConnectTimeout => "connect_timeout",
             AccountDetailCode::TlsFailed => "tls_failed",

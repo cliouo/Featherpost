@@ -38,6 +38,7 @@ pub(crate) mod manifest_l10n;
 pub mod menu;
 pub mod mime;
 pub mod notify;
+pub mod oauth;
 pub mod otp;
 pub mod paths;
 pub mod pending;

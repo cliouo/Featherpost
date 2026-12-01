@@ -21,10 +21,11 @@ mod tests {
         PRODUCT_NAME, SLUG, ENV_PREFIX, CLI_DAEMON, CLI_CTL, LAUNCHER_BIN, AGENT_BIN, MENU_BIN,
         UI_BIN, APP_BUNDLE_NAME, AGENT_BUNDLE_NAME, MENU_BUNDLE_NAME, UI_BUNDLE_NAME, ICON_NAME,
         APP_BUNDLE_ID, AGENT_BUNDLE_ID, MENU_BUNDLE_ID, UI_BUNDLE_ID, BUNDLED_FRONTEND_ID,
-        URI_SCHEME, KEYCHAIN_SERVICE, CONFIG_FILE_NAME, DATABASE_FILE_NAME, SOCKET_FILE_NAME,
-        CONFIG_ENV, SOCKET_ENV, URL_ENV, TOKEN_ENV, TOKEN_FILE_ENV, PLUGIN_TOKEN_ENV,
-        PLUGIN_TOKEN_FILE_ENV, PLUGIN_DATA_ENV, MAINTENANCE_LOCK_FD_ENV, MAINTENANCE_VALIDATOR_ENV,
-        BUNDLE_SHORT_VERSION_ENV, BUNDLE_BUILD_VERSION_ENV, UI_ORIGIN_ENV, AGENT_CONTRACT_PREFIX,
+        URI_SCHEME, KEYCHAIN_SERVICE, OUTLOOK_OAUTH_CLIENT_ID, CONFIG_FILE_NAME,
+        DATABASE_FILE_NAME, SOCKET_FILE_NAME, CONFIG_ENV, SOCKET_ENV, URL_ENV, TOKEN_ENV,
+        TOKEN_FILE_ENV, PLUGIN_TOKEN_ENV, PLUGIN_TOKEN_FILE_ENV, PLUGIN_DATA_ENV,
+        MAINTENANCE_LOCK_FD_ENV, MAINTENANCE_VALIDATOR_ENV, BUNDLE_SHORT_VERSION_ENV,
+        BUNDLE_BUILD_VERSION_ENV, UI_ORIGIN_ENV, OUTLOOK_CLIENT_ID_ENV, AGENT_CONTRACT_PREFIX,
         MENU_CONTRACT_PREFIX, UI_EMBEDDED_CONTRACT_PREFIX,
     ];
 
@@ -63,6 +64,7 @@ mod tests {
             (BUNDLE_SHORT_VERSION_ENV, "_BUNDLE_SHORT_VERSION"),
             (BUNDLE_BUILD_VERSION_ENV, "_BUNDLE_BUILD_VERSION"),
             (UI_ORIGIN_ENV, "_UI_ORIGIN"),
+            (OUTLOOK_CLIENT_ID_ENV, "_OUTLOOK_CLIENT_ID"),
         ] {
             assert_eq!(strip(env, ENV_PREFIX, suffix), "");
         }
@@ -85,6 +87,23 @@ mod tests {
         for (i, bin) in bins.iter().enumerate() {
             assert!(!bins[i + 1..].contains(bin), "binary name {bin} reused");
         }
+    }
+
+    #[test]
+    fn outlook_oauth_client_id_is_canonical_uuid() {
+        let parts: Vec<&str> = OUTLOOK_OAUTH_CLIENT_ID.split('-').collect();
+        assert_eq!(parts.len(), 5, "{OUTLOOK_OAUTH_CLIENT_ID}");
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12],
+            "{OUTLOOK_OAUTH_CLIENT_ID}"
+        );
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit())),
+            "{OUTLOOK_OAUTH_CLIENT_ID}"
+        );
     }
 
     #[test]
