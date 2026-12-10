@@ -34,6 +34,9 @@ pub(crate) const BUNDLED_PAYLOAD: BundledIdentity = BundledIdentity {
 };
 const STATE: &str = ".default.json";
 const BACKUPS: &str = ".repair-backups";
+/// 事务发布并 `fsync` 之后最多保留的已完成历史 `upgrade-*` 备份份数（ADR-0039/0040）。
+/// 保留 2 份（含本次事务新建的那份）兼顾回退安全与磁盘占用上限。
+const MAX_RETAINED_UPGRADE_BACKUPS: usize = 2;
 
 /// One-shot preinstall marker beside the installed packages (`.preinstalled-<frontend id>`).
 fn marker_for(id: &str) -> String {
@@ -164,6 +167,15 @@ impl BundledFrontend {
         root: &Path,
         max_protocol_version: u32,
     ) -> Result<RefreshOutcome, String> {
+        self.refresh_up_to_with(root, max_protocol_version, |_| Ok(()))
+    }
+
+    fn refresh_up_to_with(
+        &self,
+        root: &Path,
+        max_protocol_version: u32,
+        checkpoint: impl Fn(&str) -> Result<(), String>,
+    ) -> Result<RefreshOutcome, String> {
         files::check_directory(root)?;
         let target = root.join(self.identity.id);
         if !files::exists(&target)? {
@@ -208,14 +220,44 @@ impl BundledFrontend {
         files::rename_new(&target, &old_package).map_err(|_| "旧前端备份失败，未升级")?;
         files::sync_directory(root)?;
         files::sync_directory(&backup)?;
-        if files::rename_new(&staged, &target).is_err() {
-            // Put the original back; on an uncertain rollback both copies stay on disk.
-            files::rename_new(&old_package, &target)
-                .map_err(|_| "前端升级未完成，旧包保留于 .repair-backups，请从修复入口恢复")?;
+
+        let mut published = false;
+        let publish_result: Result<(), String> = (|| {
+            checkpoint("backed_up")?;
+            files::rename_new(&staged, &target).map_err(|_| "前端升级发布失败")?;
+            published = true;
+            checkpoint("package_published")?;
             files::sync_directory(root)?;
+            checkpoint("synced")?;
+            Ok(())
+        })();
+        if publish_result.is_err() {
+            // Put the original back; on an uncertain rollback both copies stay on disk.
+            let rollback = (|| {
+                if published {
+                    files::rename_new(&target, &backup.join("candidate"))?;
+                }
+                files::rename_new(&old_package, &target)?;
+                Ok::<_, std::io::Error>(())
+            })();
+            if rollback.is_err()
+                || files::sync_directory(root).is_err()
+                || files::sync_directory(&backup).is_err()
+            {
+                return Err(
+                    "前端升级未完成，旧包保留于 .repair-backups，请从修复入口恢复".into(),
+                );
+            }
             return Err("前端升级发布失败，已保留原包".into());
         }
-        files::sync_directory(root)?;
+        // ADR-0039 / ADR-0040：仅在前端服务锁内、且新版本发布并 fsync 成功之后，
+        // 清理已完成的历史 `upgrade-*` 备份（绝不删本次事务目录或含 `candidate*` 的目录）。
+        prune_upgrade_backups(
+            &backups,
+            backup.file_name(),
+            self.identity.id,
+            MAX_RETAINED_UPGRADE_BACKUPS,
+        );
         if same_version {
             return Ok(RefreshOutcome::Resynced { version });
         }
@@ -334,6 +376,14 @@ impl BundledFrontend {
             }
             return Err(format!("{error}；已回退，备份保留"));
         }
+        // 发布与 fsync 均已完成后，顺带回收超额的已完成历史 `upgrade-*` 目录；
+        // `repair-*` 目录与本次事务备份永远保留，含 `candidate*` 的目录绝不触碰。
+        prune_upgrade_backups(
+            &backups,
+            backup.file_name(),
+            id,
+            MAX_RETAINED_UPGRADE_BACKUPS,
+        );
         Ok(RepairOutcome {
             id: id.into(),
             version,
@@ -360,6 +410,101 @@ pub enum RefreshOutcome {
     Upgraded { from: String, to: String },
     /// Same version, but the installed executable no longer matches the bundled checksum.
     Resynced { version: String },
+}
+
+/// 事务安全的 `.repair-backups/` 历史 `upgrade-*` 清理（ADR-0039 / ADR-0040）：
+/// - 调用方必须持有 ADR-0039 前端目录锁，且仅在新版本发布成功并 `fsync` 之后执行；
+/// - 绝不删除本次事务目录（`current_backup_name`）；
+/// - 绝不触碰非 `upgrade-` 目录（如 `repair-*`）、符号链接或含 `candidate*` / 未知产物的目录；
+/// - 仅清理已完成的历史 `upgrade-*` 目录，保留最近 `retain` 份（含本次 `upgrade-*`）。
+fn prune_upgrade_backups(
+    backups_dir: &Path,
+    current_backup_name: Option<&std::ffi::OsStr>,
+    expected_package_id: &str,
+    retain: usize,
+) {
+    if files::check_directory(backups_dir).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(backups_dir) else {
+        return;
+    };
+
+    let current_is_upgrade = current_backup_name
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("upgrade-"));
+    let historical_keep = retain.saturating_sub(usize::from(current_is_upgrade));
+
+    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        if current_backup_name.is_some_and(|cur| cur == name_os.as_os_str()) {
+            continue;
+        }
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !name.starts_with("upgrade-") {
+            continue;
+        }
+        let path = entry.path();
+        if files::check_directory(&path).is_err() {
+            continue;
+        }
+        if !is_completed_upgrade_backup(&path, expected_package_id) {
+            continue;
+        }
+        let modified = fs::symlink_metadata(&path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        candidates.push((modified, name.to_string(), path));
+    }
+
+    if candidates.len() <= historical_keep {
+        return;
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut removed_any = false;
+    for (_, _, old_path) in candidates.into_iter().skip(historical_keep) {
+        if fs::remove_dir_all(&old_path).is_ok() {
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        let _ = files::sync_directory(backups_dir);
+    }
+}
+
+/// 判定一个 `upgrade-*` 目录是否为可安全回收的已完成历史升级备份：
+/// 1. 不得包含任何 `candidate*` 文件或目录（忽略大小写）；
+/// 2. 必须包含预期的非符号链接归档包目录（`expected_package_id`）；
+/// 3. 不得包含其他未知子条目（排除不确定/失败恢复产物）。
+fn is_completed_upgrade_backup(dir: &Path, expected_package_id: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut saw_expected_package = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return false;
+        };
+        if name.to_ascii_lowercase().starts_with("candidate") {
+            return false;
+        }
+        if name == expected_package_id {
+            if files::check_directory(&entry.path()).is_err() {
+                return false;
+            }
+            saw_expected_package = true;
+            continue;
+        }
+        return false;
+    }
+    saw_expected_package
 }
 
 /// `X`, `X.Y` or `X.Y.Z` numeric versions (the bundle's CFBundleShortVersionString form).

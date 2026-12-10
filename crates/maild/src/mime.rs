@@ -4,6 +4,8 @@
 //! 真正需要 DOM 语义的是正文渲染，由系统 webview 承担（ADR-0024）。内核侧再养一份
 //! HTML 解析器是重复的、且是新的攻击面。
 
+#![deny(clippy::string_slice, clippy::indexing_slicing)]
+
 use mailparse::{DispositionType, MailHeaderMap, ParsedMail};
 
 use crate::events::MailAttachment;
@@ -20,6 +22,10 @@ pub const ATTACHMENT_INLINE_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const ATTACHMENT_INLINE_TOTAL_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// 列表预览字符数。
 pub const SNIPPET_CHARS: usize = 200;
+/// multipart 嵌套深度硬上限：既用于调用 `mailparse::parse_mail` 前的线性无递归预扫描
+/// （阻断 `mailparse 0.16` 递归解析与 `ParsedMail::drop` 在 2 MiB 线程栈上的栈溢出 abort），
+/// 也用于 `collect_parts` 的纵深防御。
+pub const MAX_MULTIPART_DEPTH: usize = 64;
 
 /// `Date` 头可信区间（决策 3）：早于 `received_at` 十年或晚于 24 小时即不可信。
 const DATE_PAST_TOLERANCE_SECS: u64 = 10 * 365 * 24 * 60 * 60;
@@ -132,6 +138,99 @@ pub struct MessageParts {
     pub attachments: Vec<MailAttachment>,
 }
 
+/// 在调用 `mailparse::parse_mail(raw)` 之前执行线性、零递归的 multipart 嵌套深度预扫描。
+///
+/// `mailparse 0.16` 的 `parse_mail_recursive` 与 `ParsedMail::drop` 均无深度上限，
+/// 面对数千层嵌套 multipart 报文会在后台线程 2 MiB 默认栈上触发不可捕获的栈溢出 abort。
+/// 本函数用显式堆栈复刻 `mailparse` 的 boundary 递归判定：一旦检测到嵌套层数超过
+/// `max_depth`，立即返回 `true`，由调用方绕过 `parse_mail` 走安全降级路径。
+pub fn exceeds_multipart_depth_limit(raw: &[u8], max_depth: usize) -> bool {
+    let mut stack: Vec<(&[u8], usize)> = vec![(raw, 0)];
+    while let Some((part, depth)) = stack.pop() {
+        let Ok((headers, ix_body)) = mailparse::parse_headers(part) else {
+            continue;
+        };
+        let Some(ct_header) = headers.get_first_value("Content-Type") else {
+            continue;
+        };
+        let ctype = mailparse::parse_content_type(&ct_header);
+        if !ctype.mimetype.starts_with("multipart/") || part.len() <= ix_body {
+            continue;
+        }
+        let Some(boundary_param) = ctype.params.get("boundary") else {
+            continue;
+        };
+        let mut boundary = Vec::with_capacity(2 + boundary_param.len());
+        boundary.extend_from_slice(b"--");
+        boundary.extend_from_slice(boundary_param.as_bytes());
+
+        let Some(ix_boundary_start) = find_line_prefix(part, ix_body, &boundary) else {
+            continue;
+        };
+        let mut ix_boundary_end = ix_boundary_start.saturating_add(boundary.len());
+        while let Some(ix_nl) = find_byte_from(part, ix_boundary_end, b'\n') {
+            if depth >= max_depth {
+                return true;
+            }
+            let ix_part_start = ix_nl.saturating_add(1);
+            let ix_part_boundary_start = find_line_prefix(part, ix_part_start, &boundary);
+            let ix_part_end = ix_part_boundary_start
+                .map(|ix| strip_trailing_crlf(part, ix_part_start, ix))
+                .unwrap_or(part.len());
+            if let Some(subpart) = part.get(ix_part_start..ix_part_end) {
+                stack.push((subpart, depth.saturating_add(1)));
+            }
+            ix_boundary_end = ix_part_boundary_start
+                .map(|ix| ix.saturating_add(boundary.len()))
+                .unwrap_or(part.len());
+            if ix_boundary_end.saturating_add(2) > part.len()
+                || (part.get(ix_boundary_end) == Some(&b'-')
+                    && part.get(ix_boundary_end.saturating_add(1)) == Some(&b'-'))
+            {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn find_byte_from(haystack: &[u8], from: usize, needle: u8) -> Option<usize> {
+    let tail = haystack.get(from..)?;
+    tail.iter()
+        .position(|&byte| byte == needle)
+        .map(|offset| from.saturating_add(offset))
+}
+
+fn find_line_prefix(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || from > haystack.len() {
+        return None;
+    }
+    let mut pos = from;
+    loop {
+        if haystack
+            .get(pos..)
+            .is_some_and(|tail| tail.starts_with(needle))
+        {
+            return Some(pos);
+        }
+        let nl = find_byte_from(haystack, pos, b'\n')?;
+        pos = nl.saturating_add(1);
+        if pos > haystack.len() {
+            return None;
+        }
+    }
+}
+
+fn strip_trailing_crlf(raw: &[u8], start: usize, mut end: usize) -> usize {
+    if end > start && raw.get(end.saturating_sub(1)) == Some(&b'\n') {
+        end = end.saturating_sub(1);
+        if end > start && raw.get(end.saturating_sub(1)) == Some(&b'\r') {
+            end = end.saturating_sub(1);
+        }
+    }
+    end
+}
+
 /// 深度优先遍历 MIME 树，分离正文候选与附件。
 ///
 /// `part_index` 对每个访问到的节点递增（含容器节点），因此在 `(account, uid)`
@@ -142,7 +241,15 @@ pub fn collect_parts(mail: &ParsedMail) -> MessageParts {
     let mut htmls: Vec<String> = Vec::new();
     let mut index: u32 = 0;
     let mut inlined_total: usize = 0;
-    walk(mail, &mut index, &mut texts, &mut htmls, &mut parts.attachments, &mut inlined_total);
+    walk(
+        mail,
+        0,
+        &mut index,
+        &mut texts,
+        &mut htmls,
+        &mut parts.attachments,
+        &mut inlined_total,
+    );
     parts.text = texts.join("\n");
     parts.html = htmls.join("\n");
     parts
@@ -150,6 +257,7 @@ pub fn collect_parts(mail: &ParsedMail) -> MessageParts {
 
 fn walk(
     node: &ParsedMail,
+    depth: usize,
     index: &mut u32,
     texts: &mut Vec<String>,
     htmls: &mut Vec<String>,
@@ -160,8 +268,19 @@ fn walk(
     *index = index.saturating_add(1);
 
     if !node.subparts.is_empty() {
+        if depth >= MAX_MULTIPART_DEPTH {
+            return;
+        }
         for sub in &node.subparts {
-            walk(sub, index, texts, htmls, attachments, inlined_total);
+            walk(
+                sub,
+                depth.saturating_add(1),
+                index,
+                texts,
+                htmls,
+                attachments,
+                inlined_total,
+            );
         }
         return;
     }
@@ -250,31 +369,40 @@ pub fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(len / 2);
     let mut cursor = 0usize;
     let mut text_start = 0usize;
+    // 记忆化「至文末已不存在对应闭标签」的 raw-text 标签，消除大量未闭合 `<style>`/`<script>`
+    // 触发的 O(K * N) 退化。
+    let mut unclosed_raw_tags = [false; RAW_TEXT_TAGS.len()];
 
-    while cursor < len {
-        if bytes[cursor] != b'<' {
-            cursor += 1;
+    while let Some(&byte) = bytes.get(cursor) {
+        if byte != b'<' {
+            cursor = cursor.saturating_add(1);
             continue;
         }
-        push_decoded(&mut out, &html[text_start..cursor]);
+        if let Some(chunk) = html.get(text_start..cursor) {
+            push_decoded(&mut out, chunk);
+        }
 
-        let after = cursor + 1;
-        if bytes[after..].starts_with(b"!--") {
-            cursor = find_from(bytes, after + 3, b"-->")
-                .map(|position| position + 3)
+        let after = cursor.saturating_add(1);
+        let tail = bytes.get(after..).unwrap_or_default();
+        if tail.starts_with(b"!--") {
+            cursor = find_from(bytes, after.saturating_add(3), b"-->")
+                .map(|position| position.saturating_add(3))
                 .unwrap_or(len);
-        } else if bytes[after..].starts_with(b"![CDATA[") {
-            cursor = find_from(bytes, after + 8, b"]]>")
-                .map(|position| position + 3)
+        } else if tail.starts_with(b"![CDATA[") {
+            cursor = find_from(bytes, after.saturating_add(8), b"]]>")
+                .map(|position| position.saturating_add(3))
                 .unwrap_or(len);
         } else if matches!(bytes.get(after), Some(b'!') | Some(b'?')) {
             cursor = scan_tag_end(bytes, after);
         } else {
             let closing = bytes.get(after) == Some(&b'/');
-            let name_start = after + usize::from(closing);
+            let name_start = after.saturating_add(usize::from(closing));
             let mut name_end = name_start;
-            while name_end < len && bytes[name_end].is_ascii_alphanumeric() {
-                name_end += 1;
+            while bytes
+                .get(name_end)
+                .is_some_and(u8::is_ascii_alphanumeric)
+            {
+                name_end = name_end.saturating_add(1);
             }
             if name_end == name_start {
                 // 不是标签起始，`<` 是普通字符。
@@ -283,14 +411,28 @@ pub fn html_to_text(html: &str) -> String {
                 text_start = cursor;
                 continue;
             }
-            let name = html[name_start..name_end].to_ascii_lowercase();
+            let name = html
+                .get(name_start..name_end)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let tag_end = scan_tag_end(bytes, name_end);
             cursor = tag_end;
-            if !closing && RAW_TEXT_TAGS.contains(&name.as_str()) {
-                // 找不到匹配的闭标签时**不跳过**：宁可多一点噪音，
-                // 也不要因为一个畸形 `<head>` 丢掉整封正文。
-                if let Some(end) = skip_raw_text(bytes, tag_end, &name) {
-                    cursor = end;
+            if !closing {
+                if let Some(raw_idx) = RAW_TEXT_TAGS.iter().position(|tag| *tag == name.as_str()) {
+                    // 找不到匹配的闭标签时**不跳过**：宁可多一点噪音，
+                    // 也不要因为一个畸形 `<head>` 丢掉整封正文。
+                    let already_unclosed = unclosed_raw_tags.get(raw_idx).copied().unwrap_or(false);
+                    if !already_unclosed {
+                        if let Some(end) = skip_raw_text(bytes, tag_end, &name) {
+                            cursor = end;
+                        } else if let Some(slot) = unclosed_raw_tags.get_mut(raw_idx) {
+                            *slot = true;
+                        }
+                    }
+                } else if BLOCK_TAGS.contains(&name.as_str()) {
+                    out.push('\n');
+                } else if CELL_TAGS.contains(&name.as_str()) {
+                    out.push(' ');
                 }
             } else if BLOCK_TAGS.contains(&name.as_str()) {
                 out.push('\n');
@@ -300,7 +442,9 @@ pub fn html_to_text(html: &str) -> String {
         }
         text_start = cursor;
     }
-    push_decoded(&mut out, &html[text_start.min(len)..]);
+    if let Some(chunk) = html.get(text_start.min(len)..) {
+        push_decoded(&mut out, chunk);
+    }
     normalize_text(&out)
 }
 
@@ -308,8 +452,7 @@ pub fn html_to_text(html: &str) -> String {
 fn scan_tag_end(bytes: &[u8], from: usize) -> usize {
     let mut cursor = from;
     let mut quote = 0u8;
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
+    while let Some(&byte) = bytes.get(cursor) {
         if quote != 0 {
             if byte == quote {
                 quote = 0;
@@ -317,38 +460,46 @@ fn scan_tag_end(bytes: &[u8], from: usize) -> usize {
         } else if byte == b'"' || byte == b'\'' {
             quote = byte;
         } else if byte == b'>' {
-            return cursor + 1;
+            return cursor.saturating_add(1);
         }
-        cursor += 1;
+        cursor = cursor.saturating_add(1);
     }
     bytes.len()
 }
 
 /// 跳到 `</name ...>` 之后；找不到返回 `None`。
 fn skip_raw_text(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
-    let needle = format!("</{name}");
-    let needle = needle.as_bytes();
+    let name_bytes = name.as_bytes();
+    let needle_len = 2usize.saturating_add(name_bytes.len());
     let mut cursor = from;
-    while cursor + needle.len() <= bytes.len() {
-        if bytes[cursor..cursor + needle.len()].eq_ignore_ascii_case(needle) {
-            let next = bytes.get(cursor + needle.len());
-            if !matches!(next, Some(byte) if byte.is_ascii_alphanumeric()) {
-                return Some(scan_tag_end(bytes, cursor + needle.len()));
+    while let Some(pos) = find_byte_from(bytes, cursor, b'<') {
+        let after_lt = pos.saturating_add(1);
+        if bytes.get(after_lt) == Some(&b'/') {
+            let name_start = after_lt.saturating_add(1);
+            let name_end = name_start.saturating_add(name_bytes.len());
+            if bytes
+                .get(name_start..name_end)
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(name_bytes))
+            {
+                let next = bytes.get(name_end);
+                if !matches!(next, Some(byte) if byte.is_ascii_alphanumeric()) {
+                    return Some(scan_tag_end(bytes, pos.saturating_add(needle_len)));
+                }
             }
         }
-        cursor += 1;
+        cursor = after_lt;
     }
     None
 }
 
 fn find_from(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    if from >= bytes.len() {
-        return None;
+    if needle.is_empty() {
+        return Some(from.min(bytes.len()));
     }
-    bytes[from..]
-        .windows(needle.len())
+    let tail = bytes.get(from..)?;
+    tail.windows(needle.len())
         .position(|window| window == needle)
-        .map(|position| from + position)
+        .map(|position| from.saturating_add(position))
 }
 
 const NAMED_ENTITIES: &[(&str, &str)] = &[
@@ -385,29 +536,37 @@ fn push_decoded(out: &mut String, text: &str) {
     if text.is_empty() {
         return;
     }
-    let bytes = text.as_bytes();
-    let mut cursor = 0usize;
-    let mut chunk_start = 0usize;
-    while cursor < bytes.len() {
-        if bytes[cursor] != b'&' {
-            cursor += 1;
+    let mut rest = text;
+    while let Some((before, after_amp)) = rest.split_once('&') {
+        out.push_str(before);
+        // 最多向前看 11 字节（含 `&` 共 12 字节）寻找 ASCII `;`，避免跨 UTF-8 字符边界切片。
+        let has_semi = after_amp
+            .as_bytes()
+            .iter()
+            .take(11)
+            .any(|&byte| byte == b';');
+        if !has_semi {
+            out.push('&');
+            rest = after_amp;
             continue;
         }
-        let Some(offset) = bytes[cursor..].iter().take(12).position(|byte| *byte == b';') else {
-            cursor += 1;
+        let Some((entity, remaining)) = after_amp.split_once(';') else {
+            out.push('&');
+            rest = after_amp;
             continue;
         };
-        let entity = &text[cursor + 1..cursor + offset];
-        let Some(decoded) = decode_entity(entity) else {
-            cursor += 1;
-            continue;
-        };
-        out.push_str(&text[chunk_start..cursor]);
-        out.push_str(&decoded);
-        cursor += offset + 1;
-        chunk_start = cursor;
+        match decode_entity(entity) {
+            Some(decoded) => {
+                out.push_str(&decoded);
+                rest = remaining;
+            }
+            None => {
+                out.push('&');
+                rest = after_amp;
+            }
+        }
     }
-    out.push_str(&text[chunk_start..]);
+    out.push_str(rest);
 }
 
 fn decode_entity(entity: &str) -> Option<String> {
@@ -491,5 +650,77 @@ mod tests {
             now
         );
         assert_eq!(sanitize_arrival_secs(0, now), now);
+    }
+
+    fn build_nested_multipart(levels: usize) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(levels * 64 + 128);
+        raw.extend_from_slice(b"From: attacker@example.test\r\n");
+        raw.extend_from_slice(b"To: victim@example.test\r\n");
+        raw.extend_from_slice(b"Subject: Deep Nested Multipart\r\n");
+        for i in 0..levels {
+            raw.extend_from_slice(
+                format!("Content-Type: multipart/mixed; boundary=b{i}\r\n\r\n--b{i}\r\n").as_bytes(),
+            );
+        }
+        raw.extend_from_slice(b"Content-Type: text/plain\r\n\r\nLeaf payload\r\n");
+        for i in (0..levels).rev() {
+            raw.extend_from_slice(format!("--b{i}--\r\n").as_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn prescan_detects_10000_level_nested_multipart_on_2mib_stack_without_overflow() {
+        let raw = build_nested_multipart(10_000);
+        // 在与后台 Agent 线程一致的 2 MiB 栈上运行，验证绝不发生栈溢出 abort。
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                assert!(exceeds_multipart_depth_limit(&raw, MAX_MULTIPART_DEPTH));
+                let msg = crate::receive::parse_message_at("acc", "42", &raw, 1_700_000_000);
+                assert_eq!(msg.sender, "attacker@example.test");
+                assert_eq!(msg.subject, "Deep Nested Multipart");
+                assert!(msg.body_html.is_empty());
+                assert!(msg.has_attachments);
+            })
+            .unwrap();
+        handle.join().unwrap();
+
+        // 正常浅层 multipart（<= 64 层）正常放行，不被误判。
+        let shallow = build_nested_multipart(5);
+        assert!(!exceeds_multipart_depth_limit(&shallow, MAX_MULTIPART_DEPTH));
+    }
+
+    #[test]
+    fn html_to_text_adversarial_256kib_unclosed_raw_tags_completes_linearly() {
+        let pattern = "<style><script><head><title><textarea><noscript>";
+        let repeats = (256 * 1024) / pattern.len();
+        let mut html = String::with_capacity(256 * 1024 + 64);
+        for _ in 0..repeats {
+            html.push_str(pattern);
+        }
+        html.push_str("<p>visible tail &amp; 世界</p>");
+
+        let start = std::time::Instant::now();
+        let text = html_to_text(&html);
+        let elapsed = start.elapsed();
+
+        assert!(text.contains("visible tail & 世界"), "got: {text}");
+        // 记忆化后严格线性 O(N)；即使在 debug 构建下也应在毫秒级完成。
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "unclosed raw-text tags took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn push_decoded_handles_multibyte_utf8_across_12_byte_boundary() {
+        for pad in 0..=16 {
+            let prefix = "a".repeat(pad);
+            let sample = format!("{prefix}&你好世界🌍测试&amp;ok");
+            let mut out = String::new();
+            push_decoded(&mut out, &sample);
+            assert_eq!(out, format!("{prefix}&你好世界🌍测试&ok"));
+        }
     }
 }

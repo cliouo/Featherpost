@@ -6,6 +6,8 @@
 //!
 //! 不依赖 Tauri，可在无窗口的单测里对着敌意 fixture 跑。
 
+#![deny(clippy::string_slice, clippy::indexing_slicing)]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -211,7 +213,9 @@ impl Rewriter<'_> {
         let value = raw.trim();
         match scheme_of(value) {
             Some("cid") => {
-                let id = value[4..]
+                let id = value
+                    .get(4..)
+                    .unwrap_or_default()
                     .trim()
                     .trim_start_matches('<')
                     .trim_end_matches('>');
@@ -399,18 +403,21 @@ fn parse_srcset_candidates(raw: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     while i < len {
         // 跳过前导空白与多余逗号
-        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
-            i += 1;
+        while bytes
+            .get(i)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b',')
+        {
+            i = i.saturating_add(1);
         }
         if i >= len {
             break;
         }
         // 读取 URL 直到空白
         let url_start = i;
-        while i < len && !bytes[i].is_ascii_whitespace() {
-            i += 1;
+        while bytes.get(i).is_some_and(|byte| !byte.is_ascii_whitespace()) {
+            i = i.saturating_add(1);
         }
-        let raw_url = &raw[url_start..i];
+        let raw_url = raw.get(url_start..i).unwrap_or_default();
         if raw_url.ends_with(',') {
             let trimmed_url = raw_url.trim_end_matches(',');
             if !trimmed_url.is_empty() {
@@ -419,23 +426,23 @@ fn parse_srcset_candidates(raw: &str) -> Vec<(&str, &str)> {
             continue;
         }
         // 读取可选描述符（如 `2x`、`400w`）直到顶层逗号
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
         }
         let desc_start = i;
         let mut paren_depth: usize = 0;
-        while i < len {
-            match bytes[i] {
-                b'(' => paren_depth += 1,
+        while let Some(&byte) = bytes.get(i) {
+            match byte {
+                b'(' => paren_depth = paren_depth.saturating_add(1),
                 b')' => paren_depth = paren_depth.saturating_sub(1),
                 b',' if paren_depth == 0 => break,
                 _ => {}
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
-        let desc = raw[desc_start..i].trim();
-        if i < len && bytes[i] == b',' {
-            i += 1;
+        let desc = raw.get(desc_start..i).unwrap_or_default().trim();
+        if bytes.get(i) == Some(&b',') {
+            i = i.saturating_add(1);
         }
         if !raw_url.is_empty() {
             out.push((raw_url, desc));
@@ -446,8 +453,7 @@ fn parse_srcset_candidates(raw: &str) -> Vec<(&str, &str)> {
 
 /// 取 URL 的 scheme（小写）。没有合法 scheme（相对地址、实体编码把冒号藏起来了……）返回 `None`。
 pub fn scheme_of(value: &str) -> Option<&str> {
-    let colon = value.find(':')?;
-    let scheme = &value[..colon];
+    let (scheme, _) = value.split_once(':')?;
     let mut chars = scheme.chars();
     let first = chars.next()?;
     if !first.is_ascii_alphabetic()
@@ -470,41 +476,52 @@ pub fn scheme_of(value: &str) -> Option<&str> {
 /// 登记，否则 `?a=1&amp;b=2` 会带着 `&amp;` 交给系统浏览器。只认 URL 里会出现的几种实体，
 /// 未知实体原样保留。
 pub fn decode_entities(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some(position) = rest.find('&') {
-        out.push_str(&rest[..position]);
-        let tail = &rest[position..];
-        let Some(end) = tail[..tail.len().min(12)].find(';') else {
+    while let Some((before, after_amp)) = rest.split_once('&') {
+        out.push_str(before);
+        // 在字节层面最多向后看 11 字节（含 `&` 共 12 字节）寻找 ASCII `;`，
+        // 避免多字节 UTF-8 / CJK / emoji 跨过第 12 字节边界时切片 panic。
+        let has_semi = after_amp
+            .as_bytes()
+            .iter()
+            .take(11)
+            .any(|&byte| byte == b';');
+        if !has_semi {
             out.push('&');
-            rest = &tail[1..];
+            rest = after_amp;
+            continue;
+        }
+        let Some((entity, remaining)) = after_amp.split_once(';') else {
+            out.push('&');
+            rest = after_amp;
             continue;
         };
-        let entity = &tail[1..end];
         let decoded = match entity {
             "amp" => Some('&'),
             "lt" => Some('<'),
             "gt" => Some('>'),
             "quot" => Some('"'),
             "apos" => Some('\''),
-            numeric if numeric.starts_with('#') => {
-                let digits = &numeric[1..];
+            numeric => numeric.strip_prefix('#').and_then(|digits| {
                 let code = match digits.strip_prefix(['x', 'X']) {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
                     None => digits.parse::<u32>().ok(),
                 };
                 code.and_then(char::from_u32).filter(|ch| !ch.is_control())
-            }
-            _ => None,
+            }),
         };
         match decoded {
             Some(ch) => {
                 out.push(ch);
-                rest = &tail[end + 1..];
+                rest = remaining;
             }
             None => {
                 out.push('&');
-                rest = &tail[1..];
+                rest = after_amp;
             }
         }
     }
@@ -521,7 +538,9 @@ pub fn classify_href(href: &str) -> Link {
         Some("https") => (LinkKind::Https, host_of(value)),
         Some("mailto") => (
             LinkKind::Mailto,
-            value[7..]
+            value
+                .get(7..)
+                .unwrap_or_default()
                 .split('?')
                 .next()
                 .unwrap_or("")
@@ -539,9 +558,8 @@ pub fn classify_href(href: &str) -> Link {
 }
 
 fn host_of(url: &str) -> String {
-    let rest = match url.find("://") {
-        Some(position) => &url[position + 3..],
-        None => return String::new(),
+    let Some((_, rest)) = url.split_once("://") else {
+        return String::new();
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit('@').next().unwrap_or(authority);
@@ -687,6 +705,7 @@ pub fn dark_reading_html(html: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::string_slice)]
 mod tests {
     use super::*;
 
@@ -1126,5 +1145,32 @@ mod tests {
     fn truncation_marker_matches_the_kernel_constant() {
         // 内核常量在 maild::mime，这里不能 link；单测里可以（dev-dependency）。
         assert_eq!(TRUNCATION_MARKER, maild::mime::HTML_TRUNCATION_MARKER);
+    }
+
+    #[test]
+    fn decode_entities_never_panics_on_multibyte_utf8_crossing_byte_12() {
+        // 枚举 0..=16 字节填充 + 3 字节 CJK / 4 字节 emoji 跨过原 `min(12)` 切片点。
+        let payloads = [
+            "你好世界🌍测试",
+            "一二三四五六",
+            "🚀🎉🔥💡🧠",
+            "a一二三四;rest",
+            "ab🚀🎉🔥;rest",
+            "中文&amp;日本語&#x1F600;结束",
+        ];
+        for pad in 0..=16 {
+            let filler = "x".repeat(pad);
+            for payload in payloads {
+                let input = format!("{filler}&{payload}");
+                let decoded = decode_entities(&input);
+                if payload.contains("&amp;") {
+                    assert_eq!(decoded, format!("{filler}&中文&日本語😀结束"));
+                } else {
+                    assert_eq!(decoded, input);
+                }
+            }
+        }
+        // 边界恰好为 12 字节含 `&` 和 `;`（`&#x1F600;` 为 9 字节，合法；11 字节内 `;` 正常解码）
+        assert_eq!(decode_entities("&#x1F600;&amp;你好世界"), "😀&你好世界");
     }
 }

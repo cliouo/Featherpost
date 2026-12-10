@@ -113,7 +113,7 @@ define_class!(
         fn open_builtin_inbox(&self, _sender: Option<&AnyObject>) {
             // Direct fixed-bundle entry works even when the daemon/socket is unavailable.
             if maild_client::open_native_recovery().is_err() {
-                eprintln!("[maild-menu] native recovery entry unavailable");
+                maild_client::diag_log::emit_line("[maild-menu] native recovery entry unavailable");
             }
         }
 
@@ -230,7 +230,7 @@ impl MenuDelegate {
     /// Ask the daemon to sync now. Failures are one short stderr line; the menu never crashes.
     fn sync_now(&self) {
         let Some(endpoint) = self.ivars().endpoint.clone() else {
-            eprintln!("[maild-menu] local API endpoint unavailable");
+            maild_client::diag_log::emit_line("[maild-menu] local API endpoint unavailable");
             return;
         };
         self.ivars().runtime.spawn(async move {
@@ -245,7 +245,7 @@ impl MenuDelegate {
                 Err(error) => Err(error),
             };
             if result.is_err() {
-                eprintln!("[maild-menu] sync request failed");
+                maild_client::diag_log::emit_line("[maild-menu] sync request failed");
             }
         });
     }
@@ -267,7 +267,9 @@ impl MenuDelegate {
                 None => false,
             };
             if !stopped {
-                eprintln!("[maild-menu] Agent unreachable; closing leftover windows directly");
+                maild_client::diag_log::emit_line(
+                    "[maild-menu] Agent unreachable; closing leftover windows directly",
+                );
                 terminate_leftover_main_ui(endpoint.as_ref());
             }
             tokio::time::sleep(SELF_EXIT_GRACE).await;
@@ -281,7 +283,7 @@ impl MenuDelegate {
 
     fn submit_to(&self, frontend: Option<&'static str>, intent: OpenIntent) {
         let Some(endpoint) = self.ivars().endpoint.clone() else {
-            eprintln!("[maild-menu] local API endpoint unavailable");
+            maild_client::diag_log::emit_line("[maild-menu] local API endpoint unavailable");
             return;
         };
         self.ivars().runtime.spawn(async move {
@@ -406,14 +408,18 @@ fn spawn_rpc_runtime() -> Result<Handle, String> {
 }
 
 pub(super) fn run() {
+    let _ = maild_client::diag_log::init_default_process_log("menu.log");
     let Some(mtm) = MainThreadMarker::new() else {
-        eprintln!("{}: must start on the main thread", maild_brand::MENU_BIN);
+        maild_client::diag_log::emit_line(&format!(
+            "{}: must start on the main thread",
+            maild_brand::MENU_BIN
+        ));
         return;
     };
     let delegate = match MenuDelegate::new(mtm) {
         Ok(delegate) => delegate,
         Err(error) => {
-            eprintln!("{}: {error}", maild_brand::MENU_BIN);
+            maild_client::diag_log::emit_line(&format!("{}: {error}", maild_brand::MENU_BIN));
             return;
         }
     };

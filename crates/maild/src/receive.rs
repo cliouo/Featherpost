@@ -41,8 +41,9 @@ use crate::events::{
     MailFiltered, MailMessage, MailReceived, MessageSummary,
 };
 use crate::folders::{self, FolderRole};
-use crate::pending::{ObservedFlags, OpKind, OpState, PendingOp};
 use crate::mime;
+use crate::parse_guard::{ParseDisposition, ParseGuard};
+use crate::pending::{ObservedFlags, OpKind, OpState, PendingOp};
 use crate::scheduler::{InitialDelay, JitterPolicy, ScheduleError, ScheduleSpec, Scheduler};
 use crate::store::Store;
 
@@ -1650,16 +1651,19 @@ fn settle_op(ctx: &Context, op: &PendingOp, outcome: OpState, detail: &str) {
     match store.finish_op(op, outcome, detail, now_unix()) {
         Ok(settled) => {
             if settled != OpState::Done {
-                eprintln!(
+                crate::diag_log::emit_line(&format!(
                     "[maild/receive] 账户 {}: op #{} ({}) → {}: {detail}",
                     op.account,
                     op.id,
                     op.kind.as_str(),
                     settled.as_str()
-                );
+                ));
             }
         }
-        Err(error) => eprintln!("[maild/receive] 落定 op #{} 失败: {error}", op.id),
+        Err(error) => crate::diag_log::emit_line(&format!(
+            "[maild/receive] 落定 op #{} 失败: {error}",
+            op.id
+        )),
     }
 }
 
@@ -2807,8 +2811,9 @@ impl SyncSession<'_> {
                 .and_then(|store| store.folder_by_name(self.account, folder).ok().flatten())
                 .and_then(|record| record.role),
         };
+        let guard = parse_guard_of(self.ctx);
         let now = now_unix();
-        let mut found: Option<MailMessage> = None;
+        let mut found: Option<(MailMessage, bool)> = None;
         {
             let fetches = session
                 .uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
@@ -2823,19 +2828,42 @@ impl SyncSession<'_> {
                 }
                 let Some(body) = fetch.body() else { continue };
                 let received_at = arrival_from_fetch(&fetch, now);
-                let mut message = parse_message_at(self.account, &uid.to_string(), body, received_at);
+                let quarantined = guard.as_ref().is_some_and(|g| {
+                    g.begin_parse(self.account, folder, uid) == ParseDisposition::Quarantined
+                });
+                let mut message = if quarantined {
+                    crate::diag_log::health().record_poison_pill_quarantined();
+                    crate::diag_log::emit_line(&format!(
+                        "[maild/receive] 账户 {}: 文件夹 {folder} UID {uid} 命中上次崩溃残留标记，按需拉取已隔离降级解析",
+                        self.account
+                    ));
+                    parse_quarantined_message_at(self.account, &uid.to_string(), body, received_at)
+                } else {
+                    parse_message_at(self.account, &uid.to_string(), body, received_at)
+                };
                 message.folder = folder.to_string();
                 message.folder_role = FolderRole::to_column(role).to_string();
                 apply_flags(&mut message, &fetch);
-                found = Some(message);
+                found = Some((message, quarantined));
             }
         }
-        if let (Some(message), Some(store)) = (&found, store_of(self.ctx)) {
-            store
-                .insert_message(message)
-                .map_err(|error| format!("按需拉取落库失败: {error}"))?;
-        }
-        Ok(found)
+        let message = match found {
+            Some((message, quarantined)) => {
+                if let Some(store) = store_of(self.ctx) {
+                    store
+                        .insert_message(&message)
+                        .map_err(|error| format!("按需拉取落库失败: {error}"))?;
+                }
+                if !quarantined {
+                    if let Some(g) = &guard {
+                        g.finish_parse(self.account, folder, uid);
+                    }
+                }
+                Some(message)
+            }
+            None => None,
+        };
+        Ok(message)
     }
 }
 
@@ -2919,6 +2947,7 @@ async fn fetch_and_deliver(
         .await
         .map_err(sync_stage("UID FETCH 失败"))?;
     futures::pin_mut!(fetches);
+    let guard = parse_guard_of(ctx);
     let now = now_unix();
     while let Some(fetch) = fetches.next().await {
         let fetch = fetch.map_err(sync_stage("FETCH 流出错"))?;
@@ -2934,7 +2963,19 @@ async fn fetch_and_deliver(
         }
         let Some(body) = fetch.body() else { continue };
         let received_at = arrival_from_fetch(&fetch, now);
-        let mut message = parse_message_at(account, &uid.to_string(), body, received_at);
+        let quarantined = guard.as_ref().is_some_and(|g| {
+            g.begin_parse(account, &target.name, uid) == ParseDisposition::Quarantined
+        });
+        let mut message = if quarantined {
+            crate::diag_log::health().record_poison_pill_quarantined();
+            crate::diag_log::emit_line(&format!(
+                "[maild/receive] 账户 {account}: 文件夹 {} UID {uid} 命中上次崩溃残留标记，已隔离降级解析",
+                target.display_name
+            ));
+            parse_quarantined_message_at(account, &uid.to_string(), body, received_at)
+        } else {
+            parse_message_at(account, &uid.to_string(), body, received_at)
+        };
         message.folder = target.name.clone();
         message.folder_role = FolderRole::to_column(target.role).to_string();
         apply_flags(&mut message, &fetch);
@@ -2951,7 +2992,14 @@ async fn fetch_and_deliver(
             }
         } else if let Some(store) = store_of(ctx) {
             if let Err(error) = store.insert_message(&message) {
-                eprintln!("[maild/receive] 账户 {account}: 静默落库失败: {error}");
+                crate::diag_log::emit_line(&format!(
+                    "[maild/receive] 账户 {account}: 静默落库失败: {error}"
+                ));
+            }
+        }
+        if !quarantined {
+            if let Some(g) = &guard {
+                g.finish_parse(account, &target.name, uid);
             }
         }
     }
@@ -2975,10 +3023,28 @@ pub fn parse_message(account: &str, uid: &str, raw: &[u8]) -> MailMessage {
     parse_message_at(account, uid, raw, received_at)
 }
 
+fn parse_guard_of(ctx: &Context) -> Option<ParseGuard> {
+    if let Some(guard) = ctx.get::<ParseGuard>() {
+        return Some((*guard).clone());
+    }
+    store_of(ctx).and_then(|store| ParseGuard::from_db_path(&store.db_path))
+}
+
 /// [`parse_message`] 的可注入到达时间版本。`received_at` 是最佳已知到达时刻（IMAP
 /// `INTERNALDATE`、provider 收信时刻，缺失时回退本机首次观测时刻），与 `Date` 头无关；
 /// 显式传入使排序与可信度判定可确定性测试。
 pub fn parse_message_at(account: &str, uid: &str, raw: &[u8], received_at: u64) -> MailMessage {
+    // 在调用 `mailparse::parse_mail` 前做线性无递归 multipart 深度预扫描，阻断
+    // `mailparse 0.16` 递归解析与 `ParsedMail::drop` 在 2 MiB 线程栈上的栈溢出 abort。
+    if mime::exceeds_multipart_depth_limit(raw, mime::MAX_MULTIPART_DEPTH) {
+        crate::diag_log::health().record_mime_depth_degraded();
+        crate::diag_log::emit_line(&format!(
+            "[maild/receive] 账户 {account}: UID {uid} 超过 multipart 嵌套深度上限 ({})，已降级解析",
+            mime::MAX_MULTIPART_DEPTH
+        ));
+        return parse_degraded_depth_exceeded_at(account, uid, raw, received_at);
+    }
+
     let parsed = parse_mail(raw).ok();
     let get = |name: &str| -> String {
         parsed
@@ -3045,6 +3111,170 @@ pub fn parse_message_at(account: &str, uid: &str, raw: &[u8], received_at: u64) 
         // 线程由 store 在落库时归并：它要查库里已有的边，解析阶段判定不了。
         thread_id: 0,
     }
+}
+
+/// 超过 multipart 嵌套深度上限时的安全降级解析：绝不调用 `mailparse::parse_mail`，
+/// 仅用迭代式 `mailparse::parse_headers` 保留顶层头部，正文降级为有界纯文本并可选保留
+/// 原始 `.eml` 附件。
+fn parse_degraded_depth_exceeded_at(
+    account: &str,
+    uid: &str,
+    raw: &[u8],
+    received_at: u64,
+) -> MailMessage {
+    let (headers, body_offset) = mailparse::parse_headers(raw).unwrap_or_else(|_| (Vec::new(), 0));
+    let get = |name: &str| -> String { headers.get_first_value(name).unwrap_or_default() };
+    let raw_body = raw.get(body_offset..).unwrap_or_default();
+    let preview_slice = &raw_body[..raw_body.len().min(mime::MAX_STORED_TEXT_BYTES)];
+    let mut body: String = String::from_utf8_lossy(preview_slice)
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect();
+    mime::truncate_utf8_bytes(&mut body, mime::MAX_STORED_TEXT_BYTES);
+    let snippet = mime::snippet_of(&body);
+
+    let date_at = mime::parse_date_header(&get("Date"));
+    let sort_at = mime::sort_key(date_at, received_at);
+    let attachments = vec![raw_fallback_attachment(raw)];
+
+    MailMessage {
+        account: account.to_string(),
+        uid: uid.to_string(),
+        sender: get("From"),
+        recipient: sanitize_detail_owned(&get("To")),
+        subject: get("Subject"),
+        body,
+        received_at,
+        message_id: mime::sanitize_header(
+            &mime::strip_angle_brackets(&get("Message-ID")),
+            mime::MAX_MESSAGE_ID_BYTES,
+        ),
+        in_reply_to: mime::sanitize_header(
+            &mime::strip_angle_brackets(&get("In-Reply-To")),
+            mime::MAX_MESSAGE_ID_BYTES,
+        ),
+        references: mime::sanitize_header(&get("References"), mime::MAX_REFERENCES_BYTES),
+        cc: mime::sanitize_header(&get("Cc"), mime::MAX_ADDRESS_LIST_BYTES),
+        bcc: mime::sanitize_header(&get("Bcc"), mime::MAX_ADDRESS_LIST_BYTES),
+        reply_to: mime::sanitize_header(&get("Reply-To"), mime::MAX_ADDRESS_LIST_BYTES),
+        date_at,
+        sort_at,
+        body_html: String::new(),
+        snippet,
+        has_attachments: true,
+        seen: false,
+        flagged: false,
+        answered: false,
+        deleted: false,
+        attachments,
+        folder: String::new(),
+        folder_role: String::new(),
+        thread_id: 0,
+    }
+}
+
+/// 命中持久化毒信隔离标记时的安全降级解析：完全绕过 `mailparse`（含 `parse_headers`），
+/// 仅对前 64 KiB 顶层原始字节做纯 Rust 头部提取，正文落安全占位说明并可选附带原始 `.eml`。
+pub fn parse_quarantined_message_at(
+    account: &str,
+    uid: &str,
+    raw: &[u8],
+    received_at: u64,
+) -> MailMessage {
+    let header_map = scan_raw_top_headers(raw);
+    let get = |name: &str| -> String {
+        header_map
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let body = "[此邮件因上次解析异常已被安全隔离，仅保留基础头部与原始附件]".to_string();
+    let snippet = mime::snippet_of(&body);
+    let attachments = vec![raw_fallback_attachment(raw)];
+
+    MailMessage {
+        account: account.to_string(),
+        uid: uid.to_string(),
+        sender: mime::sanitize_header(&get("From"), mime::MAX_ADDRESS_LIST_BYTES),
+        recipient: sanitize_detail_owned(&get("To")),
+        subject: mime::sanitize_header(&get("Subject"), mime::MAX_ADDRESS_LIST_BYTES),
+        body,
+        received_at,
+        message_id: mime::sanitize_header(
+            &mime::strip_angle_brackets(&get("Message-ID")),
+            mime::MAX_MESSAGE_ID_BYTES,
+        ),
+        in_reply_to: mime::sanitize_header(
+            &mime::strip_angle_brackets(&get("In-Reply-To")),
+            mime::MAX_MESSAGE_ID_BYTES,
+        ),
+        references: mime::sanitize_header(&get("References"), mime::MAX_REFERENCES_BYTES),
+        cc: mime::sanitize_header(&get("Cc"), mime::MAX_ADDRESS_LIST_BYTES),
+        bcc: mime::sanitize_header(&get("Bcc"), mime::MAX_ADDRESS_LIST_BYTES),
+        reply_to: mime::sanitize_header(&get("Reply-To"), mime::MAX_ADDRESS_LIST_BYTES),
+        date_at: None,
+        sort_at: received_at,
+        body_html: String::new(),
+        snippet,
+        has_attachments: true,
+        seen: false,
+        flagged: false,
+        answered: false,
+        deleted: false,
+        attachments,
+        folder: String::new(),
+        folder_role: String::new(),
+        thread_id: 0,
+    }
+}
+
+fn raw_fallback_attachment(raw: &[u8]) -> crate::events::MailAttachment {
+    let content = (raw.len() <= mime::ATTACHMENT_INLINE_MAX_BYTES).then(|| raw.to_vec());
+    crate::events::MailAttachment {
+        part_index: 0,
+        filename: "message.eml".to_string(),
+        mime_type: "message/rfc822".to_string(),
+        content_id: String::new(),
+        inline: false,
+        size: raw.len() as u64,
+        stored: content.is_some(),
+        content,
+    }
+}
+
+/// 零依赖纯 Rust 顶层头部扫描（仅看前 64 KiB、遇空行停止），供毒信隔离路径使用。
+fn scan_raw_top_headers(raw: &[u8]) -> HashMap<String, String> {
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let bounded = &raw[..raw.len().min(64 * 1024)];
+    let text = String::from_utf8_lossy(bounded);
+    let mut current_key: Option<String> = None;
+    for line in text.lines() {
+        let trimmed_end = line.trim_end_matches('\r');
+        if trimmed_end.is_empty() {
+            break;
+        }
+        if trimmed_end.starts_with([' ', '\t']) {
+            if let Some(key) = &current_key {
+                if let Some(existing) = headers.get_mut(key) {
+                    if existing.len() < mime::MAX_REFERENCES_BYTES {
+                        existing.push(' ');
+                        existing.push_str(trimmed_end.trim());
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((name, value)) = trimmed_end.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                headers
+                    .entry(key.clone())
+                    .or_insert_with(|| value.trim().to_string());
+                current_key = Some(key);
+            }
+        }
+    }
+    headers
 }
 
 /// 为受管账户启动收信循环（ADR-0015 §7）。
