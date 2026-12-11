@@ -171,10 +171,17 @@ fn handle(ctx: &Context, cfg: &RulesConfig, state: &Mutex<NotifyState>, msg: &Ma
         })
         .unwrap_or(false);
     let default = NotifyRoute {
-        channel: if quiet { "silent" } else { "system" }.into(),
+        channel: if quiet || msg.declutter_silent {
+            "silent"
+        } else {
+            "system"
+        }
+        .into(),
         sensitive: false,
         subject: msg.subject.clone(),
         from: msg.sender.clone(),
+        account: msg.account.clone(),
+        declutter_silent: msg.declutter_silent,
     };
     let route = ctx
         .bail::<NotifyRouteEvent>(default.clone())

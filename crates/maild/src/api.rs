@@ -43,6 +43,7 @@ use crate::events::{
     SummaryCursor, TranslationProvidersChanged,
 };
 use crate::frontend::is_builtin_frontend;
+use crate::inbox_rules::{self, InboxRule, InboxRulesError, InboxRulesService};
 use crate::loader::plugin_config;
 use crate::locale_preference::{LocalePreference, LocalePreferenceRequest, SetError};
 use crate::menu_summary::{MenuSubscriberGuard, MenuSummaryHub};
@@ -707,6 +708,12 @@ fn method_policy(method: &str) -> MethodPolicy {
         // ADR-0032 决策 4：远程内容策略是应用级开关，与 getSettings/setSettings 同域。
         "getReadingPolicy" => MethodPolicy::Capability("settings_read"),
         "setReadingPolicy" => MethodPolicy::Capability("settings_write"),
+        // ADR-0052：收件箱扁平规则与回填预览/执行。规则读写归 settings_read/_write；
+        // 预览只读收件箱摘要归 messages_read；执行回填与线程静音归 mailbox_write。
+        "getInboxRules" => MethodPolicy::Capability("settings_read"),
+        "setInboxRules" => MethodPolicy::Capability("settings_write"),
+        "previewInboxRuleBackfill" => MethodPolicy::Capability("messages_read"),
+        "applyInboxRuleBackfill" | "setThreadMuted" => MethodPolicy::Capability("mailbox_write"),
         // ADR-0034 决策 7：草稿自成一域。不并进 `messages_read`——收件箱里的信是既成事实，
         // 草稿是用户还没决定要不要发的字；也不并进 `messages_send`——能改草稿的主体可以在
         // 用户按下发送之前换掉收件人，两者谁也不包含谁。读写分词照 settings_read/_write 的形状。
@@ -933,6 +940,11 @@ pub async fn dispatch_with_session(
         "readAttachment" => read_attachment(ctx, &request.params).await,
         "getReadingPolicy" => get_reading_policy(ctx).await,
         "setReadingPolicy" => set_reading_policy(ctx, &request.params).await,
+        "getInboxRules" => get_inbox_rules(ctx, &request.params).await,
+        "setInboxRules" => set_inbox_rules(ctx, &request.params).await,
+        "previewInboxRuleBackfill" => preview_inbox_rule_backfill(ctx, &request.params).await,
+        "applyInboxRuleBackfill" => apply_inbox_rule_backfill(ctx, &request.params).await,
+        "setThreadMuted" => set_thread_muted(ctx, &request.params).await,
         "getLocalePreference" => get_locale_preference(ctx, &request.params).await,
         "setLocalePreference" => set_locale_preference(ctx, &request.params).await,
         "getProxyConfig" => get_proxy_config(ctx, origin, &request.params).await,
@@ -3441,6 +3453,277 @@ async fn queue_move(
     Ok(
         json!({ "ok": true, "queued": queued.queued_uids.len(), "queued_uids":queued.queued_uids, "unchanged_uids":queued.unchanged_uids, "missing_uids":queued.missing_uids, "mode": "move" }),
     )
+}
+
+/// `setThreadMuted`：静音或取消静音一条邮件所属的整条线程（ADR-0052）。
+///
+/// 静音时默认将同线程当前位于收件箱（`role = 'inbox'`）的消息归档至账户归档文件夹；
+/// 若账户不存在归档文件夹，返回 `archiveUnavailable = true` 且绝不删除或伪造文件夹。
+async fn set_thread_muted(ctx: &Context, params: &Value) -> HandlerResult {
+    let object = params
+        .as_object()
+        .ok_or_else(|| invalid_params("参数必须是对象"))?;
+    if object.keys().any(|key| {
+        key != "account"
+            && key != "folder"
+            && key != "uid"
+            && key != "muted"
+            && key != "archiveExisting"
+    }) {
+        return Err(invalid_params(
+            "参数只能包含 `account`、`folder`、`uid`、`muted` 和 `archiveExisting`",
+        ));
+    }
+    let account = object
+        .get("account")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .ok_or_else(|| invalid_params("`account` 必须是非空字符串"))?
+        .to_owned();
+    let folder = object
+        .get("folder")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= MAX_FOLDER_NAME_BYTES)
+        .ok_or_else(|| invalid_params("`folder` 必须是非空字符串"))?
+        .to_owned();
+    let uid = object
+        .get("uid")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 20)
+        .ok_or_else(|| invalid_params("`uid` 必须是非空字符串"))?
+        .to_owned();
+    let muted = object
+        .get("muted")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid_params("`muted` 必须是布尔"))?;
+    let archive_existing = match object.get("archiveExisting") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid_params("`archiveExisting` 必须是布尔")),
+    };
+
+    let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
+    let now = unix_now();
+    let wake_account = account.clone();
+
+    if muted {
+        let result = tokio::task::spawn_blocking(move || -> Result<_, rusqlite::Error> {
+            let outcome = store.mute_thread(&account, &folder, &uid, now)?;
+            if !outcome.found {
+                return Ok(None);
+            }
+            let mut archived = 0usize;
+            let mut archive_unavailable = false;
+            if archive_existing && !outcome.inbox_messages.is_empty() {
+                match store.find_present_archive_folder(&account)? {
+                    Some(archive) => {
+                        let mut by_folder: std::collections::BTreeMap<String, Vec<String>> =
+                            std::collections::BTreeMap::new();
+                        for (src_folder, msg_uid) in outcome.inbox_messages {
+                            if src_folder != archive {
+                                by_folder.entry(src_folder).or_default().push(msg_uid);
+                            }
+                        }
+                        for (src_folder, uids) in by_folder {
+                            let receipt = store.queue_move_receipt(
+                                &account,
+                                &src_folder,
+                                &uids,
+                                &archive,
+                                now,
+                            )?;
+                            archived += receipt.queued_uids.len();
+                        }
+                    }
+                    None => {
+                        archive_unavailable = true;
+                    }
+                }
+            }
+            Ok(Some((
+                outcome.thread_id,
+                outcome.muted_ref_count,
+                archived,
+                archive_unavailable,
+            )))
+        })
+        .await
+        .map_err(|error| internal(format!("线程静音任务失败: {error}")))?
+        .map_err(|error| internal(format!("线程静音失败: {error}")))?;
+
+        let Some((thread_id, muted_ref_count, archived, archive_unavailable)) = result else {
+            return Err(JsonRpcError {
+                code: MESSAGE_NOT_FOUND,
+                message: "消息不存在".into(),
+                data: None,
+            });
+        };
+        if archived > 0 {
+            wake_account_writes(ctx, &wake_account);
+        }
+        emit_mailbox_changed(ctx, "account", Some(wake_account), None);
+        Ok(json!({
+            "ok": true,
+            "muted": true,
+            "threadId": thread_id,
+            "mutedRefCount": muted_ref_count,
+            "archived": archived,
+            "archiveUnavailable": archive_unavailable,
+        }))
+    } else {
+        let result = tokio::task::spawn_blocking(move || -> Result<Option<bool>, rusqlite::Error> {
+            if !store.visible_message_exists(&account, &folder, &uid)? {
+                return Ok(None);
+            }
+            let changed = store.unmute_thread(&account, &folder, &uid)?;
+            Ok(Some(changed))
+        })
+        .await
+        .map_err(|error| internal(format!("取消线程静音任务失败: {error}")))?
+        .map_err(|error| internal(format!("取消线程静音失败: {error}")))?;
+
+        let Some(changed) = result else {
+            return Err(JsonRpcError {
+                code: MESSAGE_NOT_FOUND,
+                message: "消息不存在".into(),
+                data: None,
+            });
+        };
+        emit_mailbox_changed(ctx, "account", Some(wake_account), None);
+        Ok(json!({
+            "ok": true,
+            "muted": false,
+            "changed": changed,
+            "archived": 0,
+            "archiveUnavailable": false,
+        }))
+    }
+}
+
+fn inbox_rules_unavailable() -> JsonRpcError {
+    JsonRpcError {
+        code: SERVICE_UNAVAILABLE,
+        message: "收件箱规则服务未装配".into(),
+        data: None,
+    }
+}
+
+/// `getInboxRules`：读取当前收件箱扁平规则快照与版本号（ADR-0052）。
+async fn get_inbox_rules(ctx: &Context, params: &Value) -> HandlerResult {
+    require_empty_params(params)?;
+    let service = ctx
+        .get::<InboxRulesService>()
+        .ok_or_else(inbox_rules_unavailable)?;
+    let snapshot = service.snapshot();
+    Ok(json!({
+        "revision": snapshot.revision,
+        "rules": snapshot.rules,
+        "persisted": service.is_persisted(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetInboxRulesParams {
+    rules: Vec<InboxRule>,
+    #[serde(default, rename = "expectedRevision")]
+    expected_revision: Option<u64>,
+}
+
+/// `setInboxRules`：整组校验并原子发布 `inbox_rules.toml`，支持乐观并发 `expectedRevision`（ADR-0052）。
+async fn set_inbox_rules(ctx: &Context, params: &Value) -> HandlerResult {
+    let parsed: SetInboxRulesParams = serde_json::from_value(params.clone())
+        .map_err(|error| invalid_params(&format!("收件箱规则参数无效: {error}")))?;
+    let service = ctx
+        .get::<InboxRulesService>()
+        .ok_or_else(inbox_rules_unavailable)?;
+    let service_for_io = Arc::clone(&service);
+    let next = tokio::task::spawn_blocking(move || {
+        service_for_io.set_rules(parsed.rules, parsed.expected_revision)
+    })
+    .await
+    .map_err(|error| internal(format!("收件箱规则写入任务失败: {error}")))?
+    .map_err(|error| match error {
+        InboxRulesError::Invalid(reason) => invalid_params(&format!("收件箱规则无效: {reason}")),
+        InboxRulesError::Conflict { current_revision } => JsonRpcError {
+            code: ACCOUNT_CONFLICT,
+            message: format!("收件箱规则 revision 冲突（当前 revision={current_revision}）"),
+            data: Some(json!({
+                "reason": "conflict",
+                "currentRevision": current_revision,
+            })),
+        },
+        InboxRulesError::Unavailable(reason) => JsonRpcError {
+            code: SERVICE_UNAVAILABLE,
+            message: format!("收件箱规则文件停摆，拒绝覆盖: {reason}"),
+            data: None,
+        },
+        InboxRulesError::Io(reason) => internal(format!("收件箱规则写入失败: {reason}")),
+    })?;
+    Ok(json!({
+        "revision": next.revision,
+        "rules": next.rules,
+        "persisted": service.is_persisted(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxRuleBackfillParams {
+    rule: InboxRule,
+}
+
+/// `previewInboxRuleBackfill`：只读预览单条规则在收件箱（`role = 'inbox'`）上的命中数（ADR-0052）。
+async fn preview_inbox_rule_backfill(ctx: &Context, params: &Value) -> HandlerResult {
+    let parsed: InboxRuleBackfillParams = serde_json::from_value(params.clone())
+        .map_err(|error| invalid_params(&format!("规则回填参数无效: {error}")))?;
+    let rule = inbox_rules::validate_rule(&parsed.rule)
+        .map_err(|reason| invalid_params(&format!("收件箱规则无效: {reason}")))?;
+    let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
+    let preview = tokio::task::spawn_blocking(move || inbox_rules::preview_backfill(&store, &rule))
+        .await
+        .map_err(|error| internal(format!("规则回填预览任务失败: {error}")))?
+        .map_err(|error| match error {
+            InboxRulesError::Invalid(reason) => invalid_params(&format!("收件箱规则无效: {reason}")),
+            other => internal(other.to_string()),
+        })?;
+    Ok(json!({
+        "matched": preview.matched,
+        "cap": preview.cap,
+        "truncated": preview.truncated,
+    }))
+}
+
+/// `applyInboxRuleBackfill`：对收件箱（`role = 'inbox'`）最新最多 500 封匹配邮件入队写操作（ADR-0052）。
+async fn apply_inbox_rule_backfill(ctx: &Context, params: &Value) -> HandlerResult {
+    let parsed: InboxRuleBackfillParams = serde_json::from_value(params.clone())
+        .map_err(|error| invalid_params(&format!("规则回填参数无效: {error}")))?;
+    let rule = inbox_rules::validate_rule(&parsed.rule)
+        .map_err(|reason| invalid_params(&format!("收件箱规则无效: {reason}")))?;
+    let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
+    let now = unix_now();
+    let result =
+        tokio::task::spawn_blocking(move || inbox_rules::apply_backfill(&store, &rule, now))
+            .await
+            .map_err(|error| internal(format!("规则回填执行任务失败: {error}")))?
+            .map_err(|error| match error {
+                InboxRulesError::Invalid(reason) => {
+                    invalid_params(&format!("收件箱规则无效: {reason}"))
+                }
+                other => internal(other.to_string()),
+            })?;
+    for account in &result.affected_accounts {
+        wake_account_writes(ctx, account);
+        emit_mailbox_changed(ctx, "account", Some(account.clone()), None);
+    }
+    Ok(json!({
+        "matched": result.matched,
+        "queued": result.queued,
+        "unchanged": result.unchanged,
+        "remaining": result.remaining,
+        "truncated": result.truncated,
+        "archiveUnavailable": result.archive_unavailable,
+    }))
 }
 
 fn pending_op_json(op: &crate::pending::PendingOp) -> Value {
@@ -7757,6 +8040,12 @@ mod tests {
             ("readAttachment", Capability("messages_read")),
             ("getReadingPolicy", Capability("settings_read")),
             ("setReadingPolicy", Capability("settings_write")),
+            // ADR-0052：收件箱自动整理、线程静音与安全回填五方法。
+            ("getInboxRules", Capability("settings_read")),
+            ("setInboxRules", Capability("settings_write")),
+            ("previewInboxRuleBackfill", Capability("messages_read")),
+            ("applyInboxRuleBackfill", Capability("mailbox_write")),
+            ("setThreadMuted", Capability("mailbox_write")),
             ("getProxyConfig", Open),
             ("setProxyConfig", Capability("settings_write")),
             ("testProxy", Capability("settings_write")),
@@ -8309,6 +8598,7 @@ mod tests {
                 sensitive: true,
                 subject: "runtime settings".into(),
                 from: "sender@example.test".into(),
+                ..Default::default()
             })
             .expect("runtime rule should decide");
         assert_eq!(route.channel, "silent", "patch immediately affects routing");
@@ -11551,6 +11841,341 @@ mod tests {
 
         slow_server.abort();
         unused_server.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn declutter_and_inbox_rules_rpcs_roundtrip_conflict_backfill_and_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        store
+            .upsert_folder("with_arch", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        store
+            .upsert_folder("with_arch", "Archive", "Archive", Some(FolderRole::Archive))
+            .unwrap();
+        store
+            .upsert_folder("no_arch", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        ctx.provide::<Store>(Arc::clone(&store));
+        ctx.provide::<InboxRulesService>(Arc::new(InboxRulesService::open(
+            dir.path().join(crate::inbox_rules::INBOX_RULES_FILE),
+        )));
+
+        let changed = Arc::new(std::sync::Mutex::new(Vec::<MailboxChangedEvent>::new()));
+        let changed_c = Arc::clone(&changed);
+        let _chg = ctx.on_emit::<MailboxChanged>(move |ev| changed_c.lock().unwrap().push(ev));
+
+        // 准备线程消息（含 2 封同线程收件箱邮件）与无归档账户消息。
+        store
+            .insert_message(&MailMessage {
+                account: "with_arch".into(),
+                folder: "INBOX".into(),
+                uid: "1".into(),
+                sender: "news@shop.test".into(),
+                subject: "Deal 1".into(),
+                message_id: "t1@shop.test".into(),
+                received_at: 1_700_000_001,
+                sort_at: 1_700_000_001,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .insert_message(&MailMessage {
+                account: "with_arch".into(),
+                folder: "INBOX".into(),
+                uid: "2".into(),
+                sender: "news@shop.test".into(),
+                subject: "Re: Deal 1".into(),
+                message_id: "t2@shop.test".into(),
+                in_reply_to: "t1@shop.test".into(),
+                received_at: 1_700_000_002,
+                sort_at: 1_700_000_002,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .insert_message(&MailMessage {
+                account: "no_arch".into(),
+                folder: "INBOX".into(),
+                uid: "10".into(),
+                sender: "alerts@shop.test".into(),
+                subject: "Alert".into(),
+                message_id: "n10@shop.test".into(),
+                received_at: 1_700_000_010,
+                sort_at: 1_700_000_010,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. getInboxRules / setInboxRules 往返与乐观并发冲突。
+        let r0 = dispatch(&ctx, &request("getInboxRules", json!({}), json!(1)))
+            .await
+            .result
+            .expect("getInboxRules ok");
+        assert_eq!(r0["revision"], 0);
+        assert_eq!(r0["rules"], json!([]));
+        assert_eq!(r0["persisted"], true);
+
+        let rule_json = json!({
+            "id": "archive_shop",
+            "enabled": true,
+            "account": "with_arch",
+            "match_kind": "domain",
+            "pattern": "shop.test",
+            "action": { "type": "archive" }
+        });
+
+        let conflict = dispatch(
+            &ctx,
+            &request(
+                "setInboxRules",
+                json!({ "rules": [rule_json.clone()], "expectedRevision": 9 }),
+                json!(2),
+            ),
+        )
+        .await
+        .error
+        .expect("wrong expectedRevision must conflict");
+        assert_eq!(conflict.code, ACCOUNT_CONFLICT);
+        assert_eq!(conflict.data.as_ref().unwrap()["reason"], "conflict");
+        assert_eq!(conflict.data.as_ref().unwrap()["currentRevision"], 0);
+
+        let r1 = dispatch(
+            &ctx,
+            &request(
+                "setInboxRules",
+                json!({ "rules": [rule_json.clone()], "expectedRevision": 0 }),
+                json!(3),
+            ),
+        )
+        .await
+        .result
+        .expect("setInboxRules ok");
+        assert_eq!(r1["revision"], 1);
+        assert_eq!(r1["rules"].as_array().unwrap().len(), 1);
+
+        // 非法规则（裸 TLD）返回 -32602。
+        let bad_rule = dispatch(
+            &ctx,
+            &request(
+                "setInboxRules",
+                json!({
+                    "rules": [{
+                        "id": "bad",
+                        "enabled": true,
+                        "match_kind": "domain",
+                        "pattern": "com",
+                        "action": { "type": "archive" }
+                    }]
+                }),
+                json!(4),
+            ),
+        )
+        .await
+        .error
+        .expect("bare TLD must fail");
+        assert_eq!(bad_rule.code, INVALID_PARAMS);
+
+        // 2. previewInboxRuleBackfill & applyInboxRuleBackfill。
+        let prev = dispatch(
+            &ctx,
+            &request(
+                "previewInboxRuleBackfill",
+                json!({ "rule": rule_json.clone() }),
+                json!(5),
+            ),
+        )
+        .await
+        .result
+        .expect("preview ok");
+        assert_eq!(prev["matched"], 2);
+        assert_eq!(prev["cap"], 500);
+        assert_eq!(prev["truncated"], false);
+
+        changed.lock().unwrap().clear();
+        let applied = dispatch(
+            &ctx,
+            &request(
+                "applyInboxRuleBackfill",
+                json!({
+                    "rule": {
+                        "id": "mr_no_arch",
+                        "enabled": true,
+                        "account": "no_arch",
+                        "match_kind": "domain",
+                        "pattern": "shop.test",
+                        "action": { "type": "archive" }
+                    }
+                }),
+                json!(6),
+            ),
+        )
+        .await
+        .result
+        .expect("apply without archive should degrade safely");
+        assert_eq!(applied["matched"], 1);
+        assert_eq!(applied["queued"], 0);
+        assert_eq!(applied["archiveUnavailable"], true);
+
+        // 3. setThreadMuted（有归档文件夹 -> 归档同线程 2 封收件箱邮件并广播 MailboxChanged）。
+        changed.lock().unwrap().clear();
+        let muted_ok = dispatch(
+            &ctx,
+            &request(
+                "setThreadMuted",
+                json!({
+                    "account": "with_arch",
+                    "folder": "INBOX",
+                    "uid": "1",
+                    "muted": true
+                }),
+                json!(7),
+            ),
+        )
+        .await
+        .result
+        .expect("setThreadMuted with archive ok");
+        assert_eq!(muted_ok["ok"], true);
+        assert_eq!(muted_ok["muted"], true);
+        assert_eq!(muted_ok["archived"], 2);
+        assert_eq!(muted_ok["archiveUnavailable"], false);
+        assert!(changed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.scope == "account" && e.account.as_deref() == Some("with_arch")));
+
+        // setThreadMuted（archiveExisting: false -> 仅静音不归档，即使存在归档文件夹）。
+        store
+            .insert_message(&MailMessage {
+                account: "with_arch".into(),
+                folder: "INBOX".into(),
+                uid: "3".into(),
+                sender: "keep@shop.test".into(),
+                subject: "Keep in inbox".into(),
+                message_id: "t3@shop.test".into(),
+                received_at: 1_700_000_003,
+                sort_at: 1_700_000_003,
+                ..Default::default()
+            })
+            .unwrap();
+        let muted_no_move = dispatch(
+            &ctx,
+            &request(
+                "setThreadMuted",
+                json!({
+                    "account": "with_arch",
+                    "folder": "INBOX",
+                    "uid": "3",
+                    "muted": true,
+                    "archiveExisting": false
+                }),
+                json!(70),
+            ),
+        )
+        .await
+        .result
+        .expect("setThreadMuted archiveExisting=false ok");
+        assert_eq!(muted_no_move["archived"], 0);
+        assert_eq!(muted_no_move["archiveUnavailable"], false);
+        assert!(store.is_thread_muted("with_arch", "INBOX", "3").unwrap());
+
+        // setThreadMuted（无归档文件夹 -> archiveUnavailable = true、0 pending_ops，不删不造）。
+        let muted_no_arch = dispatch(
+            &ctx,
+            &request(
+                "setThreadMuted",
+                json!({
+                    "account": "no_arch",
+                    "folder": "INBOX",
+                    "uid": "10",
+                    "muted": true
+                }),
+                json!(8),
+            ),
+        )
+        .await
+        .result
+        .expect("setThreadMuted without archive ok");
+        assert_eq!(muted_no_arch["archived"], 0);
+        assert_eq!(muted_no_arch["archiveUnavailable"], true);
+        assert!(store.list_pending_ops(Some("no_arch"), false, 100).unwrap().is_empty());
+        assert!(store.is_thread_muted("no_arch", "INBOX", "10").unwrap());
+
+        // 取消静音。
+        let unmuted = dispatch(
+            &ctx,
+            &request(
+                "setThreadMuted",
+                json!({
+                    "account": "no_arch",
+                    "folder": "INBOX",
+                    "uid": "10",
+                    "muted": false
+                }),
+                json!(9),
+            ),
+        )
+        .await
+        .result
+        .expect("unmute ok");
+        assert_eq!(unmuted["muted"], false);
+        assert_eq!(unmuted["changed"], true);
+        assert!(!store.is_thread_muted("no_arch", "INBOX", "10").unwrap());
+
+        // 不存在的消息返回 MESSAGE_NOT_FOUND。
+        let not_found = dispatch(
+            &ctx,
+            &request(
+                "setThreadMuted",
+                json!({
+                    "account": "no_arch",
+                    "folder": "INBOX",
+                    "uid": "999",
+                    "muted": true
+                }),
+                json!(10),
+            ),
+        )
+        .await
+        .error
+        .expect("missing message must fail");
+        assert_eq!(not_found.code, MESSAGE_NOT_FOUND);
+
+        // 4. Capability 强制门控：未持对应 capability 的插件主体一律返回 -32016（METHOD_NOT_PERMITTED）。
+        let mut plugin_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        plugin_session
+            .principal
+            .set(Principal::Plugin("org.example.unprivileged".into()));
+        for (method, params) in [
+            ("getInboxRules", json!({})),
+            ("setInboxRules", json!({ "rules": [] })),
+            ("previewInboxRuleBackfill", json!({ "rule": rule_json.clone() })),
+            ("applyInboxRuleBackfill", json!({ "rule": rule_json })),
+            (
+                "setThreadMuted",
+                json!({ "account": "no_arch", "folder": "INBOX", "uid": "10", "muted": true }),
+            ),
+        ] {
+            let resp = dispatch_with_session(
+                &ctx,
+                RequestOrigin::UnixSocket,
+                &mut plugin_session,
+                &request(method, params, json!(11)),
+            )
+            .await;
+            assert_eq!(
+                resp.error.expect("must deny unprivileged plugin").code,
+                METHOD_NOT_PERMITTED,
+                "method {method} must enforce capability"
+            );
+        }
     }
 
     #[cfg(windows)]

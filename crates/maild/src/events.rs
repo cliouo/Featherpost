@@ -132,6 +132,9 @@ pub struct MailMessage {
     /// 所属线程是否被用户静音；仅进程内携带，不改变 `MailMessage` 线协议 JSON。
     #[serde(skip)]
     pub thread_muted: bool,
+    /// 落库后整理（静音线程或扁平规则）要求静默全部通知（含 OTP）；仅进程内携带。
+    #[serde(skip)]
+    pub declutter_silent: bool,
 }
 
 /// 邮件列表使用的轻量摘要。完整正文只通过 `getMessage` 按需读取。
@@ -434,6 +437,10 @@ pub struct NotifyRoute {
     pub subject: String,
     /// 来源（路由决策用）。
     pub from: String,
+    /// 所属账户（v0.6 additive）。
+    pub account: String,
+    /// 落库后整理（静音线程或规则）标记为静默（v0.6 additive；强制降级为 `"silent"`）。
+    pub declutter_silent: bool,
 }
 
 /// `notify/route`：通知路由决策。

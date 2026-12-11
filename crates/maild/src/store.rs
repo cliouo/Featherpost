@@ -393,6 +393,7 @@ fn decode_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessage> 
         attachments: Vec::new(),
         unsubscribe: None,
         thread_muted: row.get(24)?,
+        declutter_silent: false,
     })
 }
 
@@ -824,6 +825,7 @@ fn decode_message_detail_row(
         attachments: Vec::new(),
         unsubscribe,
         thread_muted,
+        declutter_silent: false,
     };
     Ok((row_id, message))
 }
@@ -1852,6 +1854,124 @@ impl Store {
                  )",
             )?
             .query_row(params![account, folder_id, uid], |row| row.get::<_, bool>(0))
+        })
+    }
+
+    /// 检查 `(account, folder, uid)` 是否存在且当前可见（`pending_removal = 0`）。
+    pub fn visible_message_exists(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        self.with_read_conn(|conn| {
+            let Some(folder_id) = lookup_folder(conn, account, folder)? else {
+                return Ok(false);
+            };
+            conn.prepare_cached(
+                "SELECT EXISTS(
+                   SELECT 1 FROM messages
+                   WHERE account = ?1 AND folder_id = ?2 AND uid = ?3 AND pending_removal = 0
+                 )",
+            )?
+            .query_row(params![account, folder_id, uid], |row| row.get::<_, bool>(0))
+        })
+    }
+
+    /// 查询账户当前在服务器上存在（`present = 1`）的归档文件夹名（`role = 'archive'`）。
+    pub fn find_present_archive_folder(
+        &self,
+        account: &str,
+    ) -> Result<Option<String>, rusqlite::Error> {
+        self.with_read_conn(|conn| {
+            conn.prepare_cached(
+                "SELECT name FROM folders
+                 WHERE account = ?1 AND role = 'archive' AND present = 1
+                 ORDER BY id ASC
+                 LIMIT 1",
+            )?
+            .query_row(params![account], |row| row.get::<_, String>(0))
+            .optional()
+        })
+    }
+
+    /// 检查指定文件夹在账户内是否存在且服务器上仍保留（`present = 1`）。
+    pub fn is_folder_present(
+        &self,
+        account: &str,
+        name: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        self.with_read_conn(|conn| {
+            conn.prepare_cached(
+                "SELECT EXISTS(
+                   SELECT 1 FROM folders
+                   WHERE account = ?1 AND name = ?2 AND present = 1
+                 )",
+            )?
+            .query_row(params![account, normalized_folder(name)], |row| {
+                row.get::<_, bool>(0)
+            })
+        })
+    }
+
+    /// 按最新优先（`sort_at DESC, id DESC`）流式扫描收件箱（`folders.role = 'inbox'`）中
+    /// 未被移除且未标记删除的邮件，供 `inbox_rules` 安全回填使用。
+    pub fn scan_inbox_messages(
+        &self,
+        account: Option<&str>,
+        only_unseen: bool,
+        mut visitor: impl FnMut(&str, &str, &str, &str, &str),
+    ) -> Result<(), rusqlite::Error> {
+        self.with_read_conn(|conn| {
+            let sql = match (account.is_some(), only_unseen) {
+                (true, true) => {
+                    "SELECT m.account, f.name, m.uid, m.sender, m.subject
+                     FROM messages m
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE m.account = ?1 AND f.role = 'inbox'
+                       AND m.pending_removal = 0 AND m.deleted = 0 AND m.seen = 0
+                     ORDER BY m.sort_at DESC, m.id DESC"
+                }
+                (true, false) => {
+                    "SELECT m.account, f.name, m.uid, m.sender, m.subject
+                     FROM messages m
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE m.account = ?1 AND f.role = 'inbox'
+                       AND m.pending_removal = 0 AND m.deleted = 0
+                     ORDER BY m.sort_at DESC, m.id DESC"
+                }
+                (false, true) => {
+                    "SELECT m.account, f.name, m.uid, m.sender, m.subject
+                     FROM messages m
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE f.role = 'inbox'
+                       AND m.pending_removal = 0 AND m.deleted = 0 AND m.seen = 0
+                     ORDER BY m.sort_at DESC, m.id DESC"
+                }
+                (false, false) => {
+                    "SELECT m.account, f.name, m.uid, m.sender, m.subject
+                     FROM messages m
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE f.role = 'inbox'
+                       AND m.pending_removal = 0 AND m.deleted = 0
+                     ORDER BY m.sort_at DESC, m.id DESC"
+                }
+            };
+            let mut stmt = conn.prepare_cached(sql)?;
+            let mut rows = if let Some(acc) = account {
+                stmt.query(params![acc])?
+            } else {
+                stmt.query([])?
+            };
+            while let Some(row) = rows.next()? {
+                let acc: String = row.get(0)?;
+                let folder: String = row.get(1)?;
+                let uid: String = row.get(2)?;
+                let sender: String = row.get(3)?;
+                let subject: String = row.get(4)?;
+                visitor(&acc, &folder, &uid, &sender, &subject);
+            }
+            Ok(())
         })
     }
 

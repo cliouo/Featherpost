@@ -5325,6 +5325,7 @@ fn assemble_selective_message(
         thread_id: 0,
         unsubscribe,
         thread_muted: false,
+        declutter_silent: false,
     })
 }
 
@@ -5569,7 +5570,7 @@ pub(crate) fn compute_is_live_arrival(
     is_primary && !is_cold_start && !rebuilt_this_sync
 }
 
-/// 统一落库后钩子（为 P3-PR4 的收件箱整理与静音自动归档留出单一权威入口）。
+/// 统一落库后钩子（供测试记录落库观测事实）。
 fn on_message_stored(
     ctx: &Context,
     message: &MailMessage,
@@ -5582,6 +5583,58 @@ fn on_message_stored(
     }
     #[cfg(not(test))]
     let _ = (ctx, message, outcome, is_live_arrival);
+}
+
+/// 全部 3 条主收件箱投递路径（大邮件选择性抓取 / 常规 IMAP 抓取 / 外部 provider）的唯一权威落库与广播入口：
+/// 1. 严格先完成 `insert_message_returning` 落库；
+/// 2. 回填权威 `thread_id` / `thread_muted`；
+/// 3. 在 `MailFiltered` 之前统一执行 `declutter::apply_post_store`；
+/// 4. 若 `auto_moved == true`（已显式发出 `MailboxChanged(scope="account")`），跳过 `MailFiltered`；
+///    否则照常发出 `MailFiltered`（携带已更新的 `seen` / `declutter_silent`）。
+///
+/// 返回是否成功落库（用于 provider 批次计数）。
+fn commit_and_emit_primary(
+    ctx: &Context,
+    account: &str,
+    mut message: MailMessage,
+    is_live_arrival: bool,
+    receive: &Receive,
+    error_label: &str,
+) -> bool {
+    let mut should_emit = true;
+    let committed = match store_of(ctx) {
+        Some(store) => match store.insert_message_returning(&message) {
+            Ok(outcome) => {
+                if outcome.inserted {
+                    message.thread_id = outcome.thread_id;
+                    message.thread_muted = outcome.thread_muted;
+                }
+                on_message_stored(ctx, &message, outcome, is_live_arrival);
+                let declutter = crate::declutter::apply_post_store(
+                    ctx,
+                    &store,
+                    &mut message,
+                    outcome,
+                    is_live_arrival,
+                    now_unix(),
+                    Some(receive),
+                );
+                should_emit = !declutter.auto_moved;
+                true
+            }
+            Err(error) => {
+                crate::diag_log::emit_line(&format!(
+                    "[maild/receive] 账户 {account}: {error_label}: {error}"
+                ));
+                false
+            }
+        },
+        None => true,
+    };
+    if committed && should_emit {
+        ctx.emit::<MailFiltered>(message);
+    }
+    committed
 }
 
 /// 对 `> 512 KiB` 大邮件尝试 `BODYSTRUCTURE` 选择性抓取（跳过超过 `mime.rs` 上限的大附件，
@@ -5620,28 +5673,14 @@ async fn fetch_oversized_and_deliver(
                     })
                     .await;
                 if decision == FilterDecision::Accept {
-                    let committed = match store_of(ctx) {
-                        Some(store) => match store.insert_message_returning(&message) {
-                            Ok(outcome) => {
-                                if outcome.inserted {
-                                    message.thread_id = outcome.thread_id;
-                                    message.thread_muted = outcome.thread_muted;
-                                }
-                                on_message_stored(ctx, &message, outcome, is_live_arrival);
-                                true
-                            }
-                            Err(error) => {
-                                crate::diag_log::emit_line(&format!(
-                                    "[maild/receive] 账户 {account}: 主文件夹落库失败: {error}"
-                                ));
-                                false
-                            }
-                        },
-                        None => true,
-                    };
-                    if committed {
-                        ctx.emit::<MailFiltered>(message);
-                    }
+                    commit_and_emit_primary(
+                        ctx,
+                        account,
+                        message,
+                        is_live_arrival,
+                        receive,
+                        "主文件夹落库失败",
+                    );
                 }
             } else if let Some(store) = store_of(ctx) {
                 match store.insert_message_returning(&message) {
@@ -5806,30 +5845,16 @@ async fn fetch_and_deliver(
                 })
                 .await;
             if decision == FilterDecision::Accept {
-                // 严格事件顺序不变量（P1-10）：先完成 SQLite 提交，再发出 `MailFiltered`，
-                // 避免前端收到 `message/received` 后立刻 `getMessage` 遇到 404。
-                let committed = match store_of(ctx) {
-                    Some(store) => match store.insert_message_returning(&message) {
-                        Ok(outcome) => {
-                            if outcome.inserted {
-                                message.thread_id = outcome.thread_id;
-                                message.thread_muted = outcome.thread_muted;
-                            }
-                            on_message_stored(ctx, &message, outcome, is_live_arrival);
-                            true
-                        }
-                        Err(error) => {
-                            crate::diag_log::emit_line(&format!(
-                                "[maild/receive] 账户 {account}: 主文件夹落库失败: {error}"
-                            ));
-                            false
-                        }
-                    },
-                    None => true,
-                };
-                if committed {
-                    ctx.emit::<MailFiltered>(message);
-                }
+                // 严格事件顺序不变量（P1-10）+ ADR-0052 落库后整理：
+                // 先完成 SQLite 提交与 declutter 编排，再决定是否发出 `MailFiltered`。
+                commit_and_emit_primary(
+                    ctx,
+                    account,
+                    message,
+                    is_live_arrival,
+                    receive,
+                    "主文件夹落库失败",
+                );
             }
             if !quarantined {
                 if let Some(g) = &guard {
@@ -5963,6 +5988,7 @@ pub fn parse_message_at(account: &str, uid: &str, raw: &[u8], received_at: u64) 
         thread_id: 0,
         unsubscribe,
         thread_muted: false,
+        declutter_silent: false,
     }
 }
 
@@ -6027,6 +6053,7 @@ fn parse_degraded_depth_exceeded_at(
         thread_id: 0,
         unsubscribe,
         thread_muted: false,
+        declutter_silent: false,
     }
 }
 
@@ -6085,6 +6112,7 @@ pub fn parse_quarantined_message_at(
         thread_id: 0,
         unsubscribe: None,
         thread_muted: false,
+        declutter_silent: false,
     }
 }
 
@@ -6337,7 +6365,7 @@ async fn provider_drain(
             return Ok(delivered);
         }
         let batch_len = messages.len() as u64;
-        for mut msg in messages {
+        for msg in messages {
             if let Ok(uid) = msg.uid.parse::<u64>() {
                 since = since.max(uid);
             }
@@ -6347,31 +6375,17 @@ async fn provider_drain(
                     Box::pin(async move { FilterDecision::Accept })
                 })
                 .await;
-            if decision == FilterDecision::Accept {
-                let committed = match store_of(ctx) {
-                    Some(store) => match store.insert_message_returning(&msg) {
-                        Ok(outcome) => {
-                            if outcome.inserted {
-                                msg.thread_id = outcome.thread_id;
-                                msg.thread_muted = outcome.thread_muted;
-                            }
-                            on_message_stored(ctx, &msg, outcome, is_live_arrival);
-                            true
-                        }
-                        Err(error) => {
-                            crate::diag_log::emit_line(&format!(
-                                "[maild/receive] 账户 {}: 委托收信落库失败: {error}",
-                                spec.account
-                            ));
-                            false
-                        }
-                    },
-                    None => true,
-                };
-                if committed {
-                    ctx.emit::<MailFiltered>(msg);
-                    delivered += 1;
-                }
+            if decision == FilterDecision::Accept
+                && commit_and_emit_primary(
+                    ctx,
+                    &spec.account,
+                    msg,
+                    is_live_arrival,
+                    receive,
+                    "委托收信落库失败",
+                )
+            {
+                delivered += 1;
             }
         }
         if batch_len < PROVIDER_RECEIVE_BATCH_MAX || std::time::Instant::now() >= deadline {
@@ -8536,5 +8550,629 @@ Hello newsletter\r\n";
             "incremental provider drain (since>0) must set is_live_arrival == true"
         );
         assert!(records[1].outcome.inserted);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn declutter_fake_imap_cold_start_over_200_rebuild_live_mute_rules_and_secondary_sync() {
+        use crate::events::{MailboxChanged, MailboxChangedEvent};
+        use crate::inbox_rules::{InboxRule, InboxRulesService, RuleAction, RuleMatchKind};
+        use crate::notify::Notifier;
+        use crate::otp::{OtpConfig, OtpPlugin};
+        use crate::rules::{RulesConfig, RulesPlugin};
+
+        #[derive(Clone)]
+        struct MockMsg {
+            uid: u32,
+            raw: Vec<u8>,
+            fake_size: Option<usize>,
+        }
+        struct MockState {
+            selected_folder: String,
+            inbox_uv: u32,
+            inbox: Vec<MockMsg>,
+            archive: Vec<MockMsg>,
+        }
+
+        let mk_raw = |from: &str, msg_id: &str, in_reply_to: &str, subject: &str, body: &str| -> Vec<u8> {
+            let mut s = format!(
+                "From: {from}\r\nTo: me@example.test\r\nSubject: {subject}\r\nMessage-ID: <{msg_id}>\r\n"
+            );
+            if !in_reply_to.is_empty() {
+                s.push_str(&format!(
+                    "In-Reply-To: <{in_reply_to}>\r\nReferences: <{in_reply_to}>\r\n"
+                ));
+            }
+            s.push_str("\r\n");
+            s.push_str(body);
+            s.push_str("\r\n");
+            s.into_bytes()
+        };
+
+        // 1) 冷启动 > 200 封（205 封，触发 initial_sync_limit = 200 截断路径）。
+        let mut initial_inbox = Vec::with_capacity(205);
+        for u in 1..=205u32 {
+            initial_inbox.push(MockMsg {
+                uid: u,
+                raw: mk_raw(
+                    "news@promo.test",
+                    &format!("cold{u}@promo.test"),
+                    "",
+                    &format!("Cold Promo #{u}"),
+                    "Cold start body",
+                ),
+                fake_size: None,
+            });
+        }
+        let state = Arc::new(Mutex::new(MockState {
+            selected_folder: "INBOX".into(),
+            inbox_uv: 100,
+            inbox: initial_inbox,
+            archive: Vec::new(),
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut r = tokio::io::BufReader::new(r);
+            w.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n").await.unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let tag = parts[0];
+                let cmd = parts[1].to_ascii_uppercase();
+                match cmd.as_str() {
+                    "CAPABILITY" => {
+                        w.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "LOGIN" => {
+                        w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "SELECT" => {
+                        let folder = parts
+                            .get(2)
+                            .copied()
+                            .unwrap_or("INBOX")
+                            .trim_matches('"')
+                            .to_string();
+                        let (exists, uid_next, uv) = {
+                            let mut st = srv_state.lock().unwrap();
+                            st.selected_folder = folder.clone();
+                            let (msgs, uv) = if folder == "Archive" {
+                                (&st.archive, 500)
+                            } else {
+                                (&st.inbox, st.inbox_uv)
+                            };
+                            (
+                                msgs.len(),
+                                msgs.iter().map(|m| m.uid).max().unwrap_or(0) + 1,
+                                uv,
+                            )
+                        };
+                        w.write_all(
+                            format!(
+                                "* {exists} EXISTS\r\n\
+                                 * OK [UIDVALIDITY {uv}] ok\r\n\
+                                 * OK [UIDNEXT {uid_next}] ok\r\n\
+                                 {tag} OK [READ-WRITE] SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "UID" if parts.get(2).map(|s| s.to_ascii_uppercase()).as_deref() == Some("SEARCH") => {
+                        let seq_spec = parts.get(3).copied().unwrap_or("1:*");
+                        let start_seq: usize = seq_spec
+                            .split_once(':')
+                            .and_then(|(s, _)| s.parse().ok())
+                            .unwrap_or(1);
+                        let uids: Vec<String> = {
+                            let st = srv_state.lock().unwrap();
+                            let msgs = if st.selected_folder == "Archive" {
+                                &st.archive
+                            } else {
+                                &st.inbox
+                            };
+                            msgs.iter()
+                                .enumerate()
+                                .filter(|(idx, _)| idx + 1 >= start_seq)
+                                .map(|(_, m)| m.uid.to_string())
+                                .collect()
+                        };
+                        w.write_all(
+                            format!("* SEARCH {}\r\n{tag} OK UID SEARCH\r\n", uids.join(" "))
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "UID" if parts.get(2).map(|s| s.to_ascii_uppercase()).as_deref() == Some("FETCH") => {
+                        let range = parts.get(3).copied().unwrap_or("1:*");
+                        let upper = trimmed.to_ascii_uppercase();
+                        let msgs = {
+                            let st = srv_state.lock().unwrap();
+                            if st.selected_folder == "Archive" {
+                                st.archive.clone()
+                            } else {
+                                st.inbox.clone()
+                            }
+                        };
+                        let matching: Vec<(usize, &MockMsg)> = msgs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| {
+                                if let Some((start_s, end_s)) = range.split_once(':') {
+                                    let start: u32 = start_s.parse().unwrap_or(1);
+                                    let end: u32 = if end_s == "*" {
+                                        u32::MAX
+                                    } else {
+                                        end_s.parse().unwrap_or(u32::MAX)
+                                    };
+                                    m.uid >= start && m.uid <= end
+                                } else {
+                                    range
+                                        .split(',')
+                                        .filter_map(|s| s.parse::<u32>().ok())
+                                        .any(|u| u == m.uid)
+                                }
+                            })
+                            .collect();
+                        for (idx, m) in matching {
+                            let seq = idx + 1;
+                            if upper.contains("BODYSTRUCTURE") {
+                                // 模拟单个大文本 part（供 oversized 选择性抓取路径直接走通）。
+                                w.write_all(
+                                    format!(
+                                        "* {seq} FETCH (UID {} FLAGS () BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 64 2))\r\n",
+                                        m.uid
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            } else if upper.contains("BODY.PEEK[HEADER]") {
+                                let sep = m
+                                    .raw
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
+                                    .map(|p| p + 4)
+                                    .unwrap_or(m.raw.len());
+                                let hdr = &m.raw[..sep];
+                                w.write_all(
+                                    format!(
+                                        "* {seq} FETCH (UID {} BODY[HEADER] {{{}}}\r\n",
+                                        m.uid,
+                                        hdr.len()
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                                w.write_all(hdr).await.unwrap();
+                                w.write_all(b")\r\n").await.unwrap();
+                            } else if upper.contains("BODY.PEEK[1]") {
+                                let sep = m
+                                    .raw
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
+                                    .map(|p| p + 4)
+                                    .unwrap_or(m.raw.len());
+                                let body = &m.raw[sep..];
+                                w.write_all(
+                                    format!(
+                                        "* {seq} FETCH (UID {} BODY[1] {{{}}}\r\n",
+                                        m.uid,
+                                        body.len()
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                                w.write_all(body).await.unwrap();
+                                w.write_all(b")\r\n").await.unwrap();
+                            } else if upper.contains("BODY.PEEK[]") {
+                                w.write_all(
+                                    format!(
+                                        "* {seq} FETCH (UID {} FLAGS () BODY[] {{{}}}\r\n",
+                                        m.uid,
+                                        m.raw.len()
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                                w.write_all(&m.raw).await.unwrap();
+                                w.write_all(b")\r\n").await.unwrap();
+                            } else if upper.contains("FLAGS") {
+                                w.write_all(
+                                    format!("* {seq} FETCH (UID {} FLAGS ())\r\n", m.uid).as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            } else {
+                                let sz = m.fake_size.unwrap_or(m.raw.len());
+                                w.write_all(
+                                    format!(
+                                        "* {seq} FETCH (UID {} RFC822.SIZE {sz})\r\n",
+                                        m.uid
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                        }
+                        w.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        w.write_all(format!("{tag} OK\r\n").as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        let inbox_id = store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        let archive_id = store
+            .upsert_folder("acc", "Archive", "Archive", Some(FolderRole::Archive))
+            .unwrap();
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        // 挂载通知栈（RulesPlugin + OtpPlugin + Notifier）与扁平规则（自动归档 promo.test）。
+        let notifier = Arc::new(Notifier::new("dev-log").unwrap());
+        ctx.provide::<Notifier>(Arc::clone(&notifier));
+        ctx.provide::<RulesConfig>(Arc::new(RulesConfig {
+            show_sensitive: true,
+            notify_new_mail: true,
+            ..RulesConfig::default()
+        }));
+        RulesPlugin::new(&RulesConfig::default()).apply(&ctx).unwrap();
+        ctx.provide::<OtpConfig>(Arc::new(OtpConfig::default()));
+        OtpPlugin.apply(&ctx).unwrap();
+
+        let rules = Arc::new(InboxRulesService::ephemeral());
+        rules
+            .set_rules(
+                vec![InboxRule {
+                    id: "arch_promo".into(),
+                    enabled: true,
+                    account: None,
+                    match_kind: RuleMatchKind::Domain,
+                    pattern: "promo.test".into(),
+                    action: RuleAction::Archive,
+                }],
+                None,
+            )
+            .unwrap();
+        ctx.provide::<InboxRulesService>(Arc::clone(&rules));
+
+        let filtered_uids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let filtered_uids_c = Arc::clone(&filtered_uids);
+        let _f = ctx.on_emit::<MailFiltered>(move |m| filtered_uids_c.lock().unwrap().push(m.uid));
+
+        let changed_events = Arc::new(Mutex::new(Vec::<MailboxChangedEvent>::new()));
+        let changed_events_c = Arc::clone(&changed_events);
+        let _c = ctx.on_emit::<MailboxChanged>(move |e| changed_events_c.lock().unwrap().push(e));
+
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let activity = IoActivity::new();
+        let io: Conn = Box::new(ActivityIo {
+            inner: Box::new(stream),
+            activity: Arc::clone(&activity),
+        });
+        let client = Client::new(io);
+        let mut session = client.login("u", "p").await.map_err(|(e, _)| e).unwrap();
+        let receive = Receive::new("acc");
+        let inbox_target = SyncTarget {
+            name: "INBOX".into(),
+            display_name: "INBOX".into(),
+            role: Some(FolderRole::Inbox),
+            folder_id: Some(inbox_id),
+            is_primary: true,
+        };
+        let archive_target = SyncTarget {
+            name: "Archive".into(),
+            display_name: "Archive".into(),
+            role: Some(FolderRole::Archive),
+            folder_id: Some(archive_id),
+            is_primary: false,
+        };
+        let mut sync_ctx = SyncSession {
+            account: "acc",
+            ctx: &ctx,
+            receive: &receive,
+            activity,
+            capabilities: ServerCapabilities::default(),
+            selected: None,
+            folders: HashMap::new(),
+            initial_sync_limit: 200,
+            secondary_sweep_done: false,
+        };
+
+        // 阶段 1：冷启动 > 200 封（205 封），即使全部命中 promo.test 规则，绝不能触发自动归档！
+        sync_ctx.sync_folder(&mut session, &inbox_target).await.unwrap();
+        assert!(
+            store.list_pending_ops(Some("acc"), false, 100).unwrap().is_empty(),
+            "冷启动 >200 封绝不能触发扁平规则"
+        );
+        // 同时验证冷启动 <= 200 封（3 封）且命中同一规则时同样绝不触发！
+        {
+            let small_inbox_id = store
+                .upsert_folder("acc_small", "INBOX", "INBOX", Some(FolderRole::Inbox))
+                .unwrap();
+            store
+                .upsert_folder("acc_small", "Archive", "Archive", Some(FolderRole::Archive))
+                .unwrap();
+            let prev_inbox = {
+                let mut st = state.lock().unwrap();
+                let saved = st.inbox.clone();
+                st.inbox = saved[..3].to_vec();
+                saved
+            };
+            let small_receive = Receive::new("acc_small");
+            let mut small_sync = SyncSession {
+                account: "acc_small",
+                ctx: &ctx,
+                receive: &small_receive,
+                activity: IoActivity::new(),
+                capabilities: ServerCapabilities::default(),
+                selected: None,
+                folders: HashMap::new(),
+                initial_sync_limit: 200,
+                secondary_sweep_done: false,
+            };
+            let small_target = SyncTarget {
+                name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: Some(FolderRole::Inbox),
+                folder_id: Some(small_inbox_id),
+                is_primary: true,
+            };
+            small_sync.sync_folder(&mut session, &small_target).await.unwrap();
+            assert!(
+                store.list_pending_ops(Some("acc_small"), false, 100).unwrap().is_empty(),
+                "冷启动 <=200 封绝不能触发扁平规则"
+            );
+            state.lock().unwrap().inbox = prev_inbox;
+            sync_ctx.selected = None;
+        }
+        notifier.clear();
+        filtered_uids.lock().unwrap().clear();
+        changed_events.lock().unwrap().clear();
+
+        // 静音 UID 205 所在线程。
+        assert!(store.mute_thread("acc", "INBOX", "205", 1000).unwrap().found);
+
+        // 阶段 2：实时增量到达（静音线程新回复 + 含验证码）：
+        // 必须自动归档（pending_ops）、显式发 MailboxChanged(scope=account)、跳过 MailFiltered、静默 OTP 与普适通知！
+        let muted_reply_raw = mk_raw(
+            "human@other.test",
+            "reply206@other.test",
+            "cold205@promo.test",
+            "Re: Cold Promo #205",
+            "Your verification code is 123456",
+        );
+        {
+            let mut st = state.lock().unwrap();
+            st.inbox.push(MockMsg {
+                uid: 206,
+                raw: muted_reply_raw.clone(),
+                fake_size: None,
+            });
+        }
+        sync_ctx.sync_folder(&mut session, &inbox_target).await.unwrap();
+        let ops_after_mute = store.list_pending_ops(Some("acc"), false, 100).unwrap();
+        assert_eq!(ops_after_mute.len(), 1);
+        assert_eq!(ops_after_mute[0].kind, OpKind::Move);
+        assert_eq!(ops_after_mute[0].uid, "206");
+        assert!(ops_after_mute[0].payload.contains("Archive"));
+        assert!(
+            !filtered_uids.lock().unwrap().iter().any(|u| u == "206"),
+            "auto_moved 邮件必须跳过 MailFiltered"
+        );
+        assert!(
+            changed_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.scope == "account" && e.account.as_deref() == Some("acc")),
+            "auto_moved 必须显式广播 MailboxChanged(scope=account)"
+        );
+        assert!(
+            notifier.sent().is_empty(),
+            "静音线程回复必须同时抑制 mail_notify 与 OtpPlugin"
+        );
+
+        // 阶段 3：次级文件夹（Archive）同步同一封邮件，绝不触发任何循环或新 pending_ops！
+        {
+            let mut st = state.lock().unwrap();
+            st.archive.push(MockMsg {
+                uid: 901,
+                raw: muted_reply_raw,
+                fake_size: None,
+            });
+        }
+        sync_ctx.sync_folder(&mut session, &archive_target).await.unwrap();
+        assert_eq!(
+            store.list_pending_ops(Some("acc"), false, 100).unwrap().len(),
+            1,
+            "次级 Archive 同步绝不能再次触发归档/规则循环"
+        );
+
+        // 阶段 4：大邮件（oversized BODYSTRUCTURE 路径，fake_size > 512 KiB）实时到达命中 Archive 规则！
+        changed_events.lock().unwrap().clear();
+        filtered_uids.lock().unwrap().clear();
+        {
+            let mut st = state.lock().unwrap();
+            st.inbox.push(MockMsg {
+                uid: 207,
+                raw: mk_raw(
+                    "big@promo.test",
+                    "big207@promo.test",
+                    "",
+                    "Big Newsletter",
+                    "Your verification code is 998877",
+                ),
+                fake_size: Some(600 * 1024),
+            });
+        }
+        sync_ctx.sync_folder(&mut session, &inbox_target).await.unwrap();
+        let ops_after_oversized = store.list_pending_ops(Some("acc"), false, 100).unwrap();
+        assert_eq!(
+            ops_after_oversized.len(),
+            2,
+            "oversized BODYSTRUCTURE 路径也必须执行 declutter 自动归档"
+        );
+        assert!(
+            ops_after_oversized.iter().any(|op| op.uid == "207" && op.kind == OpKind::Move),
+            "UID 207 应已入队自动归档: {ops_after_oversized:?}"
+        );
+        assert!(!filtered_uids.lock().unwrap().iter().any(|u| u == "207"));
+        assert!(notifier.sent().is_empty());
+
+        // 阶段 5：UIDVALIDITY 翻转重建（rebuilt_this_sync = true），命中规则与静音线程都绝不触发！
+        {
+            let mut st = state.lock().unwrap();
+            st.inbox_uv = 200;
+            st.inbox = vec![MockMsg {
+                uid: 10,
+                raw: mk_raw(
+                    "news@promo.test",
+                    "rebuild10@promo.test",
+                    "reply206@other.test",
+                    "Rebuild Promo",
+                    "Rebuilt after UV flip",
+                ),
+                fake_size: None,
+            }];
+        }
+        sync_ctx.selected = None;
+        sync_ctx.sync_folder(&mut session, &inbox_target).await.unwrap();
+        assert_eq!(
+            store.list_pending_ops(Some("acc"), false, 100).unwrap().len(),
+            2,
+            "UIDVALIDITY 重建绝不能触发静音归档或扁平规则"
+        );
+
+        let _ = session.logout().await;
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn declutter_provider_drain_applies_rules_only_on_live_arrival() {
+        use crate::events::{MailboxChanged, MailboxChangedEvent};
+        use crate::inbox_rules::{InboxRule, InboxRulesService, RuleAction, RuleMatchKind};
+
+        let (ctx, endpoint, mut frames) = provider_context();
+        let store = ctx.get::<Store>().unwrap();
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        store
+            .upsert_folder("acc", "Archive", "Archive", Some(FolderRole::Archive))
+            .unwrap();
+
+        let rules = Arc::new(InboxRulesService::ephemeral());
+        rules
+            .set_rules(
+                vec![InboxRule {
+                    id: "p_arch".into(),
+                    enabled: true,
+                    account: Some("acc".into()),
+                    match_kind: RuleMatchKind::Domain,
+                    pattern: "news.test".into(),
+                    action: RuleAction::Archive,
+                }],
+                None,
+            )
+            .unwrap();
+        ctx.provide::<InboxRulesService>(rules);
+
+        let filtered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let filtered_c = Arc::clone(&filtered);
+        let _f = ctx.on_emit::<MailFiltered>(move |m| filtered_c.lock().unwrap().push(m.uid));
+
+        let changed = Arc::new(Mutex::new(Vec::<MailboxChangedEvent>::new()));
+        let changed_c = Arc::clone(&changed);
+        let _c = ctx.on_emit::<MailboxChanged>(move |e| changed_c.lock().unwrap().push(e));
+
+        let responder = tokio::spawn(async move {
+            // 首次排空（since=0，冷启动）：命中规则也不得自动归档。
+            let f1 = frames.recv().await.unwrap();
+            let v1: serde_json::Value = serde_json::from_str(&f1).unwrap();
+            let id1 = v1["id"].to_string();
+            assert!(endpoint.calls().route(
+                id1.trim_matches('"'),
+                crate::provider::ProviderReply::Ok(serde_json::json!({
+                    "messages": [{
+                        "uid": "10",
+                        "sender": "bot@news.test",
+                        "subject": "Initial",
+                        "body": "hello",
+                        "received_at": 1_700_000_000u64,
+                        "message_id": "<p10@news.test>"
+                    }]
+                })),
+            ));
+
+            // 增量排空（since=10，实时到达）：命中规则 -> 自动归档、发 MailboxChanged、跳过 MailFiltered。
+            let f2 = frames.recv().await.unwrap();
+            let v2: serde_json::Value = serde_json::from_str(&f2).unwrap();
+            let id2 = v2["id"].to_string();
+            assert!(endpoint.calls().route(
+                id2.trim_matches('"'),
+                crate::provider::ProviderReply::Ok(serde_json::json!({
+                    "messages": [{
+                        "uid": "11",
+                        "sender": "bot@news.test",
+                        "subject": "Live",
+                        "body": "world",
+                        "received_at": 1_700_000_010u64,
+                        "message_id": "<p11@news.test>"
+                    }]
+                })),
+            ));
+        });
+
+        let receive = Receive::new("acc");
+        assert_eq!(provider_drain(&provider_spec(), &ctx, &receive).await.unwrap(), 1);
+        assert!(store.list_pending_ops(Some("acc"), false, 100).unwrap().is_empty());
+        assert_eq!(filtered.lock().unwrap().as_slice(), &["10"]);
+
+        assert_eq!(provider_drain(&provider_spec(), &ctx, &receive).await.unwrap(), 1);
+        responder.await.unwrap();
+
+        let ops = store.list_pending_ops(Some("acc"), false, 100).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, OpKind::Move);
+        assert_eq!(ops[0].uid, "11");
+        assert_eq!(filtered.lock().unwrap().as_slice(), &["10"]);
+        assert!(changed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.scope == "account" && e.account.as_deref() == Some("acc")));
     }
 }
