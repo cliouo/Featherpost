@@ -44,6 +44,12 @@ import {
 import { ACTIVITY } from "./views";
 import { useContextMenu } from "./ContextMenu";
 import { messageMenu, type MailMenuDeps } from "./menus";
+import {
+  senderRulePreset,
+  toggleThreadMute,
+  type RuleEditorPreset,
+} from "./declutter";
+import { RuleEditorDialog } from "./settings/RuleEditorDialog";
 import { useStudioActions } from "./studioActions";
 import { Checkbox, StudioTooltip } from "./ui";
 import { ShortcutKeys } from "./ShortcutKeys";
@@ -60,6 +66,7 @@ export { isShortcutBlockedTarget } from "./shortcuts";
 export function useMailMenu(
   controller: MailboxController,
   composer: ComposeController,
+  extra?: Pick<MailMenuDeps, "toggleMute" | "autoDeclutterSender">,
 ): MailMenuDeps {
   const actions = useStudioActions();
   return {
@@ -74,6 +81,7 @@ export function useMailMenu(
       actions.findFromSender
         ? actions.findFromSender(address)
         : actions.search(address, true),
+    ...extra,
   };
 }
 
@@ -122,8 +130,20 @@ export const Workspace = memo(function Workspace({
       applySearchQuery(controller, nextQuery, nextMeta);
     }
   };
+  const [rulePreset, setRulePreset] = useState<RuleEditorPreset | null>(null);
+  const canMuteBridge = typeof host.bridge.setThreadMuted === "function";
+  const canRulesBridge =
+    typeof host.bridge.getInboxRules === "function" &&
+    typeof host.bridge.setInboxRules === "function";
   const menu = useContextMenu(),
-    menuDeps = useMailMenu(controller, composer);
+    menuDeps = useMailMenu(controller, composer, {
+      toggleMute: canMuteBridge
+        ? (row, muted) => void toggleThreadMute(host, controller, row, muted)
+        : undefined,
+      autoDeclutterSender: canRulesBridge
+        ? (row) => setRulePreset(senderRulePreset(row.sender, row.account))
+        : undefined,
+    });
   const listActions = useMemo(
     () => createMessageListActions(controller),
     [controller],
@@ -810,6 +830,21 @@ export const Workspace = memo(function Workspace({
                             </span>
                             <span className="row-snippet">{row.snippet}</span>
                             <span className="row-extras">
+                              {row.thread_muted && (
+                                <StudioTooltip
+                                  label={m.mailbox_mute_badge()}
+                                  roleType="description"
+                                  side="top"
+                                >
+                                  <span
+                                    className="row-muted-badge"
+                                    role="img"
+                                    aria-label={m.mailbox_mute_badge()}
+                                  >
+                                    <Icon name="bell-off" />
+                                  </span>
+                                </StudioTooltip>
+                              )}
                               {row.has_attachments && <Icon name="paperclip" />}
                               {row.flagged && <Icon name="star" />}
                               {row.answered && <Icon name="reply" />}
@@ -926,9 +961,37 @@ export const Workspace = memo(function Workspace({
             documents={documents}
             composer={composer}
             translation={translation}
+            onOpenRuleEditor={setRulePreset}
           />
         )}
       </div>
+      {rulePreset && (
+        <RuleEditorDialog
+          host={host}
+          accounts={
+            s.profiles.length > 0
+              ? s.profiles.map((p) => ({
+                  id: p.id,
+                  label: controller.label(p.id),
+                }))
+              : s.snapshot.accounts.map((a) => ({
+                  id: a.account,
+                  label: controller.label(a.account),
+                }))
+          }
+          preset={rulePreset}
+          foldersByAccount={
+            rulePreset.account
+              ? {
+                  [rulePreset.account]: controller.foldersOf(
+                    rulePreset.account,
+                  ),
+                }
+              : undefined
+          }
+          onClose={() => setRulePreset(null)}
+        />
+      )}
     </section>
   );
 });

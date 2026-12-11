@@ -35,10 +35,19 @@ import {
 import {
   AttachmentStrip,
   LinkSheet,
+  MutedThreadBanner,
   OtpBar,
   RemoteBanner,
   TranslationBanner,
+  UnsubscribeBanner,
+  UnsubscribeSheet,
 } from "./mailbox/ReaderParts";
+import {
+  senderRulePreset,
+  toggleThreadMute,
+  type RuleEditorPreset,
+} from "./declutter";
+import { RuleEditorDialog } from "./settings/RuleEditorDialog";
 import { Thread } from "./mailbox/Thread";
 import { detectOtpCode } from "./mailbox/otp";
 import {
@@ -102,17 +111,27 @@ function translateButtonTooltip(t: TranslationState): string {
 export function ReaderMoreMenu({
   seen,
   threadOpen,
+  threadMuted,
   canToggleSeen,
   canOpenThread,
+  canToggleMute,
+  canAutoArchiveSender,
   onToggleSeen,
   onOpenThread,
+  onToggleMute,
+  onAutoArchiveSender,
 }: {
   seen?: boolean;
   threadOpen: boolean;
+  threadMuted?: boolean;
   canToggleSeen: boolean;
   canOpenThread: boolean;
+  canToggleMute?: boolean;
+  canAutoArchiveSender?: boolean;
   onToggleSeen(): void;
   onOpenThread(): void;
+  onToggleMute?(): void;
+  onAutoArchiveSender?(): void;
 }) {
   useUiLocale();
   return (
@@ -144,6 +163,21 @@ export function ReaderMoreMenu({
           ? m.studio_reader_thread_hide()
           : m.studio_reader_thread_show()}
       </StudioDropdownMenuItem>
+      {onToggleMute && (
+        <StudioDropdownMenuItem disabled={!canToggleMute} onSelect={onToggleMute}>
+          {threadMuted
+            ? m.studio_reader_unmute_thread()
+            : m.studio_reader_mute_thread()}
+        </StudioDropdownMenuItem>
+      )}
+      {onAutoArchiveSender && (
+        <StudioDropdownMenuItem
+          disabled={!canAutoArchiveSender}
+          onSelect={onAutoArchiveSender}
+        >
+          {m.studio_reader_auto_archive_sender()}
+        </StudioDropdownMenuItem>
+      )}
     </StudioDropdownMenu>
   );
 }
@@ -154,12 +188,14 @@ export function ReadingPane({
   documents,
   composer,
   translation,
+  onOpenRuleEditor,
 }: {
   host: Host;
   controller: MailboxController;
   documents: DocumentController;
   composer: ComposeController;
   translation?: TranslationController;
+  onOpenRuleEditor?: (preset: RuleEditorPreset) => void;
 }) {
   useUiLocale();
   const s = useStore(controller.store),
@@ -175,10 +211,15 @@ export function ReadingPane({
     body = presentation(detail, d);
   const dark = useDarkShell(useStore(host.state, (h) => h.preferences.theme));
   const [originalFor, setOriginalFor] = useState<string | null>(null);
+  const [unsubscribeOpen, setUnsubscribeOpen] = useState(false);
+  const [muting, setMuting] = useState(false);
+  const [localRulePreset, setLocalRulePreset] =
+    useState<RuleEditorPreset | null>(null);
   const originalColors = !!row && originalFor === messageKey(row);
   const activeMessageKey = row ? messageKey(row) : null;
   const previewTriggeredRef = useRef(false);
   useEffect(() => {
+    setUnsubscribeOpen(false);
     return () => {
       if (previewTriggeredRef.current) {
         previewTriggeredRef.current = false;
@@ -186,6 +227,25 @@ export function ReadingPane({
       }
     };
   }, [activeMessageKey, host.bridge]);
+  const openQuickRule = (preset: RuleEditorPreset) => {
+    if (onOpenRuleEditor) onOpenRuleEditor(preset);
+    else setLocalRulePreset(preset);
+  };
+  const handleToggleMute = async (targetRow: typeof row, muted: boolean) => {
+    if (!targetRow || muting) return;
+    setMuting(true);
+    try {
+      await toggleThreadMute(host, controller, targetRow, muted);
+    } finally {
+      setMuting(false);
+    }
+  };
+  const currentMuted = Boolean(detail?.thread_muted ?? row?.thread_muted);
+  const senderAddress = row ? addressOnly(row.sender) : "";
+  const canMuteBridge = typeof host.bridge.setThreadMuted === "function";
+  const canRulesBridge =
+    typeof host.bridge.getInboxRules === "function" &&
+    typeof host.bridge.setInboxRules === "function";
   const writable =
     s.snapshot.phase === "online" && !compatBlocksWrites(s.snapshot) && !s.busy;
   const otp = row
@@ -204,7 +264,15 @@ export function ReadingPane({
     !!row && inlineCompose.inline && inlineCompose.source === sourceKey(row);
   const menu = useContextMenu(),
     actions = useStudioActions(),
-    menuDeps = useMailMenu(controller, composer);
+    menuDeps = useMailMenu(controller, composer, {
+      toggleMute: canMuteBridge
+        ? (targetRow, muted) => void handleToggleMute(targetRow, muted)
+        : undefined,
+      autoDeclutterSender: canRulesBridge
+        ? (targetRow) =>
+            openQuickRule(senderRulePreset(targetRow.sender, targetRow.account))
+        : undefined,
+    });
   const openTranslationSettings = () => {
     if (actions.openSettingsSection) {
       actions.openSettingsSection("maild.settings.translation");
@@ -334,10 +402,23 @@ export function ReadingPane({
           key={row ? messageKey(row) : "empty"}
           seen={row?.seen}
           threadOpen={s.threadOpen}
+          threadMuted={currentMuted}
           canToggleSeen={!!row && writable}
           canOpenThread={!!row && s.snapshot.phase === "online"}
+          canToggleMute={!!row && writable && canMuteBridge && !muting}
+          canAutoArchiveSender={!!row && writable && canRulesBridge && !!senderAddress}
           onToggleSeen={() => void controller.toggleSelected("seen")}
           onOpenThread={() => void controller.openThread()}
+          onToggleMute={
+            canMuteBridge && row
+              ? () => void handleToggleMute(row, !currentMuted)
+              : undefined
+          }
+          onAutoArchiveSender={
+            canRulesBridge && row && senderAddress
+              ? () => openQuickRule(senderRulePreset(row.sender, row.account))
+              : undefined
+          }
         />
         <span className="spacer" />
         {dark && row && body.mode === "html" && (
@@ -458,6 +539,14 @@ export function ReadingPane({
           >
             <div className="letter-view" key={messageKey(row)}>
             <header className="letter-heading">
+              {detail && (
+                <MutedThreadBanner
+                  detail={detail}
+                  writable={writable && canMuteBridge}
+                  busy={muting}
+                  onUnmute={() => void handleToggleMute(row, false)}
+                />
+              )}
               <h2>
                 {showingTranslated &&
                 displayMode === "translated_only" &&
@@ -482,6 +571,12 @@ export function ReadingPane({
                           compose: (address) => void composer.create(address),
                           copy: actions.copy,
                           findSender: (address) => actions.search(address, true),
+                          autoArchiveSender: canRulesBridge
+                            ? (address) =>
+                                openQuickRule(
+                                  senderRulePreset(address, row.account),
+                                )
+                            : undefined,
                         },
                         writable,
                       ),
@@ -513,6 +608,15 @@ export function ReadingPane({
                 <div className="notice error" role="alert">
                   {d.error}
                 </div>
+              )}
+              {detail && (
+                <UnsubscribeBanner
+                  host={host}
+                  detail={detail}
+                  writable={writable}
+                  onOpenSheet={() => setUnsubscribeOpen(true)}
+                  onArchived={() => void controller.refresh(false)}
+                />
               )}
               {detail && (
                 <RemoteBanner
@@ -643,6 +747,43 @@ export function ReadingPane({
             </section>
           </div>
         </div>
+      )}
+      {unsubscribeOpen && detail && detail.unsubscribe && (
+        <UnsubscribeSheet
+          host={host}
+          detail={detail}
+          info={detail.unsubscribe}
+          composer={composer}
+          onUnsubscribed={() => controller.reloadSelected()}
+          onClose={() => setUnsubscribeOpen(false)}
+        />
+      )}
+      {!onOpenRuleEditor && localRulePreset && (
+        <RuleEditorDialog
+          host={host}
+          accounts={
+            s.profiles.length > 0
+              ? s.profiles.map((p) => ({
+                  id: p.id,
+                  label: controller.label(p.id),
+                }))
+              : s.snapshot.accounts.map((a) => ({
+                  id: a.account,
+                  label: controller.label(a.account),
+                }))
+          }
+          preset={localRulePreset}
+          foldersByAccount={
+            localRulePreset.account
+              ? {
+                  [localRulePreset.account]: controller.foldersOf(
+                    localRulePreset.account,
+                  ),
+                }
+              : undefined
+          }
+          onClose={() => setLocalRulePreset(null)}
+        />
       )}
       {d.pendingLink && (
         <LinkSheet

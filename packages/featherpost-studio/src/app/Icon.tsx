@@ -28,6 +28,7 @@ const paths: Record<IconName, string> = {
   keyboard: 'M3 6h18v12H3zM7 10h.01M10.3 10h.01M13.7 10h.01M17 10h.01M8 14h8',
   translate: 'M4 6h10M9 4v2m0 0c0 4-2 7-5 9m2-6c1.2 2.2 3 4 5 5.2M13 20l3.5-9 3.5 9m-5.8-3h4.6',
   eye: 'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6zM12 9a3 3 0 100 6 3 3 0 000-6z',
+  'bell-off': 'M8.56 2.9A7 7 0 0119 9v4m2 4H3c1.5-1.5 2-3.5 2-8 0-1.1.2-2.1.6-3M10.3 21a2 2 0 003.4 0M3 3l18 18',
 };
 
 export function Icon({ name }: { name: IconName }) {

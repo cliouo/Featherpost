@@ -3,12 +3,23 @@ import { useEffect, useRef, useState } from 'react';
 
 import { StudioDialog } from '../app/Dialog';
 import { Icon } from '../app/Icon';
-import type { MailBridge, UiAttachment, UiLink, UiMessage } from '../bridge/types';
+import type {
+  MailBridge,
+  UiAttachment,
+  UiBackfillPreview,
+  UiInboxRule,
+  UiLink,
+  UiMessage,
+  UiUnsubscribeInfo,
+} from '../bridge/types';
 import { BridgeError, bridgeErrorText, errorCode } from '../bridge/errors';
+import type { ComposeController } from '../compose/controller';
+import { canFallbackToBrowser, unsubscribeFailureMessage } from '../declutter';
 import type { Host } from '../host/host';
+import { useStore } from '../host/hooks';
 import { useUiLocale } from '../i18n';
 import { detectShortcutPlatform } from '../shortcuts';
-import { addressOnly, humanSize, plural } from './format';
+import { addressOnly, humanSize, localIsoDate, plural } from './format';
 import type { DocumentController, DocumentState } from './document';
 import { messageKey } from './controller';
 import { BRAND } from '../brand';
@@ -511,6 +522,544 @@ export function LinkSheet({ link, documents, notify, compose }: SheetProps) {
           >
             {m.mailbox_link_open()}
           </button>
+        )}
+      </div>
+    </StudioDialog>
+  );
+}
+
+/** 静音会话横幅（ADR-0052）：仅在 `detail.thread_muted === true` 时显示。 */
+export function MutedThreadBanner({
+  detail,
+  writable,
+  busy = false,
+  onUnmute,
+}: {
+  detail: UiMessage;
+  writable: boolean;
+  busy?: boolean;
+  onUnmute: () => void;
+}) {
+  useUiLocale();
+  if (!detail.thread_muted) return null;
+  return (
+    <div className="remote-banner muted-thread-banner" role="status">
+      <Icon name="bell-off" />
+      <span>{m.mailbox_mute_banner()}</span>
+      <button
+        type="button"
+        className="text-button"
+        disabled={!writable || busy}
+        onClick={onUnmute}
+      >
+        {m.mailbox_mute_unmute()}
+      </button>
+    </div>
+  );
+}
+
+/**
+ * 退订横幅（v0.6 P3）：复用 `.remote-banner` 平静语法，仅在 `detail.unsubscribe != null` 时显示。
+ * 已退订时展示日期并提供轻量的「归档此发件人旧信」确认入口。
+ */
+export function UnsubscribeBanner({
+  host,
+  detail,
+  writable,
+  onOpenSheet,
+  onArchived,
+}: {
+  host: Host;
+  detail: UiMessage;
+  writable: boolean;
+  onOpenSheet: () => void;
+  onArchived?: () => void;
+}) {
+  useUiLocale();
+  const info = detail.unsubscribe;
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [applyingArchive, setApplyingArchive] = useState(false);
+  const [archiveConfirm, setArchiveConfirm] = useState<{
+    rule: UiInboxRule;
+    preview: UiBackfillPreview;
+    sender: string;
+  } | null>(null);
+  const cancelArchiveRef = useRef<HTMLButtonElement>(null);
+
+  if (!info) return null;
+
+  const senderAddress = addressOnly(detail.sender).toLowerCase();
+  const canArchiveOld =
+    writable &&
+    senderAddress.includes('@') &&
+    typeof host.bridge.previewInboxRuleBackfill === 'function' &&
+    typeof host.bridge.applyInboxRuleBackfill === 'function';
+
+  const startArchiveOld = async () => {
+    if (!canArchiveOld || previewBusy) return;
+    const rule: UiInboxRule = {
+      id: 'unsub_archive_sender',
+      enabled: true,
+      account: detail.account,
+      match_kind: 'sender',
+      pattern: senderAddress,
+      action: { type: 'archive' },
+    };
+    setPreviewBusy(true);
+    try {
+      const preview = await host.bridge.previewInboxRuleBackfill!(rule);
+      if (preview.matched === 0) {
+        host.notify(m.mailbox_unsubscribe_archive_none());
+        return;
+      }
+      setArchiveConfirm({ rule, preview, sender: senderAddress });
+    } catch (error) {
+      host.notify(
+        error instanceof BridgeError
+          ? bridgeErrorText(error.detail)
+          : m.mailbox_unsubscribe_archive_failed(),
+      );
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const confirmArchiveOld = async () => {
+    if (!archiveConfirm || applyingArchive || !host.bridge.applyInboxRuleBackfill) return;
+    setApplyingArchive(true);
+    try {
+      const result = await host.bridge.applyInboxRuleBackfill(archiveConfirm.rule);
+      if (result.archive_unavailable) {
+        host.notify(m.mailbox_unsubscribe_archive_unavailable());
+      } else if (result.queued > 0 && result.remaining > 0) {
+        host.notify(
+          m.mailbox_unsubscribe_archive_done_remaining({
+            queued: result.queued,
+            remaining: result.remaining,
+          }),
+        );
+      } else if (result.queued > 0) {
+        host.notify(m.mailbox_unsubscribe_archive_done({ queued: result.queued }));
+      } else {
+        host.notify(m.mailbox_unsubscribe_archive_none());
+      }
+      setArchiveConfirm(null);
+      onArchived?.();
+    } catch (error) {
+      host.notify(
+        error instanceof BridgeError
+          ? bridgeErrorText(error.detail)
+          : m.mailbox_unsubscribe_archive_failed(),
+      );
+    } finally {
+      setApplyingArchive(false);
+    }
+  };
+
+  if (info.unsubscribed_at != null) {
+    const date = localIsoDate(info.unsubscribed_at) || '—';
+    return (
+      <>
+        <div
+          className="remote-banner unsubscribe-banner done"
+          role="status"
+          aria-label={m.mailbox_unsubscribe_banner_label()}
+        >
+          <span>{m.mailbox_unsubscribe_banner_done({ date })}</span>
+          {canArchiveOld && (
+            <button
+              type="button"
+              className="text-button"
+              disabled={previewBusy || applyingArchive}
+              onClick={() => void startArchiveOld()}
+            >
+              {m.mailbox_unsubscribe_archive_old()}
+            </button>
+          )}
+        </div>
+        {archiveConfirm && (
+          <StudioDialog
+            variant="sheet"
+            role="dialog"
+            title={m.mailbox_unsubscribe_archive_confirm_title()}
+            description={
+              archiveConfirm.preview.truncated
+                ? m.mailbox_unsubscribe_archive_confirm_truncated({
+                    count: archiveConfirm.preview.matched,
+                    sender: archiveConfirm.sender,
+                    cap: archiveConfirm.preview.cap,
+                  })
+                : plural(archiveConfirm.preview.matched, {
+                    one: ({ count }) =>
+                      m.mailbox_unsubscribe_archive_confirm_body_one({
+                        count,
+                        sender: archiveConfirm.sender,
+                      }),
+                    other: ({ count }) =>
+                      m.mailbox_unsubscribe_archive_confirm_body_other({
+                        count,
+                        sender: archiveConfirm.sender,
+                      }),
+                  })
+            }
+            descriptionClassName="sheet-lead"
+            busy={applyingArchive}
+            dismissOnOutsideClick
+            showCloseButton={false}
+            initialFocusRef={cancelArchiveRef}
+            onClose={() => setArchiveConfirm(null)}
+          >
+            <div className="sheet-actions">
+              <button
+                ref={cancelArchiveRef}
+                type="button"
+                className="text-button"
+                disabled={applyingArchive}
+                onClick={() => setArchiveConfirm(null)}
+              >
+                {m.mailbox_action_cancel()}
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={applyingArchive}
+                onClick={() => void confirmArchiveOld()}
+              >
+                {m.mailbox_unsubscribe_archive_confirm_action()}
+              </button>
+            </div>
+          </StudioDialog>
+        )}
+      </>
+    );
+  }
+
+  const senderHintDate =
+    info.sender_unsubscribed_at != null ? localIsoDate(info.sender_unsubscribed_at) : '';
+
+  return (
+    <div
+      className="remote-banner unsubscribe-banner"
+      role="status"
+      aria-label={m.mailbox_unsubscribe_banner_label()}
+    >
+      <span>
+        {m.mailbox_unsubscribe_banner_host({ host: info.target_host })}
+        {senderHintDate ? (
+          <span className="unsubscribe-sender-hint">
+            {' · '}
+            {m.mailbox_unsubscribe_banner_sender_hint({ date: senderHintDate })}
+          </span>
+        ) : null}
+      </span>
+      <button
+        type="button"
+        className="text-button"
+        disabled={!writable}
+        onClick={onOpenSheet}
+      >
+        {m.mailbox_unsubscribe_action()}
+      </button>
+    </div>
+  );
+}
+
+/**
+ * 退订确认抽屉（v0.6 P3）：支持 `one_click`（含失败内联浏览器降级）、`https` 与 `mailto`
+ * （含仅收信账户降级为复制/改用其他账户起草）。默认焦点始终落在「取消」按钮。
+ */
+export function UnsubscribeSheet({
+  host,
+  detail,
+  info,
+  composer,
+  onUnsubscribed,
+  onClose,
+}: {
+  host: Host;
+  detail: UiMessage;
+  info: UiUnsubscribeInfo;
+  composer: ComposeController;
+  onUnsubscribed: () => void;
+  onClose: () => void;
+}) {
+  useUiLocale();
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const [browserFallbackUrl, setBrowserFallbackUrl] = useState<string | null>(null);
+
+  const senders = useStore(composer.store, (c) => c.senders);
+  const composeOnline = useStore(composer.store, (c) => c.online);
+
+  useEffect(() => {
+    if (info.kind === 'mailto' && senders.length === 0 && composeOnline) {
+      void composer.refresh();
+    }
+  }, [composer, composeOnline, info.kind, senders.length]);
+
+  const identity = {
+    account: detail.account,
+    folder: detail.folder,
+    uid: detail.uid,
+  };
+
+  const openUrlAndRecordManual = async (url: string) => {
+    if (!host.bridge.openExternalUrl) {
+      host.notify(m.mailbox_unsubscribe_https_open_failed());
+      return;
+    }
+    setBusy(true);
+    setErrorText(null);
+    try {
+      await host.bridge.openExternalUrl(url);
+      if (host.bridge.unsubscribeMessage) {
+        try {
+          await host.bridge.unsubscribeMessage(identity, { recordManual: true });
+        } catch {
+          // Best-effort manual recording after browser opens.
+        }
+      }
+      host.notify(m.mailbox_unsubscribe_https_opened());
+      onUnsubscribed();
+      onClose();
+    } catch {
+      setErrorText(m.mailbox_unsubscribe_https_open_failed());
+      host.notify(m.mailbox_unsubscribe_https_open_failed());
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runOneClick = async () => {
+    if (!host.bridge.unsubscribeMessage || busy) return;
+    setBusy(true);
+    setErrorText(null);
+    setBrowserFallbackUrl(null);
+    try {
+      const result = await host.bridge.unsubscribeMessage(identity);
+      if (result.ok) {
+        host.notify(m.mailbox_unsubscribe_one_click_success());
+        onUnsubscribed();
+        onClose();
+        return;
+      }
+      setErrorText(unsubscribeFailureMessage(result));
+      if (canFallbackToBrowser(result, info.url)) {
+        setBrowserFallbackUrl(info.url ?? null);
+      }
+    } catch (error) {
+      setErrorText(
+        error instanceof BridgeError
+          ? bridgeErrorText(error.detail)
+          : m.mailbox_unsubscribe_reason_generic(),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const draftMailto = async (account: string) => {
+    const mailto = info.mailto;
+    if (!mailto || busy) return;
+    setBusy(true);
+    setErrorText(null);
+    try {
+      const created = await composer.createPrefilled({
+        account,
+        to: mailto.to,
+        subject: mailto.subject ?? '',
+        body: mailto.body ?? '',
+      });
+      if (created) {
+        if (host.bridge.unsubscribeMessage) {
+          try {
+            await host.bridge.unsubscribeMessage(identity, { recordManual: true });
+          } catch {
+            // Best-effort manual recording after creating draft.
+          }
+        }
+        onUnsubscribed();
+        onClose();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyMailtoSummary = async () => {
+    const mailto = info.mailto;
+    if (!mailto) return;
+    const parts = [mailto.to];
+    if (mailto.subject) parts.push(`${m.mailbox_unsubscribe_mailto_subject()}: ${mailto.subject}`);
+    if (mailto.body) parts.push(mailto.body);
+    const ok = await copyText(parts.join('\n'));
+    host.notify(ok ? m.mailbox_unsubscribe_mailto_copied() : m.mailbox_clipboard_unavailable());
+  };
+
+  const accountSender = senders.find((s) => s.account === detail.account && s.available);
+  const otherSender = senders.find((s) => s.account !== detail.account && s.available);
+
+  const lead =
+    info.kind === 'one_click'
+      ? m.mailbox_unsubscribe_one_click_lead({ host: info.target_host })
+      : info.kind === 'https'
+        ? m.mailbox_unsubscribe_https_lead({ host: info.target_host })
+        : m.mailbox_unsubscribe_mailto_lead();
+
+  return (
+    <StudioDialog
+      variant="sheet"
+      role="dialog"
+      title={m.mailbox_unsubscribe_sheet_title()}
+      description={lead}
+      descriptionClassName="sheet-lead"
+      busy={busy}
+      dismissOnOutsideClick
+      showCloseButton={false}
+      initialFocusRef={cancelRef}
+      onClose={onClose}
+    >
+      {(info.kind === 'one_click' || info.kind === 'https') && info.url && (
+        <code className="link-target" aria-label={m.mailbox_link_target_label()}>
+          {info.url}
+        </code>
+      )}
+      {info.kind === 'mailto' && info.mailto && (
+        <div className="unsubscribe-mailto-card">
+          <div>
+            <strong>{m.mailbox_unsubscribe_mailto_to()}</strong>
+            <code>{info.mailto.to}</code>
+          </div>
+          {info.mailto.subject && (
+            <div>
+              <strong>{m.mailbox_unsubscribe_mailto_subject()}</strong>
+              <span>{info.mailto.subject}</span>
+            </div>
+          )}
+          {info.mailto.body && (
+            <div>
+              <strong>{m.mailbox_unsubscribe_mailto_body()}</strong>
+              <span>{info.mailto.body}</span>
+            </div>
+          )}
+        </div>
+      )}
+      {info.kind === 'mailto' && !accountSender && (
+        <div className="notice unsubscribe-notice" role="status">
+          {m.mailbox_unsubscribe_mailto_receive_only()}
+        </div>
+      )}
+      {errorText && (
+        <div className="notice error unsubscribe-notice" role="alert">
+          {errorText}
+        </div>
+      )}
+      <div className="sheet-actions">
+        <button
+          ref={cancelRef}
+          type="button"
+          className="text-button"
+          disabled={busy}
+          onClick={onClose}
+        >
+          {m.mailbox_action_cancel()}
+        </button>
+
+        {info.kind === 'one_click' && (
+          <>
+            {browserFallbackUrl && (
+              <button
+                type="button"
+                className="primary-button"
+                disabled={busy}
+                onClick={() => void openUrlAndRecordManual(browserFallbackUrl)}
+              >
+                {m.mailbox_unsubscribe_fallback_browser()}
+              </button>
+            )}
+            {!browserFallbackUrl && (
+              <button
+                type="button"
+                className="primary-button"
+                disabled={busy}
+                onClick={() => void runOneClick()}
+              >
+                {busy
+                  ? m.mailbox_unsubscribe_one_click_submitting()
+                  : m.mailbox_unsubscribe_one_click_confirm()}
+              </button>
+            )}
+          </>
+        )}
+
+        {info.kind === 'https' && info.url && (
+          <>
+            <button
+              type="button"
+              className="text-button"
+              disabled={busy}
+              onClick={() =>
+                void copyText(info.url!).then((ok) =>
+                  host.notify(ok ? m.mailbox_link_copied_link() : m.mailbox_clipboard_unavailable()),
+                )
+              }
+            >
+              {m.mailbox_link_copy_link()}
+            </button>
+            <button
+              type="button"
+              className="primary-button"
+              disabled={busy}
+              onClick={() => void openUrlAndRecordManual(info.url!)}
+            >
+              {m.mailbox_unsubscribe_https_confirm()}
+            </button>
+          </>
+        )}
+
+        {info.kind === 'mailto' && info.mailto && accountSender && (
+          <>
+            <button
+              type="button"
+              className="text-button"
+              disabled={busy}
+              onClick={() => void copyMailtoSummary()}
+            >
+              {m.mailbox_unsubscribe_mailto_copy()}
+            </button>
+            <button
+              type="button"
+              className="primary-button"
+              disabled={busy}
+              onClick={() => void draftMailto(detail.account)}
+            >
+              {m.mailbox_unsubscribe_mailto_confirm()}
+            </button>
+          </>
+        )}
+
+        {info.kind === 'mailto' && info.mailto && !accountSender && (
+          <>
+            {otherSender && (
+              <button
+                type="button"
+                className="text-button"
+                disabled={busy}
+                onClick={() => void draftMailto(otherSender.account)}
+              >
+                {m.mailbox_unsubscribe_mailto_use_other()}
+              </button>
+            )}
+            <button
+              type="button"
+              className="primary-button"
+              disabled={busy}
+              onClick={() => void copyMailtoSummary()}
+            >
+              {m.mailbox_unsubscribe_mailto_copy()}
+            </button>
+          </>
         )}
       </div>
     </StudioDialog>

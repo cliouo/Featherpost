@@ -26,13 +26,19 @@ import type {
   ProxyConfigResult,
   ProxyPreferenceEvent,
   TestProxyResult,
+  UiBackfillPreview,
+  UiBackfillResult,
   UiContactSuggestion,
   UiError,
+  UiInboxRule,
+  UiInboxRulesSnapshot,
   UiLink,
   UiLocale,
   UiLocalePreference,
   UiMailboxInvalidation,
+  UiSetThreadMutedResult,
   UiSnapshot,
+  UiUnsubscribeResult,
 } from './types';
 import { isUiError } from './types';
 import { BRAND } from '../brand';
@@ -296,6 +302,45 @@ export const tauriBridge: MailBridge = {
   locale: tauriLocale,
   proxy: tauriProxy,
   translation: tauriTranslation,
+  unsubscribeMessage: ({ account, folder, uid }, opts) =>
+    call<UiUnsubscribeResult>('ui_unsubscribe_message', {
+      request: {
+        account,
+        folder,
+        uid,
+        record_manual: Boolean(opts?.recordManual),
+      },
+    }),
+  setThreadMuted: ({ account, folder, uid }, muted, opts) =>
+    call<UiSetThreadMutedResult>('ui_set_thread_muted', {
+      request: {
+        account,
+        folder,
+        uid,
+        muted,
+        ...(opts?.archiveExisting !== undefined
+          ? { archive_existing: opts.archiveExisting }
+          : {}),
+      },
+    }),
+  getInboxRules: () => call<UiInboxRulesSnapshot>('ui_get_inbox_rules'),
+  setInboxRules: (rules: UiInboxRule[], expectedRevision?: number) =>
+    call<UiInboxRulesSnapshot>('ui_set_inbox_rules', {
+      request: {
+        rules,
+        ...(expectedRevision !== undefined
+          ? { expected_revision: expectedRevision }
+          : {}),
+      },
+    }),
+  previewInboxRuleBackfill: (rule: UiInboxRule) =>
+    call<UiBackfillPreview>('ui_preview_inbox_rule_backfill', {
+      request: { rule },
+    }),
+  applyInboxRuleBackfill: (rule: UiInboxRule) =>
+    call<UiBackfillResult>('ui_apply_inbox_rule_backfill', {
+      request: { rule },
+    }),
 };
 
 // 默认前端与 Studio 都从这里取桥：导入即开始跟随 daemon 的语言偏好（启动值 + `maild://locale`）。

@@ -87,6 +87,7 @@ it("registers every built-in settings section with Studio theme preview", () => 
     "maild.settings.addresses",
     "maild.settings.appearance",
     "maild.settings.connection",
+    "maild.settings.declutter",
     "maild.settings.extensions",
     "maild.settings.network",
     "maild.settings.notifications",

@@ -388,3 +388,78 @@ body[data-studio-settings] .mail-dialog .danger { color: var(--studio-danger); }
 @media (hover: hover) {
   .studio-settings .proxy-mode-option:not(.selected):not(:has(input:disabled)):hover { border-color: var(--hover-border); background: var(--hover-surface); }
 }
+
+/* —— v0.6 P3: Zero-bloat Settings › Auto-Declutter —— */
+.declutter-settings {
+  display: flex;
+  flex-direction: column;
+}
+.declutter-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--studio-soft-border);
+}
+.declutter-title-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.declutter-title-line h3 {
+  margin: 0;
+}
+.declutter-count {
+  font-size: 11px;
+  color: var(--studio-muted);
+  font-variant-numeric: tabular-nums;
+}
+.declutter-subtitle {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--studio-muted);
+}
+.declutter-rule-list {
+  display: flex;
+  flex-direction: column;
+}
+.studio-settings .declutter-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0;
+}
+.studio-settings .declutter-rule-row.is-disabled .declutter-rule-summary {
+  opacity: 0.58;
+}
+.declutter-rule-summary {
+  flex: 1;
+  min-width: 0;
+}
+.declutter-rule-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.declutter-rule-pattern {
+  font-size: 13px;
+  font-weight: 520;
+  color: var(--studio-text);
+  overflow-wrap: anywhere;
+}
+.declutter-arrow {
+  color: var(--studio-muted);
+  font-size: 12px;
+}
+.declutter-rule-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.declutter-empty {
+  padding: 14px 0 4px;
+}

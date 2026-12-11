@@ -712,28 +712,64 @@ export class ComposeController {
       );
     });
   }
-  private async createApproved(to = "") {
+  createPrefilled(prefill: {
+    account?: string;
+    to?: string;
+    subject?: string;
+    body?: string;
+  }): Promise<boolean> {
     if (this.store.getSnapshot().busy || this.store.getSnapshot().closing)
-      return;
+      return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      this.leaveGuard(
+        COMPOSE_VIEW,
+        () => {
+          void this.createPrefilledApproved(prefill).then(resolve, () =>
+            resolve(false),
+          );
+        },
+        () => resolve(false),
+      );
+    });
+  }
+  private async createApproved(to = "") {
+    await this.createPrefilledApproved({ to });
+  }
+  private async createPrefilledApproved(prefill: {
+    account?: string;
+    to?: string;
+    subject?: string;
+    body?: string;
+  }): Promise<boolean> {
+    if (this.store.getSnapshot().busy || this.store.getSnapshot().closing)
+      return false;
     this.store.patch({ busy: true });
     return this.queue(async () => {
       try {
-        if (this.store.getSnapshot().closing) return;
+        if (this.store.getSnapshot().closing) return false;
         await this.prepareSwitch();
         if (!this.store.getSnapshot().senders.length) await this.refresh();
         const s = this.store.getSnapshot();
-        const sender = s.senders.find((v) => v.available) ?? s.senders[0];
+        const sender = prefill.account
+          ? s.senders.find((v) => v.account === prefill.account && v.available)
+          : (s.senders.find((v) => v.available) ?? s.senders[0]);
         if (!sender) throw new Error(m.compose_error_no_sender());
-        const draft = await this.bridge.create(sender.account, {
+        const toAddress = prefill.to?.trim() ?? "";
+        const patch: Patch = {
           from: sender.address,
-          to: to ? [to] : [],
-        });
+          to: toAddress ? [toAddress] : [],
+          ...(prefill.subject !== undefined ? { subject: prefill.subject } : {}),
+          ...(prefill.body !== undefined ? { body: prefill.body } : {}),
+        };
+        const draft = await this.bridge.create(sender.account, patch);
         this.load(draft);
         this.navigate(COMPOSE_VIEW);
         void this.refresh();
+        return true;
       } catch (e) {
         this.store.patch({ error: failure(e) });
         this.notify(failure(e));
+        return false;
       } finally {
         this.store.patch({ busy: false });
       }
