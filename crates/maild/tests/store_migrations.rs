@@ -311,8 +311,21 @@ fn v2_database_carrying_reserved_v3_object_is_rejected() {
     assert_eq!(columns, 0, "失败迁移新增的列必须一起回滚");
 }
 
-/// 将 v11 库降回 v10（还原合并前的 `messages` 表与索引，移除 `message_bodies` 与 v11 触发器）。
+/// 将 v12 库降回 v11（移除 v12 新增的 3 张表与触发器）。
+fn downgrade_v12_to_v11(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS messages_unsubscribe_delete;
+         DROP TABLE IF EXISTS message_unsubscribe;
+         DROP TABLE IF EXISTS unsubscribe_history;
+         DROP TABLE IF EXISTS muted_thread_refs;
+         PRAGMA user_version=11;",
+    )
+    .unwrap();
+}
+
+/// 将 v12/v11 库降回 v10（还原合并前的 `messages` 表与索引，移除 `message_bodies`、v11/v12 对象）。
 fn downgrade_v11_to_v10(conn: &Connection) {
+    downgrade_v12_to_v11(conn);
     conn.execute_batch(
         "CREATE TABLE messages_v10 (
            id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -619,18 +632,17 @@ fn malformed_current_schema_is_rejected_without_repair() {
 }
 
 #[test]
-fn optional_partial_indexes_keep_schema_v11_and_support_v05_rollback_and_restore() {
-    assert_eq!(
-        SCHEMA_VERSION, 11,
-        "v0.6 P1-PR1 不得递增 SCHEMA_VERSION，必须保持 v0.5 回滚兼容"
-    );
+fn optional_partial_indexes_remain_compatible_with_v11_backups_and_v12_upgrade() {
+    assert_eq!(SCHEMA_VERSION, 12, "v0.6 P3-PR2 应升级到唯一 schema v12");
 
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("live.sqlite3");
-    let backup_path = dir.path().join("backup-with-opt.sqlite3");
-    let v05_backup_path = dir.path().join("v05-backup-no-opt.sqlite3");
+    let backup_path = dir.path().join("backup-v12-with-opt.sqlite3");
+    let v11_backup_no_opt = dir.path().join("v11-backup-no-opt.sqlite3");
+    let v11_backup_with_opt = dir.path().join("v11-backup-with-opt.sqlite3");
     let rollback1 = dir.path().join("rollback1.sqlite3");
     let rollback2 = dir.path().join("rollback2.sqlite3");
+    let rollback3 = dir.path().join("rollback3.sqlite3");
 
     let has_index = |path: &Path, name: &str| -> bool {
         Connection::open(path)
@@ -643,7 +655,7 @@ fn optional_partial_indexes_keep_schema_v11_and_support_v05_rollback_and_restore
             .unwrap()
     };
 
-    // 1. 新建库停留在 SCHEMA_VERSION=11 且自动创建两个可选部分索引。
+    // 1. 新建库处于 SCHEMA_VERSION=12 且自动创建两个可选部分索引。
     {
         let store = Store::open(db_path.to_str().unwrap()).unwrap();
         let mut msg = message("1");
@@ -651,44 +663,172 @@ fn optional_partial_indexes_keep_schema_v11_and_support_v05_rollback_and_restore
         msg.has_attachments = true;
         assert!(store.insert_message(&msg).unwrap());
     }
-    assert_eq!(schema_version(&db_path), 11);
+    assert_eq!(schema_version(&db_path), 12);
     assert!(has_index(&db_path, "idx_messages_flagged_sort"));
     assert!(has_index(&db_path, "idx_messages_attachments_sort"));
 
-    // 2. 带可选索引的库完整执行 backup_database → restore_database 往返无报错。
-    backup_database(&db_path, &backup_path).expect("带可选索引的库备份必须通过校验");
+    // 2. 带可选索引的 v12 库完整执行 backup_database → restore_database 往返无报错。
+    backup_database(&db_path, &backup_path).expect("v12 库备份必须通过校验");
     restore_database(&db_path, &backup_path, &rollback1)
-        .expect("带可选索引的备份恢复必须通过 validate_restore_input 与 validate_schema");
-    assert_eq!(schema_version(&db_path), 11);
+        .expect("v12 备份恢复必须通过 validate_restore_input 与 validate_schema");
+    assert_eq!(schema_version(&db_path), 12);
     assert!(has_index(&db_path, "idx_messages_flagged_sort"));
     assert!(has_index(&db_path, "idx_messages_attachments_sort"));
 
-    // 3. 模拟 v0.5 备份（user_version=11 但不含这两个可选索引）：
-    //    既能通过 restore_database 恢复并自动补建索引，也能被 Store::open 无缝打开并补建索引。
-    std::fs::copy(&backup_path, &v05_backup_path).unwrap();
+    // 3. 模拟不含可选索引的 v0.5 v11 备份与含可选索引的 v0.6 P1-PR1 v11 备份：
+    //    两者都必须通过 restore_database 并自动升级到 v12 且补齐可选索引。
+    std::fs::copy(&backup_path, &v11_backup_with_opt).unwrap();
     {
-        let conn = Connection::open(&v05_backup_path).unwrap();
+        let conn = Connection::open(&v11_backup_with_opt).unwrap();
+        downgrade_v12_to_v11(&conn);
+    }
+    assert_eq!(schema_version(&v11_backup_with_opt), 11);
+    assert!(has_index(&v11_backup_with_opt, "idx_messages_flagged_sort"));
+
+    std::fs::copy(&v11_backup_with_opt, &v11_backup_no_opt).unwrap();
+    {
+        let conn = Connection::open(&v11_backup_no_opt).unwrap();
         conn.execute_batch(
             "DROP INDEX idx_messages_flagged_sort;
              DROP INDEX idx_messages_attachments_sort;",
         )
         .unwrap();
     }
-    assert!(!has_index(&v05_backup_path, "idx_messages_flagged_sort"));
-    assert!(!has_index(&v05_backup_path, "idx_messages_attachments_sort"));
+    assert!(!has_index(&v11_backup_no_opt, "idx_messages_flagged_sort"));
+    assert!(!has_index(&v11_backup_no_opt, "idx_messages_attachments_sort"));
 
-    restore_database(&db_path, &v05_backup_path, &rollback2)
-        .expect("不含可选索引的 v0.5 备份恢复必须成功并自动补建索引");
-    assert_eq!(schema_version(&db_path), 11);
+    restore_database(&db_path, &v11_backup_no_opt, &rollback2)
+        .expect("不含可选索引的 v11 备份恢复必须成功并升级到 v12");
+    assert_eq!(schema_version(&db_path), 12);
     assert!(has_index(&db_path, "idx_messages_flagged_sort"));
     assert!(has_index(&db_path, "idx_messages_attachments_sort"));
 
-    // 4. 直接打开不含可选索引的 v0.5 数据库也会幂等创建两个可选索引且数据无损。
-    let opened = Store::open(v05_backup_path.to_str().unwrap())
-        .expect("直接打开不含可选索引的 v0.5 库必须成功");
+    restore_database(&db_path, &v11_backup_with_opt, &rollback3)
+        .expect("含可选索引的 v11 备份恢复必须成功并升级到 v12");
+    assert_eq!(schema_version(&db_path), 12);
+    assert!(has_index(&db_path, "idx_messages_flagged_sort"));
+    assert!(has_index(&db_path, "idx_messages_attachments_sort"));
+
+    // 4. 直接打开不含可选索引的 v11 数据库也会自动升级到 v12 且保留原有数据。
+    let opened = Store::open(v11_backup_no_opt.to_str().unwrap())
+        .expect("直接打开不含可选索引的 v11 库必须成功升级到 v12");
     assert_eq!(opened.count().unwrap(), 1);
     drop(opened);
-    assert_eq!(schema_version(&v05_backup_path), 11);
-    assert!(has_index(&v05_backup_path, "idx_messages_flagged_sort"));
-    assert!(has_index(&v05_backup_path, "idx_messages_attachments_sort"));
+    assert_eq!(schema_version(&v11_backup_no_opt), 12);
+    assert!(has_index(&v11_backup_no_opt, "idx_messages_flagged_sort"));
+    assert!(has_index(&v11_backup_no_opt, "idx_messages_attachments_sort"));
+}
+
+#[test]
+fn v10_and_v11_migrate_to_v12_and_reject_reserved_v12_objects_and_tampered_trigger() {
+    // 1. v10 → v12 迁移保留既有消息并创建 3 张 declutter 表与 1 个级联删除触发器。
+    let db10 = TempDb::new("v10-to-v12");
+    {
+        let store = Store::open(db10.path_str()).unwrap();
+        assert!(store.insert_message(&message("10")).unwrap());
+    }
+    {
+        let conn = Connection::open(db10.path()).unwrap();
+        downgrade_v11_to_v10(&conn);
+    }
+    assert_eq!(schema_version(db10.path()), 10);
+    {
+        let store = Store::open(db10.path_str()).expect("v10 库应迁移到 v12");
+        assert_eq!(store.count().unwrap(), 1);
+        assert_eq!(store.get_message("legacy", None, "10").unwrap().unwrap().body, "preserved");
+    }
+    assert_eq!(schema_version(db10.path()), 12);
+
+    // 2. v11 库若提前夹带 v12 保留对象，迁移必须 fail-closed 且不提升版本。
+    let db11_bad = TempDb::new("v11-reserved-v12");
+    drop(Store::open(db11_bad.path_str()).unwrap());
+    {
+        let conn = Connection::open(db11_bad.path()).unwrap();
+        downgrade_v12_to_v11(&conn);
+        conn.execute_batch("CREATE TABLE muted_thread_refs (junk TEXT);")
+            .unwrap();
+    }
+    assert!(matches!(
+        Store::open(db11_bad.path_str()),
+        Err(StoreOpenError::InvalidSchema(_))
+    ));
+    assert_eq!(schema_version(db11_bad.path()), 11);
+
+    // 3. 篡改或删除 `messages_unsubscribe_delete` 触发器必须在打开时被拒绝。
+    let db_tamper = TempDb::new("v12-tamper-trigger");
+    drop(Store::open(db_tamper.path_str()).unwrap());
+    {
+        let conn = Connection::open(db_tamper.path()).unwrap();
+        conn.execute_batch("DROP TRIGGER messages_unsubscribe_delete;")
+            .unwrap();
+    }
+    assert!(matches!(
+        Store::open(db_tamper.path_str()),
+        Err(StoreOpenError::InvalidSchema(_))
+    ));
+}
+
+#[test]
+fn messages_unsubscribe_delete_trigger_leaves_zero_orphans_and_backup_round_trips_v12_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("v12-trigger.sqlite3");
+    let backup_path = dir.path().join("v12-backup.sqlite3");
+    let rollback_path = dir.path().join("v12-rollback.sqlite3");
+
+    {
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+        let mut m1 = message("1");
+        m1.message_id = "m1@example.test".into();
+        m1.unsubscribe = Some(maild::mime::UnsubscribeMeta {
+            https_url: "https://unsub.example.com/1".into(),
+            mailto_uri: "mailto:u@example.com".into(),
+            one_click: true,
+        });
+        let mut m2 = message("2");
+        m2.message_id = "m2@example.test".into();
+        m2.unsubscribe = Some(maild::mime::UnsubscribeMeta {
+            https_url: "https://unsub.example.com/2".into(),
+            mailto_uri: String::new(),
+            one_click: false,
+        });
+        assert!(store.insert_message(&m1).unwrap());
+        assert!(store.insert_message(&m2).unwrap());
+        assert!(store
+            .record_unsubscribed(
+                "legacy",
+                "INBOX",
+                "1",
+                "sender@example.test",
+                "unsub.example.com",
+                1_700_000_000,
+            )
+            .unwrap());
+        assert!(store.mute_thread("legacy", "INBOX", "1", 1_700_000_100).unwrap().found);
+
+        // 删除消息 2（经 `rebuild_folder` 或直接 SQL DELETE）必须由触发器级联清理 `message_unsubscribe`。
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM messages WHERE uid = '2'", []).unwrap();
+        let unsub_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM message_unsubscribe", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unsub_count, 1, "删除消息后 message_unsubscribe 必须零孤儿");
+    }
+
+    // backup + restore 往返保留 3 张 v12 表的数据。
+    backup_database(&db_path, &backup_path).unwrap();
+    restore_database(&db_path, &backup_path, &rollback_path).unwrap();
+    let reopened = Store::open(db_path.to_str().unwrap()).unwrap();
+    let target = reopened
+        .lookup_unsubscribe_target("legacy", "INBOX", "1")
+        .unwrap()
+        .expect("message_unsubscribe 应在恢复后保留");
+    assert_eq!(target.https_url, "https://unsub.example.com/1");
+    assert_eq!(target.unsubscribed_at, Some(1_700_000_000));
+    assert_eq!(
+        reopened
+            .unsubscribed_sender_at("legacy", "sender@example.test")
+            .unwrap(),
+        Some(1_700_000_000)
+    );
+    assert!(reopened.is_thread_muted("legacy", "INBOX", "1").unwrap());
 }

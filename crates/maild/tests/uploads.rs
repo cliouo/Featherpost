@@ -258,6 +258,10 @@ fn v8_migration_preserves_draft_and_rejects_reserved_index() {
     draft(&store, "d");
     drop(store);
     let downgrade_to_v8_sql = "
+        DROP TRIGGER IF EXISTS messages_unsubscribe_delete;
+        DROP TABLE IF EXISTS message_unsubscribe;
+        DROP TABLE IF EXISTS unsubscribe_history;
+        DROP TABLE IF EXISTS muted_thread_refs;
         CREATE TABLE messages_v10 (
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            uid TEXT NOT NULL, account TEXT NOT NULL, sender TEXT NOT NULL,

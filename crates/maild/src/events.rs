@@ -124,6 +124,14 @@ pub struct MailMessage {
     /// 尚未回填索引的历史消息为 0。
     #[serde(default)]
     pub thread_id: i64,
+
+    // —— v0.6 进程内旁路字段：绝不改变外部插件/传输层看到的 `MailMessage` 线协议 JSON。——
+    /// RFC 2369 / 8058 / 6068 退订元数据；仅在收信→落库与本机读取间进程内携带。
+    #[serde(skip)]
+    pub unsubscribe: Option<crate::mime::UnsubscribeMeta>,
+    /// 所属线程是否被用户静音；仅进程内携带，不改变 `MailMessage` 线协议 JSON。
+    #[serde(skip)]
+    pub thread_muted: bool,
 }
 
 /// 邮件列表使用的轻量摘要。完整正文只通过 `getMessage` 按需读取。
@@ -165,6 +173,9 @@ pub struct MessageSummary {
     /// 尚未回填索引的历史消息为 0。
     #[serde(default)]
     pub thread_id: i64,
+    /// 所属线程是否被用户静音（v0.6）。
+    #[serde(default)]
+    pub thread_muted: bool,
 }
 
 impl From<&MailMessage> for MessageSummary {
@@ -187,6 +198,7 @@ impl From<&MailMessage> for MessageSummary {
             folder: message.folder.clone(),
             folder_role: message.folder_role.clone(),
             thread_id: message.thread_id,
+            thread_muted: message.thread_muted,
         }
     }
 }

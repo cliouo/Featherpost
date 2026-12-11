@@ -234,7 +234,7 @@ fn push_accounts_filter_clauses(
 
 fn decode_summary_with_id(row: &rusqlite::Row<'_>) -> rusqlite::Result<(MessageSummary, i64)> {
     let summary = decode_summary_row(row)?;
-    let id: i64 = row.get(17)?;
+    let id: i64 = row.get(18)?;
     Ok((summary, id))
 }
 

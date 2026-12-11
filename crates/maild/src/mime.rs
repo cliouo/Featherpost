@@ -36,6 +36,340 @@ pub const MAX_ADDRESS_LIST_BYTES: usize = 2048;
 pub const MAX_MESSAGE_ID_BYTES: usize = 998;
 pub const MAX_REFERENCES_BYTES: usize = 8192;
 
+/// RFC 2369 / 8058 / 6068 `List-Unsubscribe` 单个 URI 字节上限。
+pub const MAX_UNSUBSCRIBE_URI_BYTES: usize = 2048;
+/// RFC 6068 `mailto:` 允许保留的 `subject` 参数字节上限。
+pub const MAX_MAILTO_SUBJECT_BYTES: usize = 256;
+/// RFC 6068 `mailto:` 允许保留的 `body` 参数字节上限。
+pub const MAX_MAILTO_BODY_BYTES: usize = 1024;
+
+/// RFC 2369 / RFC 8058 / RFC 6068 `List-Unsubscribe` 解析结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnsubscribeMeta {
+    pub https_url: String,
+    pub mailto_uri: String,
+    pub one_click: bool,
+}
+
+impl UnsubscribeMeta {
+    pub fn is_empty(&self) -> bool {
+        self.https_url.is_empty() && self.mailto_uri.is_empty()
+    }
+}
+
+const MAILTO_ADDR_ENCODE_SET: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'@')
+        .remove(b'.')
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'+');
+
+const MAILTO_PARAM_ENCODE_SET: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+
+/// 线性零正则解析 RFC 2369 `List-Unsubscribe` 与 RFC 8058 `List-Unsubscribe-Post` 头部。
+///
+/// 安全约束：
+/// - 多个 `List-Unsubscribe` 头部时仅采纳首个含合法 URI 的头部，且强制 `one_click = false`；
+/// - 仅白名单允许 `https://`（经 [`maild_proxy::ssrf::validate_public_host_syntax`] 阻断内网/本机）
+///   与最小安全子集 `mailto:`（仅保留 `subject` ≤ 256B 与 `body` ≤ 1024B，强丢弃 `cc`/`bcc`/`to`/`from`/`in-reply-to`/`X-*`）；
+/// - 跳过 RFC 5322 括号注释 `(...)`（含嵌套与反斜杠转义）、逗号及折行空白；拒绝控制字符及超过 2048B 的 URI。
+pub fn parse_unsubscribe_headers(headers: &[mailparse::MailHeader<'_>]) -> Option<UnsubscribeMeta> {
+    let mut unsub_headers: Vec<&mailparse::MailHeader<'_>> = Vec::new();
+    let mut post_headers: Vec<&mailparse::MailHeader<'_>> = Vec::new();
+    for header in headers {
+        let key = header.get_key_ref();
+        if key.eq_ignore_ascii_case("List-Unsubscribe") {
+            unsub_headers.push(header);
+        } else if key.eq_ignore_ascii_case("List-Unsubscribe-Post") {
+            post_headers.push(header);
+        }
+    }
+    if unsub_headers.is_empty() {
+        return None;
+    }
+
+    let multi_header_ambiguity = unsub_headers.len() > 1;
+    let mut chosen: Option<(String, String)> = None;
+    for header in &unsub_headers {
+        let raw = String::from_utf8_lossy(header.get_value_raw());
+        let (https_url, mailto_uri) = parse_single_list_unsubscribe_value(&raw);
+        if !https_url.is_empty() || !mailto_uri.is_empty() {
+            chosen = Some((https_url, mailto_uri));
+            break;
+        }
+    }
+    let (https_url, mailto_uri) = chosen?;
+
+    let one_click = !multi_header_ambiguity
+        && !https_url.is_empty()
+        && post_headers.len() == 1
+        && post_headers.first().is_some_and(|header| {
+            let raw = String::from_utf8_lossy(header.get_value_raw());
+            is_valid_one_click_post_value(&raw)
+        });
+
+    Some(UnsubscribeMeta {
+        https_url,
+        mailto_uri,
+        one_click,
+    })
+}
+
+fn parse_single_list_unsubscribe_value(raw: &str) -> (String, String) {
+    let mut https_url = String::new();
+    let mut mailto_uri = String::new();
+    for candidate in extract_angle_bracket_uris(raw) {
+        let uri = candidate.trim();
+        if uri.is_empty()
+            || uri.len() > MAX_UNSUBSCRIBE_URI_BYTES
+            || uri.chars().any(char::is_control)
+        {
+            continue;
+        }
+        if uri
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
+            if https_url.is_empty() {
+                if let Some(valid) = validate_https_unsubscribe_url(uri) {
+                    https_url = valid;
+                }
+            }
+        } else if uri
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
+            && mailto_uri.is_empty()
+        {
+            if let Some(valid) = parse_mailto_unsubscribe_uri(uri) {
+                mailto_uri = valid;
+            }
+        }
+    }
+    (https_url, mailto_uri)
+}
+
+fn extract_angle_bracket_uris(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut comment_depth: usize = 0;
+    let mut escaped = false;
+    let mut in_angle = false;
+    let mut current = String::new();
+    let mut overflowed = false;
+    let max_buffered = MAX_UNSUBSCRIBE_URI_BYTES.saturating_add(512);
+
+    for ch in raw.chars() {
+        if in_angle {
+            if ch == '>' {
+                in_angle = false;
+                if !overflowed {
+                    out.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                    overflowed = false;
+                }
+            } else if ch != '\r' && ch != '\n' && !overflowed {
+                if current.len().saturating_add(ch.len_utf8()) <= max_buffered {
+                    current.push(ch);
+                } else {
+                    current.clear();
+                    overflowed = true;
+                }
+            }
+            continue;
+        }
+
+        if comment_depth > 0 {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '(' {
+                comment_depth = comment_depth.saturating_add(1);
+            } else if ch == ')' {
+                comment_depth -= 1;
+            }
+            continue;
+        }
+
+        if ch == '(' {
+            comment_depth = 1;
+            escaped = false;
+        } else if ch == '<' {
+            in_angle = true;
+            current.clear();
+            overflowed = false;
+        }
+    }
+
+    out
+}
+
+fn validate_https_unsubscribe_url(uri: &str) -> Option<String> {
+    if uri.len() > MAX_UNSUBSCRIBE_URI_BYTES || !uri.is_ascii() {
+        return None;
+    }
+    if uri
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'<' | b'>' | b'"' | b'\\'))
+    {
+        return None;
+    }
+    let scheme = uri.get(..8)?;
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = uri.get(8..)?;
+    let auth_end = rest
+        .bytes()
+        .position(|b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    let authority = rest.get(..auth_end)?;
+    let suffix = rest.get(auth_end..).unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+
+    let normalized_authority = if authority.starts_with('[') {
+        let close = authority.bytes().position(|b| b == b']')?;
+        let host_bracketed = authority.get(..=close)?;
+        let after_bracket = authority.get(close.saturating_add(1)..)?;
+        let normalized_v6 = maild_proxy::ssrf::validate_public_host_syntax(host_bracketed).ok()?;
+        if after_bracket.is_empty() {
+            format!("[{normalized_v6}]")
+        } else {
+            let port_str = after_bracket.strip_prefix(':')?;
+            let port = parse_valid_port(port_str)?;
+            format!("[{normalized_v6}]:{port}")
+        }
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return None;
+        }
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let normalized_host = maild_proxy::ssrf::validate_public_host_syntax(host).ok()?;
+        match port_opt {
+            Some(port_str) => {
+                let port = parse_valid_port(port_str)?;
+                format!("{normalized_host}:{port}")
+            }
+            None => normalized_host,
+        }
+    };
+
+    let normalized = format!("https://{normalized_authority}{suffix}");
+    if normalized.len() > MAX_UNSUBSCRIBE_URI_BYTES {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn parse_valid_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    (port > 0).then_some(port)
+}
+
+fn parse_mailto_unsubscribe_uri(uri: &str) -> Option<String> {
+    if uri.len() > MAX_UNSUBSCRIBE_URI_BYTES {
+        return None;
+    }
+    let scheme = uri.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("mailto:") {
+        return None;
+    }
+    let rest = uri.get(7..)?;
+    let (raw_addr, raw_query) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let decoded_addr = percent_encoding::percent_decode_str(raw_addr)
+        .decode_utf8()
+        .ok()?;
+    let addr = decoded_addr.trim();
+    maild_client::validate_send_field(maild_client::SendField::To, addr).ok()?;
+
+    let mut subject: Option<String> = None;
+    let mut body: Option<String> = None;
+    if let Some(query) = raw_query {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = pair.split_once('=') else {
+                continue;
+            };
+            let Ok(decoded_k) = percent_encoding::percent_decode_str(raw_k).decode_utf8() else {
+                continue;
+            };
+            let key = decoded_k.trim();
+            let (slot, max_bytes) = if key.eq_ignore_ascii_case("subject") {
+                (&mut subject, MAX_MAILTO_SUBJECT_BYTES)
+            } else if key.eq_ignore_ascii_case("body") {
+                (&mut body, MAX_MAILTO_BODY_BYTES)
+            } else {
+                continue;
+            };
+            if slot.is_some() {
+                continue;
+            }
+            let Ok(decoded_v) = percent_encoding::percent_decode_str(raw_v).decode_utf8() else {
+                continue;
+            };
+            let mut cleaned: String = decoded_v.chars().filter(|ch| !ch.is_control()).collect();
+            truncate_utf8_bytes(&mut cleaned, max_bytes);
+            if !cleaned.is_empty() {
+                *slot = Some(cleaned);
+            }
+        }
+    }
+
+    let mut out = format!(
+        "mailto:{}",
+        percent_encoding::utf8_percent_encode(addr, MAILTO_ADDR_ENCODE_SET)
+    );
+    let mut sep = '?';
+    if let Some(subj) = subject {
+        out.push(sep);
+        out.push_str("subject=");
+        out.push_str(
+            &percent_encoding::utf8_percent_encode(&subj, MAILTO_PARAM_ENCODE_SET).to_string(),
+        );
+        sep = '&';
+    }
+    if let Some(b) = body {
+        out.push(sep);
+        out.push_str("body=");
+        out.push_str(
+            &percent_encoding::utf8_percent_encode(&b, MAILTO_PARAM_ENCODE_SET).to_string(),
+        );
+    }
+    if out.len() > MAX_UNSUBSCRIBE_URI_BYTES {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_valid_one_click_post_value(raw: &str) -> bool {
+    let stripped: String = raw.chars().filter(|&ch| ch != '\r' && ch != '\n').collect();
+    let main = stripped.split(';').next().unwrap_or("").trim();
+    let Some((key, val)) = main.split_once('=') else {
+        return false;
+    };
+    key.trim().eq_ignore_ascii_case("List-Unsubscribe")
+        && val.trim().eq_ignore_ascii_case("One-Click")
+}
+
 /// 剥离控制字符并按 UTF-8 字符边界截断。头部一律经此函数入库。
 pub fn sanitize_header(value: &str, max_bytes: usize) -> String {
     let mut out: String = value.chars().filter(|ch| !ch.is_control()).collect();
@@ -730,5 +1064,187 @@ mod tests {
             push_decoded(&mut out, &sample);
             assert_eq!(out, format!("{prefix}&你好世界🌍测试&ok"));
         }
+    }
+
+    fn parse_unsub(raw_headers: &str) -> Option<UnsubscribeMeta> {
+        let full = format!("{raw_headers}\r\nbody");
+        let (headers, _) = mailparse::parse_headers(full.as_bytes()).unwrap();
+        parse_unsubscribe_headers(&headers)
+    }
+
+    #[test]
+    fn unsubscribe_parses_folded_multi_uri_and_one_click_case_insensitively() {
+        let meta = parse_unsub(
+            "List-Unsubscribe: <mailto:unsub+42@example.com?subject=Stop%20Now&body=Bye>,\r\n \
+             <HTTPS://Unsub.Example.COM:8443/u?token=AbC123>\r\n\
+             List-Unsubscribe-Post: list-unsubscribe = one-click ; charset=utf-8\r\n",
+        )
+        .expect("should parse both https and mailto");
+        assert_eq!(
+            meta,
+            UnsubscribeMeta {
+                https_url: "https://unsub.example.com:8443/u?token=AbC123".into(),
+                mailto_uri: "mailto:unsub+42@example.com?subject=Stop%20Now&body=Bye".into(),
+                one_click: true,
+            }
+        );
+
+        // Folded inside `<...>` with CRLF and surrounding spaces.
+        let folded_inside = parse_unsub(
+            "List-Unsubscribe: <\r\n https://mail.example.org/unsub/abc\r\n >\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+        )
+        .expect("folded inside angle brackets");
+        assert_eq!(folded_inside.https_url, "https://mail.example.org/unsub/abc");
+        assert!(folded_inside.one_click);
+    }
+
+    #[test]
+    fn unsubscribe_skips_nested_rfc5322_comments_and_escaped_parens() {
+        let meta = parse_unsub(
+            "List-Unsubscribe: (outer (nested \\) <https://evil.example.com/decoy>) comment) \
+             <https://real.example.com/unsub>, (trailing <mailto:fake@evil.example.com>) \
+             <mailto:real@example.com>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+        )
+        .expect("should skip comments and extract real URIs");
+        assert_eq!(meta.https_url, "https://real.example.com/unsub");
+        assert_eq!(meta.mailto_uri, "mailto:real@example.com");
+        assert!(meta.one_click);
+    }
+
+    #[test]
+    fn unsubscribe_rejects_disallowed_schemes_private_hosts_and_userinfo() {
+        let rejected = [
+            "List-Unsubscribe: <http://example.com/unsub>\r\n",
+            "List-Unsubscribe: <javascript:alert(1)>\r\n",
+            "List-Unsubscribe: <file:///etc/passwd>\r\n",
+            "List-Unsubscribe: <data:text/html,hi>\r\n",
+            "List-Unsubscribe: <ftp://example.com/unsub>\r\n",
+            "List-Unsubscribe: <https://user:pass@example.com/unsub>\r\n",
+            "List-Unsubscribe: <https://example.com@127.0.0.1/unsub>\r\n",
+            "List-Unsubscribe: <https:///missing-host>\r\n",
+            "List-Unsubscribe: <https://localhost/unsub>\r\n",
+            "List-Unsubscribe: <https://sub.localhost/unsub>\r\n",
+            "List-Unsubscribe: <https://127.0.0.1/unsub>\r\n",
+            "List-Unsubscribe: <https://10.0.0.1/unsub>\r\n",
+            "List-Unsubscribe: <https://192.168.1.5/unsub>\r\n",
+            "List-Unsubscribe: <https://169.254.169.254/latest/meta-data>\r\n",
+            "List-Unsubscribe: <https://[::1]/unsub>\r\n",
+            "List-Unsubscribe: <https://[fe80::1]/unsub>\r\n",
+            "List-Unsubscribe: <https://printer.local/unsub>\r\n",
+            "List-Unsubscribe: <https://svc.internal/unsub>\r\n",
+            "List-Unsubscribe: <https://intranet/unsub>\r\n",
+            "List-Unsubscribe: <https://127.1/unsub>\r\n",
+            "List-Unsubscribe: <https://example.com:0/unsub>\r\n",
+            "List-Unsubscribe: <https://example.com:99999/unsub>\r\n",
+            "List-Unsubscribe: <https://evil.com\\@example.com/unsub>\r\n",
+            "List-Unsubscribe: <https://example.com/un\x07sub>\r\n",
+        ];
+        for raw in rejected {
+            assert_eq!(parse_unsub(raw), None, "must reject: {raw:?}");
+        }
+
+        // Public IPv6 literal & public IPv4 literal are accepted; first valid https wins.
+        let ipv6 = parse_unsub(
+            "List-Unsubscribe: <http://bad.example.com>, <https://127.0.0.1/no>, \
+             <https://[2606:4700:4700::1111]:443/u>, <https://second.example.com/u>\r\n",
+        )
+        .expect("should fall through to first valid public https");
+        assert_eq!(ipv6.https_url, "https://[2606:4700:4700::1111]:443/u");
+    }
+
+    #[test]
+    fn unsubscribe_mailto_drops_injection_params_and_bounds_subject_body() {
+        let long_subject = "s".repeat(300);
+        let long_body = "b".repeat(1200);
+        let raw = format!(
+            "List-Unsubscribe: <mailto:list%40example.com?\
+             cc=evil1@attacker.test&\
+             bcc=evil2@attacker.test&\
+             to=evil3@attacker.test&\
+             from=evil4@attacker.test&\
+             in-reply-to=%3Cid@x%3E&\
+             X-Evil=1&\
+             subject=Hi%0D%0ABcc:%20bad+{long_subject}&\
+             body=Line1%0D%0ALine2+{long_body}>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+        );
+        let meta = parse_unsub(&raw).expect("valid mailto");
+        assert!(meta.https_url.is_empty());
+        assert!(!meta.one_click, "one_click must be false without https_url");
+        assert!(meta.mailto_uri.starts_with("mailto:list@example.com?subject="));
+        assert!(!meta.mailto_uri.contains("cc="));
+        assert!(!meta.mailto_uri.contains("bcc="));
+        assert!(!meta.mailto_uri.contains("to="));
+        assert!(!meta.mailto_uri.contains("from="));
+        assert!(!meta.mailto_uri.contains("in-reply-to"));
+        assert!(!meta.mailto_uri.contains("X-Evil"));
+        assert!(!meta.mailto_uri.contains("%0D"));
+        assert!(!meta.mailto_uri.contains("%0A"));
+
+        // Verify decoded subject/body lengths respect 256B / 1024B caps.
+        let query = meta.mailto_uri.split_once('?').unwrap().1;
+        let mut decoded_subj = String::new();
+        let mut decoded_body = String::new();
+        for pair in query.split('&') {
+            let (k, v) = pair.split_once('=').unwrap();
+            let dv = percent_encoding::percent_decode_str(v)
+                .decode_utf8()
+                .unwrap()
+                .into_owned();
+            if k == "subject" {
+                decoded_subj = dv;
+            } else if k == "body" {
+                decoded_body = dv;
+            } else {
+                panic!("unexpected param: {k}");
+            }
+        }
+        assert_eq!(decoded_subj.len(), MAX_MAILTO_SUBJECT_BYTES);
+        assert_eq!(decoded_body.len(), MAX_MAILTO_BODY_BYTES);
+        assert!(!decoded_subj.chars().any(char::is_control));
+        assert!(!decoded_body.chars().any(char::is_control));
+
+        // Invalid / multi-recipient mailto rejected.
+        assert_eq!(
+            parse_unsub("List-Unsubscribe: <mailto:a@example.com,b@example.com>\r\n"),
+            None
+        );
+        assert_eq!(parse_unsub("List-Unsubscribe: <mailto:not-an-email>\r\n"), None);
+    }
+
+    #[test]
+    fn unsubscribe_multiple_headers_take_first_valid_and_disable_one_click() {
+        let meta = parse_unsub(
+            "List-Unsubscribe: <https://first.example.com/unsub>\r\n\
+             List-Unsubscribe: <https://second.example.com/unsub>, <mailto:two@example.com>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+        )
+        .expect("should keep first valid header");
+        assert_eq!(meta.https_url, "https://first.example.com/unsub");
+        assert!(
+            meta.mailto_uri.is_empty(),
+            "must not merge URIs from second header"
+        );
+        assert!(
+            !meta.one_click,
+            "multiple List-Unsubscribe headers must force one_click = false"
+        );
+    }
+
+    #[test]
+    fn unsubscribe_skips_overlong_uri_beyond_2048_bytes() {
+        let overlong = format!("https://example.com/{}", "a".repeat(MAX_UNSUBSCRIBE_URI_BYTES));
+        let raw = format!(
+            "List-Unsubscribe: <{overlong}>, <https://ok.example.com/unsub>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+        );
+        let meta = parse_unsub(&raw).expect("overlong URI skipped, valid fallback kept");
+        assert_eq!(meta.https_url, "https://ok.example.com/unsub");
+        assert!(meta.one_click);
+
+        let only_overlong = format!("List-Unsubscribe: <{overlong}>\r\n");
+        assert_eq!(parse_unsub(&only_overlong), None);
     }
 }
