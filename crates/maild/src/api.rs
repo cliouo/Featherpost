@@ -1570,8 +1570,18 @@ async fn list_message_summaries(ctx: &Context, params: &Value) -> HandlerResult 
     if object.is_some_and(|object| {
         object.keys().any(|key| {
             ![
-                "limit", "offset", "account", "accounts", "folder", "role", "seen", "flagged",
-                "before", "after",
+                "limit",
+                "offset",
+                "account",
+                "accounts",
+                "folder",
+                "role",
+                "seen",
+                "flagged",
+                "hasAttachments",
+                "excludeTrashSpam",
+                "before",
+                "after",
             ]
             .contains(&key.as_str())
         })
@@ -1641,7 +1651,7 @@ async fn list_message_summaries(ctx: &Context, params: &Value) -> HandlerResult 
     let boolean = |key: &str| match object.and_then(|o| o.get(key)) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(v)) => Ok(Some(*v)),
-        _ => Err(invalid_params("seen/flagged 必须为布尔")),
+        _ => Err(invalid_params("布尔筛选参数必须为 true/false")),
     };
     let query = crate::store::SummaryFilter {
         account,
@@ -1650,6 +1660,8 @@ async fn list_message_summaries(ctx: &Context, params: &Value) -> HandlerResult 
         role,
         seen: boolean("seen")?,
         flagged: boolean("flagged")?,
+        has_attachments: boolean("hasAttachments")?,
+        exclude_trash_spam: boolean("excludeTrashSpam")?.unwrap_or(false),
     };
     let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
     let page = tokio::task::spawn_blocking(move || {

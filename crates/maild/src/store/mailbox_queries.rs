@@ -10,6 +10,9 @@ pub struct SummaryFilter {
     pub role: Option<String>,
     pub seen: Option<bool>,
     pub flagged: Option<bool>,
+    pub has_attachments: Option<bool>,
+    /// 排除 `role IN ('trash', 'spam')` 文件夹内的邮件（供全局「已星标」「带附件」等快速视图使用）。
+    pub exclude_trash_spam: bool,
 }
 
 /// 规范化多账户过滤集合：去重且过滤空串。
@@ -30,62 +33,193 @@ fn normalize_accounts<'a>(
     account.map(|acc| vec![acc])
 }
 
+fn resolve_excluded_trash_spam_ids(
+    conn: &Connection,
+    accounts: Option<&[&str]>,
+) -> rusqlite::Result<FolderFilter> {
+    let ids: Vec<i64> = match accounts {
+        None => conn
+            .prepare_cached("SELECT id FROM folders WHERE role IN ('trash', 'spam')")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<_>>()?,
+        Some([]) => return Ok(FolderFilter::Empty),
+        Some([single]) => conn
+            .prepare_cached(
+                "SELECT id FROM folders WHERE account = ?1 AND role IN ('trash', 'spam')",
+            )?
+            .query_map(params![*single], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<_>>()?,
+        Some(list) => {
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(list.len());
+            let mut placeholders = Vec::with_capacity(list.len());
+            for acc in list {
+                values.push((*acc).to_owned().into());
+                placeholders.push(format!("?{}", values.len()));
+            }
+            let sql = format!(
+                "SELECT id FROM folders WHERE account IN ({}) AND role IN ('trash', 'spam')",
+                placeholders.join(", ")
+            );
+            conn.prepare(&sql)?
+                .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                    row.get::<_, i64>(0)
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        }
+    };
+    Ok(if ids.is_empty() {
+        FolderFilter::Any
+    } else {
+        FolderFilter::Exclude(ids)
+    })
+}
+
 fn resolve_folder_ids_for_accounts(
     conn: &Connection,
     accounts: Option<&[&str]>,
     folder: Option<&str>,
     role: Option<&str>,
+    exclude_trash_spam: bool,
 ) -> rusqlite::Result<FolderFilter> {
     if folder.is_none() && role.is_none() {
-        return Ok(FolderFilter::Any);
+        return if exclude_trash_spam {
+            resolve_excluded_trash_spam_ids(conn, accounts)
+        } else {
+            Ok(FolderFilter::Any)
+        };
     }
+    if exclude_trash_spam && matches!(role, Some("trash" | "spam")) {
+        return Ok(FolderFilter::Empty);
+    }
+    if !exclude_trash_spam {
+        match accounts {
+            None => return resolve_folder_ids(conn, None, folder, role),
+            Some([]) => return Ok(FolderFilter::Empty),
+            Some([single]) => return resolve_folder_ids(conn, Some(single), folder, role),
+            Some(_) => {}
+        }
+    }
+    if matches!(accounts, Some([])) {
+        return Ok(FolderFilter::Empty);
+    }
+    let mut clauses = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
     match accounts {
-        None => resolve_folder_ids(conn, None, folder, role),
-        Some([]) => Ok(FolderFilter::Empty),
-        Some([single]) => resolve_folder_ids(conn, Some(single), folder, role),
+        None | Some([]) => {}
+        Some([single]) => {
+            values.push((*single).to_owned().into());
+            clauses.push(format!("account = ?{}", values.len()));
+        }
         Some(list) => {
-            let mut clauses = Vec::new();
-            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(list.len() + 2);
             let mut placeholders = Vec::with_capacity(list.len());
             for acc in list {
                 values.push((*acc).to_owned().into());
                 placeholders.push(format!("?{}", values.len()));
             }
             clauses.push(format!("account IN ({})", placeholders.join(", ")));
-            if let Some(name) = folder {
-                values.push(name.to_owned().into());
-                clauses.push(format!("name = ?{}", values.len()));
-            }
-            if let Some(r) = role {
-                values.push(r.to_owned().into());
-                clauses.push(format!("role = ?{}", values.len()));
-            }
-            let sql = format!("SELECT id FROM folders WHERE {}", clauses.join(" AND "));
-            let ids: Vec<i64> = conn
-                .prepare(&sql)?
-                .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-                    row.get::<_, i64>(0)
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(match ids.len() {
-                0 => FolderFilter::Empty,
-                1 => FolderFilter::One(ids[0]),
-                _ => FolderFilter::Many(ids),
-            })
         }
     }
+    if let Some(name) = folder {
+        values.push(name.to_owned().into());
+        clauses.push(format!("name = ?{}", values.len()));
+    }
+    if let Some(r) = role {
+        values.push(r.to_owned().into());
+        clauses.push(format!("role = ?{}", values.len()));
+    }
+    if exclude_trash_spam {
+        clauses.push("role NOT IN ('trash', 'spam')".to_string());
+    }
+    let sql = format!("SELECT id FROM folders WHERE {}", clauses.join(" AND "));
+    let ids: Vec<i64> = conn
+        .prepare(&sql)?
+        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            row.get::<_, i64>(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(match ids.len() {
+        0 => FolderFilter::Empty,
+        1 => FolderFilter::One(ids[0]),
+        _ => FolderFilter::Many(ids),
+    })
+}
+
+struct PreparedSummaryFilter {
+    clauses: Vec<String>,
+    values: Vec<rusqlite::types::Value>,
+    cacheable: bool,
+}
+
+fn prepare_summary_base_filter(
+    conn: &Connection,
+    query: &SummaryFilter,
+) -> rusqlite::Result<Option<PreparedSummaryFilter>> {
+    let accounts = normalize_accounts(query.account.as_deref(), query.accounts.as_deref());
+    if matches!(accounts.as_deref(), Some([])) {
+        return Ok(None);
+    }
+    let folder_filter = resolve_folder_ids_for_accounts(
+        conn,
+        accounts.as_deref(),
+        query.folder.as_deref(),
+        query.role.as_deref(),
+        query.exclude_trash_spam,
+    )?;
+    if matches!(folder_filter, FolderFilter::Empty) {
+        return Ok(None);
+    }
+    let mut clauses: Vec<String> = vec![VISIBLE.to_string()];
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    let prefer_sparse_partial_index = (query.flagged == Some(true)
+        || query.has_attachments == Some(true))
+        && matches!(folder_filter, FolderFilter::Any | FolderFilter::Exclude(_));
+    push_accounts_filter_clauses(
+        accounts.as_deref(),
+        prefer_sparse_partial_index,
+        &mut clauses,
+        &mut values,
+    );
+    push_folder_filter_clauses(&folder_filter, &mut clauses, &mut values);
+    // 布尔列一律使用 SQL 字面量 `1`/`0`（而非 `?N` 绑定），以便 SQLite 匹配部分覆盖索引。
+    for (column, value) in [
+        ("seen", query.seen),
+        ("flagged", query.flagged),
+        ("has_attachments", query.has_attachments),
+    ] {
+        if let Some(value) = value {
+            clauses.push(format!("m.{column} = {}", i32::from(value)));
+        }
+    }
+    let cacheable = !matches!(folder_filter, FolderFilter::Many(_))
+        && !matches!(&folder_filter, FolderFilter::Exclude(ids) if ids.len() > 1)
+        && !matches!(accounts.as_deref(), Some(list) if list.len() > 1);
+    Ok(Some(PreparedSummaryFilter {
+        clauses,
+        values,
+        cacheable,
+    }))
 }
 
 fn push_accounts_filter_clauses(
     accounts: Option<&[&str]>,
+    prefer_sparse_partial_index: bool,
     clauses: &mut Vec<String>,
     values: &mut Vec<rusqlite::types::Value>,
 ) {
+    // SQLite 规划器对 `account = ?` 等值查全量索引 (`idx_messages_account_folder_sort`) 有静态偏好，
+    // 即使 `sqlite_stat1` 显示 `idx_messages_flagged_sort` / `idx_messages_attachments_sort` 只有极少行。
+    // 在无特定文件夹约束的稀疏快速视图（`flagged = 1` / `has_attachments = 1`）中，使用 SQLite 官方
+    // 一元 `+` 恒等运算符（保持 TEXT 类型与精确比较语义）引导规划器命中稀疏部分覆盖索引。
+    let col = if prefer_sparse_partial_index {
+        "+m.account"
+    } else {
+        "m.account"
+    };
     match accounts {
         None | Some([]) => {}
         Some([single]) => {
             values.push((*single).to_owned().into());
-            clauses.push(format!("m.account = ?{}", values.len()));
+            clauses.push(format!("{col} = ?{}", values.len()));
         }
         Some(list) => {
             let mut placeholders = Vec::with_capacity(list.len());
@@ -93,7 +227,7 @@ fn push_accounts_filter_clauses(
                 values.push((*acc).to_owned().into());
                 placeholders.push(format!("?{}", values.len()));
             }
-            clauses.push(format!("m.account IN ({})", placeholders.join(", ")));
+            clauses.push(format!("{col} IN ({})", placeholders.join(", ")));
         }
     }
 }
@@ -182,6 +316,24 @@ impl Store {
         self.summary_page_with_cursors(query, limit, 0, before, after)
     }
 
+    /// 返回 `summary_page_with_cursors` 计数查询的 SQLite `EXPLAIN QUERY PLAN` 明细（供回归测试断言覆盖索引）。
+    pub fn explain_summary_count_plan(&self, query: &SummaryFilter) -> rusqlite::Result<Vec<String>> {
+        self.with_read_conn(|conn| {
+            let Some(prepared) = prepare_summary_base_filter(conn, query)? else {
+                return Ok(Vec::new());
+            };
+            let base_where = format!("WHERE {}", prepared.clauses.join(" AND "));
+            let sql = format!("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM messages m {base_where}");
+            let mut stmt = conn.prepare(&sql)?;
+            let plan = stmt
+                .query_map(rusqlite::params_from_iter(prepared.values.iter()), |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(plan)
+        })
+    }
+
     /// 返回 `summary_page_keyset` 主查询的 SQLite `EXPLAIN QUERY PLAN` 明细（供回归测试断言覆盖索引）。
     pub fn explain_summary_keyset_plan(
         &self,
@@ -191,28 +343,11 @@ impl Store {
         after: Option<SummaryCursor>,
     ) -> rusqlite::Result<Vec<String>> {
         self.with_read_conn(|conn| {
-            let accounts = normalize_accounts(query.account.as_deref(), query.accounts.as_deref());
-            if matches!(accounts.as_deref(), Some([])) {
+            let Some(prepared) = prepare_summary_base_filter(conn, query)? else {
                 return Ok(Vec::new());
-            }
-            let folder_filter = resolve_folder_ids_for_accounts(
-                conn,
-                accounts.as_deref(),
-                query.folder.as_deref(),
-                query.role.as_deref(),
-            )?;
-            if matches!(folder_filter, FolderFilter::Empty) {
-                return Ok(Vec::new());
-            }
-            let mut clauses: Vec<String> = vec![VISIBLE.to_string()];
-            let mut values: Vec<rusqlite::types::Value> = Vec::new();
-            push_accounts_filter_clauses(accounts.as_deref(), &mut clauses, &mut values);
-            push_folder_filter_clauses(&folder_filter, &mut clauses, &mut values);
-            for (column, value) in [("seen", query.seen), ("flagged", query.flagged)] {
-                if let Some(value) = value {
-                    clauses.push(format!("m.{column} = {}", i32::from(value)));
-                }
-            }
+            };
+            let mut clauses = prepared.clauses;
+            let mut values = prepared.values;
             let (order_clause, _) =
                 push_keyset_cursor_clause(before, after, &mut clauses, &mut values);
             let where_clause = format!("WHERE {}", clauses.join(" AND "));
@@ -240,31 +375,13 @@ impl Store {
         after: Option<SummaryCursor>,
     ) -> rusqlite::Result<SummaryPage> {
         self.with_read_conn(|conn| {
-            let accounts = normalize_accounts(query.account.as_deref(), query.accounts.as_deref());
-            if matches!(accounts.as_deref(), Some([])) {
+            let Some(prepared) = prepare_summary_base_filter(conn, query)? else {
                 return Ok(SummaryPage::default());
-            }
-            let folder_filter = resolve_folder_ids_for_accounts(
-                conn,
-                accounts.as_deref(),
-                query.folder.as_deref(),
-                query.role.as_deref(),
-            )?;
-            if matches!(folder_filter, FolderFilter::Empty) {
-                return Ok(SummaryPage::default());
-            }
-            let mut base_clauses: Vec<String> = vec![VISIBLE.to_string()];
-            let mut base_values: Vec<rusqlite::types::Value> = Vec::new();
-            push_accounts_filter_clauses(accounts.as_deref(), &mut base_clauses, &mut base_values);
-            push_folder_filter_clauses(&folder_filter, &mut base_clauses, &mut base_values);
-            for (column, value) in [("seen", query.seen), ("flagged", query.flagged)] {
-                if let Some(value) = value {
-                    base_clauses.push(format!("m.{column} = {}", i32::from(value)));
-                }
-            }
+            };
+            let base_clauses = prepared.clauses;
+            let base_values = prepared.values;
+            let cacheable = prepared.cacheable;
             let base_where = format!("WHERE {}", base_clauses.join(" AND "));
-            let cacheable = !matches!(folder_filter, FolderFilter::Many(_))
-                && !matches!(accounts.as_deref(), Some(list) if list.len() > 1);
             // `COUNT(*)` 不做 `LEFT JOIN folders`，直接命中 `WHERE pending_removal = 0` 部分覆盖索引。
             let count_sql = format!("SELECT COUNT(*) FROM messages m {base_where}");
             let total: i64 = if cacheable {
@@ -341,8 +458,13 @@ impl Store {
                 return Ok(SummaryPage::default());
             }
             let folder_name = query.folder.as_deref().map(normalized_folder);
-            let folder_filter =
-                resolve_folder_ids_for_accounts(conn, norm_accounts.as_deref(), folder_name, None)?;
+            let folder_filter = resolve_folder_ids_for_accounts(
+                conn,
+                norm_accounts.as_deref(),
+                folder_name,
+                None,
+                false,
+            )?;
             if matches!(folder_filter, FolderFilter::Empty) {
                 return Ok(SummaryPage::default());
             }
@@ -360,6 +482,7 @@ impl Store {
                 let mut acc_clauses = Vec::new();
                 push_accounts_filter_clauses(
                     norm_accounts.as_deref(),
+                    false,
                     &mut acc_clauses,
                     &mut params,
                 );

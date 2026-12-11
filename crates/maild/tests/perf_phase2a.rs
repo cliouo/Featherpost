@@ -180,7 +180,8 @@ fn explain_query_plan_regression_suite() {
         params!["acc_a"],
     );
     assert!(
-        count_acc.contains("COVERING INDEX idx_messages_account_sort")
+        count_acc.contains("COVERING INDEX idx_messages_flagged_sort")
+            || count_acc.contains("COVERING INDEX idx_messages_account_sort")
             || count_acc.contains("COVERING INDEX idx_messages_account_folder_sort"),
         "summary_page(account+flagged) COUNT 必须走部分覆盖索引: {count_acc}"
     );
@@ -330,6 +331,152 @@ fn explain_query_plan_regression_suite() {
     assert!(
         !sm_fts.contains("folders"),
         "search_messages COUNT 不得 JOIN folders: {sm_fts}"
+    );
+}
+
+#[test]
+fn explain_query_plan_optional_partial_indexes_cover_flagged_and_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("explain-v06.sqlite3");
+    {
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+        for acc in ["acc_a", "acc_b"] {
+            store
+                .upsert_folder(acc, "INBOX", "INBOX", Some(FolderRole::Inbox))
+                .unwrap();
+            store
+                .upsert_folder(acc, "Trash", "Trash", Some(FolderRole::Trash))
+                .unwrap();
+            store
+                .upsert_folder(acc, "Spam", "Spam", Some(FolderRole::Spam))
+                .unwrap();
+        }
+        // 写入 1,000 封邮件，其中约 5% 星标、8% 带附件（真实选择性），确保 sqlite_stat1 统计准确。
+        let mut batch = Vec::with_capacity(1000);
+        for i in 1..=1000u32 {
+            let acc = if i.is_multiple_of(2) { "acc_a" } else { "acc_b" };
+            let folder = match i % 20 {
+                0 => "Trash",
+                1 => "Spam",
+                _ => "INBOX",
+            };
+            let mut msg = make_message(acc, folder, i, 1_700_000_000 + i as u64, 64);
+            msg.flagged = i.is_multiple_of(20);
+            msg.has_attachments = i.is_multiple_of(13);
+            msg.seen = !i.is_multiple_of(3);
+            batch.push(msg);
+        }
+        store.insert_messages_batch(&batch).unwrap();
+    }
+    // 重新打开以触发 `PRAGMA optimize(0x10002)` 刷新统计信息。
+    let store = Store::open(db_path.to_str().unwrap()).unwrap();
+
+    for (label, filter, expected_idx) in [
+        (
+            "global flagged",
+            SummaryFilter {
+                flagged: Some(true),
+                ..Default::default()
+            },
+            "COVERING INDEX idx_messages_flagged_sort",
+        ),
+        (
+            "global flagged + exclude_trash_spam",
+            SummaryFilter {
+                flagged: Some(true),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            "COVERING INDEX idx_messages_flagged_sort",
+        ),
+        (
+            "single-account flagged",
+            SummaryFilter {
+                account: Some("acc_a".into()),
+                flagged: Some(true),
+                ..Default::default()
+            },
+            "COVERING INDEX idx_messages_flagged_sort",
+        ),
+        (
+            "single-account flagged + unread + exclude_trash_spam",
+            SummaryFilter {
+                account: Some("acc_a".into()),
+                flagged: Some(true),
+                seen: Some(false),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            "COVERING INDEX idx_messages_flagged_sort",
+        ),
+        (
+            "global has_attachments",
+            SummaryFilter {
+                has_attachments: Some(true),
+                ..Default::default()
+            },
+            "COVERING INDEX idx_messages_attachments_sort",
+        ),
+        (
+            "global has_attachments + exclude_trash_spam",
+            SummaryFilter {
+                has_attachments: Some(true),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            "COVERING INDEX idx_messages_attachments_sort",
+        ),
+        (
+            "single-account has_attachments",
+            SummaryFilter {
+                account: Some("acc_a".into()),
+                has_attachments: Some(true),
+                ..Default::default()
+            },
+            "COVERING INDEX idx_messages_attachments_sort",
+        ),
+        (
+            "single-account has_attachments + unread + exclude_trash_spam",
+            SummaryFilter {
+                account: Some("acc_a".into()),
+                has_attachments: Some(true),
+                seen: Some(false),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            "COVERING INDEX idx_messages_attachments_sort",
+        ),
+    ] {
+        let plan = store.explain_summary_count_plan(&filter).unwrap().join(" | ");
+        assert!(
+            plan.contains(expected_idx),
+            "{label} COUNT(*) 必须命中 {expected_idx}，实际: {plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "{label} COUNT(*) 不得使用 TEMP B-TREE，实际: {plan}"
+        );
+    }
+
+    // search_clauses 字面量 1/0 验证：无 FTS 文本条件时也能命中部分覆盖索引。
+    let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let search_flagged = explain(
+        &ro,
+        "SELECT COUNT(*) FROM messages m WHERE m.pending_removal = 0 AND m.flagged = 1",
+        &[],
+    );
+    assert!(
+        search_flagged.contains("COVERING INDEX idx_messages_flagged_sort"),
+        "search flagged COUNT 必须命中 idx_messages_flagged_sort: {search_flagged}"
+    );
+    let search_att = explain(
+        &ro,
+        "SELECT COUNT(*) FROM messages m WHERE m.pending_removal = 0 AND m.has_attachments = 1",
+        &[],
+    );
+    assert!(
+        search_att.contains("COVERING INDEX idx_messages_attachments_sort"),
+        "search has_attachments COUNT 必须命中 idx_messages_attachments_sort: {search_att}"
     );
 }
 

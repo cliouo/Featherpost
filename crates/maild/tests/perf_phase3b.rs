@@ -481,3 +481,278 @@ async fn frontend_receives_coalesced_mailbox_changed_without_body_and_writes_emi
     drop(cli_r);
     let _ = server_task.await;
 }
+
+#[test]
+fn keyset_cursor_pagination_has_attachments_and_exclude_trash_spam_zero_dups_zero_skips_zero_temp_btree(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("keyset-v06.sqlite3");
+    let mut expected_att_visible = 0usize;
+    let mut expected_att_all = 0usize;
+    {
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+        for acc in ["acc1", "acc2"] {
+            store
+                .upsert_folder(acc, "INBOX", "INBOX", Some(FolderRole::Inbox))
+                .unwrap();
+            store
+                .upsert_folder(acc, "Sent", "Sent", Some(FolderRole::Sent))
+                .unwrap();
+            store
+                .upsert_folder(acc, "Trash", "Trash", Some(FolderRole::Trash))
+                .unwrap();
+            store
+                .upsert_folder(acc, "Spam", "Spam", Some(FolderRole::Spam))
+                .unwrap();
+        }
+
+        // 写入 2,000 封邮件（每 8 封同秒 `sort_at` 并列），覆盖普通文件夹 + Trash + Spam。
+        let mut batch = Vec::with_capacity(500);
+        for i in 1..=2_000usize {
+            let acc = if i.is_multiple_of(2) { "acc1" } else { "acc2" };
+            let folder = match i % 10 {
+                0 => "Trash",
+                1 => "Spam",
+                2 | 3 => "Sent",
+                _ => "INBOX",
+            };
+            let sort_at = 1_700_000_000 + ((i - 1) / 8) as u64;
+            let mut msg = make_msg(acc, folder, i, sort_at, &format!("att-{i}"));
+            msg.has_attachments = i.is_multiple_of(7);
+            msg.flagged = i.is_multiple_of(13);
+            if msg.has_attachments {
+                expected_att_all += 1;
+                if folder != "Trash" && folder != "Spam" {
+                    expected_att_visible += 1;
+                }
+            }
+            batch.push(msg);
+            if batch.len() == 500 {
+                store.insert_messages_batch(&batch).unwrap();
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            store.insert_messages_batch(&batch).unwrap();
+        }
+    }
+    // 重新打开以触发生产启动期的 `PRAGMA optimize(0x10002)` 刷新 `sqlite_stat1`。
+    let store = Store::open(db_path.to_str().unwrap()).unwrap();
+    assert!(expected_att_all > expected_att_visible && expected_att_visible > 100);
+
+    // 1. EXPLAIN QUERY PLAN：全局/单账户 `has_attachments=true + exclude_trash_spam=true` 与 `flagged=true + exclude_trash_spam=true`
+    //    在 before/after 双向 keyset 均必须命中部分索引且零 TEMP B-TREE。
+    let cursor = Some(SummaryCursor {
+        sort_at: 1_700_000_120,
+        id: 1000,
+    });
+    for (label, filter, expected_idx) in [
+        (
+            "global-attachments-excl",
+            SummaryFilter {
+                has_attachments: Some(true),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            "idx_messages_attachments_sort",
+        ),
+        (
+            "single-account-attachments-excl",
+            SummaryFilter {
+                account: Some("acc1".into()),
+                has_attachments: Some(true),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            "idx_messages_attachments_sort",
+        ),
+        (
+            "global-flagged-excl",
+            SummaryFilter {
+                flagged: Some(true),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            "idx_messages_flagged_sort",
+        ),
+        (
+            "single-account-flagged-excl",
+            SummaryFilter {
+                account: Some("acc1".into()),
+                flagged: Some(true),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            "idx_messages_flagged_sort",
+        ),
+    ] {
+        let count_plan = store.explain_summary_count_plan(&filter).unwrap().join(" | ");
+        assert!(
+            count_plan.contains(&format!("COVERING INDEX {expected_idx}")),
+            "{label} COUNT(*) must use COVERING INDEX {expected_idx}, got: {count_plan}"
+        );
+        for (dir, before, after) in [("before", cursor, None), ("after", None, cursor)] {
+            let plan = store
+                .explain_summary_keyset_plan(&filter, 25, before, after)
+                .unwrap()
+                .join(" | ");
+            assert!(
+                plan.contains(expected_idx),
+                "{label} ({dir}) must use {expected_idx}, got: {plan}"
+            );
+            assert!(
+                !plan.contains("USE TEMP B-TREE"),
+                "{label} ({dir}) must not use TEMP B-TREE, got: {plan}"
+            );
+            assert!(
+                !plan.contains("SCAN m"),
+                "{label} ({dir}) must not full-scan messages, got: {plan}"
+            );
+        }
+    }
+
+    // 2. 正向（`before`）完整遍历 `has_attachments=true, exclude_trash_spam=true`：零重复、零漏行、零 Trash/Spam。
+    let filter = SummaryFilter {
+        has_attachments: Some(true),
+        exclude_trash_spam: true,
+        ..Default::default()
+    };
+    let mut forward_keys: Vec<(String, String)> = Vec::with_capacity(expected_att_visible);
+    let mut forward_seen: HashSet<(String, String)> = HashSet::with_capacity(expected_att_visible);
+    let mut before = None;
+    let last_cursor_of_all;
+    let mut prev_sort_at = u64::MAX;
+
+    loop {
+        let page = store
+            .summary_page_keyset(&filter, 25, before, None)
+            .unwrap();
+        assert_eq!(page.total, expected_att_visible as i64);
+        for msg in &page.messages {
+            assert!(msg.has_attachments, "非附件邮件不得出现");
+            assert_ne!(msg.folder_role, "trash", "Trash 邮件必须被排除");
+            assert_ne!(msg.folder_role, "spam", "Spam 邮件必须被排除");
+            assert!(msg.sort_at <= prev_sort_at);
+            prev_sort_at = msg.sort_at;
+            let key = (msg.account.clone(), msg.uid.clone());
+            assert!(forward_seen.insert(key.clone()), "duplicate row: {key:?}");
+            forward_keys.push(key);
+        }
+        if !page.has_more {
+            last_cursor_of_all = page.next_cursor;
+            break;
+        }
+        before = page.next_cursor;
+    }
+    assert_eq!(forward_keys.len(), expected_att_visible);
+
+    // 3. 反向（`after`）从末尾翻回顶部：与正向序列逐行一致。
+    let mut backward_chunks: Vec<Vec<(String, String)>> = Vec::new();
+    let mut after = last_cursor_of_all;
+    let tail_key = forward_keys.last().unwrap().clone();
+    loop {
+        let page = store.summary_page_keyset(&filter, 25, None, after).unwrap();
+        assert_eq!(page.total, expected_att_visible as i64);
+        if page.messages.is_empty() {
+            break;
+        }
+        backward_chunks.push(
+            page.messages
+                .iter()
+                .map(|m| (m.account.clone(), m.uid.clone()))
+                .collect(),
+        );
+        if !page.has_more {
+            break;
+        }
+        after = page.prev_cursor;
+    }
+    let mut reconstructed: Vec<(String, String)> = Vec::with_capacity(expected_att_visible);
+    for chunk in backward_chunks.into_iter().rev() {
+        reconstructed.extend(chunk);
+    }
+    reconstructed.push(tail_key);
+    assert_eq!(reconstructed, forward_keys);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn list_message_summaries_rpc_accepts_has_attachments_and_exclude_trash_spam() {
+    let ctx = Context::new();
+    let store = Arc::new(Store::open("").unwrap());
+    store
+        .upsert_folder("a", "INBOX", "INBOX", Some(FolderRole::Inbox))
+        .unwrap();
+    store
+        .upsert_folder("a", "Trash", "Trash", Some(FolderRole::Trash))
+        .unwrap();
+    store
+        .upsert_folder("a", "Spam", "Spam", Some(FolderRole::Spam))
+        .unwrap();
+    let mut inbox_att = make_msg("a", "INBOX", 1, 300, "with-att");
+    inbox_att.has_attachments = true;
+    let inbox_plain = make_msg("a", "INBOX", 2, 250, "plain");
+    let mut trash_att = make_msg("a", "Trash", 3, 400, "trash-att");
+    trash_att.has_attachments = true;
+    let mut spam_att = make_msg("a", "Spam", 4, 350, "spam-att");
+    spam_att.has_attachments = true;
+    for msg in [inbox_att, inbox_plain, trash_att, spam_att] {
+        store.insert_message(&msg).unwrap();
+    }
+    ctx.provide::<Store>(store);
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server);
+    let server_task = tokio::spawn(serve_with_origin(
+        ctx.clone(),
+        RequestOrigin::UnixSocket,
+        BufReader::new(srv_r),
+        srv_w,
+    ));
+    let (cli_r, mut cli_w) = tokio::io::split(client);
+    let mut cli_r = BufReader::new(cli_r);
+
+    let all_att = rpc(
+        &mut cli_r,
+        &mut cli_w,
+        "listMessageSummaries",
+        json!({ "hasAttachments": true }),
+        1,
+    )
+    .await;
+    assert_eq!(all_att["result"]["total"], 3);
+
+    let clean_att = rpc(
+        &mut cli_r,
+        &mut cli_w,
+        "listMessageSummaries",
+        json!({ "hasAttachments": true, "excludeTrashSpam": true }),
+        2,
+    )
+    .await;
+    assert_eq!(clean_att["result"]["total"], 1);
+    assert_eq!(clean_att["result"]["messages"][0]["uid"], "1");
+
+    let bad_type = rpc(
+        &mut cli_r,
+        &mut cli_w,
+        "listMessageSummaries",
+        json!({ "excludeTrashSpam": "yes" }),
+        3,
+    )
+    .await;
+    assert!(bad_type.get("error").is_some(), "非布尔 excludeTrashSpam 必须被拒");
+
+    let bad_att = rpc(
+        &mut cli_r,
+        &mut cli_w,
+        "listMessageSummaries",
+        json!({ "hasAttachments": 1 }),
+        4,
+    )
+    .await;
+    assert!(bad_att.get("error").is_some(), "非布尔 hasAttachments 必须被拒");
+
+    drop(cli_w);
+    drop(cli_r);
+    let _ = server_task.await;
+}

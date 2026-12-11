@@ -637,6 +637,7 @@ pub(super) enum FolderFilter {
     Empty,
     One(i64),
     Many(Vec<i64>),
+    Exclude(Vec<i64>),
 }
 
 pub(super) fn resolve_folder_ids(
@@ -707,6 +708,21 @@ pub(super) fn push_folder_filter_clauses(
             }
             clauses.push(format!("m.folder_id IN ({})", placeholders.join(", ")));
         }
+        FolderFilter::Exclude(ids) => match ids.as_slice() {
+            [] => {}
+            [single] => {
+                values.push((*single).into());
+                clauses.push(format!("m.folder_id != ?{}", values.len()));
+            }
+            many => {
+                let mut placeholders = Vec::with_capacity(many.len());
+                for id in many {
+                    values.push((*id).into());
+                    placeholders.push(format!("?{}", values.len()));
+                }
+                clauses.push(format!("m.folder_id NOT IN ({})", placeholders.join(", ")));
+            }
+        },
     }
 }
 
@@ -1236,17 +1252,16 @@ fn search_clauses(
         params.push(Value::Integer(i64::try_from(until).unwrap_or(i64::MAX)));
         clauses.push(format!("m.sort_at <= ?{}", params.len()));
     }
-    if let Some(has_attachments) = query.has_attachments {
-        params.push(Value::Integer(i64::from(has_attachments)));
-        clauses.push(format!("m.has_attachments = ?{}", params.len()));
-    }
-    if let Some(seen) = query.seen {
-        params.push(Value::Integer(i64::from(seen)));
-        clauses.push(format!("m.seen = ?{}", params.len()));
-    }
-    if let Some(flagged) = query.flagged {
-        params.push(Value::Integer(i64::from(flagged)));
-        clauses.push(format!("m.flagged = ?{}", params.len()));
+    // 布尔列使用 SQL 字面量 `1`/`0` 而非 `?N` 绑定参数，使 SQLite 能命中部分覆盖索引
+    // `WHERE pending_removal = 0 AND flagged = 1` / `has_attachments = 1`。
+    for (column, value) in [
+        ("has_attachments", query.has_attachments),
+        ("seen", query.seen),
+        ("flagged", query.flagged),
+    ] {
+        if let Some(value) = value {
+            clauses.push(format!("m.{column} = {}", i32::from(value)));
+        }
     }
     (join, format!("WHERE {}", clauses.join(" AND ")), params)
 }

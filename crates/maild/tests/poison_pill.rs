@@ -123,6 +123,12 @@ async fn imap_sync_survives_10000_level_nested_multipart_and_advances_cursor() {
     assert_eq!(degraded.sender, "attacker@example.test");
     assert_eq!(degraded.subject, "Nested 10k Poison");
     assert!(degraded.body_html.is_empty());
+    assert!(
+        !degraded.has_attachments,
+        "纯文本叶子的深度超限降级邮件不得误标 has_attachments=true"
+    );
+    assert_eq!(degraded.attachments.len(), 1);
+    assert_eq!(degraded.attachments[0].filename, "message.eml");
 
     let normal = store
         .get_message("e2e", Some("INBOX"), &uid2.to_string())
@@ -202,6 +208,12 @@ async fn imap_sync_quarantines_preseeded_poison_pill_uid_and_advances_cursor() {
         "隔离路径不得执行完整 MIME 正文解析: {}",
         quarantined.body
     );
+    assert!(
+        !quarantined.has_attachments,
+        "纯文本隔离邮件不得误标 has_attachments=true"
+    );
+    assert_eq!(quarantined.attachments.len(), 1);
+    assert_eq!(quarantined.attachments[0].filename, "message.eml");
 
     let healthy = store
         .get_message("e2e", Some("INBOX"), &uid2.to_string())

@@ -27,6 +27,8 @@ pub struct MailboxQuery {
     pub until: Option<u64>,
     pub has_attachments: Option<bool>,
     #[serde(default)]
+    pub exclude_trash_spam: Option<bool>,
+    #[serde(default)]
     pub limit: Option<u64>,
     #[serde(default)]
     pub before: Option<UiSummaryCursor>,
@@ -101,6 +103,93 @@ pub struct UiReceipt {
     pub missing_uids: Vec<String>,
 }
 
+fn build_mailbox_query_rpc(
+    q: MailboxQuery,
+    offset: u64,
+) -> Result<Option<(&'static str, serde_json::Value)>, UiError> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    if q.before.is_some() && q.after.is_some() {
+        return Err(UiError::invalid("invalid_params", "不能同时指定前后游标。"));
+    }
+    let mut params = if q.before.is_some() || q.after.is_some() {
+        json!({ "limit": limit })
+    } else {
+        json!({ "limit": limit, "offset": offset })
+    };
+    if let Some(before) = q.before {
+        params["before"] = json!(before);
+    }
+    if let Some(after) = q.after {
+        params["after"] = json!(after);
+    }
+    if let Some(accounts) = q.accounts {
+        if accounts.is_empty() {
+            return Ok(None);
+        }
+        params["accounts"] = json!(accounts);
+    }
+    for (key, value) in [("account", q.account), ("folder", q.folder)] {
+        if let Some(v) = value {
+            params[key] = json!(v);
+        }
+    }
+    let method = if q.search {
+        if q.role.is_some() || q.exclude_trash_spam.is_some() {
+            return Err(UiError::invalid("search_with_filter", "搜索不接受列表筛选。"));
+        }
+        for (k, v) in [
+            ("query", q.query),
+            ("from", q.from),
+            ("to", q.to),
+            ("subject", q.subject),
+        ] {
+            if let Some(v) = v {
+                params[k] = json!(v);
+            }
+        }
+        for (k, v) in [("since", q.since), ("until", q.until)] {
+            if let Some(v) = v {
+                params[k] = json!(v);
+            }
+        }
+        for (k, v) in [
+            ("hasAttachments", q.has_attachments),
+            ("seen", q.seen),
+            ("flagged", q.flagged),
+        ] {
+            if let Some(v) = v {
+                params[k] = json!(v);
+            }
+        }
+        "searchMessages"
+    } else {
+        if q.query.is_some()
+            || q.from.is_some()
+            || q.to.is_some()
+            || q.subject.is_some()
+            || q.since.is_some()
+            || q.until.is_some()
+        {
+            return Err(UiError::invalid("search_query_required", "请使用搜索查询。"));
+        }
+        if let Some(v) = q.role {
+            params["role"] = json!(v);
+        }
+        for (k, v) in [
+            ("seen", q.seen),
+            ("flagged", q.flagged),
+            ("hasAttachments", q.has_attachments),
+            ("excludeTrashSpam", q.exclude_trash_spam),
+        ] {
+            if let Some(v) = v {
+                params[k] = json!(v);
+            }
+        }
+        "listMessageSummaries"
+    };
+    Ok(Some((method, params)))
+}
+
 impl Bridge {
     pub async fn mailbox_profiles(&self) -> Result<Vec<UiProfile>, UiError> {
         let r: ProfilesResult = self.compose_call("listAccountProfiles", json!({})).await?;
@@ -116,87 +205,14 @@ impl Bridge {
             .collect())
     }
     pub async fn mailbox_query(&self, q: MailboxQuery, offset: u64) -> Result<UiPage, UiError> {
-        let limit = q.limit.unwrap_or(50).clamp(1, 200);
-        if q.before.is_some() && q.after.is_some() {
-            return Err(UiError::invalid("invalid_params", "不能同时指定前后游标。"));
-        }
-        let mut params = if q.before.is_some() || q.after.is_some() {
-            json!({ "limit": limit })
-        } else {
-            json!({ "limit": limit, "offset": offset })
-        };
-        if let Some(before) = q.before {
-            params["before"] = json!(before);
-        }
-        if let Some(after) = q.after {
-            params["after"] = json!(after);
-        }
-        if let Some(accounts) = q.accounts {
-            if accounts.is_empty() {
-                return Ok(UiPage {
-                    messages: Vec::new(),
-                    total: 0,
-                    next_cursor: None,
-                    prev_cursor: None,
-                    has_more: false,
-                });
-            }
-            params["accounts"] = json!(accounts);
-        }
-        for (key, value) in [("account", q.account), ("folder", q.folder)] {
-            if let Some(v) = value {
-                params[key] = json!(v);
-            }
-        }
-        let method = if q.search {
-            if q.role.is_some() {
-                return Err(UiError::invalid("search_with_filter", "搜索不接受列表筛选。"));
-            }
-            for (k, v) in [
-                ("query", q.query),
-                ("from", q.from),
-                ("to", q.to),
-                ("subject", q.subject),
-            ] {
-                if let Some(v) = v {
-                    params[k] = json!(v);
-                }
-            }
-            for (k, v) in [("since", q.since), ("until", q.until)] {
-                if let Some(v) = v {
-                    params[k] = json!(v);
-                }
-            }
-            for (k, v) in [
-                ("hasAttachments", q.has_attachments),
-                ("seen", q.seen),
-                ("flagged", q.flagged),
-            ] {
-                if let Some(v) = v {
-                    params[k] = json!(v);
-                }
-            }
-            "searchMessages"
-        } else {
-            if q.query.is_some()
-                || q.from.is_some()
-                || q.to.is_some()
-                || q.subject.is_some()
-                || q.since.is_some()
-                || q.until.is_some()
-                || q.has_attachments.is_some()
-            {
-                return Err(UiError::invalid("search_query_required", "请使用搜索查询。"));
-            }
-            if let Some(v) = q.role {
-                params["role"] = json!(v);
-            }
-            for (k, v) in [("seen", q.seen), ("flagged", q.flagged)] {
-                if let Some(v) = v {
-                    params[k] = json!(v);
-                }
-            }
-            "listMessageSummaries"
+        let Some((method, params)) = build_mailbox_query_rpc(q, offset)? else {
+            return Ok(UiPage {
+                messages: Vec::new(),
+                total: 0,
+                next_cursor: None,
+                prev_cursor: None,
+                has_more: false,
+            });
         };
         let r: MessageSummariesResult = self.compose_call(method, params).await?;
         let messages: Vec<UiSummary> = r.messages.into_iter().map(UiSummary::from).collect();
@@ -500,5 +516,68 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.message, "同步失败");
+    }
+
+    #[test]
+    fn non_search_list_forwards_has_attachments_and_exclude_trash_spam() {
+        let q: MailboxQuery = serde_json::from_value(json!({
+            "has_attachments": true,
+            "exclude_trash_spam": true,
+            "flagged": true,
+            "seen": false,
+            "limit": 25
+        }))
+        .expect("MailboxQuery 应反序列化新字段");
+        let (method, params) = build_mailbox_query_rpc(q, 0)
+            .expect("非搜索列表应允许 has_attachments 与 exclude_trash_spam")
+            .expect("非空账户集应生成 RPC 参数");
+        assert_eq!(method, "listMessageSummaries");
+        assert_eq!(params["hasAttachments"], json!(true));
+        assert_eq!(params["excludeTrashSpam"], json!(true));
+        assert_eq!(params["flagged"], json!(true));
+        assert_eq!(params["seen"], json!(false));
+        assert_eq!(params["limit"], json!(25));
+    }
+
+    #[test]
+    fn non_search_list_omits_unset_optional_flags_for_backward_compat() {
+        let (method, params) = build_mailbox_query_rpc(
+            MailboxQuery {
+                role: Some("inbox".into()),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(method, "listMessageSummaries");
+        assert!(params.get("hasAttachments").is_none());
+        assert!(params.get("excludeTrashSpam").is_none());
+    }
+
+    #[test]
+    fn search_rejects_exclude_trash_spam_and_non_search_still_rejects_text_filters() {
+        let err = build_mailbox_query_rpc(
+            MailboxQuery {
+                search: true,
+                exclude_trash_spam: Some(true),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::UiErrorCode::Invalid);
+        assert_eq!(err.reason, "search_with_filter");
+
+        let err = build_mailbox_query_rpc(
+            MailboxQuery {
+                query: Some("hello".into()),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::UiErrorCode::Invalid);
+        assert_eq!(err.reason, "search_query_required");
     }
 }
