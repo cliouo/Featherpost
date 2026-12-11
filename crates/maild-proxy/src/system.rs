@@ -1,9 +1,169 @@
-//! OS system proxy detection (macOS SystemConfiguration, Windows Registry, Linux/env fallback)
-//! and macOS `SCDynamicStore` push-based change watcher via `dispatch2`.
+//! OS system proxy detection (macOS SystemConfiguration, Windows Registry, Linux/env fallback),
+//! macOS `SCDynamicStore` push-based proxy change watcher via `dispatch2`,
+//! and cross-platform sleep-wake / network-interface change watcher (`NetworkPowerWatcher`).
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", test))]
 use crate::model::{normalize_host, ProxyEndpoint};
 use crate::model::{parse_proxy_url_with_default_scheme, ProxyProtocol, SystemProxySnapshot};
+
+/// Default debounce window for coalescing rapid network flaps and sleep-wake bursts.
+pub const DEFAULT_NETWORK_POWER_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// System network interface or power state transition that may invalidate idle sockets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkPowerEvent {
+    /// Default IPv4/IPv6 route or network interface changed (e.g. Wi-Fi switch or VPN toggle).
+    NetworkChanged,
+    /// Host resumed from sleep or hibernation.
+    SystemWake,
+}
+
+impl NetworkPowerEvent {
+    /// Merge two events occurring within the same debounce burst (`SystemWake` takes priority).
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::SystemWake, _) | (_, Self::SystemWake) => Self::SystemWake,
+            (Self::NetworkChanged, Self::NetworkChanged) => Self::NetworkChanged,
+        }
+    }
+}
+
+struct DebouncerState {
+    pending: Option<(Instant, NetworkPowerEvent)>,
+    stopped: bool,
+}
+
+/// Zero-polling cross-platform debouncer for OS network/power callbacks.
+///
+/// Coalesces rapid bursts of interface flaps or duplicate wake signals (`IOKit` +
+/// `NSWorkspaceDidWakeNotification`) into a single callback invocation. Sleeps on a `Condvar`
+/// with 0 Hz CPU wakeups when idle.
+pub struct NetworkPowerDebouncer {
+    debounce: Duration,
+    state: Arc<(Mutex<DebouncerState>, Condvar)>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl NetworkPowerDebouncer {
+    pub fn new(
+        debounce: Duration,
+        on_event: Arc<dyn Fn(NetworkPowerEvent) + Send + Sync>,
+    ) -> Arc<Self> {
+        let state = Arc::new((
+            Mutex::new(DebouncerState {
+                pending: None,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let thread_state = Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("featherpost-net-debounce".into())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_state;
+                loop {
+                    let event_to_emit = {
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if guard.stopped {
+                                return;
+                            }
+                            let Some((deadline, event)) = guard.pending else {
+                                guard = cvar
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                continue;
+                            };
+                            let now = Instant::now();
+                            if now >= deadline {
+                                guard.pending = None;
+                                break event;
+                            }
+                            let wait_for = deadline.saturating_duration_since(now);
+                            let (next_guard, _) = cvar
+                                .wait_timeout(guard, wait_for)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard = next_guard;
+                        }
+                    };
+                    (on_event)(event_to_emit);
+                }
+            })
+            .ok();
+        Arc::new(Self {
+            debounce,
+            state,
+            worker: Mutex::new(worker),
+        })
+    }
+
+    /// Record a raw network/wake notification; multiple calls within `debounce` coalesce into one.
+    pub fn trigger(&self, event: NetworkPowerEvent) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.stopped {
+            return;
+        }
+        let deadline = Instant::now() + self.debounce;
+        let merged = match guard.pending {
+            Some((_, prev)) => prev.merge(event),
+            None => event,
+        };
+        guard.pending = Some((deadline, merged));
+        cvar.notify_one();
+    }
+
+    pub fn stop(&self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.stopped = true;
+            guard.pending = None;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for NetworkPowerDebouncer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Pure-Rust classifier for Windows `WM_POWERBROADCAST` messages (tested on all platforms).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn classify_windows_power_broadcast(
+    msg: u32,
+    wparam: usize,
+) -> Option<NetworkPowerEvent> {
+    const WM_POWERBROADCAST_ID: u32 = 0x0218;
+    const PBT_APMRESUMESUSPEND_ID: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC_ID: usize = 0x0012;
+    if msg == WM_POWERBROADCAST_ID
+        && matches!(wparam, PBT_APMRESUMEAUTOMATIC_ID | PBT_APMRESUMESUSPEND_ID)
+    {
+        Some(NetworkPowerEvent::SystemWake)
+    } else {
+        None
+    }
+}
 
 /// Detect current system proxy settings for this OS, falling back to environment variables.
 pub fn detect_system_proxy() -> SystemProxySnapshot {
@@ -227,7 +387,39 @@ mod macos {
     use crate::model::{ProxyProtocol, SystemProxySnapshot};
 
     const GLOBAL_PROXIES_KEY: &str = "State:/Network/Global/Proxies";
+    const GLOBAL_IPV4_KEY: &str = "State:/Network/Global/IPv4";
+    const GLOBAL_IPV6_KEY: &str = "State:/Network/Global/IPv6";
     const WATCHER_DEBOUNCE: Duration = Duration::from_millis(500);
+
+    // IOKit system power notification message constants (`<IOKit/IOMessage.h>`).
+    const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xE000_0270;
+    const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xE000_0280;
+    const K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON: u32 = 0xE000_0300;
+
+    type IoConnectT = u32;
+    type IoObjectT = u32;
+    type IoServiceT = u32;
+    type IoNotificationPortRef = *mut c_void;
+    type IoServiceInterestCallback =
+        extern "C" fn(*mut c_void, IoServiceT, u32, *mut c_void);
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IORegisterForSystemPower(
+            refcon: *mut c_void,
+            the_port_ref: *mut IoNotificationPortRef,
+            callback: IoServiceInterestCallback,
+            notifier: *mut IoObjectT,
+        ) -> IoConnectT;
+        fn IODeregisterForSystemPower(notifier: *mut IoObjectT) -> i32;
+        fn IOAllowPowerChange(kernel_port: IoConnectT, notification_id: isize) -> i32;
+        fn IOServiceClose(connect: IoConnectT) -> i32;
+        fn IONotificationPortSetDispatchQueue(
+            notify: IoNotificationPortRef,
+            queue: *const c_void,
+        );
+        fn IONotificationPortDestroy(notify: IoNotificationPortRef);
+    }
 
     type SCDynamicStoreRef = *const c_void;
     type SCDynamicStoreCallBack = extern "C" fn(SCDynamicStoreRef, CFArrayRef, *mut c_void);
@@ -540,10 +732,240 @@ mod macos {
             }
         }
     }
+
+    struct NetPowerContext {
+        debouncer: Arc<super::NetworkPowerDebouncer>,
+        root_port: AtomicU64,
+        stopped: AtomicBool,
+    }
+
+    extern "C" fn retain_net_context(info: *const c_void) -> *const c_void {
+        if !info.is_null() {
+            // SAFETY: `info` was created by `Arc::into_raw` on `Arc<NetPowerContext>`.
+            unsafe { Arc::increment_strong_count(info as *const NetPowerContext) };
+        }
+        info
+    }
+
+    extern "C" fn release_net_context(info: *const c_void) {
+        if !info.is_null() {
+            // SAFETY: balances `Arc::into_raw` / `retain_net_context`.
+            unsafe { Arc::decrement_strong_count(info as *const NetPowerContext) };
+        }
+    }
+
+    extern "C" fn network_store_callback(
+        _store: SCDynamicStoreRef,
+        _changed_keys: CFArrayRef,
+        info: *mut c_void,
+    ) {
+        if info.is_null() {
+            return;
+        }
+        // SAFETY: `SCDynamicStoreContext` retains `Arc<NetPowerContext>` for the duration of callbacks.
+        let ctx: Arc<NetPowerContext> = unsafe {
+            let ptr = info as *const NetPowerContext;
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        };
+        if !ctx.stopped.load(Ordering::Acquire) {
+            ctx.debouncer.trigger(super::NetworkPowerEvent::NetworkChanged);
+        }
+    }
+
+    extern "C" fn iokit_power_callback(
+        refcon: *mut c_void,
+        _service: IoServiceT,
+        message_type: u32,
+        message_argument: *mut c_void,
+    ) {
+        if refcon.is_null() {
+            return;
+        }
+        // SAFETY: `refcon` is kept alive by `NetworkPowerWatcher` until `IODeregisterForSystemPower`
+        // + `IONotificationPortDestroy` complete in `Drop`.
+        let ctx = unsafe { &*(refcon as *const NetPowerContext) };
+        let root_port = ctx.root_port.load(Ordering::Acquire) as IoConnectT;
+        match message_type {
+            K_IO_MESSAGE_CAN_SYSTEM_SLEEP | K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
+                if root_port != 0 {
+                    // SAFETY: immediately acknowledge sleep so the OS never stalls for 30s.
+                    unsafe { IOAllowPowerChange(root_port, message_argument as isize) };
+                }
+            }
+            K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON if !ctx.stopped.load(Ordering::Acquire) => {
+                ctx.debouncer.trigger(super::NetworkPowerEvent::SystemWake);
+            }
+            _ => {}
+        }
+    }
+
+    /// macOS push-based watcher for `State:/Network/Global/IPv4`, `State:/Network/Global/IPv6`,
+    /// and IOKit system wake events (`kIOMessageSystemHasPoweredOn`), with external hook support
+    /// for `NSWorkspaceDidWakeNotification` sharing the exact same debouncer.
+    pub struct NetworkPowerWatcher {
+        _queue: DispatchRetained<DispatchQueue>,
+        store: SCDynamicStoreRef,
+        io_root_port: IoConnectT,
+        io_notify_port: IoNotificationPortRef,
+        io_notifier: IoObjectT,
+        io_refcon: *const NetPowerContext,
+        ctx: Arc<NetPowerContext>,
+    }
+
+    // SAFETY: `SCDynamicStoreRef` and IOKit power notification handles are deregistered and
+    // released once during `Drop`.
+    unsafe impl Send for NetworkPowerWatcher {}
+    unsafe impl Sync for NetworkPowerWatcher {}
+
+    impl NetworkPowerWatcher {
+        pub fn start(on_event: Arc<dyn Fn(super::NetworkPowerEvent) + Send + Sync>) -> Self {
+            Self::start_with_debounce(super::DEFAULT_NETWORK_POWER_DEBOUNCE, on_event)
+        }
+
+        pub fn start_with_debounce(
+            debounce: Duration,
+            on_event: Arc<dyn Fn(super::NetworkPowerEvent) + Send + Sync>,
+        ) -> Self {
+            let queue = DispatchQueue::new("com.featherpost.network-power-watcher", None);
+            let queue_ptr = DispatchRetained::as_ptr(&queue).as_ptr().cast::<c_void>();
+            let debouncer = super::NetworkPowerDebouncer::new(debounce, on_event);
+            let ctx = Arc::new(NetPowerContext {
+                debouncer,
+                root_port: AtomicU64::new(0),
+                stopped: AtomicBool::new(false),
+            });
+
+            // 1. `SCDynamicStore` for `State:/Network/Global/IPv4` + `State:/Network/Global/IPv6`.
+            let raw_info = Arc::into_raw(Arc::clone(&ctx)) as *mut c_void;
+            let mut sc_ctx = SCDynamicStoreContext {
+                version: 0,
+                info: raw_info,
+                retain: Some(retain_net_context),
+                release: Some(release_net_context),
+                copy_description: None,
+            };
+            let name = CFString::from_static_string("featherpost-network-watcher");
+            // SAFETY: valid CFStringRef and stack-allocated SCDynamicStoreContext.
+            let mut store = unsafe {
+                SCDynamicStoreCreate(
+                    ptr::null(),
+                    name.as_concrete_TypeRef(),
+                    Some(network_store_callback),
+                    &mut sc_ctx,
+                )
+            };
+            // SAFETY: balances `Arc::into_raw` above (`SCDynamicStoreCreate` called `retain_net_context`).
+            unsafe { Arc::decrement_strong_count(raw_info as *const NetPowerContext) };
+
+            if !store.is_null() {
+                let keys = CFArray::from_CFTypes(&[
+                    CFString::from_static_string(GLOBAL_IPV4_KEY),
+                    CFString::from_static_string(GLOBAL_IPV6_KEY),
+                ]);
+                // SAFETY: `store` and `keys` are valid CF objects.
+                let keys_ok = unsafe {
+                    SCDynamicStoreSetNotificationKeys(
+                        store,
+                        keys.as_concrete_TypeRef(),
+                        ptr::null(),
+                    )
+                };
+                let queue_ok = if keys_ok != 0 {
+                    // SAFETY: `store` is valid and `queue_ptr` is a valid retained `dispatch_queue_t`.
+                    unsafe { SCDynamicStoreSetDispatchQueue(store, queue_ptr) }
+                } else {
+                    0
+                };
+                if keys_ok == 0 || queue_ok == 0 {
+                    // SAFETY: release failed dynamic store session.
+                    unsafe { CFRelease(store) };
+                    store = ptr::null();
+                }
+            }
+
+            // 2. IOKit system sleep/wake notification on the same serial dispatch queue.
+            let mut io_notify_port: IoNotificationPortRef = ptr::null_mut();
+            let mut io_notifier: IoObjectT = 0;
+            let io_refcon = Arc::into_raw(Arc::clone(&ctx));
+            // SAFETY: valid output pointers and static callback function.
+            let io_root_port = unsafe {
+                IORegisterForSystemPower(
+                    io_refcon as *mut c_void,
+                    &mut io_notify_port,
+                    iokit_power_callback,
+                    &mut io_notifier,
+                )
+            };
+            let final_io_refcon = if io_root_port != 0 && !io_notify_port.is_null() {
+                ctx.root_port.store(u64::from(io_root_port), Ordering::Release);
+                // SAFETY: attach IOKit notification port to our retained serial dispatch queue.
+                unsafe { IONotificationPortSetDispatchQueue(io_notify_port, queue_ptr) };
+                io_refcon
+            } else {
+                // SAFETY: release unused `Arc::into_raw` reference on failure.
+                unsafe { Arc::decrement_strong_count(io_refcon) };
+                ptr::null()
+            };
+
+            Self {
+                _queue: queue,
+                store,
+                io_root_port,
+                io_notify_port,
+                io_notifier,
+                io_refcon: final_io_refcon,
+                ctx,
+            }
+        }
+
+        /// Inject an external wake/network signal (e.g. `NSWorkspaceDidWakeNotification`) into the
+        /// same debounced pipeline so duplicate OS signals coalesce into 1 clean event.
+        pub fn notify_external(&self, event: super::NetworkPowerEvent) {
+            if !self.ctx.stopped.load(Ordering::Acquire) {
+                self.ctx.debouncer.trigger(event);
+            }
+        }
+    }
+
+    impl Drop for NetworkPowerWatcher {
+        fn drop(&mut self) {
+            self.ctx.stopped.store(true, Ordering::Release);
+            if !self.store.is_null() {
+                // SAFETY: detach dispatch queue and release dynamic store.
+                unsafe {
+                    SCDynamicStoreSetDispatchQueue(self.store, ptr::null());
+                    CFRelease(self.store);
+                }
+                self.store = ptr::null();
+            }
+            if self.io_root_port != 0 {
+                // SAFETY: deregister power notifier and close root power domain port.
+                unsafe {
+                    if !self.io_notify_port.is_null() {
+                        IONotificationPortSetDispatchQueue(self.io_notify_port, ptr::null());
+                    }
+                    IODeregisterForSystemPower(&mut self.io_notifier);
+                    IOServiceClose(self.io_root_port);
+                    if !self.io_notify_port.is_null() {
+                        IONotificationPortDestroy(self.io_notify_port);
+                    }
+                }
+                self.io_root_port = 0;
+                self.io_notify_port = ptr::null_mut();
+            }
+            if !self.io_refcon.is_null() {
+                // SAFETY: balances `Arc::into_raw` after deregistration.
+                unsafe { Arc::decrement_strong_count(self.io_refcon) };
+                self.io_refcon = ptr::null();
+            }
+            self.ctx.debouncer.stop();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::SystemProxyWatcher;
+pub use macos::{NetworkPowerWatcher, SystemProxyWatcher};
 
 #[cfg(target_os = "windows")]
 mod windows {
@@ -675,7 +1097,281 @@ mod windows {
         let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
         String::from_utf16(&slice[..end]).ok()
     }
+
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, NO_ERROR, WPARAM};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        CancelMibChangeNotify2, MibInitialNotification, NotifyIpInterfaceChange,
+        MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
+        TranslateMessage, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, MSG, WM_CLOSE,
+        WM_DESTROY, WM_NCCREATE, WNDCLASSEXW, WS_OVERLAPPED,
+    };
+
+    static WIN_CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct WinNetPowerContext {
+        debouncer: Arc<super::NetworkPowerDebouncer>,
+        stopped: AtomicBool,
+    }
+
+    unsafe extern "system" fn ip_interface_change_callback(
+        caller_context: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if caller_context.is_null() || notification_type == MibInitialNotification {
+            return;
+        }
+        // SAFETY: `caller_context` remains valid until `CancelMibChangeNotify2` returns in `Drop`.
+        let ctx = unsafe { &*(caller_context as *const WinNetPowerContext) };
+        if !ctx.stopped.load(Ordering::Acquire) {
+            ctx.debouncer.trigger(super::NetworkPowerEvent::NetworkChanged);
+        }
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    unsafe extern "system" fn power_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_NCCREATE => {
+                let cs = lparam as *const CREATESTRUCTW;
+                if !cs.is_null() {
+                    // SAFETY: `CREATESTRUCTW.lpCreateParams` carries the `WinNetPowerContext` pointer.
+                    let params = unsafe { (*cs).lpCreateParams };
+                    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, params as _) };
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CLOSE => {
+                unsafe { DestroyWindow(hwnd) };
+                0
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                0
+            }
+            _ => {
+                if let Some(event) = super::classify_windows_power_broadcast(msg, wparam) {
+                    // SAFETY: retrieve pointer stored on `WM_NCCREATE`.
+                    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WinNetPowerContext;
+                    if !raw.is_null() {
+                        let ctx = unsafe { &*raw };
+                        if !ctx.stopped.load(Ordering::Acquire) {
+                            ctx.debouncer.trigger(event);
+                        }
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+
+    /// Windows native watcher for `NotifyIpInterfaceChange` (IPv4/IPv6 interface changes)
+    /// and `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`).
+    pub struct NetworkPowerWatcher {
+        ip_notify_handle: HANDLE,
+        ip_ctx_ptr: *const WinNetPowerContext,
+        power_hwnd: usize,
+        power_thread: Option<std::thread::JoinHandle<()>>,
+        ctx: Arc<WinNetPowerContext>,
+    }
+
+    // SAFETY: `HANDLE` and `HWND` are torn down once during `Drop` via thread-safe Win32 APIs
+    // (`CancelMibChangeNotify2` and `PostMessageW(WM_CLOSE)`).
+    unsafe impl Send for NetworkPowerWatcher {}
+    unsafe impl Sync for NetworkPowerWatcher {}
+
+    impl NetworkPowerWatcher {
+        pub fn start(on_event: Arc<dyn Fn(super::NetworkPowerEvent) + Send + Sync>) -> Self {
+            Self::start_with_debounce(super::DEFAULT_NETWORK_POWER_DEBOUNCE, on_event)
+        }
+
+        pub fn start_with_debounce(
+            debounce: Duration,
+            on_event: Arc<dyn Fn(super::NetworkPowerEvent) + Send + Sync>,
+        ) -> Self {
+            let debouncer = super::NetworkPowerDebouncer::new(debounce, on_event);
+            let ctx = Arc::new(WinNetPowerContext {
+                debouncer,
+                stopped: AtomicBool::new(false),
+            });
+
+            // 1. Register `NotifyIpInterfaceChange` across IPv4 + IPv6 (`AF_UNSPEC`).
+            let mut ip_notify_handle: HANDLE = ptr::null_mut();
+            let raw_ip_ctx = Arc::into_raw(Arc::clone(&ctx));
+            // SAFETY: valid callback and output handle slot.
+            let status = unsafe {
+                NotifyIpInterfaceChange(
+                    AF_UNSPEC,
+                    Some(ip_interface_change_callback),
+                    raw_ip_ctx as *const c_void,
+                    false,
+                    &mut ip_notify_handle,
+                )
+            };
+            let ip_ctx_ptr = if status == NO_ERROR && !ip_notify_handle.is_null() {
+                raw_ip_ctx
+            } else {
+                // SAFETY: registration failed; release unused Arc reference.
+                unsafe { Arc::decrement_strong_count(raw_ip_ctx) };
+                ip_notify_handle = ptr::null_mut();
+                ptr::null()
+            };
+
+            // 2. Spawn a hidden top-level message window to receive `WM_POWERBROADCAST`.
+            // Note: top-level (`hwndParent = NULL`) is required because Windows does not
+            // broadcast `WM_POWERBROADCAST` to `HWND_MESSAGE` child windows.
+            let (hwnd_tx, hwnd_rx) = mpsc::channel::<usize>();
+            let thread_ctx = Arc::clone(&ctx);
+            let power_thread = std::thread::Builder::new()
+                .name("featherpost-win-power".into())
+                .spawn(move || {
+                    let seq = WIN_CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let class_name = wide_null(&format!("FeatherpostPowerWatcher_{seq}"));
+                    let window_title = wide_null("FeatherpostPowerWatcher");
+                    // SAFETY: NULL retrieves the current executable's HINSTANCE.
+                    let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
+                    let wc = WNDCLASSEXW {
+                        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                        lpfnWndProc: Some(power_wnd_proc),
+                        hInstance: hinstance,
+                        lpszClassName: class_name.as_ptr(),
+                        ..Default::default()
+                    };
+                    // SAFETY: valid `WNDCLASSEXW` structure.
+                    if unsafe { RegisterClassExW(&wc) } == 0 {
+                        let _ = hwnd_tx.send(0);
+                        return;
+                    }
+                    let ctx_ptr = Arc::as_ptr(&thread_ctx) as *const c_void;
+                    // SAFETY: creates a hidden zero-size top-level window receiving power broadcasts.
+                    let hwnd = unsafe {
+                        CreateWindowExW(
+                            0,
+                            class_name.as_ptr(),
+                            window_title.as_ptr(),
+                            WS_OVERLAPPED,
+                            0,
+                            0,
+                            0,
+                            0,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            hinstance,
+                            ctx_ptr,
+                        )
+                    };
+                    let _ = hwnd_tx.send(hwnd as usize);
+                    if !hwnd.is_null() {
+                        let mut msg = MSG::default();
+                        // SAFETY: standard Win32 message pump until `PostQuitMessage`.
+                        while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+                            unsafe {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                        }
+                    }
+                    // SAFETY: unregister class after window destruction.
+                    unsafe { UnregisterClassW(class_name.as_ptr(), hinstance) };
+                })
+                .ok();
+            let power_hwnd = hwnd_rx.recv().unwrap_or(0);
+
+            Self {
+                ip_notify_handle,
+                ip_ctx_ptr,
+                power_hwnd,
+                power_thread,
+                ctx,
+            }
+        }
+
+        pub fn notify_external(&self, event: super::NetworkPowerEvent) {
+            if !self.ctx.stopped.load(Ordering::Acquire) {
+                self.ctx.debouncer.trigger(event);
+            }
+        }
+    }
+
+    impl Drop for NetworkPowerWatcher {
+        fn drop(&mut self) {
+            self.ctx.stopped.store(true, Ordering::Release);
+            if !self.ip_notify_handle.is_null() {
+                // SAFETY: `CancelMibChangeNotify2` synchronously blocks until all in-flight
+                // callbacks complete, making it safe to release `ip_ctx_ptr` immediately after.
+                unsafe { CancelMibChangeNotify2(self.ip_notify_handle) };
+                self.ip_notify_handle = ptr::null_mut();
+            }
+            if !self.ip_ctx_ptr.is_null() {
+                // SAFETY: balances `Arc::into_raw`.
+                unsafe { Arc::decrement_strong_count(self.ip_ctx_ptr) };
+                self.ip_ctx_ptr = ptr::null();
+            }
+            if self.power_hwnd != 0 {
+                // SAFETY: ask the hidden message window to close and exit its message pump.
+                unsafe { PostMessageW(self.power_hwnd as HWND, WM_CLOSE, 0, 0) };
+                self.power_hwnd = 0;
+            }
+            if let Some(handle) = self.power_thread.take() {
+                let _ = handle.join();
+            }
+            self.ctx.debouncer.stop();
+        }
+    }
 }
+
+#[cfg(target_os = "windows")]
+pub use windows::NetworkPowerWatcher;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod fallback {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{NetworkPowerDebouncer, NetworkPowerEvent, DEFAULT_NETWORK_POWER_DEBOUNCE};
+
+    /// Fallback watcher on non-macOS/non-Windows platforms (exposes the same debounced API).
+    pub struct NetworkPowerWatcher {
+        debouncer: Arc<NetworkPowerDebouncer>,
+    }
+
+    impl NetworkPowerWatcher {
+        pub fn start(on_event: Arc<dyn Fn(NetworkPowerEvent) + Send + Sync>) -> Self {
+            Self::start_with_debounce(DEFAULT_NETWORK_POWER_DEBOUNCE, on_event)
+        }
+
+        pub fn start_with_debounce(
+            debounce: Duration,
+            on_event: Arc<dyn Fn(NetworkPowerEvent) + Send + Sync>,
+        ) -> Self {
+            Self {
+                debouncer: NetworkPowerDebouncer::new(debounce, on_event),
+            }
+        }
+
+        pub fn notify_external(&self, event: NetworkPowerEvent) {
+            self.debouncer.trigger(event);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub use fallback::NetworkPowerWatcher;
 
 #[cfg(test)]
 mod tests {
@@ -779,6 +1475,72 @@ mod tests {
             Arc::new(detect_system_proxy),
             Arc::new(|_| {}),
         );
+        drop(watcher);
+    }
+
+    #[test]
+    fn network_power_debouncer_coalesces_burst_and_prefers_system_wake() {
+        use std::sync::mpsc;
+
+        let (tx, rx) = mpsc::channel();
+        let debouncer = NetworkPowerDebouncer::new(
+            Duration::from_millis(80),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        // Rapid burst of mixed network flaps + wake notifications within 25ms.
+        for i in 0..10 {
+            debouncer.trigger(if i == 4 {
+                NetworkPowerEvent::SystemWake
+            } else {
+                NetworkPowerEvent::NetworkChanged
+            });
+            std::thread::sleep(Duration::from_millis(3));
+        }
+
+        let first = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coalesced event delivered");
+        assert_eq!(first, NetworkPowerEvent::SystemWake);
+        // No second spurious event should follow.
+        assert!(
+            rx.recv_timeout(Duration::from_millis(180)).is_err(),
+            "burst must coalesce into exactly 1 event"
+        );
+    }
+
+    #[test]
+    fn windows_power_broadcast_classifier_matches_resume_messages() {
+        assert_eq!(
+            classify_windows_power_broadcast(0x0218, 0x0012),
+            Some(NetworkPowerEvent::SystemWake)
+        );
+        assert_eq!(
+            classify_windows_power_broadcast(0x0218, 0x0007),
+            Some(NetworkPowerEvent::SystemWake)
+        );
+        assert_eq!(classify_windows_power_broadcast(0x0218, 0x0004), None);
+        assert_eq!(classify_windows_power_broadcast(0x0010, 0x0012), None);
+    }
+
+    #[test]
+    fn network_power_watcher_lifecycle_and_external_notify() {
+        use std::sync::mpsc;
+
+        let (tx, rx) = mpsc::channel();
+        let watcher = NetworkPowerWatcher::start_with_debounce(
+            Duration::from_millis(50),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        watcher.notify_external(NetworkPowerEvent::NetworkChanged);
+        watcher.notify_external(NetworkPowerEvent::SystemWake);
+        let received = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("external wake delivered");
+        assert_eq!(received, NetworkPowerEvent::SystemWake);
         drop(watcher);
     }
 }

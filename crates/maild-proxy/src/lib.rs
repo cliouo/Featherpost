@@ -28,7 +28,10 @@ pub use routing::{
     ProxyMatcher, ProxyOverride, ProxyPurpose, ProxyResolver, ProxyRule, MAX_CONDITIONAL_RULES,
     MAX_CONTEXT_TOKEN_BYTES, MAX_MATCHER_ITEMS,
 };
-pub use system::detect_system_proxy;
+pub use system::{
+    detect_system_proxy, NetworkPowerDebouncer, NetworkPowerEvent, NetworkPowerWatcher,
+    DEFAULT_NETWORK_POWER_DEBOUNCE,
+};
 #[cfg(target_os = "macos")]
 pub use system::SystemProxyWatcher;
 pub use tunnel::{ConnectOptions, ProxyConnector, ProxyStream};

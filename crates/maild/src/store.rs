@@ -2578,6 +2578,141 @@ impl Store {
         Ok(Some(op))
     }
 
+    /// 取下一波待执行 op 并置为 `in_flight`（P1-19：仅批量幂等的 `Flag` op，`Move`/`Append` 保持单条）。
+    ///
+    /// 严格按 `id ASC` 取同一 `(account, folder_id)` 内连续的合法 `Flag` op 前缀作为因果波（causal wave），
+    /// 绝不将任何 `Flag` op 重排到同一队列中 `Move`/`Append` 或跨文件夹 op 之前。
+    pub fn claim_next_op_wave(
+        &self,
+        account: &str,
+        max_flag_batch: usize,
+        now: u64,
+    ) -> Result<Vec<PendingOp>, rusqlite::Error> {
+        let limit = max_flag_batch.max(1) as i64;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<PendingOp> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {PENDING_OP_COLUMNS} {PENDING_OP_FROM}
+                 WHERE o.account = ?1 AND o.state = 'pending' ORDER BY o.id LIMIT ?2"
+            ))?;
+            let iter = stmt.query_map(params![account, limit], decode_pending_op_row)?;
+            iter.collect::<Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+
+        let is_batchable_flag = |op: &PendingOp| -> bool {
+            op.kind == OpKind::Flag
+                && !op.folder.is_empty()
+                && op.flag_payload().is_some()
+                && op.uid.parse::<u32>().is_ok_and(|uid| uid > 0)
+        };
+
+        let mut claimed: Vec<PendingOp> = Vec::new();
+        let mut iter = rows.into_iter();
+        let head = iter.next().expect("non-empty rows");
+        let head_folder_id = head.folder_id;
+        let batchable = is_batchable_flag(&head);
+        claimed.push(head);
+        if batchable {
+            for op in iter {
+                if op.folder_id == head_folder_id && is_batchable_flag(&op) {
+                    claimed.push(op);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE pending_ops SET state = 'in_flight', attempts = attempts + 1, updated_at = ?2
+                 WHERE id = ?1",
+            )?;
+            for op in &mut claimed {
+                stmt.execute(params![op.id, now as i64])?;
+                op.state = OpState::InFlight;
+                op.attempts += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    /// 在单个 SQLite 事务中原子落定一批 `Flag` op（以及可选地将未发出的尾部 op 退回 `pending`）。
+    ///
+    /// 保持 ADR-0027 语义：`Unknown` 对可重放的 `Flag` 自动回到 `pending`（超过
+    /// [`MAX_AUTO_ATTEMPTS`] 才转 `failed`）；全部失败且无后续成功覆盖的 `(folder_id, uid, flag)`
+    /// 按逆序还原为最早失败 op 的 `previous` 标记位。
+    pub fn finish_flag_ops_batch(
+        &self,
+        settlements: &[(&PendingOp, OpState, &str)],
+        requeue_unexecuted: &[&PendingOp],
+        now: u64,
+    ) -> Result<Vec<OpState>, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut settled_states = Vec::with_capacity(settlements.len());
+        let mut succeeded_keys: std::collections::HashSet<(i64, String, &'static str)> =
+            std::collections::HashSet::new();
+
+        {
+            let mut update_stmt = tx.prepare_cached(
+                "UPDATE pending_ops SET state = ?2, detail = ?3, updated_at = ?4 WHERE id = ?1",
+            )?;
+            for &(op, outcome, detail) in settlements {
+                let mut settled = outcome;
+                if outcome == OpState::Unknown && op.kind.replayable() {
+                    settled = if op.attempts >= MAX_AUTO_ATTEMPTS {
+                        OpState::Failed
+                    } else {
+                        OpState::Pending
+                    };
+                }
+                if op.kind == OpKind::Flag && settled == OpState::Done {
+                    if let Some(payload) = op.flag_payload() {
+                        succeeded_keys.insert((op.folder_id, op.uid.clone(), payload.flag.as_str()));
+                    }
+                }
+                update_stmt.execute(params![op.id, settled.as_str(), detail, now as i64])?;
+                settled_states.push(settled);
+            }
+        }
+
+        // 逆序还原失败 op 的本地标记（跳过本批中已有后续成功 op 覆盖的 (folder_id, uid, flag)）。
+        for (&(op, _, _), &settled) in settlements.iter().zip(settled_states.iter()).rev() {
+            if op.kind == OpKind::Flag && settled == OpState::Failed {
+                if let Some(payload) = op.flag_payload() {
+                    if !succeeded_keys.contains(&(op.folder_id, op.uid.clone(), payload.flag.as_str())) {
+                        tx.execute(
+                            &sql_restore_flag_by_uid(payload.flag.column()),
+                            params![op.account, op.folder_id, op.uid, payload.previous],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if !requeue_unexecuted.is_empty() {
+            let mut requeue_stmt = tx.prepare_cached(
+                "UPDATE pending_ops
+                 SET state = 'pending',
+                     attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                     updated_at = ?2
+                 WHERE id = ?1 AND state = 'in_flight'",
+            )?;
+            for op in requeue_unexecuted {
+                requeue_stmt.execute(params![op.id, now as i64])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(settled_states)
+    }
+
     /// 落定一条 op，并施加它对本地状态的后果（ADR-0027 决策 2/5）。
     ///
     /// `Unknown` 对可重放的种类不是终态：回到 `pending` 自动重试，超过
