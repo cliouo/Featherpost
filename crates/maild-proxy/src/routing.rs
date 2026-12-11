@@ -38,6 +38,8 @@ pub enum ProxyPurpose {
     RemoteImage,
     /// Outbound requests for built-in email translation providers.
     Translation,
+    /// Outbound requests for RFC 8058 one-click unsubscribe requests.
+    Unsubscribe,
     /// Outbound requests initiated by an external provider or extension plugin.
     Plugin,
     /// Unspecified / generic outbound network request.
@@ -51,6 +53,7 @@ impl ProxyPurpose {
             Self::Mail => "mail",
             Self::RemoteImage => "remote_image",
             Self::Translation => "translation",
+            Self::Unsubscribe => "unsubscribe",
             Self::Plugin => "plugin",
             Self::Generic => "generic",
         }
@@ -163,6 +166,13 @@ impl ProxyContextDefaults {
     pub fn translation() -> Self {
         Self {
             purpose: ProxyPurpose::Translation,
+            ..Self::default()
+        }
+    }
+
+    pub fn unsubscribe() -> Self {
+        Self {
+            purpose: ProxyPurpose::Unsubscribe,
             ..Self::default()
         }
     }
@@ -1491,5 +1501,40 @@ mod tests {
                 "loopback host {host} must remain Direct for ProxyPurpose::Translation"
             );
         }
+    }
+
+    #[test]
+    fn unsubscribe_purpose_serialization_defaults_and_routing() {
+        assert_eq!(ProxyPurpose::Unsubscribe.as_str(), "unsubscribe");
+        let serialized = serde_json::to_string(&ProxyPurpose::Unsubscribe).unwrap();
+        assert_eq!(serialized, "\"unsubscribe\"");
+        let parsed: ProxyPurpose = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(parsed, ProxyPurpose::Unsubscribe);
+
+        let defaults = ProxyContextDefaults::unsubscribe();
+        assert_eq!(defaults.purpose, ProxyPurpose::Unsubscribe);
+
+        let unsub_proxy = ep(ProxyProtocol::Socks5h, "127.0.0.1", 7891);
+        let cond = ConditionalProxyConfig::new(
+            vec![ProxyRule::new(
+                ProxyMatcher::default().with_purpose(ProxyPurpose::Unsubscribe),
+                ProxyDecision::Use(unsub_proxy.clone()),
+            )],
+            ProxyOverride::Inherit,
+        )
+        .compile()
+        .unwrap();
+        let chain = ChainedResolver::new().with_priority_resolver(100, cond);
+
+        let public_ctx = defaults.build_context(ProxyTarget::new(
+            "unsubscribe.example.com",
+            443,
+            TargetScheme::Https,
+        ));
+        assert_eq!(chain.resolve(&public_ctx), ProxyDecision::Use(unsub_proxy));
+
+        let loopback_ctx =
+            defaults.build_context(ProxyTarget::new("localhost", 443, TargetScheme::Https));
+        assert_eq!(chain.resolve(&loopback_ctx), ProxyDecision::Direct);
     }
 }

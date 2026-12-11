@@ -729,6 +729,7 @@ async fn connect_smtp(
         proxy_handshake: SMTP_STEP_TIMEOUT,
         tcp_nodelay: true,
         tcp_keepalive: false,
+        addr_policy: None,
     };
     connector
         .connect(&target, opts)

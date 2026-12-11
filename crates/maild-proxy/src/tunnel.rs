@@ -83,14 +83,42 @@ impl AsyncWrite for ProxyStream {
     }
 }
 
-/// Connection timeout and socket tuning options.
-#[derive(Clone, Copy, Debug)]
+/// Connection timeout, socket tuning, and optional connect-time IP policy options.
+#[derive(Clone, Copy)]
 pub struct ConnectOptions {
     pub connect_per_addr: Duration,
     pub connect_total: Duration,
     pub proxy_handshake: Duration,
     pub tcp_nodelay: bool,
     pub tcp_keepalive: bool,
+    /// Optional connect-time target IP policy (for example [`crate::ssrf::is_public_ip`]).
+    ///
+    /// Enforcement semantics by route:
+    /// - **Direct TCP**: applied to the target IP literal or EVERY resolved `SocketAddr::ip()`
+    ///   from a single DNS lookup immediately before opening any socket (zero double-lookup
+    ///   TOCTOU). Empty resolution or any rejected IP fails with
+    ///   [`crate::model::ProxyErrorKind::AddressBlocked`].
+    /// - **SOCKS5 (local DNS)**: applied to the target IP literal or EVERY locally resolved IP
+    ///   before dialing the proxy or sending SOCKS5 CONNECT (zero double-lookup TOCTOU). Never
+    ///   applied to the proxy server's own address.
+    /// - **HTTP / HTTPS CONNECT & SOCKS5h (remote DNS)**: DNS resolution happens remotely on
+    ///   the user's configured proxy, so `addr_policy` validates the target when `target.host`
+    ///   is already an IP literal and otherwise delegates remote DNS SSRF policy to the user's
+    ///   proxy.
+    pub addr_policy: Option<fn(&IpAddr) -> bool>,
+}
+
+impl fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("connect_per_addr", &self.connect_per_addr)
+            .field("connect_total", &self.connect_total)
+            .field("proxy_handshake", &self.proxy_handshake)
+            .field("tcp_nodelay", &self.tcp_nodelay)
+            .field("tcp_keepalive", &self.tcp_keepalive)
+            .field("has_addr_policy", &self.addr_policy.is_some())
+            .finish()
+    }
 }
 
 impl Default for ConnectOptions {
@@ -101,6 +129,7 @@ impl Default for ConnectOptions {
             proxy_handshake: Duration::from_secs(15),
             tcp_nodelay: true,
             tcp_keepalive: false,
+            addr_policy: None,
         }
     }
 }
@@ -114,7 +143,14 @@ impl ConnectOptions {
             proxy_handshake: Duration::from_secs(10),
             tcp_nodelay: true,
             tcp_keepalive: false,
+            addr_policy: None,
         }
+    }
+
+    /// Attach a connect-time target IP policy (for example [`crate::ssrf::is_public_ip`]).
+    pub fn with_addr_policy(mut self, policy: fn(&IpAddr) -> bool) -> Self {
+        self.addr_policy = Some(policy);
+        self
     }
 }
 
@@ -295,6 +331,17 @@ impl ProxyConnector {
 }
 
 /// Connect through a specific [`ProxyEndpoint`] to `target`.
+///
+/// When [`ConnectOptions::addr_policy`] is set:
+/// - If `target.host` is already an IP literal, it is validated immediately before dialing the
+///   proxy (covering HTTP/HTTPS CONNECT, SOCKS5, and SOCKS5h).
+/// - For [`ProxyProtocol::Socks5`] (local DNS), `target.host` is resolved locally ONCE and every
+///   resolved IP is validated against `addr_policy` before dialing the proxy; the validated IP is
+///   then forwarded directly into the SOCKS5 CONNECT frame without re-resolving.
+/// - For [`ProxyProtocol::Http`], [`ProxyProtocol::Https`], and [`ProxyProtocol::Socks5h`], DNS
+///   resolution happens remotely on the user's configured proxy, so non-literal hostnames delegate
+///   remote DNS SSRF enforcement to that proxy.
+/// - `addr_policy` is never applied to `endpoint.host` (proxies commonly listen on loopback/LAN).
 pub async fn connect_via_endpoint(
     endpoint: &ProxyEndpoint,
     target: &ProxyTarget,
@@ -309,6 +356,66 @@ pub async fn connect_via_endpoint(
         host: clean_target_host,
         port: target.port,
         scheme: target.scheme,
+    };
+
+    // Enforce `addr_policy` immediately when target is an IP literal (applies to all proxy
+    // protocols before any socket is opened to the proxy server).
+    let target_ip_literal = clean_target.host.parse::<IpAddr>().ok();
+    if let (Some(policy), Some(ip)) = (opts.addr_policy, target_ip_literal) {
+        if !policy(&ip) {
+            return Err(ProxyError::address_blocked(
+                "目标地址被安全策略拦截",
+                Some(format!("地址 {ip} 不满足连接策略")),
+            ));
+        }
+    }
+
+    // For local-DNS SOCKS5 (`ProxyProtocol::Socks5`), resolve the target hostname ONCE here and
+    // validate EVERY resolved IP against `addr_policy` before opening the proxy TCP connection.
+    let resolved_socks5_ip = if endpoint.protocol == ProxyProtocol::Socks5 {
+        if let Some(ip) = target_ip_literal {
+            Some(ip)
+        } else {
+            let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout(
+                opts.connect_total,
+                tokio::net::lookup_host((clean_target.host.as_str(), clean_target.port)),
+            )
+            .await
+            {
+                Ok(Ok(iter)) => iter.collect(),
+                Ok(Err(error)) => {
+                    return Err(ProxyError::tunnel_failed(
+                        None,
+                        None,
+                        "SOCKS5 本地 DNS 解析失败",
+                        Some(error.to_string()),
+                    ));
+                }
+                Err(_) => {
+                    return Err(ProxyError::proxy_timeout("SOCKS5 本地 DNS 解析超时"));
+                }
+            };
+            if let Some(policy) = opts.addr_policy {
+                if addrs.is_empty() {
+                    return Err(ProxyError::address_blocked(
+                        "目标地址被安全策略拦截",
+                        Some("SOCKS5 本地 DNS 未返回任何可用地址".to_string()),
+                    ));
+                }
+                if let Some(blocked) = addrs.iter().find(|addr| !policy(&addr.ip())) {
+                    return Err(ProxyError::address_blocked(
+                        "目标地址被安全策略拦截",
+                        Some(format!("地址 {} 不满足连接策略", blocked.ip())),
+                    ));
+                }
+            }
+            let first = addrs.first().ok_or_else(|| {
+                ProxyError::tunnel_failed(None, None, "SOCKS5 本地 DNS 无可用地址", None)
+            })?;
+            Some(first.ip())
+        }
+    } else {
+        None
     };
 
     let tcp = connect_tcp_addrs(&endpoint.host, endpoint.port, opts, true).await?;
@@ -362,7 +469,13 @@ pub async fn connect_via_endpoint(
             let remote_dns = endpoint.protocol == ProxyProtocol::Socks5h;
             tokio::time::timeout(
                 handshake_budget,
-                socks5_handshake(&mut tcp, endpoint, &clean_target, remote_dns),
+                socks5_handshake(
+                    &mut tcp,
+                    endpoint,
+                    &clean_target,
+                    remote_dns,
+                    resolved_socks5_ip,
+                ),
             )
             .await
             .map_err(|_| ProxyError::proxy_timeout("SOCKS5 代理握手超时"))??;
@@ -378,10 +491,20 @@ async fn connect_tcp_addrs(
     is_proxy: bool,
 ) -> Result<TcpStream, ProxyError> {
     let deadline = tokio::time::Instant::now() + opts.connect_total;
-    let addrs: Vec<std::net::SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let addrs: Vec<std::net::SocketAddr> = if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         vec![std::net::SocketAddr::new(ip, port)]
     } else {
-        match tokio::time::timeout(opts.connect_total, tokio::net::lookup_host((host, port))).await {
+        match tokio::time::timeout(
+            opts.connect_total,
+            tokio::net::lookup_host((unbracketed, port)),
+        )
+        .await
+        {
             Ok(Ok(iter)) => iter.collect(),
             Ok(Err(error)) => {
                 return Err(if is_proxy {
@@ -402,6 +525,25 @@ async fn connect_tcp_addrs(
             }
         }
     };
+
+    // Enforce target `addr_policy` on direct connections against EVERY resolved IP from the
+    // single lookup above (zero double-lookup TOCTOU). Never applied to proxy endpoints.
+    if !is_proxy {
+        if let Some(policy) = opts.addr_policy {
+            if addrs.is_empty() {
+                return Err(ProxyError::address_blocked(
+                    "目标地址被安全策略拦截",
+                    Some("DNS 解析未返回任何可用地址".to_string()),
+                ));
+            }
+            if let Some(blocked) = addrs.iter().find(|addr| !policy(&addr.ip())) {
+                return Err(ProxyError::address_blocked(
+                    "目标地址被安全策略拦截",
+                    Some(format!("地址 {} 不满足连接策略", blocked.ip())),
+                ));
+            }
+        }
+    }
 
     if addrs.is_empty() {
         return Err(if is_proxy {
@@ -495,6 +637,11 @@ fn tune_tcp_stream(stream: &TcpStream, opts: ConnectOptions) {
 ///
 /// Guards against CRLF/whitespace injection and reads response headers byte-by-byte up to
 /// `\r\n\r\n` (capped at 8 KiB) with zero `BufReader` over-read.
+///
+/// Note on [`ConnectOptions::addr_policy`]: HTTP/HTTPS CONNECT sends the authority string directly
+/// to the proxy so DNS resolution happens remotely on the user's configured proxy. IP literals are
+/// checked against `addr_policy` in [`connect_via_endpoint`] before dialing the proxy; non-literal
+/// hostnames delegate remote DNS SSRF policy to the user's proxy.
 async fn http_connect_handshake<S>(
     stream: &mut S,
     endpoint: &ProxyEndpoint,
@@ -614,11 +761,17 @@ where
 }
 
 /// SOCKS5 (RFC 1928) + Username/Password auth (RFC 1929).
+///
+/// For local-DNS `socks5` (`remote_dns == false`), `resolved_local_ip` carries the pre-resolved
+/// (and `addr_policy`-validated) IP address from [`connect_via_endpoint`] so DNS is never looked
+/// up twice. For remote-DNS `socks5h` (`remote_dns == true`), hostnames are transmitted verbatim
+/// (`ATYP = 0x03`) so DNS resolution happens remotely on the user's configured proxy.
 async fn socks5_handshake<S>(
     stream: &mut S,
     endpoint: &ProxyEndpoint,
     target: &ProxyTarget,
     remote_dns: bool,
+    resolved_local_ip: Option<IpAddr>,
 ) -> Result<(), ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -724,17 +877,12 @@ where
         req.push(target.host.len() as u8);
         req.extend_from_slice(target.host.as_bytes());
     } else {
-        // Local DNS resolution for `socks5` (non-`h`).
-        let resolved = tokio::net::lookup_host((target.host.as_str(), target.port))
-            .await
-            .map_err(|e| {
-                ProxyError::tunnel_failed(None, None, "SOCKS5 本地 DNS 解析失败", Some(e.to_string()))
-            })?
-            .next()
-            .ok_or_else(|| {
-                ProxyError::tunnel_failed(None, None, "SOCKS5 本地 DNS 无可用地址", None)
-            })?;
-        push_socks5_ip(&mut req, resolved.ip());
+        // Local DNS resolution for `socks5` (non-`h`) already completed and passed `addr_policy`
+        // in `connect_via_endpoint`; reuse that exact IP with zero second lookup.
+        let ip = resolved_local_ip.ok_or_else(|| {
+            ProxyError::tunnel_failed(None, None, "SOCKS5 本地 DNS 无可用地址", None)
+        })?;
+        push_socks5_ip(&mut req, ip);
     }
     req.extend_from_slice(&target.port.to_be_bytes());
 
@@ -1129,6 +1277,215 @@ mod tests {
         let mut banner = [0u8; 16];
         stream.read_exact(&mut banner).await.unwrap();
         assert_eq!(&banner, b"220 SMTP READY\r\n");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_connect_addr_policy_blocks_loopback_without_opening_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::ssrf::is_public_ip;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(b"OK").await;
+            }
+        });
+
+        let connector = ProxyConnector::direct_only();
+        let blocked_opts = ConnectOptions::test_default().with_addr_policy(is_public_ip);
+
+        // 1. Direct to 127.0.0.1, localhost, and [::1] must fail immediately with AddressBlocked.
+        for host in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            let err = connector
+                .connect(&ProxyTarget::new(host, addr.port(), TargetScheme::Http), blocked_opts)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind,
+                ProxyErrorKind::AddressBlocked,
+                "direct connect to {host} must be rejected by is_public_ip"
+            );
+        }
+        // Yield briefly to ensure no stray TCP connection reached the listener.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "blocked direct connect must NEVER open a TCP socket to the loopback server"
+        );
+
+        // 2. Direct connect with addr_policy: None still succeeds to the local listener.
+        let (mut stream, route) = connector
+            .connect(
+                &ProxyTarget::new("127.0.0.1", addr.port(), TargetScheme::Http),
+                ConnectOptions::test_default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route, ResolvedRoute::Direct);
+        let mut buf = [0u8; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"OK");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 3. Custom policy explicitly allowing loopback also succeeds.
+        fn allow_loopback(ip: &IpAddr) -> bool {
+            ip.is_loopback()
+        }
+        let (mut stream2, _) = connector
+            .connect(
+                &ProxyTarget::new("127.0.0.1", addr.port(), TargetScheme::Http),
+                ConnectOptions::test_default().with_addr_policy(allow_loopback),
+            )
+            .await
+            .unwrap();
+        let mut buf2 = [0u8; 2];
+        stream2.read_exact(&mut buf2).await.unwrap();
+        assert_eq!(&buf2, b"OK");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn socks5_local_dns_addr_policy_rejects_loopback_before_dialing_proxy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::model::{CustomProxyConfig, ProxyMode};
+        use crate::ssrf::is_public_ip;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_bg = Arc::clone(&proxy_hits);
+        let server = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let ep = ProxyEndpoint {
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: proxy_addr.port(),
+            username: None,
+            password: None,
+        };
+        let opts = ConnectOptions::test_default().with_addr_policy(is_public_ip);
+
+        // Reject both IP literal and locally-resolved `localhost` via SOCKS5 local-DNS branch.
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            let err = connect_via_endpoint(
+                &ep,
+                &ProxyTarget::new(host, 443, TargetScheme::Https),
+                opts,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.kind,
+                ProxyErrorKind::AddressBlocked,
+                "SOCKS5 local-DNS branch must block {host}"
+            );
+        }
+
+        // Also verify through `ProxyConnector::connect` with loopback proxy routing enabled.
+        let connector = ProxyConnector::new(
+            ProxyConfig {
+                mode: ProxyMode::Custom,
+                custom: Some(CustomProxyConfig {
+                    protocol: ProxyProtocol::Socks5,
+                    host: "127.0.0.1".into(),
+                    port: proxy_addr.port(),
+                    username: None,
+                    password: None,
+                    bypass: vec![],
+                }),
+            },
+            SystemProxySnapshot::default(),
+        )
+        .with_allow_loopback_proxy(true);
+        let err = connector
+            .connect(&ProxyTarget::new("localhost", 443, TargetScheme::Https), opts)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ProxyErrorKind::AddressBlocked);
+
+        tokio::task::yield_now().await;
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "blocked SOCKS5 target must not even open a TCP connection to the proxy"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_dns_proxies_block_ip_literals_but_allow_domain_via_loopback_proxy() {
+        use crate::ssrf::is_public_ip;
+
+        // 1. HTTP CONNECT & SOCKS5h reject non-public IP literals immediately without dialing proxy.
+        for proto in [ProxyProtocol::Http, ProxyProtocol::Socks5h] {
+            let ep = ProxyEndpoint {
+                protocol: proto,
+                host: "127.0.0.1".into(),
+                port: 1,
+                username: None,
+                password: None,
+            };
+            let err = connect_via_endpoint(
+                &ep,
+                &ProxyTarget::new("127.0.0.1", 443, TargetScheme::Https),
+                ConnectOptions::test_default().with_addr_policy(is_public_ip),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.kind,
+                ProxyErrorKind::AddressBlocked,
+                "{proto:?} must reject non-public IP literal"
+            );
+        }
+
+        // 2. Non-literal domain target via a local loopback HTTP CONNECT proxy succeeds even when
+        //    `addr_policy: Some(is_public_ip)` is set (proxy's own loopback IP is NOT blocked).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = vec![0u8; 512];
+            let n = sock.read(&mut req).await.unwrap();
+            let text = std::str::from_utf8(&req[..n]).unwrap();
+            assert!(text.starts_with("CONNECT unsubscribe.example.com:443 HTTP/1.1\r\n"));
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nOK")
+                .await
+                .unwrap();
+        });
+
+        let ep = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            username: None,
+            password: None,
+        };
+        let mut stream = connect_via_endpoint(
+            &ep,
+            &ProxyTarget::new("unsubscribe.example.com", 443, TargetScheme::Https),
+            ConnectOptions::test_default().with_addr_policy(is_public_ip),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut payload = [0u8; 2];
+        stream.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"OK");
         server.await.unwrap();
     }
 }

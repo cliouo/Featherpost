@@ -13,7 +13,7 @@
 //! link-local / ULA / unspecified 等非公网地址即放弃该主机**，且只连接已校验的那个地址
 //! （不二次解析）。本模块绝不发送应用层数据，只做 TCP 三次握手后立即断开。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use maild_proxy::{
@@ -594,46 +594,8 @@ pub fn validate_public_domain(domain: &str) -> Result<String, String> {
     Ok(domain)
 }
 
-/// 是否为可主动连接的公网单播地址。拒绝 loopback / RFC1918 私网 / link-local /
-/// ULA / unspecified / CGNAT / 组播 / 广播 / 文档与基准测试保留段（含 IPv4 映射）。
-pub fn is_public_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-fn is_public_ipv4(ip: &Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || a == 0
-        || (a == 100 && (64..128).contains(&b)) // CGNAT 100.64/10
-        || (a == 192 && b == 0 && c == 0) // IETF 协议分配 192.0.0/24
-        || (a == 198 && (18..20).contains(&b)) // 基准测试 198.18/15
-        || a >= 240) // 保留 240/4
-}
-
-fn is_public_ipv6(ip: &Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(&v4);
-    }
-    let first = ip.segments()[0];
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || (first & 0xfe00) == 0xfc00 // ULA fc00::/7
-        || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
-        || (first & 0xffc0) == 0xfec0 // 已废弃 site-local fec0::/10
-        || (first == 0x2001 && ip.segments()[1] == 0x0db8) // 文档 2001:db8::/32
-        || first == 0x0064 // NAT64 64:ff9b::/96 等内部翻译段
-        || first == 0x0000) // 其余 ::/16（含 IPv4-compatible）
-}
+/// 是否为可主动连接的公网单播地址。复用 `maild_proxy::ssrf::is_public_ip` 单一事实源。
+pub use maild_proxy::ssrf::is_public_ip;
 
 // —— 内部实现 ——
 
@@ -802,6 +764,7 @@ async fn tcp_reachable_public(
                 proxy_handshake: NETWORK_BUDGET,
                 tcp_nodelay: true,
                 tcp_keepalive: false,
+                addr_policy: None,
             };
             if let Ok((stream, _route)) = connector.connect(&target, opts).await {
                 drop(stream);

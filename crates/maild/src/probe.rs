@@ -283,6 +283,7 @@ async fn resolve_and_connect(
                 proxy_handshake: GREETING_TIMEOUT,
                 tcp_nodelay: true,
                 tcp_keepalive: false,
+                addr_policy: None,
             };
             return connector
                 .connect(&target, opts)
@@ -305,6 +306,7 @@ async fn resolve_and_connect(
                         ProxyErrorKind::DirectConnectFailed => {
                             "连接失败（请检查服务器地址与端口，以及网络/防火墙是否放行）"
                         }
+                        ProxyErrorKind::AddressBlocked => "目标地址被安全策略拦截",
                     };
                     ProbeOutcome::fail(ProbeStage::Connect, detail)
                 });

@@ -7,7 +7,7 @@
 //! - Loopback hosts allow `http://` and `https://` (including keyless local Ollama)
 //! - Private/LAN hosts allow `https://` and explicit `http://` (flagged as `plaintext_lan_transport`)
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 use maild_proxy::is_loopback_host;
 use serde::{Deserialize, Serialize};
@@ -328,43 +328,5 @@ pub(crate) fn is_loopback_ip(ip: &IpAddr) -> bool {
     }
 }
 
-/// Returns true iff `ip` is globally routable (excludes loopback, private, link-local, CGNAT,
-/// documentation, unspecified, multicast, ULA, and reserved ranges).
-pub fn is_public_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-fn is_public_ipv4(ip: &Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || a == 0
-        || (a == 100 && (64..128).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 198 && (18..20).contains(&b))
-        || a >= 240)
-}
-
-fn is_public_ipv6(ip: &Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(&v4);
-    }
-    let first = ip.segments()[0];
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || (first & 0xfe00) == 0xfc00
-        || (first & 0xffc0) == 0xfe80
-        || (first & 0xffc0) == 0xfec0
-        || (first == 0x2001 && ip.segments()[1] == 0x0db8)
-        || first == 0x0064
-        || first == 0x0000)
-}
+/// Returns true iff `ip` is globally routable (re-exported from `maild_proxy::ssrf`).
+pub use maild_proxy::ssrf::is_public_ip;

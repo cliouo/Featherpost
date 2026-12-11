@@ -2528,7 +2528,8 @@ async fn test_proxy(ctx: &Context, params: &Value) -> HandlerResult {
                 maild_proxy::ProxyErrorKind::DirectConnectTimeout => {
                     ("connect", AccountDetailCode::ConnectTimeout)
                 }
-                maild_proxy::ProxyErrorKind::DirectConnectFailed => {
+                maild_proxy::ProxyErrorKind::DirectConnectFailed
+                | maild_proxy::ProxyErrorKind::AddressBlocked => {
                     ("connect", AccountDetailCode::ConnectFailed)
                 }
             };

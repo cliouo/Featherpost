@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -794,44 +794,7 @@ async fn check_ssrf_target(
     Ok(())
 }
 
-pub(crate) fn is_public_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-fn is_public_ipv4(ip: &Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || a == 0
-        || (a == 100 && (64..128).contains(&b)) // CGNAT 100.64/10
-        || (a == 192 && b == 0 && c == 0) // IETF 192.0.0/24
-        || (a == 198 && (18..20).contains(&b)) // Benchmark 198.18/15
-        || a >= 240)
-}
-
-fn is_public_ipv6(ip: &Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(&v4);
-    }
-    let first = ip.segments()[0];
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || (first & 0xfe00) == 0xfc00 // ULA fc00::/7
-        || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
-        || (first & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
-        || (first == 0x2001 && ip.segments()[1] == 0x0db8) // documentation 2001:db8::/32
-        || first == 0x0064 // NAT64 64:ff9b::/96
-        || first == 0x0000)
-}
+pub(crate) use maild_proxy::ssrf::is_public_ip;
 
 /// Convert `maild_client::ProxyConfigResult` (from `getProxyConfig { include_secret: true }`)
 /// into core `maild_proxy` types.
