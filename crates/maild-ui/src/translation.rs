@@ -2125,11 +2125,23 @@ mod tests {
         )
     }
 
+    fn abs_test_path(parts: &[&str]) -> PathBuf {
+        let mut path = if cfg!(windows) {
+            PathBuf::from(r"C:\")
+        } else {
+            PathBuf::from("/")
+        };
+        for part in parts {
+            path.push(part);
+        }
+        path
+    }
+
     #[test]
     fn storage_paths_propagate_explicit_relative_env_default_socket_and_multiconfig() {
-        let root = PathBuf::from("/virtual/home");
+        let root = abs_test_path(&["virtual", "home"]);
         let app_paths = test_app_paths(&root);
-        let cwd = PathBuf::from("/virtual/work");
+        let cwd = abs_test_path(&["virtual", "work"]);
 
         // 1. Default platform config
         let default_paths = TranslationStoragePaths::resolve_with(
@@ -2148,8 +2160,10 @@ mod tests {
         assert_eq!(default_paths.cache_dir, app_paths.data_dir);
 
         // 2. Explicit absolute --config
+        let custom_dir = abs_test_path(&["tmp", "custom"]);
+        let custom_cfg = custom_dir.join("config.toml");
         let abs = TranslationStoragePaths::resolve_with(
-            Some(Path::new("/tmp/custom/config.toml")),
+            Some(&custom_cfg),
             None,
             None,
             None,
@@ -2160,9 +2174,9 @@ mod tests {
             |_| false,
         )
         .unwrap();
-        assert_eq!(abs.config_dir, PathBuf::from("/tmp/custom"));
+        assert_eq!(abs.config_dir, custom_dir);
         assert_ne!(abs.config_dir, app_paths.config_dir);
-        assert!(abs.cache_dir.starts_with("/tmp/custom/.translation-cache/"));
+        assert!(abs.cache_dir.starts_with(custom_dir.join(".translation-cache")));
 
         // 3. Explicit relative --config
         let rel = TranslationStoragePaths::resolve_with(
@@ -2177,14 +2191,16 @@ mod tests {
             |_| false,
         )
         .unwrap();
-        assert_eq!(rel.config_dir, PathBuf::from("/virtual/work/nested"));
-        assert!(rel
-            .cache_dir
-            .starts_with("/virtual/work/nested/.translation-cache/"));
+        let nested_dir = cwd.join("nested");
+        assert_eq!(rel.config_dir, nested_dir);
+        assert!(rel.cache_dir.starts_with(nested_dir.join(".translation-cache")));
 
         // 4. Multi-config in the same directory -> distinct cache namespaces!
+        let shared_dir = abs_test_path(&["tmp", "shared"]);
+        let cfg_a_path = shared_dir.join("a.toml");
+        let cfg_b_path = shared_dir.join("b.toml");
         let cfg_a = TranslationStoragePaths::resolve_with(
-            Some(Path::new("/tmp/shared/a.toml")),
+            Some(&cfg_a_path),
             None,
             None,
             None,
@@ -2196,7 +2212,7 @@ mod tests {
         )
         .unwrap();
         let cfg_b = TranslationStoragePaths::resolve_with(
-            Some(Path::new("/tmp/shared/b.toml")),
+            Some(&cfg_b_path),
             None,
             None,
             None,
@@ -2207,35 +2223,36 @@ mod tests {
             |_| false,
         )
         .unwrap();
-        assert_eq!(cfg_a.config_dir, PathBuf::from("/tmp/shared"));
-        assert_eq!(cfg_b.config_dir, PathBuf::from("/tmp/shared"));
+        assert_eq!(cfg_a.config_dir, shared_dir);
+        assert_eq!(cfg_b.config_dir, shared_dir);
         assert_ne!(
             cfg_a.cache_dir, cfg_b.cache_dir,
             "two configs in the same dir must have distinct cache namespaces"
         );
 
         // 5. Env var FEATHERPOST_CONFIG
+        let env_dir = abs_test_path(&["etc", "fp"]);
+        let env_cfg = env_dir.join("env.toml");
         let env_paths = TranslationStoragePaths::resolve_with(
             None,
             None,
             None,
             None,
-            Some(std::ffi::OsStr::new("/etc/fp/env.toml")),
+            Some(env_cfg.as_os_str()),
             None,
             &app_paths,
             &cwd,
             |_| false,
         )
         .unwrap();
-        assert_eq!(env_paths.config_dir, PathBuf::from("/etc/fp"));
-        assert!(env_paths
-            .cache_dir
-            .starts_with("/etc/fp/.translation-cache/"));
+        assert_eq!(env_paths.config_dir, env_dir);
+        assert!(env_paths.cache_dir.starts_with(env_dir.join(".translation-cache")));
 
         // 6. Socket-only -> isolated from default platform config & cache!
+        let sock_path = abs_test_path(&["tmp", "dev.sock"]);
         let sock_paths = TranslationStoragePaths::resolve_with(
             None,
-            Some(Path::new("/tmp/dev.sock")),
+            Some(&sock_path),
             None,
             None,
             None,

@@ -421,7 +421,9 @@ fn secure_single_sqlite_file(path: &Path, create_if_missing: bool) -> Result<(),
                     .share_mode(share_all)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(path)
-                    .map_err(|_| TranslateError::Cache("failed to open cache file".into()))?,
+                    .map_err(|err| {
+                        TranslateError::Cache(format!("failed to open cache file: {}", err.kind()))
+                    })?,
             }
         } else {
             match OpenOptions::new()
@@ -432,8 +434,11 @@ fn secure_single_sqlite_file(path: &Path, create_if_missing: bool) -> Result<(),
             {
                 Ok(f) => f,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(_) => {
-                    return Err(TranslateError::Cache("failed to open cache sidecar".into()));
+                Err(err) => {
+                    return Err(TranslateError::Cache(format!(
+                        "failed to open cache sidecar: {}",
+                        err.kind()
+                    )));
                 }
             }
         };
@@ -566,8 +571,7 @@ mod win_acl {
     }
 
     impl OwnedSecurityDescriptor {
-        fn for_user(sid: &str) -> Result<Self, TranslateError> {
-            let sddl = format!("O:{sid}G:{sid}D:P(A;;GA;;;{sid})");
+        fn from_sddl(sddl: &str) -> Result<Self, TranslateError> {
             let mut sddl_w: Vec<u16> = sddl.encode_utf16().collect();
             sddl_w.push(0);
             let mut descriptor = null_mut();
@@ -587,6 +591,17 @@ mod win_acl {
                 ));
             }
             Ok(Self { ptr: descriptor })
+        }
+
+        fn for_user(sid: &str) -> Result<Self, TranslateError> {
+            Self::from_sddl(&format!("O:{sid}G:{sid}D:P(A;;GA;;;{sid})"))
+        }
+
+        /// Directory DACL with Object+Container inheritance `(OI)(CI)` so `SetNamedSecurityInfoW`
+        /// propagates user-only full control to pre-existing children (e.g., legacy v1 SQLite files)
+        /// instead of stripping inherited ACEs into an inaccessible empty DACL.
+        fn for_user_dir(sid: &str) -> Result<Self, TranslateError> {
+            Self::from_sddl(&format!("O:{sid}G:{sid}D:P(A;OICI;GA;;;{sid})"))
         }
 
         fn dacl(&self) -> Result<*mut ACL, TranslateError> {
@@ -622,7 +637,7 @@ mod win_acl {
 
     pub fn set_user_private_acl_on_path(path: &Path) -> Result<(), TranslateError> {
         let user = CurrentUserSid::query()?;
-        let sd = OwnedSecurityDescriptor::for_user(&user.sid_string)?;
+        let sd = OwnedSecurityDescriptor::for_user_dir(&user.sid_string)?;
         let dacl = sd.dacl()?;
         let mut wide = to_wide_null(path);
         let status = unsafe {
