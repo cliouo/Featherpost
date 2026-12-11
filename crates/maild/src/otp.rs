@@ -193,12 +193,19 @@ impl Plugin for OtpPlugin {
                 eprintln!("[maild/otp] 验证码匹配超过安全上限，通知已丢弃");
                 return;
             }
+            let folder = if msg.folder.is_empty() {
+                "INBOX".to_string()
+            } else {
+                msg.folder.clone()
+            };
             let hit = OtpHit {
                 code,
                 from: msg.sender.clone(),
                 subject: msg.subject.clone(),
                 account: msg.account.clone(),
+                folder,
                 uid: msg.uid.clone(),
+                detected_at: at_unix_secs,
             };
             ctx2.emit::<OtpDetected>(hit.clone());
             // notify/route bail：rules 等策略可降级为 silent（静默时段/敏感开关）
@@ -587,7 +594,9 @@ mod tests {
             from: "noreply@example.com".into(),
             subject: "登录验证码".into(),
             account: "personal".into(),
+            folder: "INBOX".into(),
             uid: "9".into(),
+            detected_at: 1_795_000_000,
         }
     }
 

@@ -37,6 +37,7 @@ pub mod locale_preference;
 pub mod localtime;
 pub(crate) mod manifest_l10n;
 pub mod menu;
+pub mod menu_summary;
 pub mod mime;
 pub mod notify;
 pub mod oauth;

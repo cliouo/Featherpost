@@ -222,7 +222,9 @@ pub struct OtpHit {
     pub from: String,
     pub subject: String,
     pub account: String,
+    pub folder: String,
     pub uid: String,
+    pub detected_at: u64,
 }
 
 /// `otp/detected`：验证码提取结果。
@@ -618,6 +620,15 @@ pub struct RulesSettingsChanged;
 
 impl EmitEvent for RulesSettingsChanged {
     type Args = ();
+}
+
+/// `menu/snapshot`：菜单栏伴侣快照实际发生变化时广播的进程内事件。
+///
+/// API 层仅向已通过 `menuSubscribe` 切换为 `MenuCompanion` 模式的流式连接经控制道单槽覆写推送。
+pub struct MenuSnapshotChanged;
+
+impl EmitEvent for MenuSnapshotChanged {
+    type Args = maild_client::MenuSnapshot;
 }
 
 /// `draft/state`：草稿后台投递状态发生变迁（`sending` → `sent` / `failed` / `unknown`）时广播。

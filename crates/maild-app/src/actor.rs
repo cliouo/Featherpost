@@ -1387,6 +1387,31 @@ fn notification_bytes(notification: &ServerNotification) -> usize {
             .saturating_add(event.scope.len())
             .saturating_add(event.account.as_deref().map_or(0, str::len))
             .saturating_add(event.folder.as_deref().map_or(0, str::len)),
+        ServerNotification::MenuSnapshot(snapshot) => {
+            let mut total = OVERHEAD;
+            for locale in &snapshot.effective_locales {
+                total = total.saturating_add(locale.len());
+            }
+            if let Some(otp) = &snapshot.recent_otp {
+                total = total
+                    .saturating_add(otp.account.len())
+                    .saturating_add(otp.folder.len())
+                    .saturating_add(otp.uid.len())
+                    .saturating_add(otp.sender_label.len())
+                    .saturating_add(otp.account_label.len());
+            }
+            for item in &snapshot.messages {
+                total = total
+                    .saturating_add(item.account.len())
+                    .saturating_add(item.account_label.len())
+                    .saturating_add(item.folder.len())
+                    .saturating_add(item.uid.len())
+                    .saturating_add(item.sender_label.len())
+                    .saturating_add(item.subject.len())
+                    .saturating_add(item.archive_folder.as_deref().map_or(0, str::len));
+            }
+            total
+        }
         ServerNotification::StreamLagged { .. } => OVERHEAD,
         ServerNotification::Unknown(value) => OVERHEAD
             .saturating_add(value.method.len())
@@ -1526,7 +1551,8 @@ fn validate_notification(notification: &ServerNotification) -> Result<(), Client
             }
             Ok(())
         }
-        ServerNotification::StreamLagged { .. }
+        ServerNotification::MenuSnapshot(_)
+        | ServerNotification::StreamLagged { .. }
         | ServerNotification::AgentStopping
         | ServerNotification::Unknown(_) => Ok(()),
     }
@@ -1837,6 +1863,7 @@ fn apply_notification(
         | ServerNotification::ProxyPreference(_)
         | ServerNotification::TranslationProviders(_)
         | ServerNotification::MailboxChanged(_)
+        | ServerNotification::MenuSnapshot(_)
         | ServerNotification::StreamLagged { .. }
         | ServerNotification::Unknown(_) => false,
     }

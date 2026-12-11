@@ -34,7 +34,9 @@ mod restore;
 mod uploads;
 mod draft_send;
 mod mailbox_queries;
-pub use mailbox_queries::{SummaryFilter, WriteReceipt};
+pub use mailbox_queries::{
+    MenuInboxMessageRow, MenuInboxQueryResult, SummaryFilter, WriteReceipt,
+};
 
 pub use backup::{backup_database, BackupError};
 pub use lock::{DatabaseLock, DatabaseLockError};
@@ -3949,5 +3951,145 @@ mod tests {
             OpState::Failed,
             "已清空 payload 的 Append 不得重新入队发送空信"
         );
+    }
+
+    #[test]
+    fn menu_inbox_unread_and_recent_filters_accounts_folders_pending_and_uses_covering_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("menu_query.sqlite3");
+        // 文件 WAL 库同时覆盖 RO 连接池 + 单读事务 + autocommit 归还断言。
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+
+        // acct-a：有 INBOX、Archive、Sent，以及一个已下线（present = 0）的旧收件箱。
+        store
+            .upsert_folder("acct-a", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        store
+            .upsert_folder("acct-a", "Archive", "Archive", Some(FolderRole::Archive))
+            .unwrap();
+        store
+            .upsert_folder("acct-a", "Sent", "Sent", Some(FolderRole::Sent))
+            .unwrap();
+        let gone_inbox = store
+            .upsert_folder("acct-a", "OldInbox", "OldInbox", Some(FolderRole::Inbox))
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE folders SET present = 0 WHERE id = ?1", params![gone_inbox])
+            .unwrap();
+
+        // acct-b：有 INBOX，无 Archive。
+        store
+            .upsert_folder("acct-b", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        // acct-disabled / acct-removed / acct-muted：各自有未读 INBOX 邮件，但不在活跃账户集合中。
+        for other in ["acct-disabled", "acct-removed", "acct-muted"] {
+            store
+                .upsert_folder(other, "INBOX", "INBOX", Some(FolderRole::Inbox))
+                .unwrap();
+            store
+                .insert_message(&MailMessage {
+                    account: other.into(),
+                    uid: "1".into(),
+                    folder: "INBOX".into(),
+                    folder_role: "inbox".into(),
+                    sender: format!("{other}@example.test"),
+                    subject: format!("unread in {other}"),
+                    body: "body".into(),
+                    received_at: 500,
+                    sort_at: 500,
+                    seen: false,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let insert = |account: &str, folder: &str, uid: &str, sort_at: u64, seen: bool| {
+            store
+                .insert_message(&MailMessage {
+                    account: account.into(),
+                    uid: uid.into(),
+                    folder: folder.into(),
+                    sender: format!("sender-{uid}@example.test"),
+                    subject: format!("subject-{uid}"),
+                    body: "body".into(),
+                    received_at: sort_at,
+                    sort_at,
+                    seen,
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+
+        // acct-a: 3 条可见未读（1 条将被乐观移动隐藏），1 条已读，1 条 Sent 未读，1 条 present=0 旧收件箱未读。
+        insert("acct-a", "INBOX", "a1", 100, false);
+        insert("acct-a", "INBOX", "a2", 300, false);
+        insert("acct-a", "INBOX", "a3", 400, false); // 将被 queue_move_ops 标为 pending_removal = 1
+        insert("acct-a", "INBOX", "a_seen", 450, true);
+        insert("acct-a", "Sent", "a_sent", 460, false);
+        insert("acct-a", "OldInbox", "a_gone", 470, false);
+
+        // acct-b: 2 条可见未读，1 条已读。
+        insert("acct-b", "INBOX", "b1", 200, false);
+        insert("acct-b", "INBOX", "b2", 350, false);
+        insert("acct-b", "INBOX", "b_seen", 480, true);
+
+        // 乐观移动 a3：pending_removal = 1，必须从计数与列表中排除。
+        store
+            .queue_move_ops("acct-a", "INBOX", &["a3".into()], "Archive", 999)
+            .unwrap();
+
+        // 空账户集合严禁退化为全库查询。
+        let empty = store.menu_inbox_unread_and_recent(&[], 8).unwrap();
+        assert_eq!(empty.unread_count, 0);
+        assert!(empty.messages.is_empty());
+
+        // 活跃账户集合（已排除 disabled / removed / muted）查询。
+        let active = vec!["acct-a".to_string(), "acct-b".to_string()];
+        let result = store.menu_inbox_unread_and_recent(&active, 8).unwrap();
+        assert_eq!(result.unread_count, 4);
+        let uids: Vec<&str> = result.messages.iter().map(|m| m.uid.as_str()).collect();
+        assert_eq!(uids, vec!["b2", "a2", "b1", "a1"]);
+        // acct-a 有 Archive，acct-b 无 Archive。
+        assert_eq!(result.messages[0].archive_folder, None);
+        assert_eq!(result.messages[1].archive_folder.as_deref(), Some("Archive"));
+        assert_eq!(result.messages[2].archive_folder, None);
+        assert_eq!(result.messages[3].archive_folder.as_deref(), Some("Archive"));
+
+        // limit 截断最近列表但不影响完整 unread_count。
+        let limited = store.menu_inbox_unread_and_recent(&active, 2).unwrap();
+        assert_eq!(limited.unread_count, 4);
+        assert_eq!(limited.messages.len(), 2);
+        assert_eq!(limited.messages[0].uid, "b2");
+        assert_eq!(limited.messages[1].uid, "a2");
+
+        // lookup_unread_inbox_sender 点查：可见未读命中，已读/pending_removal/非收件箱/下线收件箱均返回 None。
+        assert_eq!(
+            store.lookup_unread_inbox_sender("acct-a", "INBOX", "a2").unwrap().as_deref(),
+            Some("sender-a2@example.test")
+        );
+        assert_eq!(store.lookup_unread_inbox_sender("acct-a", "INBOX", "a_seen").unwrap(), None);
+        assert_eq!(store.lookup_unread_inbox_sender("acct-a", "INBOX", "a3").unwrap(), None);
+        assert_eq!(store.lookup_unread_inbox_sender("acct-a", "Sent", "a_sent").unwrap(), None);
+        assert_eq!(store.lookup_unread_inbox_sender("acct-a", "OldInbox", "a_gone").unwrap(), None);
+
+        // EXPLAIN QUERY PLAN 门禁：单账户与多账户 COUNT(*) 均必须命中覆盖索引且零 TEMP B-TREE。
+        for (label, query_accounts) in [
+            ("single-account", vec!["acct-a".to_string()]),
+            ("multi-account", active),
+        ] {
+            let plan = store.explain_menu_inbox_count_plan(&query_accounts).unwrap();
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains("COVERING INDEX"),
+                "{label} COUNT(*) must use a covering index, got: {joined}"
+            );
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "{label} COUNT(*) must not use TEMP B-TREE, got: {joined}"
+            );
+        }
     }
 }

@@ -16,7 +16,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -39,12 +39,13 @@ use crate::events::{
     emit_mailbox_changed, next_mailbox_rev, AccountDetailCode, AccountState, AccountStateInfo,
     AgentLifecycleEvents, DraftStateChanged, DraftStateEvent, FrontendIntentQueued,
     LocalePreferenceChanged, MailFiltered, MailMessage, MailboxChanged, MailboxChangedEvent,
-    ProxyPreferenceChanged, ProxyPreferenceEvent, RulesSettingsChanged, SummaryCursor,
-    TranslationProvidersChanged,
+    MenuSnapshotChanged, ProxyPreferenceChanged, ProxyPreferenceEvent, RulesSettingsChanged,
+    SummaryCursor, TranslationProvidersChanged,
 };
 use crate::frontend::is_builtin_frontend;
 use crate::loader::plugin_config;
 use crate::locale_preference::{LocalePreference, LocalePreferenceRequest, SetError};
+use crate::menu_summary::{MenuSubscriberGuard, MenuSummaryHub};
 use crate::notify::{NotificationAvailability, Notifier};
 use crate::plugin_identity::{
     IdentitySeam, PluginKind, Principal, RotateError, SharedPrincipal, VerifyError,
@@ -513,12 +514,30 @@ pub async fn dispatch_with_origin(
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 流式会话事件推送模式（v0.6 P2-PR1）。
+///
+/// - `Default`（0）：常规流式连接，接收全量已授权事件，不接收 `menu/snapshot`；
+/// - `MenuCompanion`（1）：经 `menuSubscribe` 切换后的菜单栏伴侣模式，仅接收
+///   `menu/snapshot` 与 `preferences/locale`，抑制其余高噪音事件。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionEventMode {
+    Default = 0,
+    MenuCompanion = 1,
+}
+
+fn is_menu_companion_mode(event_mode: &AtomicU8) -> bool {
+    event_mode.load(Ordering::Acquire) == SessionEventMode::MenuCompanion as u8
+}
+
 /// 会话级认证状态（ADR-0017）。每个连接一份，由 serve 循环持有；
 /// `authenticate` 成功后主体绑定且连接内不可变；`AUTH_REJECTED` 应答后关闭连接。
 /// 主体存于 [`SharedPrincipal`]：推送监听器持同一句柄做投递前过滤（ADR-0018）。
 pub struct SessionAuth {
     session_id: u64,
     principal: SharedPrincipal,
+    event_mode: Arc<AtomicU8>,
+    menu_subscriber: Option<MenuSubscriberGuard>,
     close_after_reply: bool,
     /// 会话输出句柄（providerRegister / translationProviderRegister 借给端点写反向请求帧）。
     outbound: Option<tokio::sync::mpsc::Sender<String>>,
@@ -538,6 +557,8 @@ impl SessionAuth {
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             principal: SharedPrincipal::new(),
+            event_mode: Arc::new(AtomicU8::new(SessionEventMode::Default as u8)),
+            menu_subscriber: None,
             close_after_reply: false,
             outbound: None,
             calls: crate::provider::SessionCallState::new(),
@@ -553,6 +574,20 @@ impl SessionAuth {
     /// 当前会话主体的共享句柄（推送过滤用）。
     pub fn shared_principal(&self) -> SharedPrincipal {
         self.principal.clone()
+    }
+
+    /// 当前会话事件推送模式的共享句柄（推送监听器快速过滤用）。
+    pub fn shared_event_mode(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.event_mode)
+    }
+
+    /// 切换为 `MenuCompanion` 推送模式并登记活跃订阅者计数（幂等；连接断开自动释放）。
+    fn enter_menu_companion(&mut self, hub: &Arc<MenuSummaryHub>) {
+        self.event_mode
+            .store(SessionEventMode::MenuCompanion as u8, Ordering::Release);
+        if self.menu_subscriber.is_none() {
+            self.menu_subscriber = Some(hub.subscribe_guard());
+        }
     }
 
     /// 当前会话主体快照。
@@ -656,6 +691,9 @@ fn method_policy(method: &str) -> MethodPolicy {
         // `listAccounts`（messages_read）已给账户状态——它不比已授权的方法多暴露什么
         // （ADR-0030 决策 8）。
         "status" => MethodPolicy::Capability("messages_read"),
+        // v0.6 P2-PR1：菜单栏伴侣摘要订阅，返回未读计数与最近未读摘要（无正文、无明文 OTP），
+        // 与 `listMessageSummaries` 同属 `messages_read` 权限面。
+        "menuSubscribe" => MethodPolicy::Capability("messages_read"),
         // ADR-0041 决策 4：「立即同步」只是提前一次本来就会发生的增量同步；按 UID 补拉一封
         // 服务器历史邮件与 `searchMessages(scope=server)` 读到的是同一批数据，落库只是缓存。
         // 两者都不改服务器状态，不构成 messages_read 之外的权限面。
@@ -730,8 +768,9 @@ fn method_policy(method: &str) -> MethodPolicy {
         "testTranslationProvider" => MethodPolicy::Capability("settings_read"),
         // 提权防线（ADR-0018 决策 1，ADR-0030 决策 6 保留并加强）：持有一份凭证的主体不得
         // 铸造凭证，否则声明上限可以自己给自己改。ADR-0039 另保留原生恢复维护例外。
+        // v0.6 P2-PR1：`getMenuOtpCode` 按需提取明文一次性验证码，严格限定用户主体（拒绝 Plugin/Frontend）。
         "revealPluginToken" | "repairBuiltinFrontend" | "resyncBuiltinFrontend"
-        | "stopManagedAgent" => MethodPolicy::UserOnly,
+        | "stopManagedAgent" | "getMenuOtpCode" => MethodPolicy::UserOnly,
         // fail-closed 默认：未登记的方法对插件主体一律拒绝。
         _ => MethodPolicy::UserOnly,
     }
@@ -880,6 +919,8 @@ pub async fn dispatch_with_session(
         "whoami" => whoami_session(session, &request.params).await,
         "revealPluginToken" => reveal_plugin_token(ctx, origin, &request.params).await,
         "status" => status(ctx).await,
+        "menuSubscribe" => menu_subscribe(ctx, session, &request.params).await,
+        "getMenuOtpCode" => get_menu_otp_code(ctx, &request.params).await,
         "syncMessages" => sync_messages(ctx, &request.params).await,
         "fetchServerMessage" => fetch_server_message(ctx, &request.params).await,
         "discoverEmailProvider" => discover_email_provider(ctx, &request.params).await,
@@ -5578,6 +5619,62 @@ async fn set_settings(ctx: &Context, params: &Value) -> HandlerResult {
     Ok(json!({ "rules": next, "persisted": settings.is_persisted() }))
 }
 
+// —— 菜单栏伴侣摘要与按需验证码（v0.6 P2-PR1） ——
+
+/// `menuSubscribe`：切换本连接为 `MenuCompanion` 推送模式并立即返回首份完整 [`maild_client::MenuSnapshot`]。
+async fn menu_subscribe(
+    ctx: &Context,
+    session: &mut SessionAuth,
+    params: &Value,
+) -> HandlerResult {
+    require_empty_params(params)?;
+    if ctx.get::<Store>().is_none() {
+        return Err(unavailable("store"));
+    }
+    let hub = ctx
+        .get::<MenuSummaryHub>()
+        .ok_or_else(|| unavailable("menu_summary"))?;
+    session.enter_menu_companion(&hub);
+    let snapshot = hub.snapshot_for_subscribe().await.map_err(internal)?;
+    serde_json::to_value(snapshot).map_err(|error| internal(format!("菜单快照序列化失败: {error}")))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetMenuOtpCodeParams {
+    account: String,
+    folder: String,
+    uid: String,
+}
+
+/// `getMenuOtpCode`（`UserOnly`）：通过 SQLite RO 连接池按需重算指定邮件的验证码（零内存缓存）。
+async fn get_menu_otp_code(ctx: &Context, params: &Value) -> HandlerResult {
+    let req: GetMenuOtpCodeParams = serde_json::from_value(params.clone())
+        .map_err(|error| invalid_params(&format!("getMenuOtpCode 参数无效: {error}")))?;
+    if req.account.is_empty() || req.account.len() > 256 {
+        return Err(invalid_params("`account` 必须是非空字符串（≤256 字节）"));
+    }
+    if req.folder.is_empty() || req.folder.len() > MAX_FOLDER_NAME_BYTES {
+        return Err(invalid_params(&format!(
+            "`folder` 必须是非空字符串（≤{MAX_FOLDER_NAME_BYTES} 字节）"
+        )));
+    }
+    if req.uid.is_empty() || req.uid.len() > 256 {
+        return Err(invalid_params("`uid` 必须是非空字符串（≤256 字节）"));
+    }
+    if ctx.get::<Store>().is_none() {
+        return Err(unavailable("store"));
+    }
+    let hub = ctx
+        .get::<MenuSummaryHub>()
+        .ok_or_else(|| unavailable("menu_summary"))?;
+    let result = hub
+        .lookup_otp_code(req.account, req.folder, req.uid)
+        .await
+        .map_err(internal)?;
+    serde_json::to_value(result).map_err(|error| internal(format!("验证码结果序列化失败: {error}")))
+}
+
 // —— stdio 传输 ——
 
 /// 服务端推送：事件 → JSON-RPC 通知行。
@@ -5686,6 +5783,8 @@ struct ControlState {
     draft_states: std::collections::BTreeMap<String, String>,
     frontend_intent: Option<String>,
     locale: Option<String>,
+    /// v0.6 P2-PR1：`menu/snapshot` 单槽覆写位（仅向 `MenuCompanion` 连接推送，O(1) 内存）。
+    menu_snapshot: Option<String>,
     proxy: Option<String>,
     translation_providers: Option<String>,
     /// Phase 3'B（P1-12）：按 `(account, folder)` 合并的提交后轻量失效提示（上限 16 槽，超限折叠为 `"all"`）。
@@ -5735,6 +5834,13 @@ impl ControlLane {
     fn push_locale(&self, line: String) {
         let mut state = self.inner.0.lock().unwrap();
         state.locale = Some(line);
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn push_menu_snapshot(&self, line: String) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.menu_snapshot = Some(line);
         drop(state);
         self.inner.1.notify_one();
     }
@@ -5841,6 +5947,9 @@ impl ControlLane {
         if let Some(line) = state.locale.take() {
             return Some(line);
         }
+        if let Some(line) = state.menu_snapshot.take() {
+            return Some(line);
+        }
         if let Some(line) = state.proxy.take() {
             return Some(line);
         }
@@ -5879,12 +5988,30 @@ async fn write_frame_bounded<W: AsyncWrite + Unpin>(w: &mut W, line: &str) -> bo
 }
 
 /// 长连接会话对 [`crate::events::AgentStoppingEvent`] 的订阅：按会话当前主体过滤后进入无损控制通道。
+#[cfg(test)]
 fn agent_stopping_listener(
     ctx: &Context,
     control: ControlLane,
     principal: SharedPrincipal,
 ) -> ListenerGuard {
+    agent_stopping_listener_with_mode(
+        ctx,
+        control,
+        principal,
+        Arc::new(AtomicU8::new(SessionEventMode::Default as u8)),
+    )
+}
+
+fn agent_stopping_listener_with_mode(
+    ctx: &Context,
+    control: ControlLane,
+    principal: SharedPrincipal,
+    event_mode: Arc<AtomicU8>,
+) -> ListenerGuard {
     ListenerGuard::new(ctx.on_agent_stopping(move |_| {
+        if is_menu_companion_mode(&event_mode) {
+            return;
+        }
         if let Some(line) = agent_stopping_notification(&principal.get()) {
             control.push_agent_stopping(line);
         }
@@ -5894,6 +6021,14 @@ fn agent_stopping_listener(
 /// ADR-0048：`preferences/locale` 推给所有流式连接（`getLocalePreference` 是 `Open`）。
 fn locale_notification(effective: Vec<String>) -> String {
     notification("preferences/locale", json!({ "effective": effective }))
+}
+
+/// v0.6 P2-PR1：`menu/snapshot` 仅推给已切换为 `MenuCompanion` 模式的流式连接。
+fn menu_snapshot_notification(snapshot: maild_client::MenuSnapshot) -> String {
+    notification(
+        maild_client::MENU_SNAPSHOT_NOTIFICATION,
+        serde_json::to_value(snapshot).expect("MenuSnapshot is serializable"),
+    )
 }
 
 /// `preferences/proxy` 推给所有流式连接（不含密码的摘要 + `generation`）。
@@ -6091,13 +6226,17 @@ async fn serve_with_shutdown<R, W, F>(
     // 反向请求帧与响应共用 RPC 写队列（ADR-0021）。
     session.attach_output(tx.clone());
 
-    // 订阅事件 → 服务端推送（scope=ROOT：见所有账户）；按主体 capability 过滤。
+    // 订阅事件 → 服务端推送（scope=ROOT：见所有账户）；按主体 capability 与会话模式过滤。
     let message_listener = {
         let data_tx = data_tx.clone();
         let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
+        let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<MailFiltered>(move |msg| {
+            if is_menu_companion_mode(&event_mode) {
+                return;
+            }
             let current_principal = principal.get();
             if !principal_has_capability(&filter_ctx, &current_principal, EVENT_CAPABILITY) {
                 return;
@@ -6129,7 +6268,11 @@ async fn serve_with_shutdown<R, W, F>(
         let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
+        let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<MailboxChanged>(move |event| {
+            if is_menu_companion_mode(&event_mode) {
+                return;
+            }
             if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
                 return;
             }
@@ -6140,7 +6283,11 @@ async fn serve_with_shutdown<R, W, F>(
         let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
+        let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<AccountState>(move |info| {
+            if is_menu_companion_mode(&event_mode) {
+                return;
+            }
             if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
                 return;
             }
@@ -6153,47 +6300,83 @@ async fn serve_with_shutdown<R, W, F>(
     let intent_listener = {
         let control = control.clone();
         let principal = session.shared_principal();
+        let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<FrontendIntentQueued>(move |frontend| {
+            if is_menu_companion_mode(&event_mode) {
+                return;
+            }
             if let Some(line) = frontend_intent_notification(&principal.get(), &frontend) {
                 control.push_frontend_intent(line);
             }
         }))
     };
-    // ADR-0048：语言偏好变化 → 所有流式连接（不按主体过滤，偏好本身对任何主体开放）。
+    // ADR-0048：语言偏好变化 → 所有流式连接（含 MenuCompanion；偏好本身对任何主体开放）。
     let locale_listener = {
         let control = control.clone();
         ListenerGuard::new(ctx.on_emit::<LocalePreferenceChanged>(move |effective| {
             control.push_locale(locale_notification(effective));
         }))
     };
-    // 全局代理偏好/系统代理变化 → 所有流式连接（非秘密摘要 + generation）。
+    // v0.6 P2-PR1：菜单栏伴侣快照变更 → 仅推给已切换为 `MenuCompanion` 模式的流式连接。
+    let menu_snapshot_listener = {
+        let control = control.clone();
+        let filter_ctx = ctx.clone();
+        let principal = session.shared_principal();
+        let event_mode = session.shared_event_mode();
+        ListenerGuard::new(ctx.on_emit::<MenuSnapshotChanged>(move |snapshot| {
+            if !is_menu_companion_mode(&event_mode) {
+                return;
+            }
+            if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
+                return;
+            }
+            control.push_menu_snapshot(menu_snapshot_notification(snapshot));
+        }))
+    };
+    // 全局代理偏好/系统代理变化 → 仅常规流式连接（MenuCompanion 抑制）。
     let proxy_listener = {
         let control = control.clone();
+        let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<ProxyPreferenceChanged>(move |event| {
+            if is_menu_companion_mode(&event_mode) {
+                return;
+            }
             control.push_proxy(proxy_notification(event));
         }))
     };
-    // ADR-0050：外部翻译 provider 注册/状态变化 → 按 `plugins_manage` 权限过滤推送。
+    // ADR-0050：外部翻译 provider 注册/状态变化 → 按 `plugins_manage` 权限过滤推送（MenuCompanion 抑制）。
     let translation_providers_listener = {
         let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
+        let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<TranslationProvidersChanged>(move |event| {
+            if is_menu_companion_mode(&event_mode) {
+                return;
+            }
             if !principal_has_capability(&filter_ctx, &principal.get(), "plugins_manage") {
                 return;
             }
             control.push_translation_providers(translation_providers_notification(event));
         }))
     };
-    // 用户请求整体停机 → 已认证前端在排空窗口内刷盘草稿、撤下 Dock 图标后自行退出。
-    let stopping_listener =
-        agent_stopping_listener(&ctx, control.clone(), session.shared_principal());
-    // P0-2：后台草稿投递状态变迁（sending → sent/failed/unknown）按 `drafts_read` 过滤推送。
+    // 用户请求整体停机 → 已认证前端在排空窗口内刷盘草稿、撤下 Dock 图标后自行退出（MenuCompanion 抑制）。
+    let stopping_listener = agent_stopping_listener_with_mode(
+        &ctx,
+        control.clone(),
+        session.shared_principal(),
+        session.shared_event_mode(),
+    );
+    // P0-2：后台草稿投递状态变迁（sending → sent/failed/unknown）按 `drafts_read` 过滤推送（MenuCompanion 抑制）。
     let draft_listener = {
         let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
+        let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<DraftStateChanged>(move |event| {
+            if is_menu_companion_mode(&event_mode) {
+                return;
+            }
             if !principal_has_capability(&filter_ctx, &principal.get(), "drafts_read") {
                 return;
             }
@@ -6454,6 +6637,7 @@ async fn serve_with_shutdown<R, W, F>(
     drop(stopping_listener);
     drop(draft_listener);
     drop(locale_listener);
+    drop(menu_snapshot_listener);
     drop(proxy_listener);
     drop(translation_providers_listener);
     // ADR-0050：调用会话断开 → 立即取消该会话全部在途翻译任务并尽力通知插件。
@@ -7121,6 +7305,8 @@ impl Plugin for ApiPlugin {
     fn apply(&self, ctx: &Context) -> Result<(), PluginError> {
         // 尽早固定进程启动时刻，供 getAgentInfo 诊断字段使用（ADR-0016）。
         started_at_epoch_millis();
+        // 幂等挂载菜单栏伴侣摘要枢纽，供 `menuSubscribe` / `getMenuOtpCode` 使用（v0.6 P2-PR1）。
+        MenuSummaryHub::mount(ctx);
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| "api 插件需要在 tokio 运行时内挂载（用守护进程运行）")?;
         let cfg = ctx.get::<ApiConfig>().expect("inject 就绪");
@@ -7351,6 +7537,9 @@ mod tests {
             ("openFrontend", Capability("frontend_open")),
             // 不比 getAgentInfo + listAccounts 多暴露什么（决策 8）。
             ("status", Capability("messages_read")),
+            // v0.6 P2-PR1：菜单栏伴侣摘要订阅与按需 OTP 提取。
+            ("menuSubscribe", Capability("messages_read")),
+            ("getMenuOtpCode", UserOnly),
             // 受管账户是 M3.7 之后发信的正路，选自己的账户不比「能发信」更大（决策 8）。
             ("sendFromAccount", Capability("messages_send")),
             // 只能触发系统提示，不能授予自己权限（决策 8）。
@@ -10208,6 +10397,429 @@ mod tests {
         is_service::<StoreConfig>();
         assert_eq!(ApiConfig::default().transport, "stdio");
         assert_eq!(ApiConfig::default().listen, DEFAULT_HTTP_LISTEN);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn menu_companion_stream_suppresses_noisy_events_coalesces_snapshots_and_reacts_to_rules_and_locale() {
+        use maild_client::{Incoming, ServerNotification, StreamConnection};
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        ctx.provide::<Store>(store.clone());
+        ctx.provide::<crate::otp::OtpConfig>(Arc::new(crate::otp::OtpConfig::default()));
+        let rules = crate::rules::RulesSettings::ephemeral(crate::rules::RulesConfig {
+            show_sensitive: true,
+            ..crate::rules::RulesConfig::default()
+        });
+        ctx.provide::<crate::rules::RulesSettings>(Arc::new(rules));
+        let locale_dir = tempfile::tempdir().unwrap();
+        ctx.provide::<LocalePreference>(Arc::new(LocalePreference::open_with_system(
+            locale_dir.path().join("locale_preference.toml"),
+            || vec!["zh-Hans".into()],
+        )));
+        let accounts = Arc::new(Accounts::with_entries(vec![
+            (
+                "acct-a".into(),
+                ctx.alloc_realm(),
+                crate::receive::Receive::new("acct-a"),
+            ),
+            (
+                "acct-b".into(),
+                ctx.alloc_realm(),
+                crate::receive::Receive::new("acct-b"),
+            ),
+        ]));
+        ctx.provide::<Accounts>(accounts);
+        let _hub = MenuSummaryHub::mount(&ctx);
+
+        store
+            .upsert_folder("acct-a", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+        store
+            .upsert_folder(
+                "acct-a",
+                "Archive",
+                "Archive",
+                Some(crate::folders::FolderRole::Archive),
+            )
+            .unwrap();
+        store
+            .upsert_folder("acct-b", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        store
+            .insert_message(&MailMessage {
+                account: "acct-a".into(),
+                uid: "1".into(),
+                folder: "INBOX".into(),
+                folder_role: "inbox".into(),
+                sender: "\"GitHub\" <noreply@github.com>".into(),
+                subject: "GitHub 登录验证码".into(),
+                body: "您的验证码是 482910，请勿泄露。".into(),
+                received_at: now,
+                sort_at: now,
+                seen: false,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .insert_message(&MailMessage {
+                account: "acct-b".into(),
+                uid: "2".into(),
+                folder: "INBOX".into(),
+                folder_role: "inbox".into(),
+                sender: "\"Billing\" <billing@example.test>".into(),
+                subject: "Invoice".into(),
+                body: "Your monthly invoice.".into(),
+                received_at: now - 10,
+                sort_at: now - 10,
+                seen: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_shutdown(
+            ctx.clone(),
+            RequestOrigin::UnixSocket,
+            BufReader::new(server_read),
+            server_write,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+
+        let mut conn = StreamConnection::from_stream(client_io);
+
+        // 1. menuSubscribe 切换为 MenuCompanion 并返回首份完整快照。
+        let initial = conn.menu_subscribe().await.unwrap();
+        assert_eq!(initial.unread_count, 2);
+        assert!(initial.show_sensitive);
+        assert_eq!(initial.effective_locales, vec!["zh-Hans"]);
+        assert_eq!(initial.messages.len(), 2);
+        assert!(initial.recent_otp.is_none());
+        assert!(initial.rev >= 1);
+        assert!(
+            serde_json::to_string(&initial).unwrap().len() <= crate::menu_summary::MAX_MENU_SNAPSHOT_BYTES
+        );
+
+        // 2. 发射全部应被抑制的高噪音事件 + 允许的 preferences/locale，验证只收到后者。
+        ctx.emit::<MailFiltered>(MailMessage {
+            account: "acct-a".into(),
+            uid: "seen-noise".into(),
+            folder: "INBOX".into(),
+            sender: "noise@example.test".into(),
+            subject: "noise".into(),
+            body: "noise".into(),
+            received_at: now,
+            sort_at: now,
+            seen: true,
+            ..Default::default()
+        });
+        ctx.emit::<AccountState>(AccountStateInfo::plain(
+            "acct-a",
+            crate::events::AccountStateKind::Online,
+        ));
+        ctx.emit::<MailboxChanged>(MailboxChangedEvent {
+            scope: "folder".into(),
+            account: Some("acct-a".into()),
+            folder: Some("INBOX".into()),
+            rev: next_mailbox_rev(),
+        });
+        ctx.emit::<DraftStateChanged>(DraftStateEvent {
+            id: "draft-1".into(),
+            account: "acct-a".into(),
+            version: 1,
+            send_state: "sending".into(),
+            sent_archive: None,
+        });
+        ctx.emit::<ProxyPreferenceChanged>(ProxyPreferenceEvent {
+            config: maild_proxy::ProxyConfig::default(),
+            has_password: false,
+            effective_system: maild_proxy::SystemProxySnapshot::default(),
+            persisted: false,
+            generation: 1,
+        });
+        ctx.emit::<TranslationProvidersChanged>(maild_client::TranslationProvidersResult {
+            providers: Vec::new(),
+            generation: 1,
+        });
+        ctx.emit::<FrontendIntentQueued>(maild_brand::BUNDLED_FRONTEND_ID.into());
+        ctx.emit::<LocalePreferenceChanged>(vec!["en-US".into()]);
+
+        let Incoming::Notification(notif) =
+            tokio::time::timeout(Duration::from_secs(2), conn.next_incoming())
+                .await
+                .expect("should receive locale notification")
+                .unwrap()
+        else {
+            panic!("expected notification");
+        };
+        assert_eq!(
+            notif.into_server_notification().unwrap(),
+            ServerNotification::LocalePreference {
+                effective: vec!["en-US".into()]
+            }
+        );
+
+        // 3. 通过 setSettings 静音 acct-b（触发 RulesSettingsChanged）→ 立即推送更新后的 menu/snapshot。
+        let mut received_during_rpc = Vec::new();
+        conn.call(
+            "setSettings",
+            json!({ "rules": { "muted_accounts": ["acct-b"] } }),
+            |n| received_during_rpc.push(n),
+        )
+        .await
+        .unwrap();
+        let snap_after_mute = loop {
+            if let Some(n) = received_during_rpc.pop() {
+                match n.into_server_notification().unwrap() {
+                    ServerNotification::MenuSnapshot(s) if s.unread_count == 1 => break s,
+                    ServerNotification::MenuSnapshot(_)
+                    | ServerNotification::LocalePreference { .. } => continue,
+                    other => panic!("unexpected notification in MenuCompanion mode: {other:?}"),
+                }
+            }
+            let Incoming::Notification(n) =
+                tokio::time::timeout(Duration::from_secs(2), conn.next_incoming())
+                    .await
+                    .expect("should push menu/snapshot after muting account")
+                    .unwrap()
+            else {
+                panic!("expected notification");
+            };
+            match n.into_server_notification().unwrap() {
+                ServerNotification::MenuSnapshot(s) if s.unread_count == 1 => break s,
+                ServerNotification::MenuSnapshot(_)
+                | ServerNotification::LocalePreference { .. } => continue,
+                other => panic!("unexpected notification in MenuCompanion mode: {other:?}"),
+            }
+        };
+        assert_eq!(snap_after_mute.unread_count, 1);
+        assert_eq!(snap_after_mute.messages.len(), 1);
+        assert_eq!(snap_after_mute.messages[0].account, "acct-a");
+        assert!(snap_after_mute.rev > initial.rev);
+
+        // 4. 切换 show_sensitive = false（触发 RulesSettingsChanged）→ 立即推送服务端脱敏后的 menu/snapshot。
+        conn.call(
+            "setSettings",
+            json!({ "rules": { "show_sensitive": false } }),
+            |n| received_during_rpc.push(n),
+        )
+        .await
+        .unwrap();
+        let snap_redacted = loop {
+            if let Some(n) = received_during_rpc.pop() {
+                match n.into_server_notification().unwrap() {
+                    ServerNotification::MenuSnapshot(s) if !s.show_sensitive => break s,
+                    ServerNotification::MenuSnapshot(_)
+                    | ServerNotification::LocalePreference { .. } => continue,
+                    other => panic!("unexpected notification in MenuCompanion mode: {other:?}"),
+                }
+            }
+            let Incoming::Notification(n) =
+                tokio::time::timeout(Duration::from_secs(2), conn.next_incoming())
+                    .await
+                    .expect("should push redacted menu/snapshot after show_sensitive=false")
+                    .unwrap()
+            else {
+                panic!("expected notification");
+            };
+            match n.into_server_notification().unwrap() {
+                ServerNotification::MenuSnapshot(s) if !s.show_sensitive => break s,
+                ServerNotification::MenuSnapshot(_)
+                | ServerNotification::LocalePreference { .. } => continue,
+                other => panic!("unexpected notification in MenuCompanion mode: {other:?}"),
+            }
+        };
+        assert!(!snap_redacted.show_sensitive);
+        assert_eq!(snap_redacted.messages[0].sender_label, "");
+        assert_eq!(snap_redacted.messages[0].subject, "");
+        assert_eq!(snap_redacted.messages[0].account_label, "acct-a");
+
+        // 5. 发射 OtpDetected → menu/snapshot 携带无明文指针，随后 getMenuOtpCode 按需取回明文。
+        ctx.emit::<crate::events::OtpDetected>(crate::events::OtpHit {
+            code: "482910".into(),
+            from: "\"GitHub\" <noreply@github.com>".into(),
+            subject: "GitHub 登录验证码".into(),
+            account: "acct-a".into(),
+            folder: "INBOX".into(),
+            uid: "1".into(),
+            detected_at: now,
+        });
+        let snap_with_otp = loop {
+            let Incoming::Notification(n) =
+                tokio::time::timeout(Duration::from_secs(2), conn.next_incoming())
+                    .await
+                    .expect("should push menu/snapshot after OtpDetected")
+                    .unwrap()
+            else {
+                panic!("expected notification");
+            };
+            match n.into_server_notification().unwrap() {
+                ServerNotification::MenuSnapshot(s) if s.recent_otp.is_some() => break s,
+                ServerNotification::MenuSnapshot(_) => continue,
+                other => panic!("unexpected notification in MenuCompanion mode: {other:?}"),
+            }
+        };
+        let otp_ptr = snap_with_otp.recent_otp.as_ref().unwrap();
+        assert_eq!(otp_ptr.account, "acct-a");
+        assert_eq!(otp_ptr.folder, "INBOX");
+        assert_eq!(otp_ptr.uid, "1");
+        assert_eq!(otp_ptr.sender_label, "", "show_sensitive=false 时脱敏发件人");
+        assert!(snap_with_otp.messages[0].has_otp);
+        assert!(
+            !serde_json::to_string(&snap_with_otp)
+                .unwrap()
+                .contains("482910"),
+            "推送帧绝不得包含明文验证码"
+        );
+
+        let otp_result = conn.get_menu_otp_code("acct-a", "INBOX", "1").await.unwrap();
+        assert_eq!(otp_result.code.as_deref(), Some("482910"));
+        assert!(otp_result.expires_at.is_some());
+
+        // 6. 突发多条新未读与 MailboxChanged 经 50ms 冷却窗口合并为最新快照。
+        for uid in ["10", "11", "12"] {
+            store
+                .insert_message(&MailMessage {
+                    account: "acct-a".into(),
+                    uid: uid.into(),
+                    folder: "INBOX".into(),
+                    folder_role: "inbox".into(),
+                    sender: "Burst <burst@example.test>".into(),
+                    subject: format!("Burst {uid}"),
+                    body: "burst".into(),
+                    received_at: now + 5,
+                    sort_at: now + 5,
+                    seen: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            emit_mailbox_changed(&ctx, "folder", Some("acct-a".into()), Some("INBOX".into()));
+        }
+        let snap_burst = loop {
+            let Incoming::Notification(n) =
+                tokio::time::timeout(Duration::from_secs(2), conn.next_incoming())
+                    .await
+                    .expect("should receive coalesced burst menu/snapshot")
+                    .unwrap()
+            else {
+                panic!("expected notification");
+            };
+            match n.into_server_notification().unwrap() {
+                ServerNotification::MenuSnapshot(s) if s.unread_count == 4 => break s,
+                ServerNotification::MenuSnapshot(_) => continue,
+                other => panic!("unexpected notification in MenuCompanion mode: {other:?}"),
+            }
+        };
+        assert_eq!(snap_burst.unread_count, 4);
+
+        drop(conn);
+        let _ = shutdown_tx.send(());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_menu_otp_code_is_user_only_and_rejects_plugin_and_frontend_with_32016() {
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        ctx.provide::<Store>(store.clone());
+        ctx.provide::<crate::otp::OtpConfig>(Arc::new(crate::otp::OtpConfig::default()));
+        ctx.provide::<Accounts>(Arc::new(Accounts::with_entries(vec![(
+            "acct-a".into(),
+            ctx.alloc_realm(),
+            crate::receive::Receive::new("acct-a"),
+        )])));
+        let _hub = MenuSummaryHub::mount(&ctx);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        store
+            .upsert_folder("acct-a", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+        store
+            .insert_message(&MailMessage {
+                account: "acct-a".into(),
+                uid: "7".into(),
+                folder: "INBOX".into(),
+                folder_role: "inbox".into(),
+                sender: "Auth <auth@example.test>".into(),
+                subject: "Login OTP".into(),
+                body: "Your verification code is 739104.".into(),
+                received_at: now,
+                sort_at: now,
+                seen: false,
+                ..Default::default()
+            })
+            .unwrap();
+        ctx.emit::<crate::events::OtpDetected>(crate::events::OtpHit {
+            code: "739104".into(),
+            from: "Auth <auth@example.test>".into(),
+            subject: "Login OTP".into(),
+            account: "acct-a".into(),
+            folder: "INBOX".into(),
+            uid: "7".into(),
+            detected_at: now,
+        });
+
+        let req = request(
+            "getMenuOtpCode",
+            json!({ "account": "acct-a", "folder": "INBOX", "uid": "7" }),
+            json!(1),
+        );
+
+        // Plugin 主体必须返回 -32016（UserOnly）。
+        let mut plugin_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        plugin_session
+            .principal
+            .set(Principal::Plugin("org.example.plugin".into()));
+        let plugin_resp =
+            dispatch_with_session(&ctx, RequestOrigin::UnixSocket, &mut plugin_session, &req).await;
+        assert_eq!(plugin_resp.error.unwrap().code, METHOD_NOT_PERMITTED);
+
+        // Frontend 主体同样必须返回 -32016（UserOnly）。
+        let mut frontend_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        frontend_session
+            .principal
+            .set(Principal::Frontend(maild_brand::BUNDLED_FRONTEND_ID.into()));
+        let frontend_resp =
+            dispatch_with_session(&ctx, RequestOrigin::UnixSocket, &mut frontend_session, &req)
+                .await;
+        assert_eq!(frontend_resp.error.unwrap().code, METHOD_NOT_PERMITTED);
+
+        // User 主体成功按需重算并返回明文验证码与过期时间。
+        let mut user_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        let user_resp =
+            dispatch_with_session(&ctx, RequestOrigin::UnixSocket, &mut user_session, &req).await;
+        let result = user_resp.result.expect("User principal should succeed");
+        assert_eq!(result["code"], "739104");
+        assert!(result["expires_at"].as_u64().is_some());
+
+        // 非法参数（未知键、空字段）返回 -32602。
+        for bad in [
+            json!({ "account": "acct-a", "folder": "INBOX", "uid": "7", "extra": 1 }),
+            json!({ "account": "", "folder": "INBOX", "uid": "7" }),
+            json!({ "account": "acct-a", "folder": "", "uid": "7" }),
+            json!({ "account": "acct-a", "folder": "INBOX", "uid": "" }),
+        ] {
+            let resp = dispatch_with_session(
+                &ctx,
+                RequestOrigin::UnixSocket,
+                &mut user_session,
+                &request("getMenuOtpCode", bad, json!(2)),
+            )
+            .await;
+            assert_eq!(resp.error.unwrap().code, INVALID_PARAMS);
+        }
     }
 
     #[cfg(windows)]
