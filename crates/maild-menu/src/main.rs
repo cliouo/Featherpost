@@ -6,7 +6,7 @@ mod macos;
 mod pasteboard;
 #[cfg(any(target_os = "macos", test))]
 mod state;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 mod subscriber;
 
 #[cfg(target_os = "macos")]
