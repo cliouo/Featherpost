@@ -140,16 +140,21 @@ interface Cached {
   nextOffset: number;
   hasOlder: boolean;
 }
-function isInvalidationRelevant(event: UiMailboxInvalidation, scope: Scope): boolean {
+function isInvalidationRelevant(
+  event: UiMailboxInvalidation,
+  scope: Scope,
+  activeAccounts?: readonly string[],
+): boolean {
   if (event.lagged || event.scope === "all" || !event.account) return true;
-  if (scope.kind === "unread") return isInvalidationRelevant(event, scope.base);
+  if (scope.kind === "unread")
+    return isInvalidationRelevant(event, scope.base, activeAccounts);
   if (scope.kind === "folder") {
     return (
       event.account === scope.account &&
       (!event.folder || event.folder === scope.folder)
     );
   }
-  const q = queryOf(scope);
+  const q = queryOf(scope, activeAccounts);
   if (q.account) return event.account === q.account;
   if (q.accounts) return q.accounts.includes(event.account);
   return true;
@@ -200,19 +205,35 @@ function boundedSet<K, V>(cache: Map<K, V>, key: K, value: V, limit: number) {
   cache.set(key, value);
   while (cache.size > limit) cache.delete(cache.keys().next().value as K);
 }
-export function queryOf(scope: Scope): MailboxQuery {
-  if (scope.kind === "unread") return { ...queryOf(scope.base), seen: false };
+export function queryOf(
+  scope: Scope,
+  activeAccounts?: readonly string[],
+): MailboxQuery {
+  if (scope.kind === "unread")
+    return { ...queryOf(scope.base, activeAccounts), seen: false };
   if (scope.kind === "search") return canonicalSearchQuery(scope.query);
   if (scope.kind === "folder")
     return { account: scope.account, folder: scope.folder };
-  const filters = scope.name === "inbox"
-    ? { role: "inbox" }
-    : scope.name === "unread"
-      ? { seen: false }
-      : scope.name === "starred"
-        ? { flagged: true }
-        : {};
-  return { ...filters, ...(scope.group ? { accounts: scope.group.accounts } : {}) };
+  const filters: MailboxQuery =
+    scope.name === "inbox"
+      ? { role: "inbox" }
+      : scope.name === "unread"
+        ? { seen: false }
+        : scope.name === "starred"
+          ? { flagged: true, exclude_trash_spam: true }
+          : scope.name === "attachments"
+            ? { has_attachments: true, exclude_trash_spam: true }
+            : {};
+  const accounts = scope.group
+    ? scope.group.accounts
+    : (scope.name === "starred" || scope.name === "attachments") &&
+        activeAccounts !== undefined
+      ? [...activeAccounts]
+      : undefined;
+  return {
+    ...filters,
+    ...(accounts !== undefined ? { accounts } : {}),
+  };
 }
 function matchesMailbox(row: UiSummary, query: MailboxQuery): boolean {
   return (
@@ -262,6 +283,7 @@ export function scopeTitle(scope: Scope) {
           all: m.mailbox_smart_all,
           unread: m.mailbox_smart_unread,
           starred: m.mailbox_smart_starred,
+          attachments: m.mailbox_smart_attachments,
         }[scope.name]();
 }
 export class MailboxController {
@@ -417,6 +439,16 @@ export class MailboxController {
       void this.refreshVisibleWindow(true);
     }, RECONCILE_FALLBACK_MS);
   }
+  private activeAccounts(): string[] | undefined {
+    const { snapshot, profiles } = this.state;
+    const fromSnapshot = snapshot.accounts
+      .map((a) => a.account)
+      .filter(Boolean);
+    if (fromSnapshot.length > 0) return [...new Set(fromSnapshot)];
+    const fromProfiles = profiles.map((p) => p.id).filter(Boolean);
+    if (fromProfiles.length > 0) return [...new Set(fromProfiles)];
+    return snapshot.phase === "online" ? [] : undefined;
+  }
   label(account: string) {
     const p = this.state.profiles.find((p) => p.id === account);
     return p?.display_name.trim() || p?.address.trim() || account;
@@ -482,6 +514,14 @@ export class MailboxController {
     if (snapshot.phase !== "online" || reconnect) {
       this.invalidate(snapshot.phase !== "online" || before.phase === "online");
     }
+    const beforeAccounts = before.accounts.map((a) => a.account);
+    const nextAccounts = snapshot.accounts.map((a) => a.account);
+    if (
+      beforeAccounts.length !== nextAccounts.length ||
+      beforeAccounts.some((id, i) => id !== nextAccounts[i])
+    ) {
+      this.rows.clear();
+    }
     this.patch({ snapshot });
     if (snapshot.phase === "online") {
       this.scheduleReconcileFallback();
@@ -515,7 +555,11 @@ export class MailboxController {
     }
     // 使缓存中受影响的视图失效，但绝不盲目清空详情缓存。
     this.invalidateCachedScopes(event);
-    const affectsActiveScope = isInvalidationRelevant(event, this.state.scope);
+    const affectsActiveScope = isInvalidationRelevant(
+      event,
+      this.state.scope,
+      this.activeAccounts(),
+    );
     const pending = (this.pendingInvalidation ??= {
       allFolders: false,
       accounts: new Set<string>(),
@@ -1083,7 +1127,7 @@ export class MailboxController {
             this.patch({ indexError: m.mailbox_error_index() });
         });
     try {
-      const q = queryOf(scope);
+      const q = queryOf(scope, this.activeAccounts());
       let nextPages: LoadedPage[];
       let windowStart = this.state.windowStart;
       let total = this.state.total;
@@ -1245,6 +1289,16 @@ export class MailboxController {
         !inPage &&
         matchesMailbox(selected, q) &&
         (q.flagged === undefined || selected.flagged === q.flagged) &&
+        (q.has_attachments === undefined ||
+          selected.has_attachments === q.has_attachments) &&
+        (!q.exclude_trash_spam ||
+          !this.foldersOf(selected.account).some(
+            (folder) =>
+              folder.name === selected.folder &&
+              (folder.role === "trash" ||
+                folder.role === "spam" ||
+                folder.role === "junk"),
+          )) &&
         (!q.role || this.foldersOf(selected.account).some(
           (folder) => folder.name === selected.folder && folder.role === q.role,
         ))

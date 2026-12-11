@@ -100,6 +100,11 @@ export const Workspace = memo(function Workspace({
   const unread =
     s.scope.kind === "unread" ||
     (s.scope.kind === "smart" && s.scope.name === "unread");
+  const baseScope = s.scope.kind === "unread" ? s.scope.base : s.scope;
+  const isStarredScope =
+    baseScope.kind === "smart" && baseScope.name === "starred";
+  const isAttachmentsScope =
+    baseScope.kind === "smart" && baseScope.name === "attachments";
   const folderUnread = context.folder?.unseen;
   const title = searching ? m.studio_list_search_results() : context.name;
   const scopeKey = canonicalScopeKey(s.scope);
@@ -678,18 +683,36 @@ export const Workspace = memo(function Workspace({
             )}
             {!s.loadingRows && !s.rows.length && (
               <div className="empty-list">
-                <Icon name="inbox" />
+                <Icon
+                  name={
+                    searching
+                      ? "inbox"
+                      : isStarredScope
+                        ? "star"
+                        : isAttachmentsScope
+                          ? "paperclip"
+                          : "inbox"
+                  }
+                />
                 <h2>
                   {searching
                     ? m.studio_list_empty_search()
                     : unread
                       ? m.studio_list_empty_unread()
-                      : m.studio_list_empty()}
+                      : isStarredScope
+                        ? m.studio_list_empty_starred()
+                        : isAttachmentsScope
+                          ? m.studio_list_empty_attachments()
+                          : m.studio_list_empty()}
                 </h2>
                 <p>
                   {searching
                     ? m.studio_list_empty_search_hint()
-                    : m.studio_list_empty_hint()}
+                    : !unread && isStarredScope
+                      ? m.studio_list_empty_starred_hint()
+                      : !unread && isAttachmentsScope
+                        ? m.studio_list_empty_attachments_hint()
+                        : m.studio_list_empty_hint()}
                 </p>
                 {searching && controller.canSearchServer && (
                   <button

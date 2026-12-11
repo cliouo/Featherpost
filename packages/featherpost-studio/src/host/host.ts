@@ -27,6 +27,7 @@ const VALID_SMART_FOLDERS = new Set<NonNullable<HostScopeSummary['smartFolder']>
   'all',
   'unread',
   'starred',
+  'attachments',
 ]);
 const VALID_SEND_STATES = new Set<NonNullable<HostComposeContext['sendState']>>([
   'editing',

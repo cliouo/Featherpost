@@ -457,13 +457,6 @@ export function MailboxNavigation({
           <span>{m.studio_nav_all_inboxes()}</span>
           <small>{unread || ""}</small>
         </button>
-        <button
-          className={`side-link ${active && scope.kind === "smart" && scope.name === "starred" ? "is-active" : ""}`}
-          onClick={() => void navigate(() => mailbox.selectSmart("starred"))}
-        >
-          <Icon name="star" />
-          <span>{m.studio_nav_starred()}</span>
-        </button>
         {unified && (
           <button
             className={`side-link ${active && inboxUnread ? "is-active" : ""}`}
@@ -479,6 +472,20 @@ export function MailboxNavigation({
             <small>{unread || ""}</small>
           </button>
         )}
+        <button
+          className={`side-link ${active && scope.kind === "smart" && scope.name === "starred" ? "is-active" : ""}`}
+          onClick={() => void navigate(() => mailbox.selectSmart("starred"))}
+        >
+          <Icon name="star" />
+          <span>{m.studio_nav_starred()}</span>
+        </button>
+        <button
+          className={`side-link ${active && scope.kind === "smart" && scope.name === "attachments" ? "is-active" : ""}`}
+          onClick={() => void navigate(() => mailbox.selectSmart("attachments"))}
+        >
+          <Icon name="paperclip" />
+          <span>{m.studio_nav_attachments()}</span>
+        </button>
       </nav>
       {!unified && (
         <>

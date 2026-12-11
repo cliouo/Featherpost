@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { applyEffectiveLocales } from "@featherpost/i18n";
-import { MailboxController } from "../src/mailbox/controller";
+import { MailboxController, queryOf, scopeTitle } from "../src/mailbox/controller";
 import {
   applySearchQuery,
   filterUnread,
@@ -342,15 +342,81 @@ it("supports 3-tier search scopes (folder / account / all) and pure structured f
     query: "invoice",
   });
 
-  // Pure structured filter (seen: false, no keyword) stays in search scope and does not label flagged search as Starred smart folder.
+  // Pure structured filter (seen: false, no keyword) stays in search scope and does not label flagged/attachments search as quick views.
   applySearchQuery(c, { account: "demo", seen: false, flagged: true });
   expect(c.state.scope).toEqual({
     kind: "search",
     query: { search: true, account: "demo", seen: false, flagged: true },
   });
-  expect(scopeContext(c).name).not.toBe("星标邮件");
+  expect(scopeContext(c).name).not.toBe("已星标");
+
+  applySearchQuery(c, { account: "demo", has_attachments: true });
+  expect(c.state.scope).toEqual({
+    kind: "search",
+    query: { search: true, account: "demo", has_attachments: true },
+  });
+  expect(scopeContext(c).name).not.toBe("带附件");
 
   // Clearing all active search terms exits back to the previous folder scope.
   applySearchQuery(c, { account: "demo" });
   expect(c.state.scope).toMatchObject({ kind: "folder", account: "demo", folder: "Archive" });
+});
+
+it("resolves scopeContext, scopeTitle, and search exit cleanly for Starred and With Attachments quick views", async () => {
+  const { bridge, controller: c } = await ready();
+  c.selectSmart("starred");
+  expect(scopeTitle(c.state.scope)).toBe("已星标");
+  expect(scopeContext(c)).toMatchObject({
+    name: "已星标",
+    accounts: undefined,
+    label: "全部账户 / 已星标",
+  });
+  expect(queryOf(c.state.scope, ["demo", "work"])).toEqual({
+    flagged: true,
+    exclude_trash_spam: true,
+    accounts: ["demo", "work"],
+  });
+
+  c.selectSmart("attachments");
+  expect(scopeTitle(c.state.scope)).toBe("带附件");
+  expect(scopeContext(c)).toMatchObject({
+    name: "带附件",
+    accounts: undefined,
+    label: "全部账户 / 带附件",
+  });
+  expect(queryOf(c.state.scope, ["demo", "work"])).toEqual({
+    has_attachments: true,
+    exclude_trash_spam: true,
+    accounts: ["demo", "work"],
+  });
+  expect(bridge.mailbox.queries.at(-1)!.query).toEqual({
+    has_attachments: true,
+    exclude_trash_spam: true,
+    accounts: ["demo"],
+  });
+  expect(bridge.mailbox.queries.at(-1)!.query.search).not.toBe(true);
+
+  // Toggling Unread inside With Attachments keeps quick-view label and excludes trash/spam.
+  filterUnread(c, true);
+  expect(scopeTitle(c.state.scope)).toBe("带附件");
+  expect(scopeContext(c).name).toBe("带附件");
+  expect(bridge.mailbox.queries.at(-1)!.query).toEqual({
+    has_attachments: true,
+    exclude_trash_spam: true,
+    accounts: ["demo"],
+    seen: false,
+  });
+
+  // Searching from With Attachments never leaks exclude_trash_spam into full-text search.
+  searchMail(c, "invoice");
+  const searchReq = bridge.mailbox.queries.at(-1)!.query;
+  expect(searchReq).toEqual({ search: true, query: "invoice" });
+  expect(searchReq).not.toHaveProperty("exclude_trash_spam");
+
+  // Exiting search restores With Attachments → Unread cleanly.
+  searchMail(c, "");
+  expect(c.state.scope).toEqual({
+    kind: "unread",
+    base: { kind: "smart", name: "attachments" },
+  });
 });

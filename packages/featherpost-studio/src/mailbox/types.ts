@@ -23,6 +23,7 @@ export interface MailboxQuery {
   since?: number;
   until?: number;
   has_attachments?: boolean;
+  exclude_trash_spam?: boolean;
   limit?: number;
   before?: UiSummaryCursor;
   after?: UiSummaryCursor;
@@ -113,7 +114,7 @@ export interface MailboxBridge {
   /** 可选：把一封服务器历史邮件拉回本地库并返回完整详情；服务器上已不存在时返回 null。 */
   fetchServerMessage?(account: string, folder: string, uid: string): Promise<UiMessage | null>;
 }
-export type SmartFolder = "inbox" | "all" | "unread" | "starred";
+export type SmartFolder = "inbox" | "all" | "unread" | "starred" | "attachments";
 export type ListScope =
   | { kind: "smart"; name: SmartFolder; group?: { id: string; name: string; accounts: string[] } }
   | { kind: "folder"; account: string; folder: string; title: string };

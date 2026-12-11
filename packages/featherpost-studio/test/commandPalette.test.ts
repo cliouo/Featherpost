@@ -702,4 +702,247 @@ describe("Global ⌘K Command Palette", () => {
     expect(enOption).toBeDefined();
     expect(enOption.getAttribute("aria-disabled")).toBe("true");
   });
+
+  it("renders Starred & With Attachments quick views in Standard and Unified sidebar layouts without count badges, renders dedicated empty states, and supports ⌘K bilingual search + leave-guard", async () => {
+    const app = createStudioHarness();
+    for (const req of app.bridge.folderRequests) {
+      req.d.resolve([folder("INBOX", "inbox", 3), folder("Archive", "archive")]);
+    }
+    app.bridge.mailbox.queries[0]?.d.resolve({ messages: [], total: 0 });
+    await act(async () => {
+      await flush();
+    });
+    await flushPaint();
+
+    // 1. Standard layout: 全部收件箱 (badge) → 已星标 (no badge) → 带附件 (no badge).
+    const readSmartNav = () =>
+      Array.from(
+        app.container.querySelectorAll<HTMLButtonElement>(
+          "nav.smart-folders button.side-link",
+        ),
+      ).map((btn) => ({
+        text: btn.querySelector("span")?.textContent ?? "",
+        hasBadge: btn.querySelector("small") !== null,
+        active: btn.classList.contains("is-active"),
+        button: btn,
+      }));
+
+    const standardItems = readSmartNav();
+    expect(standardItems.map((i) => i.text)).toEqual([
+      "全部收件箱",
+      "已星标",
+      "带附件",
+    ]);
+    expect(standardItems.map((i) => i.hasBadge)).toEqual([true, false, false]);
+
+    // Click 已星标 -> dedicated Starred empty state & active nav state.
+    act(() => {
+      standardItems[1]!.button.click();
+    });
+    app.bridge.mailbox.queries.at(-1)?.d.resolve({ messages: [], total: 0 });
+    await act(async () => {
+      await flush();
+    });
+    await flushPaint();
+    expect(app.mailbox.state.scope).toEqual({ kind: "smart", name: "starred" });
+    expect(readSmartNav().map((i) => i.active)).toEqual([false, true, false]);
+    expect(app.container.querySelector(".empty-list h2")?.textContent).toBe(
+      "没有已星标邮件",
+    );
+
+    // Click 带附件 -> dedicated With Attachments empty state & active nav state.
+    act(() => {
+      standardItems[2]!.button.click();
+    });
+    app.bridge.mailbox.queries.at(-1)?.d.resolve({ messages: [], total: 0 });
+    await act(async () => {
+      await flush();
+    });
+    await flushPaint();
+    expect(app.mailbox.state.scope).toEqual({
+      kind: "smart",
+      name: "attachments",
+    });
+    expect(readSmartNav().map((i) => i.active)).toEqual([false, false, true]);
+    expect(app.container.querySelector(".empty-list h2")?.textContent).toBe(
+      "没有带附件的邮件",
+    );
+
+    // Switch to English -> dedicated English empty states render.
+    act(() => {
+      applyEffectiveLocales(["en-US"]);
+    });
+    await flushPaint();
+    expect(app.container.querySelector(".empty-list h2")?.textContent).toBe(
+      "No messages with attachments",
+    );
+    act(() => {
+      app.mailbox.selectSmart("starred");
+    });
+    app.bridge.mailbox.queries.at(-1)?.d.resolve({ messages: [], total: 0 });
+    await act(async () => {
+      await flush();
+    });
+    await flushPaint();
+    expect(app.container.querySelector(".empty-list h2")?.textContent).toBe(
+      "No starred messages",
+    );
+    act(() => {
+      applyEffectiveLocales([]);
+    });
+    await flushPaint();
+
+    // 2. Switch to Unified layout via ⌘K -> 全部收件箱 (badge) → 未读 (badge) → 已星标 (no badge) → 带附件 (no badge).
+    keydown(window, "k", { metaKey: true });
+    await flushPaint();
+    setInputValue(getPaletteInput()!, "视图：统一收件");
+    await flushTimers();
+    keydown(getPaletteInput()!, "Enter");
+    await flushPaint();
+
+    const unifiedItems = readSmartNav();
+    expect(unifiedItems.map((i) => i.text)).toEqual([
+      "全部收件箱",
+      "未读",
+      "已星标",
+      "带附件",
+    ]);
+    expect(unifiedItems.map((i) => i.hasBadge)).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+
+    // Click 未读 in Unified layout, then 带附件.
+    act(() => {
+      unifiedItems[1]!.button.click();
+    });
+    app.bridge.mailbox.queries.at(-1)?.d.resolve({ messages: [], total: 0 });
+    await act(async () => {
+      await flush();
+    });
+    await flushPaint();
+    expect(readSmartNav().map((i) => i.active)).toEqual([
+      false,
+      true,
+      false,
+      false,
+    ]);
+
+    act(() => {
+      readSmartNav()[3]!.button.click();
+    });
+    app.bridge.mailbox.queries.at(-1)?.d.resolve({ messages: [], total: 0 });
+    await act(async () => {
+      await flush();
+    });
+    await flushPaint();
+    expect(readSmartNav().map((i) => i.active)).toEqual([
+      false,
+      false,
+      false,
+      true,
+    ]);
+
+    // 3. Catalog order puts maild.mailbox.open-attachments right after maild.mailbox.open-starred.
+    const catalog = buildCommandPaletteCatalog({
+      host: app.host,
+      mailbox: app.mailbox,
+      view: "unified",
+      language: app.language,
+      focusSearch: () => {},
+      focusSidebarFilter: () => {},
+      changeView: () => {},
+      openMailbox: () => {},
+      openSettingsSection: () => {},
+    });
+    const navIds =
+      catalog.groups
+        .find((group) => group.id === "navigation")
+        ?.items.map((item) => item.id) ?? [];
+    expect(navIds.indexOf("maild.mailbox.open-attachments")).toBe(
+      navIds.indexOf("maild.mailbox.open-starred") + 1,
+    );
+
+    // 4. ⌘K bilingual search finds "打开带附件" with Chinese "带附件" and English "attachments" / "files".
+    act(() => {
+      app.mailbox.selectSmart("inbox");
+    });
+    await act(async () => {
+      await flush();
+    });
+
+    keydown(window, "k", { metaKey: true });
+    await flushPaint();
+    setInputValue(getPaletteInput()!, "带附件");
+    await flushTimers();
+    expect(
+      getPaletteOptions().some((el) => el.textContent?.includes("打开带附件")),
+    ).toBe(true);
+
+    setInputValue(getPaletteInput()!, "attachments");
+    await flushTimers();
+    expect(
+      getPaletteOptions().some((el) => el.textContent?.includes("打开带附件")),
+    ).toBe(true);
+
+    setInputValue(getPaletteInput()!, "files");
+    await flushTimers();
+    expect(
+      getPaletteOptions().some((el) => el.textContent?.includes("打开带附件")),
+    ).toBe(true);
+    keydown(getPaletteInput()!, "Enter");
+    await flushTimers();
+    expect(getPaletteDialog()).toBeNull();
+    expect(app.mailbox.state.scope).toEqual({
+      kind: "smart",
+      name: "attachments",
+    });
+
+    // 5. Dirty-settings leave-guard protects maild.mailbox.open-attachments.
+    act(() => {
+      app.host.openView(SETTINGS_VIEW);
+      app.settings.activate("maild.settings.network");
+    });
+    await act(async () => {
+      await flush();
+    });
+    act(() => {
+      app.settings.store.patch({
+        proxyDraft: {
+          mode: "custom",
+          protocol: "socks5",
+          host: "127.0.0.1",
+          port: "1080",
+          authEnabled: false,
+          username: "",
+          password: "",
+          clearPassword: false,
+          bypassText: "",
+        },
+        proxyBaseline: JSON.stringify({
+          mode: "direct",
+          protocol: "http",
+          host: "",
+          port: "",
+          authEnabled: false,
+          username: "",
+          password: "",
+          clearPassword: false,
+          bypassText: "",
+        }),
+      });
+    });
+    const queriesBefore = app.bridge.mailbox.queries.length;
+    act(() => {
+      app.host.execute("maild.mailbox.open-attachments");
+    });
+    expect(app.settings.store.getSnapshot().confirm).not.toBeNull();
+    expect(app.bridge.mailbox.queries.length).toBe(queriesBefore);
+    act(() => {
+      app.settings.cancelConfirmation();
+    });
+    expect(app.host.state.getSnapshot().activeViewId).toBe(SETTINGS_VIEW);
+  });
 });

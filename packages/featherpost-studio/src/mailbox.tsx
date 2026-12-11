@@ -332,6 +332,26 @@ export function studioMailbox(
         execute: () => openMailboxAndRun(() => controller.selectSmart("starred")),
       },
       {
+        id: "maild.mailbox.open-attachments",
+        get title() {
+          return m.mailbox_command_open_attachments();
+        },
+        get description() {
+          return m.mailbox_command_open_attachments_description();
+        },
+        get keywords() {
+          return bilingualKeywords(
+            m.mailbox_command_open_attachments,
+            m.mailbox_command_open_attachments_keywords,
+          );
+        },
+        risk: "read",
+        icon: "paperclip",
+        locations: ["navigation", "palette"],
+        order: 35,
+        execute: () => openMailboxAndRun(() => controller.selectSmart("attachments")),
+      },
+      {
         id: "maild.mailbox.open-activity",
         get title() {
           return m.mailbox_command_open_activity();

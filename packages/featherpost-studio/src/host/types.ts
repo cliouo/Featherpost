@@ -56,7 +56,7 @@ export interface HostScopeSummary {
   account?: string;
   accounts?: readonly string[];
   folder?: string;
-  smartFolder?: 'inbox' | 'all' | 'unread' | 'starred';
+  smartFolder?: 'inbox' | 'all' | 'unread' | 'starred' | 'attachments';
   groupId?: string;
   groupName?: string;
   unreadOnly?: boolean;

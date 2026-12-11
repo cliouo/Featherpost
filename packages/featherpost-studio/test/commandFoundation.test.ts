@@ -340,6 +340,7 @@ describe("PR 1：内置命令元数据、活动邮箱作用域与目标重查", 
         "maild.mailbox.filter-unread",
         "maild.mailbox.move",
         "maild.mailbox.open-activity",
+        "maild.mailbox.open-attachments",
         "maild.mailbox.open-inbox",
         "maild.mailbox.open-starred",
         "maild.mailbox.retranslate",
@@ -382,6 +383,10 @@ describe("PR 1：内置命令元数据、活动邮箱作用域与目标重查", 
         "keyboard",
       );
       expect(app.host.registry.findCommand("maild.mailbox.delete")?.risk).toBe("destructive");
+      expect(app.host.registry.findCommand("maild.mailbox.open-attachments")?.icon).toBe(
+        "paperclip",
+      );
+      expect(app.host.registry.findCommand("maild.mailbox.open-attachments")?.risk).toBe("read");
       expect(app.host.registry.findCommand("maild.settings.add-account")?.risk).toBe("stage");
     } finally {
       app.dispose();
