@@ -24,8 +24,8 @@ use maild_client::{
     TransportReceiveRequest, TransportReceiveResponse,
 };
 use maild_proxy::{
-    ConnectOptions, ProxyConnector, ProxyError, ProxyErrorKind, ProxyStream, ProxyTarget,
-    TargetScheme,
+    ConnectOptions, NetworkPowerDebouncer, NetworkPowerEvent, NetworkPowerWatcher, ProxyConnector,
+    ProxyError, ProxyErrorKind, ProxyStream, ProxyTarget, TargetScheme,
 };
 use mailparse::{parse_mail, MailHeaderMap};
 use serde::Deserialize;
@@ -463,6 +463,9 @@ fn default_initial_sync_limit() -> usize {
 pub const DEFAULT_INITIAL_SYNC_LIMIT: usize = 200;
 /// 一条 `UID FETCH (UID FLAGS BODY.PEEK[])` 最多携带的 UID 数（ADR-0041 决策 1）。
 pub const FETCH_BATCH_SIZE: usize = 50;
+/// 仅当 `RFC822.SIZE` 超过此阈值（512 KiB）时才启用 `BODYSTRUCTURE` 选择性抓取，
+/// 常规小邮件保持 1-RTT 直接 `BODY.PEEK[]`（避免额外 RTT 与 QQ/163 怪癖暴露）。
+pub const SELECTIVE_FETCH_THRESHOLD_BYTES: u32 = 512 * 1024;
 /// 冷启动发生截断时，只有最新这么多封走实时通知链路，其余直接静默落库。
 const COLD_START_NOTIFY_TAIL: usize = 5;
 /// 每个文件夹会话内去重环的容量：只为吸收 IDLE 唤醒重叠，不是历史记录。
@@ -575,11 +578,15 @@ struct ReceiveInner {
     search_rx: tokio::sync::Mutex<mpsc::Receiver<ServerSearchRequest>>,
     /// 「立即同步」计数（ADR-0041 决策 4）：打断 IDLE / 轮询等待 / 断线退避睡眠。
     sync_wake: watch::Sender<u64>,
+    /// 触发下一轮周期性次级文件夹 sweep（不重置 `reconciled`，用于确定性验证 `LIST-STATUS` 门控）。
+    sweep_wake: watch::Sender<u64>,
     manual_sync: Mutex<Option<ManualSync>>,
     inbox_folders: Mutex<Option<InboxFolders>>,
     /// 按需单封拉取的投递口（ADR-0041 决策 4），与 `search` 同构。
     fetch: mpsc::Sender<FetchByUidRequest>,
     fetch_rx: tokio::sync::Mutex<mpsc::Receiver<FetchByUidRequest>>,
+    /// 曾触发 wire 级 `BODYSTRUCTURE` 解析故障的 `(folder, uid)` 集合（跨重连保留、有界防无限循环）。
+    bodystructure_skip_uids: Mutex<std::collections::HashSet<(String, u32)>>,
 }
 
 struct ManualSync {
@@ -639,6 +646,9 @@ const DATA_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_INFLIGHT_GRACE: Duration = Duration::from_secs(2);
 /// `LOGOUT` 优雅挥手上限。
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(2);
+/// 休眠唤醒 / 网络切换后探活（IDLE `DONE` 与 `NOOP`）的短超时：半开连接在 1.5s 内即判死重建，
+/// 避免挂死 240–300s。
+const NETWORK_WAKE_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 单次 IDLE 的最长等待：RFC 2177 建议 ≤29 分钟续期，留余量取 25 分钟。
 const IDLE_RENEW_INTERVAL: Duration = Duration::from_secs(25 * 60);
 /// TCP keepalive 空闲探测起点已迁入 `maild-proxy::tunnel`（ADR-0041 决策 3）。
@@ -659,6 +669,7 @@ struct StageTimeouts {
     control_command: Duration,
     data_inactivity: Duration,
     shutdown_grace: Duration,
+    network_wake_probe: Duration,
     /// `None` = 用 provider 模块的反向调用预算。
     provider_call: Option<Duration>,
 }
@@ -673,6 +684,7 @@ const STAGE_TIMEOUTS: StageTimeouts = StageTimeouts {
     control_command: CONTROL_COMMAND_TIMEOUT,
     data_inactivity: DATA_INACTIVITY_TIMEOUT,
     shutdown_grace: SHUTDOWN_INFLIGHT_GRACE,
+    network_wake_probe: NETWORK_WAKE_PROBE_TIMEOUT,
     provider_call: None,
 };
 
@@ -707,6 +719,7 @@ impl Receive {
         // 容量 1：同一时刻只允许一次服务器检索在途，第二次立刻得到明确拒绝而不是排队。
         let (search, search_rx) = mpsc::channel(1);
         let (sync_wake, _) = watch::channel(0);
+        let (sweep_wake, _) = watch::channel(0);
         let (fetch, fetch_rx) = mpsc::channel(FETCH_BY_UID_QUEUE);
         Receive {
             inner: Arc::new(ReceiveInner {
@@ -715,10 +728,12 @@ impl Receive {
                 search,
                 search_rx: tokio::sync::Mutex::new(search_rx),
                 sync_wake,
+                sweep_wake,
                 manual_sync: Mutex::new(None),
                 inbox_folders: Mutex::new(None),
                 fetch,
                 fetch_rx: tokio::sync::Mutex::new(fetch_rx),
+                bodystructure_skip_uids: Mutex::new(std::collections::HashSet::new()),
                 state: Mutex::new(AccountStateInfo::plain(account, AccountStateKind::Connecting)),
                 online,
                 shutdown,
@@ -933,6 +948,36 @@ impl Receive {
         self.inner.sync_wake.subscribe()
     }
 
+    /// 触发一次周期性次级文件夹 sweep（走 `LIST-STATUS` 门控而不重置会话内首轮对账状态）。
+    pub fn trigger_secondary_sweep(&self) {
+        if self.is_reauth_required() {
+            return;
+        }
+        self.inner
+            .sweep_wake
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    fn sweep_rx(&self) -> watch::Receiver<u64> {
+        self.inner.sweep_wake.subscribe()
+    }
+
+    fn should_skip_bodystructure(&self, folder: &str, uid: u32) -> bool {
+        self.inner
+            .bodystructure_skip_uids
+            .lock()
+            .unwrap()
+            .contains(&(folder.to_string(), uid))
+    }
+
+    fn mark_bodystructure_skip(&self, folder: &str, uid: u32) {
+        let mut guard = self.inner.bodystructure_skip_uids.lock().unwrap();
+        if guard.len() >= SESSION_DEDUP_CAPACITY {
+            guard.clear();
+        }
+        guard.insert((folder.to_string(), uid));
+    }
+
     /// 在收信循环那条连接上按需拉取一封邮件的完整报文并幂等落库（ADR-0041 决策 4）。
     ///
     /// 冷启动只同步最新一段窗口，更早的历史经服务器检索定位后由这里补齐。服务器上该 UID
@@ -965,12 +1010,182 @@ impl Receive {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct MacosWorkspaceWakeObserver {
+    observer: objc2::rc::Retained<
+        objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>,
+    >,
+}
+
+// SAFETY: Apple documents `NSNotificationCenter::removeObserver` as thread-safe.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacosWorkspaceWakeObserver {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for MacosWorkspaceWakeObserver {}
+
+#[cfg(target_os = "macos")]
+impl MacosWorkspaceWakeObserver {
+    fn start(on_wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        use std::ptr::NonNull;
+
+        use block2::RcBlock;
+        use objc2_app_kit::{NSWorkspace, NSWorkspaceDidWakeNotification};
+        use objc2_foundation::NSNotification;
+
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+            (on_wake)();
+        });
+        // SAFETY: `NSWorkspaceDidWakeNotification` is a valid static notification name and
+        // `block` is copied/retained by `NSNotificationCenter` until `removeObserver` in `Drop`.
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        Self { observer }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosWorkspaceWakeObserver {
+    fn drop(&mut self) {
+        let center = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
+        // SAFETY: `self.observer` is the opaque Objective-C observer token returned by
+        // `addObserverForName_object_queue_usingBlock`.
+        let obj: &objc2::runtime::AnyObject = unsafe {
+            &*std::ptr::from_ref(&*self.observer).cast::<objc2::runtime::AnyObject>()
+        };
+        unsafe { center.removeObserver(obj) };
+    }
+}
+
+/// 跨平台系统休眠唤醒与网络接口切换广播服务：所有账户共享 1 份 OS 监听与防抖器。
+pub struct NetworkWakeService {
+    tx: Arc<watch::Sender<(u64, NetworkPowerEvent)>>,
+    debouncer: Option<Arc<NetworkPowerDebouncer>>,
+    watcher: Mutex<Option<NetworkPowerWatcher>>,
+    #[cfg(target_os = "macos")]
+    ns_wake_observer: Mutex<Option<MacosWorkspaceWakeObserver>>,
+}
+
+impl Service for NetworkWakeService {
+    fn name(&self) -> &'static str {
+        "receive.network_wake"
+    }
+}
+
+impl NetworkWakeService {
+    /// 测试或受控场景用：不挂载真实 OS watcher，按指定防抖窗口合并模拟突发事件。
+    pub fn new_manual(debounce: Duration) -> Arc<Self> {
+        let (tx, _) = watch::channel((0u64, NetworkPowerEvent::NetworkChanged));
+        let tx = Arc::new(tx);
+        let emit_tx = Arc::clone(&tx);
+        let debouncer = NetworkPowerDebouncer::new(
+            debounce,
+            Arc::new(move |event| {
+                emit_tx.send_modify(|(seq, last)| {
+                    *seq = seq.wrapping_add(1);
+                    *last = event;
+                });
+            }),
+        );
+        Arc::new(Self {
+            tx,
+            debouncer: Some(debouncer),
+            watcher: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            ns_wake_observer: Mutex::new(None),
+        })
+    }
+
+    /// 生产路径：启动跨平台 `NetworkPowerWatcher`（macOS `IPv4`/`IPv6` + IOKit + `NSWorkspaceDidWakeNotification`；
+    /// Windows `NotifyIpInterfaceChange` + `WM_POWERBROADCAST`）并在 `Context` 卸载时自动停止。
+    pub fn start_system(ctx: &Context) -> Arc<Self> {
+        let (tx, _) = watch::channel((0u64, NetworkPowerEvent::NetworkChanged));
+        let tx = Arc::new(tx);
+        let emit_tx = Arc::clone(&tx);
+        let watcher = NetworkPowerWatcher::start(Arc::new(move |event| {
+            emit_tx.send_modify(|(seq, last)| {
+                *seq = seq.wrapping_add(1);
+                *last = event;
+            });
+        }));
+        let service = Arc::new(Self {
+            tx,
+            debouncer: None,
+            watcher: Mutex::new(Some(watcher)),
+            #[cfg(target_os = "macos")]
+            ns_wake_observer: Mutex::new(None),
+        });
+
+        #[cfg(target_os = "macos")]
+        {
+            let weak = Arc::downgrade(&service);
+            let observer = MacosWorkspaceWakeObserver::start(Arc::new(move || {
+                if let Some(svc) = weak.upgrade() {
+                    svc.trigger(NetworkPowerEvent::SystemWake);
+                }
+            }));
+            *service.ns_wake_observer.lock().unwrap() = Some(observer);
+        }
+
+        let teardown = Arc::downgrade(&service);
+        let _ = ctx.try_effect_sync(move || {
+            if let Some(svc) = teardown.upgrade() {
+                svc.stop();
+            }
+        });
+        service
+    }
+
+    /// 注入一次原始网络/唤醒事件（经防抖窗口合并后广播给所有已订阅的 IMAP 会话）。
+    pub fn trigger(&self, event: NetworkPowerEvent) {
+        if let Some(watcher) = self.watcher.lock().unwrap().as_ref() {
+            watcher.notify_external(event);
+            return;
+        }
+        if let Some(debouncer) = self.debouncer.as_ref() {
+            debouncer.trigger(event);
+            return;
+        }
+        self.tx.send_modify(|(seq, last)| {
+            *seq = seq.wrapping_add(1);
+            *last = event;
+        });
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<(u64, NetworkPowerEvent)> {
+        self.tx.subscribe()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.tx.borrow().0
+    }
+
+    pub fn stop(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.ns_wake_observer.lock().unwrap().take();
+        }
+        self.watcher.lock().unwrap().take();
+        if let Some(debouncer) = self.debouncer.as_ref() {
+            debouncer.stop();
+        }
+    }
+}
+
 /// 断线退避睡眠结束原因。
 enum BackoffWake {
     /// 到期或手动同步唤醒。
     Retry,
     /// 代理配置或系统代理变化：应清零退避计数并立刻按新代理重连。
     ProxyChanged,
+    /// 系统休眠唤醒或网络接口切换：应清零退避计数并立刻重连。
+    NetworkChanged,
     /// OAuth 授权被撤销：立即停止重连循环，等待关断或重授权。
     ReauthRequired,
     /// 收到关断信号。
@@ -982,6 +1197,7 @@ enum BackoffWake {
 enum ServeExit {
     Shutdown,
     ProxyChanged,
+    NetworkChanged,
     ReauthRequired,
 }
 
@@ -996,11 +1212,27 @@ async fn wait_proxy_changed(proxy_rx: &mut Option<watch::Receiver<u64>>) {
     }
 }
 
-/// 断线退避睡眠（可被关断、手动同步或代理变化立即打断）。
+async fn wait_network_wake(
+    network_rx: &mut Option<watch::Receiver<(u64, NetworkPowerEvent)>>,
+) -> NetworkPowerEvent {
+    match network_rx.as_mut() {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                std::future::pending::<NetworkPowerEvent>().await
+            } else {
+                rx.borrow_and_update().1
+            }
+        }
+        None => std::future::pending::<NetworkPowerEvent>().await,
+    }
+}
+
+/// 断线退避睡眠（可被关断、手动同步、代理变化或网络/休眠唤醒立即打断）。
 impl Receive {
     async fn backoff_sleep(&self, delay: Duration) -> bool {
         !matches!(
-            self.backoff_sleep_with_proxy(delay, &mut None).await,
+            self.backoff_sleep_with_proxy(delay, &mut None, &mut None)
+                .await,
             BackoffWake::Shutdown
         )
     }
@@ -1009,6 +1241,7 @@ impl Receive {
         &self,
         delay: Duration,
         proxy_rx: &mut Option<watch::Receiver<u64>>,
+        network_rx: &mut Option<watch::Receiver<(u64, NetworkPowerEvent)>>,
     ) -> BackoffWake {
         let mut shutdown_rx = self.shutdown_rx();
         let mut reauth_rx = self.reauth_rx();
@@ -1026,6 +1259,7 @@ impl Receive {
             _ = tokio::time::sleep(delay) => BackoffWake::Retry,
             _ = sync_rx.changed() => BackoffWake::Retry,
             _ = wait_proxy_changed(proxy_rx) => BackoffWake::ProxyChanged,
+            _ = wait_network_wake(network_rx) => BackoffWake::NetworkChanged,
             _ = reauth_rx.changed() => BackoffWake::ReauthRequired,
             _ = shutdown_rx.changed() => BackoffWake::Shutdown,
         };
@@ -1122,6 +1356,9 @@ async fn run_loop(
     let mut proxy_rx = ctx
         .get::<crate::proxy_preference::ProxyService>()
         .map(|service| service.subscribe_generation());
+    let mut network_rx = ctx
+        .get::<NetworkWakeService>()
+        .map(|service| service.subscribe());
     loop {
         if receive.is_shutdown() {
             return;
@@ -1138,8 +1375,11 @@ async fn run_loop(
         receive.set_state(&ctx, state);
         first = false;
 
-        // 在每次尝试建立连接前消费当前代理代号，确保连接期间若代理变更能立即唤醒重连。
+        // 在每次尝试建立连接前消费当前代理与网络/唤醒代号，确保连接期间变更能立即唤醒恢复。
         if let Some(rx) = proxy_rx.as_mut() {
+            rx.borrow_and_update();
+        }
+        if let Some(rx) = network_rx.as_mut() {
             rx.borrow_and_update();
         }
 
@@ -1180,27 +1420,42 @@ async fn run_loop(
                     delay = delay.max(retry_after);
                 }
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                match receive.backoff_sleep_with_proxy(delay, &mut proxy_rx).await {
+                match receive
+                    .backoff_sleep_with_proxy(delay, &mut proxy_rx, &mut network_rx)
+                    .await
+                {
                     BackoffWake::Shutdown => return,
                     BackoffWake::ReauthRequired => {
                         receive.wait_for_shutdown_only().await;
                         return;
                     }
-                    BackoffWake::ProxyChanged => consecutive_failures = 0,
+                    BackoffWake::ProxyChanged | BackoffWake::NetworkChanged => {
+                        consecutive_failures = 0;
+                    }
                     BackoffWake::Retry => {}
                 }
                 continue;
             }
         };
 
-        match serve(&cfg, &ctx, &receive, scheduler.as_ref(), secret, &mut proxy_rx).await {
+        match serve(
+            &cfg,
+            &ctx,
+            &receive,
+            scheduler.as_ref(),
+            secret,
+            &mut proxy_rx,
+            &mut network_rx,
+        )
+        .await
+        {
             Ok(ServeExit::Shutdown) => return, // 正常关断
             Ok(ServeExit::ReauthRequired) => {
                 receive.wait_for_shutdown_only().await;
                 return;
             }
-            Ok(ServeExit::ProxyChanged) => {
-                // 代理偏好或系统代理变化：优雅断开旧连接后立刻重连，不退避。
+            Ok(ServeExit::ProxyChanged | ServeExit::NetworkChanged) => {
+                // 代理变更或休眠唤醒/切网后探活失效：立刻清零退避重建连接，不等待 5–300s 退避。
                 consecutive_failures = 0;
                 receive.set_online(false);
                 continue;
@@ -1223,13 +1478,18 @@ async fn run_loop(
                 eprintln!("[maild/receive] 账户 {}: {e}", cfg.account);
                 let delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                match receive.backoff_sleep_with_proxy(delay, &mut proxy_rx).await {
+                match receive
+                    .backoff_sleep_with_proxy(delay, &mut proxy_rx, &mut network_rx)
+                    .await
+                {
                     BackoffWake::Shutdown => return,
                     BackoffWake::ReauthRequired => {
                         receive.wait_for_shutdown_only().await;
                         return;
                     }
-                    BackoffWake::ProxyChanged => consecutive_failures = 0,
+                    BackoffWake::ProxyChanged | BackoffWake::NetworkChanged => {
+                        consecutive_failures = 0;
+                    }
                     BackoffWake::Retry => {}
                 }
             }
@@ -1346,6 +1606,8 @@ async fn negotiate_capabilities_and_id(
                 uidplus: capabilities.has_str("UIDPLUS"),
                 condstore: capabilities.has_str("CONDSTORE"),
                 qresync: false,
+                list_status: capabilities.has_str("LIST-STATUS"),
+                special_use: capabilities.has_str("SPECIAL-USE"),
             },
             capabilities.has_str("ID"),
             capabilities.has_str("QRESYNC"),
@@ -1440,6 +1702,7 @@ async fn serve(
     scheduler: Option<&Scheduler>,
     secret: SecretBuffer,
     proxy_rx: &mut Option<watch::Receiver<u64>>,
+    network_rx: &mut Option<watch::Receiver<(u64, NetworkPowerEvent)>>,
 ) -> Result<ServeExit, ReceiveError> {
     let connector = ctx
         .get::<crate::proxy_preference::ProxyService>()
@@ -1514,6 +1777,7 @@ async fn serve(
     }
 
     let mut sync_rx = receive.sync_rx();
+    let mut sweep_rx = receive.sweep_rx();
     if receive.has_queued_manual_sync() {
         sync_rx.mark_changed();
     }
@@ -1531,6 +1795,7 @@ async fn serve(
         initial_sync_limit: cfg.initial_sync_limit,
         folders: HashMap::new(),
         selected: None,
+        secondary_sweep_done: false,
     };
     let mut shutdown_rx = receive.shutdown_rx();
     let mut reauth_rx = receive.reauth_rx();
@@ -1551,7 +1816,8 @@ async fn serve(
             }
             sync.sync_folder(&mut session, &targets[0]).await?;
             if tokio::time::Instant::now() >= next_sweep {
-                sync.sweep_secondary_folders(&mut session, &targets).await?;
+                sync.sweep_secondary_folders(&mut session, &mut targets, false)
+                    .await?;
                 next_sweep = tokio::time::Instant::now() + sweep_interval;
             }
             // 写队列在 IDLE 之间的间隙执行：读写因此天然串行，
@@ -1619,6 +1885,11 @@ async fn serve(
                     drop(stop);
                     session = finish_idle(idle, &activity).await?;
                 }
+                _ = sweep_rx.changed() => {
+                    drop(stop);
+                    session = finish_idle(idle, &activity).await?;
+                    next_sweep = tokio::time::Instant::now();
+                }
                 _ = sync_rx.changed() => {
                     drop(stop);
                     session = finish_idle(idle, &activity).await?;
@@ -1657,6 +1928,24 @@ async fn serve(
                         let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                     }
                     return Ok(ServeExit::ProxyChanged);
+                }
+                _event = wait_network_wake(network_rx) => {
+                    drop(stop);
+                    let probe_timeout = stage_timeouts().network_wake_probe;
+                    match finish_idle_with_timeout(idle, &activity, probe_timeout).await {
+                        Ok(recovered) => {
+                            session = recovered;
+                            if probe_session_noop(&mut session, &activity, receive, probe_timeout)
+                                .await
+                                .is_err()
+                            {
+                                return Ok(ServeExit::NetworkChanged);
+                            }
+                        }
+                        Err(_) => {
+                            return Ok(ServeExit::NetworkChanged);
+                        }
+                    }
                 }
                 _ = reauth_rx.changed() => {
                     drop(stop);
@@ -1759,6 +2048,10 @@ async fn serve(
                     .await?;
                     false
                 }
+                _ = sweep_rx.changed() => {
+                    next_sweep = tokio::time::Instant::now();
+                    true
+                }
                 request = search_rx.recv() => {
                     if let Some(request) = request {
                         serve_server_search(
@@ -1788,6 +2081,16 @@ async fn serve(
                     let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                     return Ok(ServeExit::ProxyChanged);
                 }
+                _event = wait_network_wake(network_rx) => {
+                    let probe_timeout = stage_timeouts().network_wake_probe;
+                    if probe_session_noop(&mut session, &activity, receive, probe_timeout)
+                        .await
+                        .is_err()
+                    {
+                        return Ok(ServeExit::NetworkChanged);
+                    }
+                    true
+                }
                 _ = shutdown_rx.changed() => {
                     let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                     return Ok(ServeExit::Shutdown);
@@ -1798,7 +2101,8 @@ async fn serve(
             }
             sync.sync_folder(&mut session, &targets[0]).await?;
             if tokio::time::Instant::now() >= next_sweep {
-                sync.sweep_secondary_folders(&mut session, &targets).await?;
+                sync.sweep_secondary_folders(&mut session, &mut targets, false)
+                    .await?;
                 next_sweep = tokio::time::Instant::now() + sweep_interval;
             }
             drain_pending_ops(
@@ -1820,7 +2124,15 @@ async fn finish_idle(
     idle: async_imap::extensions::idle::Handle<Conn>,
     activity: &IoActivity,
 ) -> Result<async_imap::Session<Conn>, ReceiveError> {
-    tokio::time::timeout(stage_timeouts().idle_done, idle.done())
+    finish_idle_with_timeout(idle, activity, stage_timeouts().idle_done).await
+}
+
+async fn finish_idle_with_timeout(
+    idle: async_imap::extensions::idle::Handle<Conn>,
+    activity: &IoActivity,
+    timeout: Duration,
+) -> Result<async_imap::Session<Conn>, ReceiveError> {
+    tokio::time::timeout(timeout, idle.done())
         .await
         .map_err(|_| {
             activity.mark_poisoned();
@@ -1831,6 +2143,19 @@ async fn finish_idle(
             )
         })?
         .map_err(stage(AccountDetailCode::IdleFailed, "IDLE done 失败"))
+}
+
+/// 休眠唤醒 / 网络切换后发 `NOOP` 短超时探活：存活则立即继续补同步，失败或超时则作废重建。
+async fn probe_session_noop(
+    session: &mut async_imap::Session<Conn>,
+    activity: &IoActivity,
+    receive: &Receive,
+    timeout: Duration,
+) -> Result<(), ReceiveError> {
+    with_control_timeout(activity, receive, timeout, session.noop())
+        .await
+        .map_err(fixed(AccountDetailCode::SyncFailed, "休眠唤醒 NOOP 探活超时"))?
+        .map_err(sync_stage("休眠唤醒 NOOP 探活失败"))
 }
 
 /// 丢弃积压的未请求响应（只为释放内存；新邮件由 IDLE / 增量同步发现）。
@@ -2263,8 +2588,323 @@ async fn fetch_condstore_vanished(
     ))
 }
 
+/// 单次因果波最多合并的 `Flag` pending_ops 条数（`Move`/`Append` 始终单条执行，P1-19）。
+const MAX_FLAG_OP_WAVE: usize = 256;
+
+fn flag_sort_key(flag: crate::pending::MessageFlag) -> u8 {
+    match flag {
+        crate::pending::MessageFlag::Seen => 0,
+        crate::pending::MessageFlag::Flagged => 1,
+        crate::pending::MessageFlag::Answered => 2,
+        crate::pending::MessageFlag::Deleted => 3,
+    }
+}
+
+#[derive(Debug)]
+struct CoalescedFlagTarget {
+    uid: u32,
+    flag: crate::pending::MessageFlag,
+    final_value: bool,
+    /// 该 `(uid, flag)` 在本波内按 `op.id` 升序排列的原始 op 列表。
+    ops: Vec<PendingOp>,
+}
+
+#[derive(Debug)]
+struct FlagWaveChunk {
+    flag: crate::pending::MessageFlag,
+    value: bool,
+    uid_set: String,
+    targets: Vec<CoalescedFlagTarget>,
+}
+
+/// 将同一 `(account, folder)` 因果波内的 `Flag` op 合并为最小数量的压缩 UID-set 命令块：
+/// - 对同一 `(uid, flag)` 的多次/相反操作（如 `Seen -> Unseen`）严格保留最终意图；
+/// - 相同 `(flag, value)` 的不同 UID 按连续区间压缩（如 `1:50`）并分块 `<= max_chunk_bytes`。
+fn plan_flag_wave_chunks(wave: Vec<PendingOp>, max_chunk_bytes: usize) -> Vec<FlagWaveChunk> {
+    use std::collections::BTreeMap;
+
+    let mut by_uid_flag: BTreeMap<(u32, u8), CoalescedFlagTarget> = BTreeMap::new();
+    for op in wave {
+        let Ok(uid) = op.uid.parse::<u32>() else {
+            continue;
+        };
+        let Some(payload) = op.flag_payload() else {
+            continue;
+        };
+        let key = (uid, flag_sort_key(payload.flag));
+        match by_uid_flag.get_mut(&key) {
+            Some(existing) => {
+                existing.final_value = payload.value;
+                existing.ops.push(op);
+            }
+            None => {
+                by_uid_flag.insert(
+                    key,
+                    CoalescedFlagTarget {
+                        uid,
+                        flag: payload.flag,
+                        final_value: payload.value,
+                        ops: vec![op],
+                    },
+                );
+            }
+        }
+    }
+
+    let mut by_action: BTreeMap<(u8, bool), (crate::pending::MessageFlag, Vec<CoalescedFlagTarget>)> =
+        BTreeMap::new();
+    for target in by_uid_flag.into_values() {
+        let key = (flag_sort_key(target.flag), target.final_value);
+        by_action
+            .entry(key)
+            .or_insert_with(|| (target.flag, Vec::new()))
+            .1
+            .push(target);
+    }
+
+    let mut chunks = Vec::new();
+    for (_, (flag, targets)) in by_action {
+        chunks.extend(pack_flag_targets_into_chunks(
+            flag,
+            targets[0].final_value,
+            targets,
+            max_chunk_bytes,
+        ));
+    }
+    chunks
+}
+
+fn pack_flag_targets_into_chunks(
+    flag: crate::pending::MessageFlag,
+    value: bool,
+    targets: Vec<CoalescedFlagTarget>,
+    max_chunk_bytes: usize,
+) -> Vec<FlagWaveChunk> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let max_bytes = max_chunk_bytes.max(1);
+    let mut runs: Vec<(String, Vec<CoalescedFlagTarget>)> = Vec::new();
+    let mut current_run: Vec<CoalescedFlagTarget> = Vec::new();
+    for target in targets {
+        if let Some(last) = current_run.last() {
+            if target.uid != last.uid.saturating_add(1) {
+                let token = format_uid_run(&current_run);
+                runs.push((token, std::mem::take(&mut current_run)));
+            }
+        }
+        current_run.push(target);
+    }
+    if !current_run.is_empty() {
+        let token = format_uid_run(&current_run);
+        runs.push((token, current_run));
+    }
+
+    let mut chunks = Vec::new();
+    let mut uid_set = String::new();
+    let mut chunk_targets: Vec<CoalescedFlagTarget> = Vec::new();
+    for (token, mut run_targets) in runs {
+        if uid_set.is_empty() {
+            uid_set.push_str(&token);
+            chunk_targets.append(&mut run_targets);
+        } else if uid_set.len() + 1 + token.len() <= max_bytes {
+            uid_set.push(',');
+            uid_set.push_str(&token);
+            chunk_targets.append(&mut run_targets);
+        } else {
+            chunks.push(FlagWaveChunk {
+                flag,
+                value,
+                uid_set: std::mem::take(&mut uid_set),
+                targets: std::mem::take(&mut chunk_targets),
+            });
+            uid_set.push_str(&token);
+            chunk_targets.append(&mut run_targets);
+        }
+    }
+    if !uid_set.is_empty() {
+        chunks.push(FlagWaveChunk {
+            flag,
+            value,
+            uid_set,
+            targets: chunk_targets,
+        });
+    }
+    chunks
+}
+
+fn format_uid_run(run: &[CoalescedFlagTarget]) -> String {
+    let start = run.first().expect("non-empty run").uid;
+    let end = run.last().expect("non-empty run").uid;
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}:{end}")
+    }
+}
+
+fn settle_flag_batch(
+    ctx: &Context,
+    settlements: &[(PendingOp, OpState, String)],
+    requeue_unexecuted: &[PendingOp],
+) {
+    if settlements.is_empty() && requeue_unexecuted.is_empty() {
+        return;
+    }
+    let Some(store) = store_of(ctx) else { return };
+    let borrowed: Vec<(&PendingOp, OpState, &str)> = settlements
+        .iter()
+        .map(|(op, state, detail)| (op, *state, detail.as_str()))
+        .collect();
+    let requeued: Vec<&PendingOp> = requeue_unexecuted.iter().collect();
+    match store.finish_flag_ops_batch(&borrowed, &requeued, now_unix()) {
+        Ok(settled_states) => {
+            for ((op, _, detail), settled) in settlements.iter().zip(settled_states) {
+                if settled != OpState::Done {
+                    crate::diag_log::emit_line(&format!(
+                        "[maild/receive] 账户 {}: op #{} ({}) → {}: {detail}",
+                        op.account,
+                        op.id,
+                        op.kind.as_str(),
+                        settled.as_str()
+                    ));
+                }
+            }
+        }
+        Err(error) => crate::diag_log::emit_line(&format!(
+            "[maild/receive] 批量落定 {} 条 flag op 失败: {error}",
+            settlements.len()
+        )),
+    }
+}
+
+/// 批量执行同一 `(account, folder)` 因果波内的幂等 `Flag` op（P1-19）：
+/// - 单条压缩 `UID STORE <uid_set> ±FLAGS.SILENT (<flag>)`；
+/// - 服务器返回 `NO`/`BAD` 时安全降级为按原始 `op.id` 逐条执行，保留精确 ADR-0027 逐条归因；
+/// - 全部结算在单个 SQLite 事务内原子提交。
+#[allow(clippy::too_many_arguments)]
+async fn execute_flag_wave(
+    session: &mut async_imap::Session<Conn>,
+    ctx: &Context,
+    wave: Vec<PendingOp>,
+    selected: &mut Selected,
+    capabilities: ServerCapabilities,
+    activity: &IoActivity,
+    receive: &Receive,
+) -> Result<(), ReceiveError> {
+    let folder = wave[0].folder.clone();
+    if let Err(error) = select_mailbox(
+        session,
+        selected,
+        &folder,
+        capabilities.condstore,
+        activity,
+        receive,
+    )
+    .await
+    {
+        let (state, detail, fatal) = op_failure(op_select_prefix(&folder), &error);
+        let settlements: Vec<(PendingOp, OpState, String)> = wave
+            .into_iter()
+            .map(|op| (op, state, detail.clone()))
+            .collect();
+        settle_flag_batch(ctx, &settlements, &[]);
+        if let Some(fatal_error) = fatal {
+            return Err(fatal_error);
+        }
+        return Ok(());
+    }
+
+    let chunks = plan_flag_wave_chunks(wave, MAX_UID_SET_CHUNK_BYTES);
+    let mut settlements: Vec<(PendingOp, OpState, String)> = Vec::new();
+    let mut chunks_iter = chunks.into_iter();
+    while let Some(chunk) = chunks_iter.next() {
+        let sign = if chunk.value { "+" } else { "-" };
+        let query = format!("{sign}FLAGS.SILENT ({})", chunk.flag.imap_name());
+        match drain_store(session, &chunk.uid_set, &query, activity, receive).await {
+            Ok(()) => {
+                for target in chunk.targets {
+                    for op in target.ops {
+                        settlements.push((op, OpState::Done, String::new()));
+                    }
+                }
+            }
+            Err(error) => {
+                let (state, detail, fatal) = op_failure(OP_STORE_FAILED, &error);
+                if let Some(fatal_error) = fatal {
+                    for target in chunk.targets {
+                        for op in target.ops {
+                            settlements.push((op, state, detail.clone()));
+                        }
+                    }
+                    let mut unexecuted: Vec<PendingOp> = Vec::new();
+                    for rem in chunks_iter {
+                        for target in rem.targets {
+                            unexecuted.extend(target.ops);
+                        }
+                    }
+                    settle_flag_batch(ctx, &settlements, &unexecuted);
+                    return Err(fatal_error);
+                }
+
+                // 批量命令收到服务器明确拒绝（NO/BAD）：若仅单条 op 直接结算；
+                // 否则按原始 `op.id` 升序安全回退逐条执行，确保合法 UID 成功且错误归因精确。
+                let is_single_op = chunk.targets.len() == 1 && chunk.targets[0].ops.len() == 1;
+                if is_single_op {
+                    for target in chunk.targets {
+                        for op in target.ops {
+                            settlements.push((op, state, detail.clone()));
+                        }
+                    }
+                    continue;
+                }
+
+                let mut fallback_ops: Vec<PendingOp> = chunk
+                    .targets
+                    .into_iter()
+                    .flat_map(|target| target.ops)
+                    .collect();
+                fallback_ops.sort_by_key(|op| op.id);
+
+                let mut fallback_iter = fallback_ops.into_iter();
+                while let Some(op) = fallback_iter.next() {
+                    let Some(payload) = op.flag_payload() else {
+                        settlements.push((op, OpState::Failed, "flag 载荷无法解析".into()));
+                        continue;
+                    };
+                    let op_sign = if payload.value { "+" } else { "-" };
+                    let op_query = format!("{op_sign}FLAGS.SILENT ({})", payload.flag.imap_name());
+                    match drain_store(session, &op.uid, &op_query, activity, receive).await {
+                        Ok(()) => settlements.push((op, OpState::Done, String::new())),
+                        Err(op_err) => {
+                            let (op_state, op_detail, op_fatal) =
+                                op_failure(OP_STORE_FAILED, &op_err);
+                            settlements.push((op, op_state, op_detail));
+                            if let Some(fatal_error) = op_fatal {
+                                let mut unexecuted: Vec<PendingOp> = fallback_iter.collect();
+                                for rem in chunks_iter {
+                                    for target in rem.targets {
+                                        unexecuted.extend(target.ops);
+                                    }
+                                }
+                                settle_flag_batch(ctx, &settlements, &unexecuted);
+                                return Err(fatal_error);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    settle_flag_batch(ctx, &settlements, &[]);
+    Ok(())
+}
+
 /// 执行队列里的待办，直到清空。
 ///
+/// 幂等的 `Flag` 待办按同一 `(account, folder)` 因果波批量执行并在单事务内原子落定；
+/// 不可重放的 `Move` / `Append` 始终保持单条执行（P1-19）。
 /// 连接类错误立刻中止整轮并向上传播——会话已经不可用，剩下的 op 留给重连后的下一轮
 /// （它们会被 `recover_in_flight_ops` 收敛，ADR-0027 决策 2）。
 async fn drain_pending_ops(
@@ -2283,12 +2923,21 @@ async fn drain_pending_ops(
         let Some(store) = store_of(ctx) else {
             return Ok(());
         };
-        let claimed = store
-            .claim_next_op(account, now_unix())
+        let wave = store
+            .claim_next_op_wave(account, MAX_FLAG_OP_WAVE, now_unix())
             .map_err(store_stage("取出待办失败"))?;
         drop(store);
-        let Some(op) = claimed else { return Ok(()) };
+        if wave.is_empty() {
+            return Ok(());
+        }
 
+        if wave.len() > 1 {
+            execute_flag_wave(session, ctx, wave, selected, capabilities, activity, receive)
+                .await?;
+            continue;
+        }
+
+        let op = wave.into_iter().next().expect("wave len == 1");
         if op.folder.is_empty() {
             settle_op(ctx, &op, OpState::Failed, "文件夹记录已丢失");
             continue;
@@ -2484,6 +3133,11 @@ async fn execute_op(
     }
 }
 
+/// 执行 `UID STORE <uid_set> <query>` 并严格校验 tagged `Done` 状态。
+///
+/// 注意：`async-imap 0.9.7` 的 `session.uid_store()` 内部 `parse_fetches` 仅按 `tag != command_tag`
+/// 终止流，会静默吞掉 `NO`/`BAD` 终态；这里直接经 `run_command` + `read_response` 检查 `Status`，
+/// 确保批量 `Flag` 的 `NO`/`BAD` 准确触发逐条回退与 ADR-0027 错误归因。
 async fn drain_store(
     session: &mut async_imap::Session<Conn>,
     uid: &str,
@@ -2491,14 +3145,38 @@ async fn drain_store(
     activity: &IoActivity,
     receive: &Receive,
 ) -> Result<(), async_imap::error::Error> {
+    use async_imap::error::Error;
+    use async_imap::imap_proto::{Response, Status};
+
     let timeout = stage_timeouts().control_command;
+    let cmd = format!("UID STORE {uid} {query}");
     with_control_timeout(activity, receive, timeout, async {
-        let updates = session.uid_store(uid, query).await?;
-        futures::pin_mut!(updates);
-        while let Some(update) = updates.next().await {
-            update?;
+        let request = session.run_command(&cmd).await?;
+        while let Some(response) = session.read_response().await {
+            let response = response?;
+            match response.parsed() {
+                Response::Done {
+                    tag,
+                    status,
+                    information,
+                    ..
+                } if tag == &request => {
+                    let info = information.as_deref().unwrap_or_default().to_string();
+                    return match status {
+                        Status::Ok => Ok(()),
+                        Status::No => Err(Error::No(info)),
+                        Status::Bad => Err(Error::Bad(info)),
+                        _ => Err(Error::ConnectionLost),
+                    };
+                }
+                Response::Data {
+                    status: Status::Bye,
+                    ..
+                } => return Err(Error::ConnectionLost),
+                _ => {}
+            }
         }
-        Ok(())
+        Err(Error::ConnectionLost)
     })
     .await
     .map_err(imap_timeout_error)?
@@ -2880,13 +3558,53 @@ struct SelectedMailbox {
 
 type Selected = Option<SelectedMailbox>;
 
-/// 本次会话读到的服务器能力（ADR-0027 决策 3/7）。
+/// 本次会话读到的服务器能力（ADR-0027 决策 3/7 + RFC 5819 LIST-STATUS）。
 #[derive(Clone, Copy, Debug, Default)]
 struct ServerCapabilities {
     move_command: bool,
     uidplus: bool,
     condstore: bool,
     qresync: bool,
+    list_status: bool,
+    special_use: bool,
+}
+
+/// 单个文件夹最近观测到的 STATUS / SELECT 元数据快照（用于 RFC 5819 `LIST-STATUS` 门控）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct FolderStatusSnapshot {
+    uid_validity: Option<u32>,
+    uid_next: Option<u32>,
+    highest_modseq: Option<u64>,
+    messages: Option<u32>,
+}
+
+impl FolderStatusSnapshot {
+    fn is_unchanged(&self, remote: &Self, condstore: bool) -> bool {
+        let uid_validity_same =
+            self.uid_validity.is_some() && self.uid_validity == remote.uid_validity;
+        let uid_next_same = self.uid_next.is_some() && self.uid_next == remote.uid_next;
+        let messages_same = self.messages.is_some() && self.messages == remote.messages;
+        let modseq_same = if condstore && (self.highest_modseq.is_some() || remote.highest_modseq.is_some()) {
+            self.highest_modseq == remote.highest_modseq
+        } else {
+            true
+        };
+        uid_validity_same && uid_next_same && messages_same && modseq_same
+    }
+
+    fn needs_reconcile(&self, remote: &Self, condstore: bool) -> bool {
+        if self.uid_validity != remote.uid_validity {
+            return true;
+        }
+        if condstore && self.highest_modseq != remote.highest_modseq {
+            return true;
+        }
+        match (self.messages, remote.messages) {
+            (Some(prev), Some(curr)) if curr < prev => true,
+            (Some(prev), Some(curr)) if curr == prev && self.uid_next != remote.uid_next => true,
+            _ => false,
+        }
+    }
 }
 
 /// 对账只跳过「最近这么久」内的本地乐观改写（ADR-0027 决策 6）。
@@ -3146,6 +3864,107 @@ async fn list_mailboxes(
     ))
 }
 
+/// RFC 5819 `LIST-STATUS`：单条命令取回文件夹清单与各文件夹的 STATUS 元数据。
+async fn list_mailboxes_with_status(
+    session: &mut async_imap::Session<Conn>,
+    capabilities: ServerCapabilities,
+    activity: &IoActivity,
+    receive: &Receive,
+) -> Result<(Vec<ListedFolder>, HashMap<String, FolderStatusSnapshot>), ReceiveError> {
+    use async_imap::imap_proto::{MailboxDatum, Response, Status, StatusAttribute};
+    use async_imap::types::NameAttribute;
+
+    let status_items = if capabilities.condstore {
+        "UIDVALIDITY UIDNEXT HIGHESTMODSEQ MESSAGES"
+    } else {
+        "UIDVALIDITY UIDNEXT MESSAGES"
+    };
+    let command = if capabilities.special_use {
+        format!(r#"LIST "" "*" RETURN (SPECIAL-USE STATUS ({status_items}))"#)
+    } else {
+        format!(r#"LIST "" "*" RETURN (STATUS ({status_items}))"#)
+    };
+    let timeout = stage_timeouts().control_command;
+    let request = with_control_timeout(activity, receive, timeout, session.run_command(&command))
+        .await
+        .map_err(fixed(AccountDetailCode::SyncFailed, "LIST-STATUS 超时"))?
+        .map_err(sync_stage("LIST-STATUS 失败"))?;
+
+    let mut folders = Vec::new();
+    let mut statuses: HashMap<String, FolderStatusSnapshot> = HashMap::new();
+    while let Some(response) =
+        with_control_timeout(activity, receive, timeout, session.read_response())
+            .await
+            .map_err(fixed(AccountDetailCode::SyncFailed, "LIST-STATUS 流超时"))?
+    {
+        let response = response.map_err(sync_stage("LIST-STATUS 流出错"))?;
+        match response.parsed() {
+            Response::Done {
+                tag,
+                status,
+                information,
+                ..
+            } if tag == &request => {
+                if *status == Status::Ok {
+                    return Ok((folders, statuses));
+                }
+                return Err(sync_stage("LIST-STATUS 失败")(format_args!(
+                    "{status:?} {}",
+                    information.as_deref().unwrap_or_default()
+                )));
+            }
+            Response::Data {
+                status: Status::Bye,
+                information,
+                ..
+            } => {
+                return Err(sync_stage("LIST-STATUS 连接已断开")(
+                    information.as_deref().unwrap_or_default(),
+                ));
+            }
+            Response::MailboxData(MailboxDatum::List {
+                name,
+                name_attributes,
+                delimiter,
+            }) if !name.is_empty() => {
+                let attributes: Vec<String> = name_attributes
+                    .iter()
+                    .filter_map(special_use_token)
+                    .collect();
+                let display_name = folders::decode_modified_utf7(name);
+                let role =
+                    folders::resolve_role(&attributes, name, &display_name, delimiter.as_deref());
+                folders.push(ListedFolder {
+                    name: name.to_string(),
+                    display_name,
+                    role,
+                    selectable: !name_attributes.contains(&NameAttribute::NoSelect),
+                    is_special_use_inbox: attributes.iter().any(|attribute| attribute == "\\Inbox"),
+                });
+            }
+            Response::MailboxData(MailboxDatum::Status { mailbox, status }) => {
+                let entry = statuses.entry(mailbox.to_string()).or_default();
+                for attr in status {
+                    match attr {
+                        StatusAttribute::UidValidity(value) => entry.uid_validity = Some(*value),
+                        StatusAttribute::UidNext(value) => entry.uid_next = Some(*value),
+                        StatusAttribute::HighestModSeq(value) => {
+                            entry.highest_modseq = Some(*value);
+                        }
+                        StatusAttribute::Messages(value) => entry.messages = Some(*value),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(ReceiveError::new(
+        AccountDetailCode::SyncFailed,
+        "LIST-STATUS 未收到命令完成响应",
+    ))
+}
+
 /// 把 IMAP 标记位快照到消息上。
 ///
 /// 只在**首次抓取**时记录：服务器改标记不改 UID，UID 游标看不见它。
@@ -3172,6 +3991,8 @@ struct FolderSession {
     reconciled: bool,
     /// 上次执行对账的时间戳（长连接内控制低频 CONDSTORE `EXPUNGE` 对账周期）。
     last_reconciled_at: Option<tokio::time::Instant>,
+    /// 上次 `SELECT` / `LIST-STATUS` 观测到的文件夹元数据快照。
+    last_status: Option<FolderStatusSnapshot>,
     recent: RecentUids,
 }
 
@@ -3217,6 +4038,8 @@ enum FetchPlan {
     /// 主文件夹邮件静默落库（冷启动截断，ADR-0041 决策 1）。
     Batches {
         uids: Vec<u32>,
+        /// 由 `(UID RFC822.SIZE)` 探针带回的字节大小表（用于 >512 KiB 选择性 `BODYSTRUCTURE` 门控）。
+        sizes: HashMap<u32, u32>,
         highest: u32,
         notify_from: u32,
         shrink_memory: bool,
@@ -3234,6 +4057,9 @@ struct SyncSession<'a> {
     /// 以服务器线上文件夹名为键；条目数受 `MAX_SYNCED_FOLDERS` 约束。
     folders: HashMap<String, FolderSession>,
     selected: Selected,
+    /// 本次会话是否已完成首轮全量次级文件夹 sweep（P1-18：首轮必须完整 `SELECT` 对账，
+    /// 后续周期性 sweep 才走 `LIST-STATUS` 门控）。
+    secondary_sweep_done: bool,
 }
 
 impl SyncSession<'_> {
@@ -3262,11 +4088,13 @@ impl SyncSession<'_> {
                     }
                     Some((_, None)) if !refreshed.is_empty() => {
                         for target in &refreshed {
-                            self.folder_mut(&target.name).reconciled = false;
+                            let state = self.folder_mut(&target.name);
+                            state.reconciled = false;
+                            state.last_status = None;
                         }
                         match self.sync_folder(session, &refreshed[0]).await {
                             Ok(()) => self
-                                .sweep_secondary_folders(session, &refreshed)
+                                .sweep_secondary_folders(session, &mut refreshed, true)
                                 .await
                                 .and_then(|failure| failure.map_or(Ok(()), Err)),
                             Err(error) => Err(error),
@@ -3274,7 +4102,9 @@ impl SyncSession<'_> {
                     }
                     _ => {
                         for target in &refreshed {
-                            self.folder_mut(&target.name).reconciled = false;
+                            let state = self.folder_mut(&target.name);
+                            state.reconciled = false;
+                            state.last_status = None;
                         }
                         Ok(())
                     }
@@ -3319,20 +4149,76 @@ impl SyncSession<'_> {
 
     /// 逐个增量同步剩余文件夹。
     ///
+    /// - **首轮 sweep（P1-18）**：每个会话建连后的第一次次级文件夹 sweep 始终完整 `SELECT` + 对账，
+    ///   保证 QQ/163 等非 CONDSTORE 服务器（`STATUS` 无法反映远端已读/星标变化）不停止同步次级文件夹标记；
+    /// - **后续周期性 sweep**：若服务器支持 RFC 5819 `LIST-STATUS`，单条
+    ///   `LIST "" "*" RETURN (... STATUS (...))` 获取所有文件夹状态快照，跳过未变化的非当前选中文件夹
+    ///   （严格遵守 RFC 3501 §6.3.10，绝不依赖当前已选中邮箱的 `STATUS`），仅 `SELECT` 发生变更或新发现的文件夹；
+    /// - 不支持 `LIST-STATUS` 时退回安全顺序扫描，不做协议不支持的管线化假设。
+    ///
     /// 单个文件夹的业务级失败不终止整轮；但若会话超时/帧失步（`activity.is_poisoned()`），
     /// 必须立即返回致命错误作废并重建会话（P1-5）。
-    ///
-    /// 不再在末尾发裸 `SELECT INBOX` + 置空 `selected`：调用方后续通过带 `CONDSTORE` 的
-    /// `ensure_selected` 一次性切回主文件夹，消除双重 `SELECT INBOX`（Phase 1'A）。
     async fn sweep_secondary_folders(
         &mut self,
         session: &mut async_imap::Session<Conn>,
-        targets: &[SyncTarget],
+        targets: &mut Vec<SyncTarget>,
+        force_full: bool,
     ) -> Result<Option<ReceiveError>, ReceiveError> {
+        let mut status_gate: Option<HashMap<String, FolderStatusSnapshot>> = None;
+        if self.secondary_sweep_done && !force_full && self.capabilities.list_status {
+            match list_mailboxes_with_status(
+                session,
+                self.capabilities,
+                &self.activity,
+                self.receive,
+            )
+            .await
+            {
+                Ok((listed, statuses)) => {
+                    self.merge_listed_folders(targets, &listed);
+                    status_gate = Some(statuses);
+                }
+                Err(error) => {
+                    if self.activity.is_poisoned() || self.receive.is_shutdown() {
+                        return Err(error);
+                    }
+                    eprintln!(
+                        "[maild/receive] 账户 {}: LIST-STATUS 失败，回退顺序扫描: {error}",
+                        self.account
+                    );
+                    self.capabilities.list_status = false;
+                }
+            }
+        }
+
         let mut first_error = None;
         for target in targets.iter().skip(1) {
             if self.receive.is_shutdown() {
                 break;
+            }
+            let target_name = target.name.clone();
+            let is_currently_selected = self
+                .selected
+                .as_ref()
+                .is_some_and(|current| current.name == target_name);
+            if let Some(statuses) = status_gate.as_ref() {
+                // RFC 3501 §6.3.10 / RFC 5819：绝不依赖当前已 `SELECT` 邮箱的 `STATUS`。
+                if !is_currently_selected {
+                    if let (Some(state), Some(remote)) =
+                        (self.folders.get(&target_name), statuses.get(&target_name))
+                    {
+                        if state.reconciled {
+                            if let Some(cached) = state.last_status {
+                                if cached.is_unchanged(remote, self.capabilities.condstore) {
+                                    continue;
+                                }
+                                if cached.needs_reconcile(remote, self.capabilities.condstore) {
+                                    self.folder_mut(&target_name).reconciled = false;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if let Err(error) = self.sync_folder(session, target).await {
                 if self.activity.is_poisoned() || self.receive.is_shutdown() {
@@ -3344,9 +4230,95 @@ impl SyncSession<'_> {
                 );
                 self.selected = None;
                 first_error.get_or_insert(error);
+            } else if let Some(remote) = status_gate
+                .as_ref()
+                .and_then(|statuses| statuses.get(&target_name))
+            {
+                // 若服务器 SELECT 未回传某些字段（如 HIGHESTMODSEQ），用 LIST-STATUS 快照补齐缓存。
+                let entry = self.folder_mut(&target_name);
+                if let Some(cached) = entry.last_status.as_mut() {
+                    if cached.uid_validity.is_none() {
+                        cached.uid_validity = remote.uid_validity;
+                    }
+                    if cached.uid_next.is_none() {
+                        cached.uid_next = remote.uid_next;
+                    }
+                    if cached.highest_modseq.is_none() {
+                        cached.highest_modseq = remote.highest_modseq;
+                    }
+                    if cached.messages.is_none() {
+                        cached.messages = remote.messages;
+                    }
+                }
             }
         }
+        if !self.receive.is_shutdown() {
+            self.secondary_sweep_done = true;
+        }
         Ok(first_error)
+    }
+
+    /// 把 `LIST-STATUS` 返回的新增/缺席文件夹同步进本地 `Store` 与会话 `targets`。
+    fn merge_listed_folders(&mut self, targets: &mut Vec<SyncTarget>, listed: &[ListedFolder]) {
+        if listed.is_empty() {
+            return;
+        }
+        let present: Vec<String> = listed.iter().map(|entry| entry.name.clone()).collect();
+        let store = store_of(self.ctx);
+        if let Some(store) = store.as_ref() {
+            if let Err(error) = store.mark_absent_folders(self.account, &present) {
+                eprintln!(
+                    "[maild/receive] 账户 {}: 标记缺席文件夹失败（继续）: {error}",
+                    self.account
+                );
+            }
+        }
+        // 移除服务端已消失的次级文件夹（保留 targets[0] 主文件夹不动）。
+        let selectable_names: std::collections::HashSet<&str> = listed
+            .iter()
+            .filter(|entry| entry.selectable)
+            .map(|entry| entry.name.as_str())
+            .collect();
+        if targets.len() > 1 {
+            let primary_name = targets[0].name.clone();
+            targets.retain(|target| {
+                target.name == primary_name || selectable_names.contains(target.name.as_str())
+            });
+            self.folders
+                .retain(|name, _| targets.iter().any(|target| &target.name == name));
+        }
+        // 登记新发现的可选文件夹并追加到 targets，本轮即会被 SELECT 同步。
+        for entry in listed {
+            if !entry.selectable {
+                if let Some(store) = store.as_ref() {
+                    let _ = store.upsert_folder(
+                        self.account,
+                        &entry.name,
+                        &entry.display_name,
+                        entry.role,
+                    );
+                }
+                continue;
+            }
+            if targets.iter().any(|target| target.name == entry.name) {
+                continue;
+            }
+            if targets.len() >= MAX_SYNCED_FOLDERS {
+                break;
+            }
+            let folder_id = store.as_ref().and_then(|store| {
+                store
+                    .upsert_folder(self.account, &entry.name, &entry.display_name, entry.role)
+                    .ok()
+            });
+            targets.push(SyncTarget {
+                name: entry.name.clone(),
+                display_name: entry.display_name.clone(),
+                role: entry.role,
+                folder_id,
+                is_primary: false,
+            });
+        }
     }
 
     /// 增量同步一个文件夹。
@@ -3379,9 +4351,14 @@ impl SyncSession<'_> {
         )
         .await?;
         // UIDNEXT 只在刚 SELECT 完的那一刻可信：取走即作废，之后的同步改走轻量 UID 探针。
-        let (uid_validity, exists, fresh_uid_next) = match self.selected.as_mut() {
-            Some(current) => (current.uid_validity, current.exists, current.uid_next.take()),
-            None => (0, 0, None),
+        let (uid_validity, exists, fresh_uid_next, selected_modseq) = match self.selected.as_mut() {
+            Some(current) => (
+                current.uid_validity,
+                current.exists,
+                current.uid_next.take(),
+                current.highest_modseq,
+            ),
+            None => (0, 0, None, None),
         };
         if uid_validity == 0 {
             // 没有 UIDVALIDITY 就没有 UID 空间的稳定性保证，增量游标失去意义。
@@ -3448,6 +4425,7 @@ impl SyncSession<'_> {
             }
             FetchPlan::Batches {
                 uids,
+                sizes,
                 highest: listed_highest,
                 notify_from,
                 shrink_memory,
@@ -3455,21 +4433,55 @@ impl SyncSession<'_> {
                 batched = shrink_memory && !uids.is_empty();
                 let state = self.folder_mut(&target.name);
                 for chunk in uids.chunks(FETCH_BATCH_SIZE) {
-                    let set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                    fetch_and_deliver(
-                        session,
-                        ctx,
-                        account,
-                        target,
-                        state,
-                        &set,
-                        start_uid,
-                        notify_from,
-                        &mut highest,
-                        &activity,
-                        receive,
-                    )
-                    .await?;
+                    let mut normal_uids: Vec<u32> = Vec::with_capacity(chunk.len());
+                    let mut oversized_uids: Vec<u32> = Vec::new();
+                    for &uid in chunk {
+                        let is_oversized = sizes
+                            .get(&uid)
+                            .is_some_and(|&size| size > SELECTIVE_FETCH_THRESHOLD_BYTES);
+                        if is_oversized && !receive.should_skip_bodystructure(&target.name, uid) {
+                            oversized_uids.push(uid);
+                        } else {
+                            normal_uids.push(uid);
+                        }
+                    }
+                    if !normal_uids.is_empty() {
+                        let set = normal_uids
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        fetch_and_deliver(
+                            session,
+                            ctx,
+                            account,
+                            target,
+                            state,
+                            &set,
+                            start_uid,
+                            notify_from,
+                            &mut highest,
+                            &activity,
+                            receive,
+                        )
+                        .await?;
+                    }
+                    for uid in oversized_uids {
+                        fetch_oversized_and_deliver(
+                            session,
+                            ctx,
+                            account,
+                            target,
+                            state,
+                            uid,
+                            start_uid,
+                            notify_from,
+                            &mut highest,
+                            &activity,
+                            receive,
+                        )
+                        .await?;
+                    }
                 }
                 // 截断窗口之外的旧邮件不再是「新邮件」：游标直接推进到清单里最大的 UID。
                 highest = highest.max(listed_highest);
@@ -3511,6 +4523,16 @@ impl SyncSession<'_> {
                 }
             }
         }
+
+        let effective_uid_next = fresh_uid_next
+            .map(|next| next.max(highest.saturating_add(1)))
+            .or_else(|| (highest > 0).then(|| highest.saturating_add(1)));
+        self.folder_mut(&target.name).last_status = Some(FolderStatusSnapshot {
+            uid_validity: Some(uid_validity),
+            uid_next: effective_uid_next,
+            highest_modseq: selected_modseq,
+            messages: Some(exists),
+        });
 
         let last_seen = (highest > 0).then_some(highest);
         match (store_of(ctx), target.folder_id) {
@@ -3579,17 +4601,29 @@ impl SyncSession<'_> {
             }
             return Ok(FetchPlan::Batches {
                 uids,
+                sizes: HashMap::new(),
                 highest,
                 notify_from,
                 shrink_memory: true,
             });
         }
-        // `uid_next` 未知（IDLE 唤醒 / 续期 / 本地写队列触发）：先发轻量 `UID FETCH {start}:* (UID)`
-        // 探针，仅对真正 `uid >= start_uid` 的新邮件拉正文，彻底消除 RFC 3501 `N:*` 重复下载最新整信。
-        if fresh_uid_next.is_none() {
+        // `uid_next` 未知（IDLE 唤醒 / 续期 / 本地写队列触发）或增量续拉（`start_uid > 1`）：
+        // 先发轻量 `UID FETCH {start}:* (UID RFC822.SIZE)` 探针，既根除 RFC 3501 `N:*` 重复下载最新整信，
+        // 又为 `> 512 KiB` 大邮件提供零额外 RTT 的大小门控；常规 `<= 512 KiB` 邮件直接走 1-RTT `BODY.PEEK[]`。
+        if fresh_uid_next.is_none() || start_uid > 1 {
             let range = format!("{start_uid}:*");
-            let mut uids = fetch_uid_list(session, &range, &self.activity, self.receive).await?;
-            uids.retain(|uid| *uid >= start_uid);
+            let probed =
+                fetch_uid_size_list(session, &range, &self.activity, self.receive).await?;
+            let mut uids = Vec::with_capacity(probed.len());
+            let mut sizes = HashMap::new();
+            for (uid, size) in probed {
+                if uid >= start_uid {
+                    uids.push(uid);
+                    if let Some(bytes) = size {
+                        sizes.insert(uid, bytes);
+                    }
+                }
+            }
             uids.sort_unstable();
             uids.dedup();
             if uids.is_empty() {
@@ -3599,6 +4633,7 @@ impl SyncSession<'_> {
             let shrink_memory = uids.len() > FETCH_BATCH_SIZE;
             return Ok(FetchPlan::Batches {
                 uids,
+                sizes,
                 highest,
                 notify_from: 0,
                 shrink_memory,
@@ -3611,6 +4646,7 @@ impl SyncSession<'_> {
             let highest = uids.last().copied().unwrap_or(0);
             return Ok(FetchPlan::Batches {
                 uids,
+                sizes: HashMap::new(),
                 highest,
                 notify_from: 0,
                 shrink_memory: true,
@@ -3815,6 +4851,744 @@ async fn fetch_uid_list(
         }
     }
     Ok(uids)
+}
+
+/// `UID FETCH <range> (UID RFC822.SIZE)`：轻量探针，同时带回各封邮件的字节大小以供 >512 KiB 门控。
+async fn fetch_uid_size_list(
+    session: &mut async_imap::Session<Conn>,
+    range: &str,
+    activity: &IoActivity,
+    receive: &Receive,
+) -> Result<Vec<(u32, Option<u32>)>, ReceiveError> {
+    let timeout = stage_timeouts().control_command;
+    let fetches = with_inactivity_timeout(
+        activity,
+        receive,
+        timeout,
+        session.uid_fetch(range, "(UID RFC822.SIZE)"),
+    )
+    .await
+    .map_err(fixed(AccountDetailCode::SyncFailed, "UID/SIZE 清单 FETCH 超时"))?
+    .map_err(sync_stage("UID/SIZE 清单 FETCH 失败"))?;
+    futures::pin_mut!(fetches);
+    let mut entries = Vec::new();
+    while let Some(fetch) = with_inactivity_timeout(activity, receive, timeout, fetches.next())
+        .await
+        .map_err(fixed(AccountDetailCode::SyncFailed, "UID/SIZE 清单 FETCH 流超时"))?
+    {
+        let fetch = fetch.map_err(sync_stage("UID/SIZE 清单 FETCH 流出错"))?;
+        if let Some(uid) = fetch.uid {
+            entries.push((uid, fetch.size));
+        }
+    }
+    Ok(entries)
+}
+
+#[derive(Debug)]
+enum SelectivePartRole {
+    BodyText,
+    BodyHtml,
+    InlineOrSmallAttachment {
+        filename: String,
+        mime_type: String,
+        content_id: String,
+        inline: bool,
+    },
+    SkippedAttachment {
+        filename: String,
+        mime_type: String,
+        content_id: String,
+        inline: bool,
+        estimated_size: u64,
+    },
+}
+
+#[derive(Debug)]
+struct SelectivePartPlan {
+    part_index: u32,
+    section: Vec<u32>,
+    content_type: String,
+    charset: String,
+    transfer_encoding: String,
+    role: SelectivePartRole,
+}
+
+#[derive(Debug)]
+struct SelectiveFetchPlan {
+    parts: Vec<SelectivePartPlan>,
+}
+
+fn find_body_param<'a>(
+    params: Option<&'a [(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)]>,
+    key: &str,
+) -> Option<&'a str> {
+    params?.iter().find_map(|(k, v)| {
+        k.eq_ignore_ascii_case(key).then_some(v.as_ref())
+    })
+}
+
+fn format_section_path(section: &[u32]) -> String {
+    section
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// 遍历 `BODYSTRUCTURE` 生成选择性抓取计划（与 `mime::collect_parts` 的 `part_index` 与上限规则一致）。
+///
+/// 返回 `None` 表示不可安全拆分（如嵌套深度超限、空 multipart、含 `message/rfc822` 嵌套信件，
+/// 或没有任何超过 `mime.rs` 落库上限的可跳过附件）——调用方应立即回退 1-RTT `BODY.PEEK[]`。
+fn build_selective_fetch_plan(
+    bs: &async_imap::imap_proto::BodyStructure<'_>,
+) -> Option<SelectiveFetchPlan> {
+    let mut parts = Vec::new();
+    let mut part_index: u32 = 0;
+    let mut inlined_total: u64 = 0;
+    let mut skipped_any = false;
+    if !walk_bodystructure(
+        bs,
+        0,
+        &[],
+        &mut part_index,
+        &mut inlined_total,
+        &mut parts,
+        &mut skipped_any,
+    ) {
+        return None;
+    }
+    if !skipped_any {
+        return None;
+    }
+    Some(SelectiveFetchPlan { parts })
+}
+
+fn walk_bodystructure(
+    node: &async_imap::imap_proto::BodyStructure<'_>,
+    depth: usize,
+    section_path: &[u32],
+    part_index: &mut u32,
+    inlined_total: &mut u64,
+    out_parts: &mut Vec<SelectivePartPlan>,
+    skipped_any: &mut bool,
+) -> bool {
+    use async_imap::imap_proto::{BodyStructure, ContentEncoding};
+
+    if depth > mime::MAX_MULTIPART_DEPTH {
+        return false;
+    }
+    let current_index = *part_index;
+    *part_index = part_index.saturating_add(1);
+
+    match node {
+        BodyStructure::Multipart { bodies, .. } => {
+            if bodies.is_empty() {
+                return false;
+            }
+            for (i, child) in bodies.iter().enumerate() {
+                let mut child_section = section_path.to_vec();
+                child_section.push((i + 1) as u32);
+                if !walk_bodystructure(
+                    child,
+                    depth.saturating_add(1),
+                    &child_section,
+                    part_index,
+                    inlined_total,
+                    out_parts,
+                    skipped_any,
+                ) {
+                    return false;
+                }
+            }
+            true
+        }
+        // `message/rfc822` 的节号规则在各服务器间差异极大：直接回退 `BODY.PEEK[]` 保证零歧义。
+        BodyStructure::Message { .. } => false,
+        BodyStructure::Basic { common, other, .. } | BodyStructure::Text { common, other, .. } => {
+            let section = if section_path.is_empty() {
+                vec![1]
+            } else {
+                section_path.to_vec()
+            };
+            let mime_type = format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase();
+            let is_attachment_disposition = common
+                .disposition
+                .as_ref()
+                .is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"));
+            let raw_filename = common
+                .disposition
+                .as_ref()
+                .and_then(|d| find_body_param(d.params.as_deref(), "filename"))
+                .or_else(|| find_body_param(common.ty.params.as_deref(), "name"))
+                .unwrap_or("");
+            let filename = mime::sanitize_header(raw_filename, 255);
+            let content_id = other
+                .id
+                .as_deref()
+                .map(|v| {
+                    mime::sanitize_header(&mime::strip_angle_brackets(v), mime::MAX_MESSAGE_ID_BYTES)
+                })
+                .unwrap_or_default();
+            let charset = find_body_param(common.ty.params.as_deref(), "charset")
+                .unwrap_or("utf-8")
+                .to_string();
+            let transfer_encoding = match &other.transfer_encoding {
+                ContentEncoding::SevenBit => "7bit".to_string(),
+                ContentEncoding::EightBit => "8bit".to_string(),
+                ContentEncoding::Binary => "binary".to_string(),
+                ContentEncoding::Base64 => "base64".to_string(),
+                ContentEncoding::QuotedPrintable => "quoted-printable".to_string(),
+                ContentEncoding::Other(value) => value.to_string(),
+            };
+            let estimated_size: u64 = match &other.transfer_encoding {
+                ContentEncoding::Base64 => ((other.octets as u64) * 3) / 4,
+                _ => other.octets as u64,
+            };
+
+            let is_body_candidate = (mime_type == "text/plain" || mime_type == "text/html")
+                && !is_attachment_disposition
+                && filename.is_empty();
+            if is_body_candidate {
+                // 异常巨大的纯文本/HTML 正文直接回退整信处理，避免无界内存占用。
+                if estimated_size > mime::ATTACHMENT_INLINE_MAX_BYTES as u64 {
+                    return false;
+                }
+                let role = if mime_type == "text/plain" {
+                    SelectivePartRole::BodyText
+                } else {
+                    SelectivePartRole::BodyHtml
+                };
+                out_parts.push(SelectivePartPlan {
+                    part_index: current_index,
+                    section,
+                    content_type: mime_type,
+                    charset,
+                    transfer_encoding,
+                    role,
+                });
+                return true;
+            }
+
+            let inline = !is_attachment_disposition && !content_id.is_empty();
+            let exceeds_cap = estimated_size > mime::ATTACHMENT_INLINE_MAX_BYTES as u64
+                || inlined_total.saturating_add(estimated_size)
+                    > mime::ATTACHMENT_INLINE_TOTAL_MAX_BYTES as u64;
+            let sanitized_mime = mime::sanitize_header(&mime_type, 255);
+            let role = if exceeds_cap {
+                *skipped_any = true;
+                SelectivePartRole::SkippedAttachment {
+                    filename,
+                    mime_type: sanitized_mime,
+                    content_id,
+                    inline,
+                    estimated_size,
+                }
+            } else {
+                *inlined_total = inlined_total.saturating_add(estimated_size);
+                SelectivePartRole::InlineOrSmallAttachment {
+                    filename,
+                    mime_type: sanitized_mime,
+                    content_id,
+                    inline,
+                }
+            };
+            out_parts.push(SelectivePartPlan {
+                part_index: current_index,
+                section,
+                content_type: mime_type,
+                charset,
+                transfer_encoding,
+                role,
+            });
+            true
+        }
+    }
+}
+
+fn decode_section_part(
+    content_type: &str,
+    charset: &str,
+    transfer_encoding: &str,
+    raw_section: &[u8],
+) -> Option<(String, Vec<u8>)> {
+    let safe_ct = mime::sanitize_header(content_type, 255);
+    let safe_cs = mime::sanitize_header(charset, 64);
+    let safe_te = mime::sanitize_header(transfer_encoding, 64);
+    let header = format!(
+        "Content-Type: {safe_ct}; charset=\"{safe_cs}\"\r\nContent-Transfer-Encoding: {safe_te}\r\n\r\n"
+    );
+    let mut synthetic = Vec::with_capacity(header.len() + raw_section.len());
+    synthetic.extend_from_slice(header.as_bytes());
+    synthetic.extend_from_slice(raw_section);
+    let parsed = parse_mail(&synthetic).ok()?;
+    let text = parsed.get_body().unwrap_or_default();
+    let raw = parsed.get_body_raw().ok()?;
+    Some((text, raw))
+}
+
+fn assemble_selective_message(
+    account: &str,
+    uid: u32,
+    received_at: u64,
+    header_bytes: &[u8],
+    plan: &SelectiveFetchPlan,
+    fetched_sections: &HashMap<Vec<u32>, Vec<u8>>,
+) -> Option<MailMessage> {
+    let (headers, _) = mailparse::parse_headers(header_bytes).ok()?;
+    let get = |name: &str| -> String { headers.get_first_value(name).unwrap_or_default() };
+
+    let mut texts: Vec<String> = Vec::new();
+    let mut htmls: Vec<String> = Vec::new();
+    let mut attachments: Vec<crate::events::MailAttachment> = Vec::new();
+    let mut inlined_total: usize = 0;
+
+    for part in &plan.parts {
+        match &part.role {
+            SelectivePartRole::BodyText => {
+                let raw = fetched_sections.get(&part.section)?;
+                let (decoded, _) = decode_section_part(
+                    &part.content_type,
+                    &part.charset,
+                    &part.transfer_encoding,
+                    raw,
+                )?;
+                let trimmed = decoded.trim_end().to_string();
+                if !trimmed.is_empty() {
+                    texts.push(trimmed);
+                }
+            }
+            SelectivePartRole::BodyHtml => {
+                let raw = fetched_sections.get(&part.section)?;
+                let (decoded, _) = decode_section_part(
+                    &part.content_type,
+                    &part.charset,
+                    &part.transfer_encoding,
+                    raw,
+                )?;
+                let trimmed = decoded.trim_end().to_string();
+                if !trimmed.is_empty() {
+                    htmls.push(trimmed);
+                }
+            }
+            SelectivePartRole::InlineOrSmallAttachment {
+                filename,
+                mime_type,
+                content_id,
+                inline,
+            } => {
+                let raw = fetched_sections.get(&part.section)?;
+                let (_, bytes) = decode_section_part(
+                    &part.content_type,
+                    &part.charset,
+                    &part.transfer_encoding,
+                    raw,
+                )?;
+                let size = bytes.len();
+                let content = if size <= mime::ATTACHMENT_INLINE_MAX_BYTES
+                    && inlined_total.saturating_add(size)
+                        <= mime::ATTACHMENT_INLINE_TOTAL_MAX_BYTES
+                {
+                    inlined_total = inlined_total.saturating_add(size);
+                    Some(bytes)
+                } else {
+                    None
+                };
+                attachments.push(crate::events::MailAttachment {
+                    part_index: part.part_index,
+                    filename: filename.clone(),
+                    mime_type: mime_type.clone(),
+                    content_id: content_id.clone(),
+                    inline: *inline,
+                    size: size as u64,
+                    stored: content.is_some(),
+                    content,
+                });
+            }
+            SelectivePartRole::SkippedAttachment {
+                filename,
+                mime_type,
+                content_id,
+                inline,
+                estimated_size,
+            } => {
+                attachments.push(crate::events::MailAttachment {
+                    part_index: part.part_index,
+                    filename: filename.clone(),
+                    mime_type: mime_type.clone(),
+                    content_id: content_id.clone(),
+                    inline: *inline,
+                    size: *estimated_size,
+                    stored: false,
+                    content: None,
+                });
+            }
+        }
+    }
+
+    let text_joined = texts.join("\n");
+    let html_joined = htmls.join("\n");
+    let mut body = if text_joined.is_empty() {
+        mime::html_to_text(&html_joined)
+    } else {
+        text_joined
+    };
+    mime::truncate_utf8_bytes(&mut body, mime::MAX_STORED_TEXT_BYTES);
+    let mut body_html = html_joined;
+    if mime::truncate_utf8_bytes(&mut body_html, mime::MAX_STORED_HTML_BYTES) {
+        body_html.push_str(mime::HTML_TRUNCATION_MARKER);
+    }
+    let snippet = mime::snippet_of(&body);
+
+    let date_at = mime::parse_date_header(&get("Date"));
+    let sort_at = mime::sort_key(date_at, received_at);
+    let has_attachments = attachments.iter().any(|attachment| !attachment.inline);
+
+    Some(MailMessage {
+        account: account.to_string(),
+        uid: uid.to_string(),
+        sender: get("From"),
+        recipient: sanitize_detail_owned(&get("To")),
+        subject: get("Subject"),
+        body,
+        received_at,
+        message_id: mime::sanitize_header(
+            &mime::strip_angle_brackets(&get("Message-ID")),
+            mime::MAX_MESSAGE_ID_BYTES,
+        ),
+        in_reply_to: mime::sanitize_header(
+            &mime::strip_angle_brackets(&get("In-Reply-To")),
+            mime::MAX_MESSAGE_ID_BYTES,
+        ),
+        references: mime::sanitize_header(&get("References"), mime::MAX_REFERENCES_BYTES),
+        cc: mime::sanitize_header(&get("Cc"), mime::MAX_ADDRESS_LIST_BYTES),
+        bcc: mime::sanitize_header(&get("Bcc"), mime::MAX_ADDRESS_LIST_BYTES),
+        reply_to: mime::sanitize_header(&get("Reply-To"), mime::MAX_ADDRESS_LIST_BYTES),
+        date_at,
+        sort_at,
+        body_html,
+        snippet,
+        has_attachments,
+        seen: false,
+        flagged: false,
+        answered: false,
+        deleted: false,
+        attachments,
+        folder: String::new(),
+        folder_role: String::new(),
+        thread_id: 0,
+    })
+}
+
+enum SelectiveAttempt {
+    Delivered(Box<MailMessage>),
+    /// 会话帧完整，可直接在同一连接上回退 `BODY.PEEK[]`。
+    FallbackClean,
+    /// `BODYSTRUCTURE` 响应破坏了 wire 解析缓冲或超时：已标记跳过该 UID，需重建会话后改走 `BODY.PEEK[]`。
+    Fatal(ReceiveError),
+}
+
+async fn try_fetch_oversized_via_bodystructure(
+    session: &mut async_imap::Session<Conn>,
+    account: &str,
+    target: &SyncTarget,
+    uid: u32,
+    activity: &IoActivity,
+    receive: &Receive,
+) -> SelectiveAttempt {
+    use async_imap::imap_proto::SectionPath;
+
+    let data_timeout = stage_timeouts().data_inactivity;
+    let uid_str = uid.to_string();
+    let now = now_unix();
+
+    let mut header_bytes: Option<Vec<u8>> = None;
+    let mut plan: Option<SelectiveFetchPlan> = None;
+    let mut received_at = now;
+    let mut flags = ObservedFlags::default();
+
+    {
+        let fetches = match with_inactivity_timeout(
+            activity,
+            receive,
+            data_timeout,
+            session.uid_fetch(
+                &uid_str,
+                "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER])",
+            ),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                return classify_bodystructure_error(
+                    error,
+                    &target.name,
+                    uid,
+                    activity,
+                    receive,
+                );
+            }
+            Err(abort) => {
+                receive.mark_bodystructure_skip(&target.name, uid);
+                return SelectiveAttempt::Fatal(fixed(
+                    AccountDetailCode::SyncFailed,
+                    "BODYSTRUCTURE FETCH 超时",
+                )(abort));
+            }
+        };
+        futures::pin_mut!(fetches);
+        while let Some(item) =
+            match with_inactivity_timeout(activity, receive, data_timeout, fetches.next()).await {
+                Ok(item) => item,
+                Err(abort) => {
+                    receive.mark_bodystructure_skip(&target.name, uid);
+                    return SelectiveAttempt::Fatal(fixed(
+                        AccountDetailCode::SyncFailed,
+                        "BODYSTRUCTURE FETCH 流超时",
+                    )(abort));
+                }
+            }
+        {
+            let fetch = match item {
+                Ok(fetch) => fetch,
+                Err(error) => {
+                    return classify_bodystructure_error(
+                        error,
+                        &target.name,
+                        uid,
+                        activity,
+                        receive,
+                    );
+                }
+            };
+            if fetch.uid != Some(uid) {
+                continue;
+            }
+            received_at = arrival_from_fetch(&fetch, now);
+            for flag in fetch.flags() {
+                match flag {
+                    async_imap::types::Flag::Seen => flags.seen = true,
+                    async_imap::types::Flag::Flagged => flags.flagged = true,
+                    async_imap::types::Flag::Answered => flags.answered = true,
+                    async_imap::types::Flag::Deleted => flags.deleted = true,
+                    _ => {}
+                }
+            }
+            if let Some(hdr) = fetch.header() {
+                header_bytes = Some(hdr.to_vec());
+            }
+            if let Some(bs) = fetch.bodystructure() {
+                plan = build_selective_fetch_plan(bs);
+            }
+        }
+    }
+
+    let (Some(header_bytes), Some(plan)) = (header_bytes, plan) else {
+        return SelectiveAttempt::FallbackClean;
+    };
+
+    let needed_sections: Vec<Vec<u32>> = plan
+        .parts
+        .iter()
+        .filter(|part| !matches!(part.role, SelectivePartRole::SkippedAttachment { .. }))
+        .map(|part| part.section.clone())
+        .collect();
+
+    let mut fetched_sections: HashMap<Vec<u32>, Vec<u8>> = HashMap::new();
+    if !needed_sections.is_empty() {
+        let items = needed_sections
+            .iter()
+            .map(|sec| format!("BODY.PEEK[{}]", format_section_path(sec)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = format!("(UID {items})");
+        let fetches = match with_inactivity_timeout(
+            activity,
+            receive,
+            data_timeout,
+            session.uid_fetch(&uid_str, &query),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                return classify_bodystructure_error(
+                    error,
+                    &target.name,
+                    uid,
+                    activity,
+                    receive,
+                );
+            }
+            Err(abort) => {
+                receive.mark_bodystructure_skip(&target.name, uid);
+                return SelectiveAttempt::Fatal(fixed(
+                    AccountDetailCode::SyncFailed,
+                    "选择性正文节 FETCH 超时",
+                )(abort));
+            }
+        };
+        futures::pin_mut!(fetches);
+        while let Some(item) =
+            match with_inactivity_timeout(activity, receive, data_timeout, fetches.next()).await {
+                Ok(item) => item,
+                Err(abort) => {
+                    receive.mark_bodystructure_skip(&target.name, uid);
+                    return SelectiveAttempt::Fatal(fixed(
+                        AccountDetailCode::SyncFailed,
+                        "选择性正文节 FETCH 流超时",
+                    )(abort));
+                }
+            }
+        {
+            let fetch = match item {
+                Ok(fetch) => fetch,
+                Err(error) => {
+                    return classify_bodystructure_error(
+                        error,
+                        &target.name,
+                        uid,
+                        activity,
+                        receive,
+                    );
+                }
+            };
+            if fetch.uid != Some(uid) {
+                continue;
+            }
+            for sec in &needed_sections {
+                if let Some(bytes) = fetch.section(&SectionPath::Part(sec.clone(), None)) {
+                    fetched_sections.insert(sec.clone(), bytes.to_vec());
+                }
+            }
+        }
+    }
+
+    if needed_sections
+        .iter()
+        .any(|sec| !fetched_sections.contains_key(sec))
+    {
+        return SelectiveAttempt::FallbackClean;
+    }
+
+    let Some(mut message) = assemble_selective_message(
+        account,
+        uid,
+        received_at,
+        &header_bytes,
+        &plan,
+        &fetched_sections,
+    ) else {
+        return SelectiveAttempt::FallbackClean;
+    };
+    message.folder = target.name.clone();
+    message.folder_role = FolderRole::to_column(target.role).to_string();
+    message.seen = flags.seen;
+    message.flagged = flags.flagged;
+    message.answered = flags.answered;
+    message.deleted = flags.deleted;
+    SelectiveAttempt::Delivered(Box::new(message))
+}
+
+fn classify_bodystructure_error(
+    error: async_imap::error::Error,
+    folder: &str,
+    uid: u32,
+    activity: &IoActivity,
+    receive: &Receive,
+) -> SelectiveAttempt {
+    use async_imap::error::Error;
+    match error {
+        // 服务器以合法 IMAP 帧拒绝命令：会话流干净，当场回退 `BODY.PEEK[]`。
+        Error::No(_) | Error::Bad(_) | Error::Validate(_) => SelectiveAttempt::FallbackClean,
+        // wire 解析错误或连接故障：async-imap 读缓冲可能停留在畸形行，必须标记跳过并重建会话。
+        other => {
+            receive.mark_bodystructure_skip(folder, uid);
+            activity.mark_poisoned();
+            SelectiveAttempt::Fatal(sync_stage("BODYSTRUCTURE 解析失败，重建会话回退整信")(other))
+        }
+    }
+}
+
+/// 对 `> 512 KiB` 大邮件尝试 `BODYSTRUCTURE` 选择性抓取（跳过超过 `mime.rs` 上限的大附件，
+/// 保留附件元数据）；若服务器不支持或响应异常，立即安全回退到 `BODY.PEEK[]` 且零漏信。
+#[allow(clippy::too_many_arguments)]
+async fn fetch_oversized_and_deliver(
+    session: &mut async_imap::Session<Conn>,
+    ctx: &Context,
+    account: &str,
+    target: &SyncTarget,
+    state: &mut FolderSession,
+    uid: u32,
+    start_uid: u32,
+    notify_from: u32,
+    highest: &mut u32,
+    activity: &IoActivity,
+    receive: &Receive,
+) -> Result<(), ReceiveError> {
+    if uid < start_uid {
+        return Ok(());
+    }
+    match try_fetch_oversized_via_bodystructure(session, account, target, uid, activity, receive)
+        .await
+    {
+        SelectiveAttempt::Delivered(boxed) => {
+            let message = *boxed;
+            *highest = (*highest).max(uid);
+            if !state.recent.insert(uid) {
+                return Ok(());
+            }
+            if target.is_primary && uid >= notify_from {
+                let decision = ctx
+                    .waterfall::<MailReceived, _>(message.clone(), |_m| {
+                        Box::pin(async move { FilterDecision::Accept })
+                    })
+                    .await;
+                if decision == FilterDecision::Accept {
+                    let committed = match store_of(ctx) {
+                        Some(store) => match store.insert_message(&message) {
+                            Ok(_) => true,
+                            Err(error) => {
+                                crate::diag_log::emit_line(&format!(
+                                    "[maild/receive] 账户 {account}: 主文件夹落库失败: {error}"
+                                ));
+                                false
+                            }
+                        },
+                        None => true,
+                    };
+                    if committed {
+                        ctx.emit::<MailFiltered>(message);
+                    }
+                }
+            } else if let Some(store) = store_of(ctx) {
+                if let Err(error) = store.insert_message(&message) {
+                    crate::diag_log::emit_line(&format!(
+                        "[maild/receive] 账户 {account}: 次级文件夹选择性落库失败: {error}"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        SelectiveAttempt::FallbackClean => {
+            let set = uid.to_string();
+            fetch_and_deliver(
+                session,
+                ctx,
+                account,
+                target,
+                state,
+                &set,
+                start_uid,
+                notify_from,
+                highest,
+                activity,
+                receive,
+            )
+            .await
+        }
+        SelectiveAttempt::Fatal(error) => Err(error),
+    }
 }
 
 /// 抓一组 UID 的完整报文并逐封投递。报文以流的形式逐封解析，同一时刻只有一封驻留内存。
@@ -4715,6 +6489,7 @@ mod tests {
         let ctx = Context::new();
         let receive = Receive::new(&cfg.account);
         let mut no_proxy = None;
+        let mut no_network = None;
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
             serve(
@@ -4724,6 +6499,7 @@ mod tests {
                 None,
                 SecretBuffer::new(secret.to_vec()),
                 &mut no_proxy,
+                &mut no_network,
             ),
         )
         .await

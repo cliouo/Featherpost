@@ -19,10 +19,10 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -135,6 +135,27 @@ struct State {
     search_delay_ms: AtomicU64,
     /// 各 mailbox 的 `HIGHESTMODSEQ`（CONDSTORE 测试用）。
     highest_modseq: Mutex<BTreeMap<String, u64>>,
+    /// 每次 `LIST` 命令的原文记录（Phase 3'A `LIST-STATUS` 门禁）。
+    list_log: Mutex<Vec<String>>,
+    /// 收到 `UID STORE` 时若序列集中包含任一 UID 则返回 `NO`（Phase 3'A 批量 Flag 降级门禁）。
+    reject_store_uids: Mutex<HashSet<u64>>,
+    /// 对指定 UID 返回异常 `BODYSTRUCTURE`（Phase 3'A 选择性拉取回退门禁）。
+    malformed_bodystructure_uids: Mutex<BTreeMap<u64, MalformedBodyStructure>>,
+    /// 收到 `NOOP` 命令次数（Phase 3'A 休眠唤醒探活门禁）。
+    noop_commands: AtomicUsize,
+    /// 下一次 `IDLE` 收到 `DONE` 时故意不回复（模拟休眠/切网后的半开黑洞连接）。
+    stall_next_idle_done: AtomicBool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MalformedBodyStructure {
+    /// 返回合法 IMAP `NO` 拒绝 `BODYSTRUCTURE`（同连接立即回退 `BODY.PEEK[]`）。
+    ServerReject,
+    /// 返回语法畸形的 wire `BODYSTRUCTURE`（触发 `async-imap` 解析错误并验证跨重连回退）。
+    UnparseableWire,
+    /// 返回空的/无法匹配的 section（验证缺失节号时同连接安全回退 `BODY.PEEK[]`）。
+    MissingSection,
 }
 
 #[allow(dead_code)] // 仅文件夹刷新测试使用异常回复。
@@ -537,6 +558,11 @@ impl FakeMail {
             smtp_data_delay_ms: AtomicU64::new(0),
             search_delay_ms: AtomicU64::new(0),
             highest_modseq: Mutex::new(BTreeMap::new()),
+            list_log: Mutex::new(Vec::new()),
+            reject_store_uids: Mutex::new(HashSet::new()),
+            malformed_bodystructure_uids: Mutex::new(BTreeMap::new()),
+            noop_commands: AtomicUsize::new(0),
+            stall_next_idle_done: AtomicBool::new(false),
         });
         let acceptor = if imap_tls.is_some() || smtp_tls != SmtpTlsMode::Plain {
             Some(Arc::new(make_tls_acceptor()?))
@@ -837,6 +863,63 @@ impl FakeMail {
             .lock()
             .unwrap()
             .insert(key, modseq);
+    }
+
+    /// 模拟远端其他客户端修改指定邮件的标记位。
+    #[allow(dead_code)]
+    pub fn set_message_flag(&self, mailbox: &str, uid: u64, flag: &str, on: bool) {
+        self.state.set_flag(mailbox, uid, flag, on);
+    }
+
+    #[allow(dead_code)]
+    pub fn list_log(&self) -> Vec<String> {
+        self.state.list_log.lock().unwrap().clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_select_log(&self) {
+        self.state.select_log.lock().unwrap().clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_list_log(&self) {
+        self.state.list_log.lock().unwrap().clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_command_log(&self) {
+        self.state.command_log.lock().unwrap().clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_fetch_log(&self) {
+        self.state.fetch_log.lock().unwrap().clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn reject_store_uid(&self, uid: u64) {
+        self.state.reject_store_uids.lock().unwrap().insert(uid);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_malformed_bodystructure(&self, uid: u64, mode: MalformedBodyStructure) {
+        self.state
+            .malformed_bodystructure_uids
+            .lock()
+            .unwrap()
+            .insert(uid, mode);
+    }
+
+    #[allow(dead_code)]
+    pub fn noop_commands(&self) -> usize {
+        self.state.noop_commands.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn stall_next_idle_done(&self) {
+        self.state
+            .stall_next_idle_done
+            .store(true, Ordering::SeqCst);
     }
 }
 
@@ -1202,6 +1285,11 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                 // RFC 2177：终止 IDLE 的 DONE 不带 tag
                 if idling && line.trim() == "DONE" {
                     idling = false;
+                    if state.stall_next_idle_done.swap(false, Ordering::SeqCst) {
+                        // 模拟休眠/切网后的半开黑洞连接：静默不回 tagged OK，等待客户端超时断连。
+                        while let Ok(Some(_)) = lines.next_line().await {}
+                        break;
+                    }
                     if w.write_all(format!("{idle_tag} OK IDLE terminated\r\n").as_bytes())
                         .await
                         .is_err()
@@ -1252,6 +1340,7 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                         }
                     }
                     "NOOP" => {
+                        state.noop_commands.fetch_add(1, Ordering::Relaxed);
                         flush_exists(&mut out, &mut pending_exists);
                         out.extend_from_slice(format!("{tag} OK NOOP completed\r\n").as_bytes());
                     }
@@ -1306,6 +1395,11 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                         pending_exists = None;
                     }
                     "LIST" => {
+                        state.list_log.lock().unwrap().push(line.trim().to_string());
+                        let upper_line = line.to_ascii_uppercase();
+                        let want_status =
+                            upper_line.contains("RETURN") && upper_line.contains("STATUS");
+                        let want_modseq = upper_line.contains("HIGHESTMODSEQ");
                         let reply = *state.list_reply.lock().unwrap();
                         for (name, attributes) in state.mailbox_listing() {
                             if match reply {
@@ -1318,6 +1412,37 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                     format!("* LIST ({attributes}) \"/\" \"{name}\"\r\n")
                                         .as_bytes(),
                                 );
+                                // RFC 5819 `LIST-STATUS`：紧随 `* LIST` 附带 `* STATUS`（跳过 `\NoSelect`）。
+                                if want_status
+                                    && !attributes.to_ascii_lowercase().contains("noselect")
+                                {
+                                    let count = state.mailbox_count(&name);
+                                    let uidvalidity = state.mailbox_uid_validity(&name);
+                                    let uidnext = state.mailbox_next_uid(&name);
+                                    let modseq_key = if State::is_inbox(&name) {
+                                        "INBOX"
+                                    } else {
+                                        name.as_str()
+                                    };
+                                    let modseq_attr = if want_modseq {
+                                        state
+                                            .highest_modseq
+                                            .lock()
+                                            .unwrap()
+                                            .get(modseq_key)
+                                            .copied()
+                                            .map(|m| format!(" HIGHESTMODSEQ {m}"))
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    out.extend_from_slice(
+                                        format!(
+                                            "* STATUS \"{name}\" (MESSAGES {count} UIDNEXT {uidnext} UIDVALIDITY {uidvalidity}{modseq_attr})\r\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
                             }
                         }
                         let result = match reply {
@@ -1387,10 +1512,18 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             .map(|rest| rest.join(" "))
                             .unwrap_or_default();
                         let upper_items = items.to_ascii_uppercase();
-                        // 标记对账只要 FLAGS，不带正文——与增量抓取区分开。
-                        let bodyless = !upper_items.contains("BODY");
-                        // 服务器检索取回的是头部：`BODY.PEEK[HEADER]`。
-                        let header_only = upper_items.contains("[HEADER]");
+                        let want_rfc822_size = upper_items.contains("RFC822.SIZE");
+                        let want_bodystructure = upper_items.contains("BODYSTRUCTURE");
+                        let want_full_body =
+                            upper_items.contains("BODY.PEEK[]") || upper_items.contains("BODY[]");
+                        let requested_sections = parse_requested_body_sections(&upper_items);
+                        let header_only = !want_bodystructure
+                            && !want_full_body
+                            && requested_sections.len() == 1
+                            && requested_sections[0] == "HEADER";
+                        // 标记对账 / UID(+SIZE) 探针均不带正文。
+                        let bodyless =
+                            !want_full_body && !want_bodystructure && requested_sections.is_empty();
                         let want_internal_date = upper_items.contains("INTERNALDATE");
                         // 支持 `N:*` 以及 RFC 3501 压缩 UID 集合（如 `50,50000:50020`、`100:150,200`）。
                         let is_open_star_range = range.ends_with(":*") && !range.contains(',');
@@ -1479,29 +1612,119 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                         (true, Some(dt)) => format!(" INTERNALDATE \"{dt}\""),
                                         _ => String::new(),
                                     };
-                                if header_only {
-                                    let split = raw
-                                        .windows(4)
-                                        .position(|w| w == b"\r\n\r\n")
-                                        .map(|at| at + 4)
-                                        .unwrap_or(raw.len());
-                                    let header = &raw[..split];
-                                    let len = header.len();
+                                let size_attr = if want_rfc822_size {
+                                    format!(" RFC822.SIZE {}", raw.len())
+                                } else {
+                                    String::new()
+                                };
+                                if want_bodystructure {
+                                    let malformed = state
+                                        .malformed_bodystructure_uids
+                                        .lock()
+                                        .unwrap()
+                                        .get(uid)
+                                        .copied();
+                                    if matches!(
+                                        malformed,
+                                        Some(MalformedBodyStructure::ServerReject)
+                                    ) {
+                                        out.clear();
+                                        out.extend_from_slice(
+                                            format!("{tag} NO BODYSTRUCTURE unsupported\r\n")
+                                                .as_bytes(),
+                                        );
+                                        emitted = usize::MAX;
+                                        break;
+                                    }
+                                    let bs = match malformed {
+                                        Some(MalformedBodyStructure::UnparseableWire) => {
+                                            "((BROKEN_WIRE_SYNTAX".to_string()
+                                        }
+                                        _ => build_fake_bodystructure(raw),
+                                    };
                                     out.extend_from_slice(
                                         format!(
-                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[HEADER] {{{len}}}\r\n"
+                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr}{size_attr} BODYSTRUCTURE {bs}"
                                         )
                                         .as_bytes(),
                                     );
-                                    out.extend_from_slice(header);
+                                    if requested_sections.iter().any(|s| s == "HEADER") {
+                                        let split = raw
+                                            .windows(4)
+                                            .position(|w| w == b"\r\n\r\n")
+                                            .map(|at| at + 4)
+                                            .unwrap_or(raw.len());
+                                        let header = &raw[..split];
+                                        let len = header.len();
+                                        state
+                                            .body_bytes_transferred
+                                            .fetch_add(len as u64, Ordering::Relaxed);
+                                        out.extend_from_slice(
+                                            format!(" BODY[HEADER] {{{len}}}\r\n").as_bytes(),
+                                        );
+                                        out.extend_from_slice(header);
+                                    }
+                                    out.extend_from_slice(b")\r\n");
+                                    emitted += 1;
+                                    continue;
+                                }
+                                if !requested_sections.is_empty() && !want_full_body {
+                                    let missing_mode = state
+                                        .malformed_bodystructure_uids
+                                        .lock()
+                                        .unwrap()
+                                        .get(uid)
+                                        .copied()
+                                        == Some(MalformedBodyStructure::MissingSection);
+                                    out.extend_from_slice(
+                                        format!(
+                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr}{size_attr}"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                    for sec in &requested_sections {
+                                        if missing_mode && sec != "HEADER" {
+                                            // 故意省略节数据，模拟节号错位，测试客户端回退 `BODY.PEEK[]`。
+                                            continue;
+                                        }
+                                        if sec == "HEADER" {
+                                            let split = raw
+                                                .windows(4)
+                                                .position(|w| w == b"\r\n\r\n")
+                                                .map(|at| at + 4)
+                                                .unwrap_or(raw.len());
+                                            let header = &raw[..split];
+                                            let len = header.len();
+                                            state
+                                                .body_bytes_transferred
+                                                .fetch_add(len as u64, Ordering::Relaxed);
+                                            out.extend_from_slice(
+                                                format!(" BODY[HEADER] {{{len}}}\r\n").as_bytes(),
+                                            );
+                                            out.extend_from_slice(header);
+                                        } else if let Some(part_bytes) =
+                                            extract_mime_section_body(raw, sec)
+                                        {
+                                            let len = part_bytes.len();
+                                            state
+                                                .body_bytes_transferred
+                                                .fetch_add(len as u64, Ordering::Relaxed);
+                                            out.extend_from_slice(
+                                                format!(" BODY[{sec}] {{{len}}}\r\n").as_bytes(),
+                                            );
+                                            out.extend_from_slice(&part_bytes);
+                                        }
+                                    }
                                     out.extend_from_slice(b")\r\n");
                                     emitted += 1;
                                     continue;
                                 }
                                 if bodyless {
                                     out.extend_from_slice(
-                                        format!("* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr})\r\n")
-                                            .as_bytes(),
+                                        format!(
+                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr}{size_attr})\r\n"
+                                        )
+                                        .as_bytes(),
                                     );
                                     emitted += 1;
                                     continue;
@@ -1512,7 +1735,7 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                     .fetch_add(len as u64, Ordering::Relaxed);
                                 out.extend_from_slice(
                                     format!(
-                                        "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[] {{{len}}}\r\n"
+                                        "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr}{size_attr} BODY[] {{{len}}}\r\n"
                                     )
                                     .as_bytes(),
                                 );
@@ -1520,6 +1743,12 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                 out.extend_from_slice(b")\r\n");
                                 emitted += 1;
                             }
+                        }
+                        if emitted == usize::MAX {
+                            if w.write_all(&out).await.is_err() {
+                                break;
+                            }
+                            continue;
                         }
                         // RFC 3501 §6.4.8：`N:*` 在 N 大于最大 UID 时仍返回最大 UID 那一条。
                         // 对账用的全量 `1:*` 空集如实返回空；`start > 1` 无论是否带 BODY 均如实返回最大 UID。
@@ -1541,10 +1770,15 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                         (true, Some(dt)) => format!(" INTERNALDATE \"{dt}\""),
                                         _ => String::new(),
                                     };
+                                let size_attr = if want_rfc822_size {
+                                    format!(" RFC822.SIZE {}", raw.len())
+                                } else {
+                                    String::new()
+                                };
                                 if bodyless {
                                     out.extend_from_slice(
                                         format!(
-                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr})\r\n"
+                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr}{size_attr})\r\n"
                                         )
                                         .as_bytes(),
                                     );
@@ -1555,7 +1789,7 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                         .fetch_add(len as u64, Ordering::Relaxed);
                                     out.extend_from_slice(
                                         format!(
-                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[] {{{len}}}\r\n"
+                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr}{size_attr} BODY[] {{{len}}}\r\n"
                                         )
                                         .as_bytes(),
                                     );
@@ -1581,7 +1815,8 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             .unwrap()
                             .push(line.trim().to_string());
                         let sub = parts[2].to_ascii_uppercase();
-                        let uid: u64 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let uid_token = parts.get(3).copied().unwrap_or("0");
+                        let uid: u64 = uid_token.parse().unwrap_or(0);
                         match sub.as_str() {
                             "STORE" => {
                                 let query = parts.get(4..).map(|r| r.join(" ")).unwrap_or_default();
@@ -1592,18 +1827,46 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                     .unwrap_or("")
                                     .trim()
                                     .to_string();
-                                if !flag.is_empty() {
-                                    state.set_flag(&selected, uid, &flag, on);
+                                let ranges = parse_uid_set_ranges(uid_token);
+                                let rejected = {
+                                    let bad = state.reject_store_uids.lock().unwrap();
+                                    bad.iter().any(|&bad_uid| {
+                                        ranges
+                                            .iter()
+                                            .any(|&(lo, hi)| bad_uid >= lo && bad_uid <= hi)
+                                    })
+                                };
+                                if rejected {
+                                    out.extend_from_slice(
+                                        format!("{tag} NO [NONEXISTENT] UID rejected\r\n")
+                                            .as_bytes(),
+                                    );
+                                } else {
+                                    if !flag.is_empty() {
+                                        let matching_uids: Vec<u64> = state
+                                            .mailbox_snapshot(&selected)
+                                            .into_iter()
+                                            .map(|(u, _, _, _)| u)
+                                            .filter(|&u| {
+                                                ranges.iter().any(|&(lo, hi)| u >= lo && u <= hi)
+                                            })
+                                            .collect();
+                                        for target_uid in matching_uids {
+                                            state.set_flag(&selected, target_uid, &flag, on);
+                                        }
+                                    }
+                                    if let Some(injected) =
+                                        state.inject_mail_during_next_store.lock().unwrap().take()
+                                    {
+                                        let n = state.deliver(injected);
+                                        out.extend_from_slice(
+                                            format!("* {n} EXISTS\r\n").as_bytes(),
+                                        );
+                                    }
+                                    out.extend_from_slice(
+                                        format!("{tag} OK STORE completed\r\n").as_bytes(),
+                                    );
                                 }
-                                if let Some(injected) =
-                                    state.inject_mail_during_next_store.lock().unwrap().take()
-                                {
-                                    let n = state.deliver(injected);
-                                    out.extend_from_slice(format!("* {n} EXISTS\r\n").as_bytes());
-                                }
-                                out.extend_from_slice(
-                                    format!("{tag} OK STORE completed\r\n").as_bytes(),
-                                );
                             }
                             "COPY" | "MOVE" => {
                                 let target = parts
@@ -1746,4 +2009,276 @@ fn flush_exists(out: &mut Vec<u8>, pending: &mut Option<usize>) {
     if let Some(n) = pending.take() {
         out.extend_from_slice(format!("* {n} EXISTS\r\n").as_bytes());
     }
+}
+
+fn parse_uid_set_ranges(spec: &str) -> Vec<(u64, u64)> {
+    spec.split(',')
+        .filter_map(|token| {
+            if let Some((a, b)) = token.split_once(':') {
+                let lo: u64 = a.parse().ok()?;
+                let hi: u64 = if b == "*" { u64::MAX } else { b.parse().ok()? };
+                Some((lo.min(hi), lo.max(hi)))
+            } else {
+                let v: u64 = token.parse().ok()?;
+                Some((v, v))
+            }
+        })
+        .collect()
+}
+
+fn parse_requested_body_sections(upper_items: &str) -> Vec<String> {
+    let mut sections = Vec::new();
+    let bytes = upper_items.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let rest = &upper_items[pos..];
+        let found = rest
+            .find("BODY.PEEK[")
+            .map(|i| (i, "BODY.PEEK[".len()))
+            .or_else(|| rest.find("BODY[").map(|i| (i, "BODY[".len())));
+        let Some((offset, prefix_len)) = found else {
+            break;
+        };
+        let start = pos + offset + prefix_len;
+        let Some(end_rel) = upper_items[start..].find(']') else {
+            break;
+        };
+        let sec = upper_items[start..start + end_rel].trim();
+        if !sec.is_empty() && !sections.iter().any(|existing| existing == sec) {
+            sections.push(sec.to_string());
+        }
+        pos = start + end_rel + 1;
+    }
+    sections
+}
+
+fn imap_str(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn format_param_list(params: &std::collections::BTreeMap<String, String>) -> String {
+    if params.is_empty() {
+        return "NIL".to_string();
+    }
+    let inner: Vec<String> = params
+        .iter()
+        .map(|(k, v)| format!("{} {}", imap_str(k), imap_str(v)))
+        .collect();
+    format!("({})", inner.join(" "))
+}
+
+struct SimpleMimePart<'a> {
+    content_type: String,
+    ct_params: BTreeMap<String, String>,
+    disposition_type: Option<String>,
+    disp_params: BTreeMap<String, String>,
+    content_id: Option<String>,
+    transfer_encoding: String,
+    body: &'a [u8],
+    subparts: Vec<SimpleMimePart<'a>>,
+}
+
+fn split_headers_and_body(raw: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (&raw[..pos], &raw[pos + 4..])
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        (&raw[..pos], &raw[pos + 2..])
+    } else {
+        (raw, &[])
+    }
+}
+
+fn parse_header_value_params(value: &str) -> (String, BTreeMap<String, String>) {
+    let mut parts = value.split(';');
+    let main = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let mut params = BTreeMap::new();
+    for part in parts {
+        if let Some((k, v)) = part.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().trim_matches('"').to_string();
+            if !key.is_empty() {
+                params.insert(key, val);
+            }
+        }
+    }
+    (main, params)
+}
+
+fn parse_simple_mime<'a>(raw: &'a [u8]) -> SimpleMimePart<'a> {
+    let (hdr_bytes, body) = split_headers_and_body(raw);
+    let hdr_text = String::from_utf8_lossy(hdr_bytes);
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut last_key: Option<String> = None;
+    for line in hdr_text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with([' ', '\t']) {
+            if let Some(key) = &last_key {
+                if let Some(existing) = headers.get_mut(key) {
+                    existing.push(' ');
+                    existing.push_str(line.trim());
+                }
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            headers.insert(key.clone(), v.trim().to_string());
+            last_key = Some(key);
+        }
+    }
+
+    let (content_type, ct_params) = headers
+        .get("content-type")
+        .map(|v| parse_header_value_params(v))
+        .unwrap_or_else(|| ("text/plain".to_string(), BTreeMap::new()));
+    let (disposition_type, disp_params) = match headers.get("content-disposition") {
+        Some(v) => {
+            let (ty, params) = parse_header_value_params(v);
+            (Some(ty), params)
+        }
+        None => (None, BTreeMap::new()),
+    };
+    let content_id = headers.get("content-id").map(|v| v.trim().to_string());
+    let transfer_encoding = headers
+        .get("content-transfer-encoding")
+        .map(|v| v.trim().to_ascii_uppercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "7BIT".to_string());
+
+    let mut subparts = Vec::new();
+    if content_type.starts_with("multipart/") {
+        if let Some(boundary) = ct_params.get("boundary") {
+            let marker = format!("--{boundary}");
+            let marker_bytes = marker.as_bytes();
+            let mut positions = Vec::new();
+            let mut pos = 0;
+            while pos + marker_bytes.len() <= body.len() {
+                if body[pos..].starts_with(marker_bytes) && (pos == 0 || body[pos - 1] == b'\n') {
+                    positions.push(pos);
+                    pos += marker_bytes.len();
+                } else if let Some(nl) = body[pos..].iter().position(|&b| b == b'\n') {
+                    pos += nl + 1;
+                } else {
+                    break;
+                }
+            }
+            for pair in positions.windows(2) {
+                let start_marker = pair[0] + marker_bytes.len();
+                if body.get(start_marker..start_marker + 2) == Some(b"--") {
+                    break;
+                }
+                let Some(nl_rel) = body[start_marker..].iter().position(|&b| b == b'\n') else {
+                    continue;
+                };
+                let part_start = start_marker + nl_rel + 1;
+                let mut part_end = pair[1];
+                if part_end > part_start && body[part_end - 1] == b'\n' {
+                    part_end -= 1;
+                    if part_end > part_start && body[part_end - 1] == b'\r' {
+                        part_end -= 1;
+                    }
+                }
+                if part_start <= part_end {
+                    subparts.push(parse_simple_mime(&body[part_start..part_end]));
+                }
+            }
+        }
+    }
+
+    SimpleMimePart {
+        content_type,
+        ct_params,
+        disposition_type,
+        disp_params,
+        content_id,
+        transfer_encoding,
+        body,
+        subparts,
+    }
+}
+
+fn format_bodystructure_node(part: &SimpleMimePart<'_>) -> String {
+    let (ty, subtype) = part
+        .content_type
+        .split_once('/')
+        .unwrap_or(("application", "octet-stream"));
+    if !part.subparts.is_empty() {
+        let children: Vec<String> = part
+            .subparts
+            .iter()
+            .map(format_bodystructure_node)
+            .collect();
+        let params = format_param_list(&part.ct_params);
+        return format!(
+            "({} {} {} NIL NIL NIL)",
+            children.join(""),
+            imap_str(subtype),
+            params
+        );
+    }
+
+    let params = format_param_list(&part.ct_params);
+    let content_id = part
+        .content_id
+        .as_deref()
+        .map(imap_str)
+        .unwrap_or_else(|| "NIL".to_string());
+    let octets = part.body.len();
+    let disp_str = match part.disposition_type.as_deref() {
+        Some("attachment") => {
+            format!("(\"ATTACHMENT\" {})", format_param_list(&part.disp_params))
+        }
+        Some("inline") if !part.disp_params.is_empty() => {
+            format!("(\"INLINE\" {})", format_param_list(&part.disp_params))
+        }
+        _ => "NIL".to_string(),
+    };
+    if ty == "text" {
+        let lines = part.body.iter().filter(|&&b| b == b'\n').count();
+        format!(
+            "({} {} {} {} NIL {} {} {} NIL {} NIL NIL)",
+            imap_str(ty),
+            imap_str(subtype),
+            params,
+            content_id,
+            imap_str(&part.transfer_encoding),
+            octets,
+            lines,
+            disp_str,
+        )
+    } else {
+        format!(
+            "({} {} {} {} NIL {} {} NIL {} NIL NIL)",
+            imap_str(ty),
+            imap_str(subtype),
+            params,
+            content_id,
+            imap_str(&part.transfer_encoding),
+            octets,
+            disp_str,
+        )
+    }
+}
+
+fn build_fake_bodystructure(raw: &[u8]) -> String {
+    let parsed = parse_simple_mime(raw);
+    format_bodystructure_node(&parsed)
+}
+
+fn extract_mime_section_body(raw: &[u8], section: &str) -> Option<Vec<u8>> {
+    let parsed = parse_simple_mime(raw);
+    let indices: Vec<usize> = section
+        .split('.')
+        .map(|s| s.parse::<usize>().ok().filter(|&n| n > 0))
+        .collect::<Option<Vec<_>>>()?;
+    let mut current = &parsed;
+    if parsed.subparts.is_empty() {
+        if indices != [1] {
+            return None;
+        }
+    } else {
+        for idx in indices {
+            current = current.subparts.get(idx - 1)?;
+        }
+    }
+    Some(current.body.to_vec())
 }

@@ -79,6 +79,11 @@ pub fn assemble_with_paths_from(
     proxy_service.start_system_watcher(&effective);
     effective.provide::<crate::proxy_preference::ProxyService>(proxy_service);
 
+    // 跨平台网络切换与系统休眠唤醒监听（macOS IPv4/IPv6 + IOKit + NSWorkspaceDidWakeNotification，
+    // Windows NotifyIpInterfaceChange + WM_POWERBROADCAST）：让挂起的 IMAP IDLE 连接在 < 1-2s 内探活/重连。
+    let network_wake = crate::receive::NetworkWakeService::start_system(&effective);
+    effective.provide::<crate::receive::NetworkWakeService>(network_wake);
+
     // rules 侧车（ADR-0043）：与 `reading_policy.toml` 同目录、load 之前提供。只有
     // `[plugins.rules.config] persist = true` 时 `RulesPlugin` 才据此打开持久模式；
     // `setSettings` 的 `persist: true` 也只在这条路径存在时才能动态开启落盘。
