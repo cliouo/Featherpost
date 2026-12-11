@@ -807,6 +807,7 @@ fn classify_proxy_connect_error(kind: ProxyErrorKind) -> (OAuthErrorKind, bool) 
             (OAuthErrorKind::ProxyFailed, true)
         }
         ProxyErrorKind::DirectConnectFailed => (OAuthErrorKind::NetworkFailed, true),
+        ProxyErrorKind::AddressBlocked => (OAuthErrorKind::NetworkFailed, false),
     }
 }
 
@@ -963,6 +964,7 @@ async fn establish_oauth_http1_connection(
         proxy_handshake: remaining,
         tcp_nodelay: true,
         tcp_keepalive: false,
+        addr_policy: None,
     };
     let (stream, route) = connector.connect(&target, opts).await.map_err(|err| {
         let (kind, retryable) = classify_proxy_connect_error(err.kind);
@@ -2623,6 +2625,10 @@ mod tests {
         assert_eq!(
             classify_proxy_connect_error(ProxyErrorKind::DirectConnectTimeout),
             (OAuthErrorKind::Timeout, false)
+        );
+        assert_eq!(
+            classify_proxy_connect_error(ProxyErrorKind::AddressBlocked),
+            (OAuthErrorKind::NetworkFailed, false)
         );
     }
 

@@ -375,6 +375,8 @@ pub enum ProxyErrorKind {
     ProxyTimeout,
     AuthRequired,
     TunnelFailed,
+    /// Target address was rejected by the caller-supplied [`crate::ConnectOptions::addr_policy`].
+    AddressBlocked,
 }
 
 /// Error produced during proxy routing or tunnel establishment.
@@ -462,6 +464,16 @@ impl ProxyError {
             detail,
             status_code,
             socks_rep,
+        }
+    }
+
+    pub fn address_blocked(message: impl Into<String>, detail: Option<String>) -> Self {
+        Self {
+            kind: ProxyErrorKind::AddressBlocked,
+            message: message.into(),
+            detail,
+            status_code: None,
+            socks_rep: None,
         }
     }
 

@@ -3278,6 +3278,7 @@ async fn connect_via_proxy(
         proxy_handshake: timeouts.handshake,
         tcp_nodelay: true,
         tcp_keepalive: true,
+        addr_policy: None,
     };
     connector
         .connect(&target, opts)
@@ -3288,7 +3289,7 @@ async fn connect_via_proxy(
 
 fn map_proxy_error(prefix: &str, error: ProxyError) -> ReceiveError {
     match error.kind {
-        ProxyErrorKind::DirectConnectFailed => match error.detail {
+        ProxyErrorKind::DirectConnectFailed | ProxyErrorKind::AddressBlocked => match error.detail {
             Some(detail) if !detail.is_empty() => {
                 ReceiveError::with_detail(AccountDetailCode::ConnectFailed, prefix, detail)
             }

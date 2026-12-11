@@ -10,6 +10,7 @@ pub mod resolve;
 #[cfg(feature = "reqwest")]
 pub mod reqwest_adapter;
 pub mod routing;
+pub mod ssrf;
 pub mod system;
 pub mod tunnel;
 
@@ -28,6 +29,7 @@ pub use routing::{
     ProxyMatcher, ProxyOverride, ProxyPurpose, ProxyResolver, ProxyRule, MAX_CONDITIONAL_RULES,
     MAX_CONTEXT_TOKEN_BYTES, MAX_MATCHER_ITEMS,
 };
+pub use ssrf::{is_public_ip, is_same_site_redirect, validate_public_host_syntax};
 pub use system::{
     detect_system_proxy, NetworkPowerDebouncer, NetworkPowerEvent, NetworkPowerWatcher,
     DEFAULT_NETWORK_POWER_DEBOUNCE,
