@@ -8,7 +8,7 @@
 //! 受管 profile 存独立版本化 `accounts.toml`（仅非秘密），秘密只进平台凭据库；
 //! legacy `[[accounts]]` 只读兼容、editable=false；移除账户是软归档，本地邮件保留。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,13 +16,14 @@ use std::sync::{Arc, Mutex};
 use cordis::{Context, FiberHandle, RealmId, Service};
 use maild_client::{TransportProbeRequest, TransportProbeResponse, TransportSendRequest};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::account_catalog::{
     self, AccountCatalog, AccountProfile, AuthMethod, CatalogError, CredentialKey, CredentialRole,
     CredentialSharing, IncomingSettings, OAuthAccountRef, OutgoingSettings,
 };
 use crate::api::{ApiConfig, ApiPlugin};
-use crate::credential::{CredentialError, CredentialStore, SecretBuffer};
+use crate::credential::{CredentialError, CredentialErrorKind, CredentialStore, SecretBuffer};
 use crate::external::{ExternalConfig, ExternalPlugin};
 use crate::filters::{FiltersConfig, FiltersPlugin};
 use crate::frontend::{FrontendConfig, FrontendPlugin};
@@ -43,8 +44,8 @@ use crate::probe::{
 };
 use crate::events::AccountDetailCode;
 use crate::receive::{
-    spawn_managed_receive, spawn_managed_receive_async, AsyncSecretFetcher, Receive,
-    ReceiveConfig, ReceiveError, ReceivePlugin, SecretFetcher,
+    spawn_managed_receive_async, AsyncSecretFetcher, Receive, ReceiveConfig, ReceiveError,
+    ReceivePlugin,
 };
 use crate::rules::{RulesConfig, RulesPlugin};
 use crate::scheduler::{Scheduler, SchedulerConfig, SchedulerPlugin};
@@ -527,10 +528,32 @@ struct ManagerState {
     legacy: Vec<(String, ReceiveConfig, RealmId, Receive)>,
 }
 
+/// 内存凭据存在性缓存位（仅记录存在与否，绝不缓存秘密字节）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialPresence {
+    Saved,
+    Missing,
+    Unknown,
+}
+
+impl CredentialPresence {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Saved => "saved",
+            Self::Missing => "missing",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// 动态账户管理器：账户目录、凭据访问和运行时生命周期的唯一写入者。
 pub struct AccountManager {
     ctx: Context,
     store: Arc<dyn CredentialStore>,
+    /// 凭据存在性位缓存（按 `CredentialKey::attr_account()` 索引，仅存 Saved/Missing/Unknown，
+    /// 绝不缓存秘密），在写/删/更新/读取失败与重置时精确更新或失效，避免 `listAccountProfiles`
+    /// 在单线程 reactor 上触发同步 Keychain IPC 风暴。
+    credential_presence: Arc<Mutex<HashMap<String, CredentialPresence>>>,
     oauth: Arc<OAuthTokenService>,
     oauth_flows: Arc<OAuthFlowManager>,
     catalog_path: PathBuf,
@@ -656,6 +679,7 @@ impl AccountManager {
         let manager = Arc::new(Self {
             ctx: ctx.clone(),
             store,
+            credential_presence: Arc::new(Mutex::new(HashMap::new())),
             oauth,
             oauth_flows,
             catalog_path: options.catalog_path,
@@ -785,6 +809,20 @@ impl AccountManager {
                 return;
             }
         };
+        // 启动时借同一轮 `list_attrs` 结果预热凭据存在性位（不含任何秘密），
+        // 让后续 `listAccountProfiles` 无需对每个账户重复发起同步 Keychain IPC。
+        {
+            let present: HashSet<&str> = attrs.iter().map(String::as_str).collect();
+            let mut cache = self.credential_presence.lock().unwrap();
+            for attr in &referenced {
+                let state = if present.contains(attr.as_str()) {
+                    CredentialPresence::Saved
+                } else {
+                    CredentialPresence::Missing
+                };
+                cache.insert(attr.clone(), state);
+            }
+        }
         for attr in attrs {
             if referenced.contains(&attr) {
                 continue;
@@ -794,6 +832,11 @@ impl AccountManager {
             };
             if let Err(error) = self.store.delete(&key) {
                 eprintln!("[maild/accounts] 删除孤儿凭据失败: {error}");
+            } else {
+                self.credential_presence
+                    .lock()
+                    .unwrap()
+                    .insert(key.attr_account(), CredentialPresence::Missing);
             }
         }
     }
@@ -851,19 +894,173 @@ impl AccountManager {
         }
     }
 
-    fn incoming_fetcher(&self, profile: &AccountProfile) -> Result<SecretFetcher, ManagerError> {
+    /// 失效单个凭据键的存在性缓存位（供外部恢复/测试重置）。
+    pub fn invalidate_credential_presence(&self, key: &CredentialKey) {
+        self.credential_presence
+            .lock()
+            .unwrap()
+            .remove(&key.attr_account());
+    }
+
+    /// 清空全部内存凭据存在性缓存位（下次查询将按需重新探测）。
+    pub fn reset_credential_presence_cache(&self) {
+        self.credential_presence.lock().unwrap().clear();
+    }
+
+    fn record_credential_presence(
+        cache: &Mutex<HashMap<String, CredentialPresence>>,
+        key: &CredentialKey,
+        presence: CredentialPresence,
+    ) {
+        cache.lock().unwrap().insert(key.attr_account(), presence);
+    }
+
+    fn invalidate_presence_entry(
+        cache: &Mutex<HashMap<String, CredentialPresence>>,
+        key: &CredentialKey,
+    ) {
+        cache.lock().unwrap().remove(&key.attr_account());
+    }
+
+    fn presence_from_load_result(res: &Result<SecretBuffer, CredentialError>) -> CredentialPresence {
+        match res {
+            Ok(_) => CredentialPresence::Saved,
+            Err(err) if err.kind() == CredentialErrorKind::NotFound => CredentialPresence::Missing,
+            Err(_) => CredentialPresence::Unknown,
+        }
+    }
+
+    fn presence_from_contains_result(res: &Result<bool, CredentialError>) -> CredentialPresence {
+        match res {
+            Ok(true) => CredentialPresence::Saved,
+            Ok(false) => CredentialPresence::Missing,
+            Err(_) => CredentialPresence::Unknown,
+        }
+    }
+
+    /// 将 Keychain `save` 迁出 Tokio reactor（`spawn_blocking`）并维护存在性位缓存。
+    async fn save_credential_blocking(
+        &self,
+        key: CredentialKey,
+        secret: Vec<u8>,
+    ) -> Result<(), ManagerError> {
+        let store = self.store.clone();
+        let presence = self.credential_presence.clone();
+        let secret = Zeroizing::new(secret);
+        let key_for_task = key.clone();
+        let result = tokio::task::spawn_blocking(move || store.save(&key_for_task, &secret))
+            .await
+            .map_err(|_| ManagerError::Internal("凭据写入阻塞任务异常中止".into()))?;
+        match &result {
+            Ok(()) => Self::record_credential_presence(&presence, &key, CredentialPresence::Saved),
+            Err(_) => Self::invalidate_presence_entry(&presence, &key),
+        }
+        result.map_err(ManagerError::Credential)
+    }
+
+    /// 将 Keychain `delete` 迁出 Tokio reactor（`spawn_blocking`）并维护存在性位缓存。
+    async fn delete_credential_blocking(
+        &self,
+        key: CredentialKey,
+    ) -> Result<bool, ManagerError> {
+        let store = self.store.clone();
+        let presence = self.credential_presence.clone();
+        let key_for_task = key.clone();
+        let result = tokio::task::spawn_blocking(move || store.delete(&key_for_task))
+            .await
+            .map_err(|_| ManagerError::Internal("凭据删除阻塞任务异常中止".into()))?;
+        match &result {
+            Ok(_) => Self::record_credential_presence(&presence, &key, CredentialPresence::Missing),
+            Err(_) => Self::invalidate_presence_entry(&presence, &key),
+        }
+        result.map_err(ManagerError::Credential)
+    }
+
+    /// 尽力清理多个 Keychain 项（在 `spawn_blocking` 中批量执行，不阻塞 reactor）。
+    async fn delete_credentials_best_effort(&self, keys: &[CredentialKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        let store = self.store.clone();
+        let presence = self.credential_presence.clone();
+        let keys_owned = keys.to_vec();
+        let outcomes = tokio::task::spawn_blocking(move || {
+            keys_owned
+                .into_iter()
+                .map(|key| {
+                    let ok = store.delete(&key).is_ok();
+                    (key, ok)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+        if let Ok(outcomes) = outcomes {
+            for (key, ok) in outcomes {
+                if ok {
+                    Self::record_credential_presence(&presence, &key, CredentialPresence::Missing);
+                } else {
+                    Self::invalidate_presence_entry(&presence, &key);
+                }
+            }
+        } else {
+            for key in keys {
+                Self::invalidate_presence_entry(&presence, key);
+            }
+        }
+    }
+
+    /// 将 Keychain `load` 迁出 Tokio reactor（`spawn_blocking`）并更新存在性位缓存。
+    async fn load_credential_blocking(
+        &self,
+        key: CredentialKey,
+    ) -> Result<SecretBuffer, ManagerError> {
+        let store = self.store.clone();
+        let presence = self.credential_presence.clone();
+        let key_for_task = key.clone();
+        let result = tokio::task::spawn_blocking(move || store.load(&key_for_task))
+            .await
+            .map_err(|_| ManagerError::Internal("凭据读取阻塞任务异常中止".into()))?;
+        Self::record_credential_presence(
+            &presence,
+            &key,
+            Self::presence_from_load_result(&result),
+        );
+        result.map_err(ManagerError::Credential)
+    }
+
+    fn incoming_fetcher(&self, profile: &AccountProfile) -> Result<AsyncSecretFetcher, ManagerError> {
         let revision = profile
             .incoming_credential_revision
             .ok_or_else(|| ManagerError::Invalid("账户缺少收信凭据引用".into()))?;
         let key = CredentialKey::new(profile.id.clone(), CredentialRole::Incoming, revision);
         let store = self.store.clone();
+        let presence = self.credential_presence.clone();
         Ok(Arc::new(move || {
-            // 凭据库的报错是我们自己的文字，不作为 `server_detail` 透出（ADR-0048 L6）。
-            store.load(&key).map_err(|error| {
-                ReceiveError::new(
-                    AccountDetailCode::CredentialUnavailable,
-                    format!("凭据读取失败: {error}"),
-                )
+            let store = store.clone();
+            let presence = presence.clone();
+            let key = key.clone();
+            Box::pin(async move {
+                let key_for_task = key.clone();
+                let res = tokio::task::spawn_blocking(move || store.load(&key_for_task))
+                    .await
+                    .map_err(|_| {
+                        ReceiveError::new(
+                            AccountDetailCode::CredentialUnavailable,
+                            "凭据读取阻塞任务异常中止",
+                        )
+                    })?;
+                AccountManager::record_credential_presence(
+                    &presence,
+                    &key,
+                    AccountManager::presence_from_load_result(&res),
+                );
+                // 凭据库的报错是我们自己的文字，不作为 `server_detail` 透出（ADR-0048 L6）。
+                res.map_err(|error| {
+                    ReceiveError::new(
+                        AccountDetailCode::CredentialUnavailable,
+                        format!("凭据读取失败: {error}"),
+                    )
+                })
             })
         }))
     }
@@ -929,7 +1126,7 @@ impl AccountManager {
                     .map_err(ManagerError::Internal)?
                 } else {
                     let fetcher = self.incoming_fetcher(profile)?;
-                    spawn_managed_receive(
+                    spawn_managed_receive_async(
                         &self.ctx,
                         realm,
                         Self::build_receive_config(profile),
@@ -1091,16 +1288,24 @@ impl AccountManager {
             mutate(&mut state.catalog);
             state.catalog.clone()
         };
-        if let Err(error) = account_catalog::save_catalog_with_oauth_registry(
-            &self.catalog_path,
-            &next,
-            self.oauth.registry(),
-        ) {
-            // 文件发布失败：回滚内存目录到发布前状态。
-            self.state.lock().unwrap().catalog = previous;
-            return Err(error.into());
+        let catalog_path = self.catalog_path.clone();
+        let oauth_registry = Arc::clone(self.oauth.registry());
+        let save_res = tokio::task::spawn_blocking(move || {
+            account_catalog::save_catalog_with_oauth_registry(&catalog_path, &next, &oauth_registry)
+        })
+        .await;
+        match save_res {
+            Ok(Ok(())) => Ok(previous),
+            Ok(Err(error)) => {
+                // 文件发布失败：回滚内存目录到发布前状态。
+                self.state.lock().unwrap().catalog = previous;
+                Err(error.into())
+            }
+            Err(_) => {
+                self.state.lock().unwrap().catalog = previous;
+                Err(ManagerError::Internal("目录持久化阻塞任务异常中止".into()))
+            }
         }
-        Ok(previous)
     }
 
     fn restore_catalog(&self, previous: AccountCatalog) -> Result<(), ManagerError> {
@@ -1116,10 +1321,16 @@ impl AccountManager {
 
     // —— 视图 ——
 
-    /// 非秘密 profile 视图（含凭据状态与运行状态），秘密绝不出现。
-    pub fn profiles_view(&self, include_archived: bool) -> Vec<ProfileView> {
+    /// 在 `self.state` 锁内拍取轻量快照后立即释放锁，绝不持锁访问 Keychain。
+    fn snapshot_profiles_for_view(
+        &self,
+        include_archived: bool,
+    ) -> (
+        Vec<(AccountProfile, Option<crate::events::AccountStateInfo>)>,
+        Vec<ProfileView>,
+    ) {
         let state = self.state.lock().unwrap();
-        let mut views: Vec<ProfileView> = Vec::new();
+        let mut managed = Vec::with_capacity(state.catalog.profiles.len());
         for profile in &state.catalog.profiles {
             if !include_archived && profile.archived_at.is_some() {
                 continue;
@@ -1129,31 +1340,181 @@ impl AccountManager {
                 .iter()
                 .find(|(id, _)| id == &profile.id)
                 .map(|(_, runtime)| runtime.receive.state());
-            views.push(self.managed_view_locked(profile, runtime, &state));
+            managed.push((profile.clone(), runtime));
         }
-        for (name, cfg, _, receive) in &state.legacy {
-            views.push(legacy_view(name, cfg, receive.state()));
+        let legacy: Vec<ProfileView> = state
+            .legacy
+            .iter()
+            .map(|(name, cfg, _, receive)| legacy_view(name, cfg, receive.state()))
+            .collect();
+        (managed, legacy)
+    }
+
+    fn profile_credential_keys(
+        profile: &AccountProfile,
+    ) -> (Option<CredentialKey>, Option<CredentialKey>) {
+        let incoming_key = if profile.incoming.auth() == Some(AuthMethod::OAuth2) {
+            profile.oauth.as_ref().map(|oauth_ref| {
+                CredentialKey::new(
+                    profile.id.clone(),
+                    CredentialRole::OAuthRefresh,
+                    oauth_ref.credential_generation,
+                )
+            })
+        } else {
+            profile.incoming_credential_revision.map(|revision| {
+                CredentialKey::new(profile.id.clone(), CredentialRole::Incoming, revision)
+            })
+        };
+        let separate_outgoing = profile.outgoing.as_ref().is_some_and(|outgoing| {
+            matches!(
+                outgoing.smtp(),
+                Some((_, _, _, _, CredentialSharing::Separate))
+            )
+        });
+        let outgoing_key = if separate_outgoing {
+            profile.outgoing_credential_revision.map(|revision| {
+                CredentialKey::new(profile.id.clone(), CredentialRole::Outgoing, revision)
+            })
+        } else {
+            None
+        };
+        (incoming_key, outgoing_key)
+    }
+
+    /// 非秘密 profile 视图（含凭据状态与运行状态），秘密绝不出现。
+    ///
+    /// 先释放 `self.state` 锁再查内存凭据存在性位缓存；正常路径零 Keychain FFI 调用，
+    /// 仅在缓存未命中（例如显式失效或启动阶段 `list_attrs` 失败）时无锁回源 `store.contains`。
+    pub fn profiles_view(&self, include_archived: bool) -> Vec<ProfileView> {
+        let (managed, legacy) = self.snapshot_profiles_for_view(include_archived);
+        let mut views = Vec::with_capacity(managed.len() + legacy.len());
+        for (profile, runtime) in &managed {
+            let (incoming_key, outgoing_key) = Self::profile_credential_keys(profile);
+            let incoming_state = self.credential_state_cached_or_sync(incoming_key.as_ref());
+            let outgoing_state = outgoing_key
+                .as_ref()
+                .map(|key| self.credential_state_cached_or_sync(Some(key)));
+            views.push(self.build_managed_view(
+                profile,
+                runtime.clone(),
+                incoming_state,
+                outgoing_state,
+            ));
         }
+        views.extend(legacy);
         views
     }
 
-    fn credential_state(&self, key: Option<CredentialKey>) -> String {
-        match key {
-            None => "missing".into(),
-            Some(key) => match self.store.contains(&key) {
-                Ok(true) => "saved".into(),
-                Ok(false) => "missing".into(),
-                Err(_) => "unknown".into(),
-            },
+    /// 异步版非秘密 profile 视图：先释放 `self.state` 锁，若存在缓存未命中的凭据键则将
+    /// `store.contains` 批量迁至 `spawn_blocking`，即使冷缓存未命中也绝不阻塞 Tokio reactor。
+    pub async fn profiles_view_async(&self, include_archived: bool) -> Vec<ProfileView> {
+        let (managed, legacy) = self.snapshot_profiles_for_view(include_archived);
+
+        let mut missing_keys: Vec<CredentialKey> = Vec::new();
+        let mut seen_attrs: HashSet<String> = HashSet::new();
+        {
+            let cache = self.credential_presence.lock().unwrap();
+            for (profile, _) in &managed {
+                let (incoming_key, outgoing_key) = Self::profile_credential_keys(profile);
+                for key in incoming_key.into_iter().chain(outgoing_key) {
+                    let attr = key.attr_account();
+                    if !cache.contains_key(&attr) && seen_attrs.insert(attr) {
+                        missing_keys.push(key);
+                    }
+                }
+            }
         }
+
+        if !missing_keys.is_empty() {
+            if !self.store.is_supported() {
+                let mut cache = self.credential_presence.lock().unwrap();
+                for key in missing_keys {
+                    cache.insert(key.attr_account(), CredentialPresence::Unknown);
+                }
+            } else {
+                let store = self.store.clone();
+                let probed = tokio::task::spawn_blocking(move || {
+                    missing_keys
+                        .into_iter()
+                        .map(|key| {
+                            let state =
+                                Self::presence_from_contains_result(&store.contains(&key));
+                            (key, state)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+                if let Ok(probed) = probed {
+                    let mut cache = self.credential_presence.lock().unwrap();
+                    for (key, state) in probed {
+                        cache.insert(key.attr_account(), state);
+                    }
+                }
+            }
+        }
+
+        let mut views = Vec::with_capacity(managed.len() + legacy.len());
+        for (profile, runtime) in &managed {
+            let (incoming_key, outgoing_key) = Self::profile_credential_keys(profile);
+            let incoming_state = self.credential_state_from_cache(incoming_key.as_ref());
+            let outgoing_state = outgoing_key
+                .as_ref()
+                .map(|key| self.credential_state_from_cache(Some(key)));
+            views.push(self.build_managed_view(
+                profile,
+                runtime.clone(),
+                incoming_state,
+                outgoing_state,
+            ));
+        }
+        views.extend(legacy);
+        views
     }
 
-    /// 调用方必须已持有 `state` 锁（视图组装不做网络 IO，只有凭据存在性查询）。
-    fn managed_view_locked(
+    fn credential_state_from_cache(&self, key: Option<&CredentialKey>) -> String {
+        let Some(key) = key else {
+            return "missing".into();
+        };
+        let cache = self.credential_presence.lock().unwrap();
+        cache
+            .get(&key.attr_account())
+            .copied()
+            .unwrap_or(CredentialPresence::Unknown)
+            .as_str()
+            .to_string()
+    }
+
+    fn credential_state_cached_or_sync(&self, key: Option<&CredentialKey>) -> String {
+        let Some(key) = key else {
+            return "missing".into();
+        };
+        let attr = key.attr_account();
+        if let Some(cached) = self.credential_presence.lock().unwrap().get(&attr).copied() {
+            return cached.as_str().to_string();
+        }
+        if !self.store.is_supported() {
+            self.credential_presence
+                .lock()
+                .unwrap()
+                .insert(attr, CredentialPresence::Unknown);
+            return "unknown".into();
+        }
+        let state = Self::presence_from_contains_result(&self.store.contains(key));
+        self.credential_presence
+            .lock()
+            .unwrap()
+            .insert(attr, state);
+        state.as_str().to_string()
+    }
+
+    /// 组装受管 profile 视图（不持有 `self.state` 锁，也不执行任何网络或 Keychain IO）。
+    fn build_managed_view(
         &self,
         profile: &AccountProfile,
         runtime: Option<crate::events::AccountStateInfo>,
-        _state: &ManagerState,
+        incoming_credential_state: String,
+        separate_outgoing_credential_state: Option<String>,
     ) -> ProfileView {
         let incoming_view = match &profile.incoming {
             IncomingSettings::Imap { auth, .. } => {
@@ -1185,22 +1546,6 @@ impl AccountManager {
                 auth: None,
             },
         };
-        let incoming_key = if profile.incoming.auth() == Some(AuthMethod::OAuth2) {
-            profile.oauth.as_ref().map(|oauth_ref| {
-                CredentialKey::new(
-                    profile.id.clone(),
-                    CredentialRole::OAuthRefresh,
-                    oauth_ref.credential_generation,
-                )
-            })
-        } else {
-            profile.incoming_credential_revision.map(|revision| {
-                CredentialKey::new(profile.id.clone(), CredentialRole::Incoming, revision)
-            })
-        };
-        let outgoing_key = profile.outgoing_credential_revision.map(|revision| {
-            CredentialKey::new(profile.id.clone(), CredentialRole::Outgoing, revision)
-        });
         let outgoing_view = profile.outgoing.as_ref().map(|outgoing| match outgoing {
             OutgoingSettings::Smtp { auth, .. } => {
                 let (server, port, security, username, credential) =
@@ -1237,10 +1582,12 @@ impl AccountManager {
             ),
         });
         let credentials = CredentialsView {
-            incoming: self.credential_state(incoming_key),
+            incoming: incoming_credential_state,
             outgoing: outgoing_view.as_ref().map(|(_, separate)| {
                 if *separate {
-                    self.credential_state(outgoing_key)
+                    separate_outgoing_credential_state
+                        .clone()
+                        .unwrap_or_else(|| "missing".to_string())
                 } else {
                     "shared".to_string()
                 }
@@ -1900,12 +2247,14 @@ impl AccountManager {
 
         let mut staged: Vec<CredentialKey> = Vec::new();
         let oauth_key = CredentialKey::new(id.clone(), CredentialRole::OAuthRefresh, 1);
-        self.stage_credential(&oauth_key, claimed.refresh_token.as_bytes(), &staged)?;
+        self.stage_credential(&oauth_key, claimed.refresh_token.as_bytes(), &staged)
+            .await?;
         staged.push(oauth_key);
 
         if !incoming_oauth {
             let key = CredentialKey::new(id.clone(), CredentialRole::Incoming, 1);
-            self.stage_credential(&key, &credentials.incoming, &staged)?;
+            self.stage_credential(&key, &credentials.incoming, &staged)
+                .await?;
             staged.push(key);
         }
         if let Some(outgoing) = &draft.outgoing {
@@ -1917,7 +2266,7 @@ impl AccountManager {
                     .as_deref()
                     .ok_or_else(|| ManagerError::Invalid("separate 发信凭据缺失".into()))?;
                 let key = CredentialKey::new(id.clone(), CredentialRole::Outgoing, 1);
-                self.stage_credential(&key, secret, &staged)?;
+                self.stage_credential(&key, secret, &staged).await?;
                 staged.push(key);
                 profile.outgoing_credential_revision = Some(1);
             }
@@ -1929,9 +2278,7 @@ impl AccountManager {
                 .publish_with(|catalog| catalog.profiles.push(profile.clone()))
                 .await;
             if result.is_err() {
-                for key in &staged {
-                    let _ = self.store.delete(key);
-                }
+                self.delete_credentials_best_effort(&staged).await;
             }
             result?
         };
@@ -1949,9 +2296,7 @@ impl AccountManager {
         if let Err(error) = self.mount_runtime(&profile) {
             self.oauth.clear_account_cache_locked(&id);
             let _ = self.restore_catalog(previous_catalog);
-            for key in &staged {
-                let _ = self.store.delete(key);
-            }
+            self.delete_credentials_best_effort(&staged).await;
             return Err(error);
         }
 
@@ -2152,7 +2497,8 @@ impl AccountManager {
         // 2. 先 stage 新 generation 的 OAuthRefresh Keychain 项（绝不先删后写）。
         let staged_key =
             CredentialKey::new(id.to_string(), CredentialRole::OAuthRefresh, next_generation);
-        self.stage_credential(&staged_key, claimed.refresh_token.as_bytes(), &[])?;
+        self.stage_credential(&staged_key, claimed.refresh_token.as_bytes(), &[])
+            .await?;
 
         next.revision = current.revision + 1;
 
@@ -2166,7 +2512,7 @@ impl AccountManager {
                 })
                 .await;
             if result.is_err() {
-                let _ = self.store.delete(&staged_key);
+                let _ = self.delete_credential_blocking(staged_key.clone()).await;
             }
             result?
         };
@@ -2188,20 +2534,19 @@ impl AccountManager {
             if let Err(error) = self.mount_runtime(&next) {
                 self.oauth.clear_account_cache_locked(id);
                 let _ = self.restore_catalog(previous_catalog);
-                let _ = self.store.delete(&staged_key);
+                let _ = self.delete_credential_blocking(staged_key).await;
                 let _ = self.mount_runtime(&current);
                 return Err(error);
             }
         }
 
         // 5. 全部成功后清理被替换的旧代号 / 旧密码 Keychain 项并消费 grant 句柄。
-        for key in &replaced_keys {
-            let _ = self.store.delete(key);
-        }
+        self.delete_credentials_best_effort(&replaced_keys).await;
         claimed.consume();
 
         Ok(self
-            .profiles_view(true)
+            .profiles_view_async(true)
+            .await
             .into_iter()
             .find(|view| view.id == id)
             .expect("刚重授权更新的 profile 必然在视图中"))
@@ -2349,9 +2694,8 @@ impl AccountManager {
         let mut staged: Vec<CredentialKey> = Vec::new();
         if !delegated_incoming {
             let incoming_key = CredentialKey::new(id.clone(), CredentialRole::Incoming, 1);
-            self.store
-                .save(&incoming_key, &credentials.incoming)
-                .map_err(ManagerError::Credential)?;
+            self.save_credential_blocking(incoming_key.clone(), credentials.incoming.clone())
+                .await?;
             staged.push(incoming_key);
         }
         if let Some(outgoing) = &draft.outgoing {
@@ -2361,15 +2705,14 @@ impl AccountManager {
                     .as_deref()
                     .ok_or_else(|| ManagerError::Invalid("separate 发信凭据缺失".into()))?;
                 let key = CredentialKey::new(id.clone(), CredentialRole::Outgoing, 1);
-                self.store
-                    .save(&key, secret)
-                    .map_err(|error| {
-                        for key in &staged {
-                            let _ = self.store.delete(key);
-                        }
-                        ManagerError::Credential(error)
-                    })?;
-                staged.push(key.clone());
+                if let Err(error) = self
+                    .save_credential_blocking(key.clone(), secret.to_vec())
+                    .await
+                {
+                    self.delete_credentials_best_effort(&staged).await;
+                    return Err(error);
+                }
+                staged.push(key);
                 profile.outgoing_credential_revision = Some(1);
             }
         }
@@ -2380,9 +2723,7 @@ impl AccountManager {
                 .publish_with(|catalog| catalog.profiles.push(profile.clone()))
                 .await;
             if result.is_err() {
-                for key in &staged {
-                    let _ = self.store.delete(key);
-                }
+                self.delete_credentials_best_effort(&staged).await;
             }
             result?
         };
@@ -2390,9 +2731,7 @@ impl AccountManager {
         // 4. 启动 runtime；内部失败则恢复上一版文件与凭据引用。
         if let Err(error) = self.mount_runtime(&profile) {
             let _ = self.restore_catalog(previous_catalog);
-            for key in &staged {
-                let _ = self.store.delete(key);
-            }
+            self.delete_credentials_best_effort(&staged).await;
             return Err(error);
         }
         let active = profile.enabled;
@@ -2581,7 +2920,7 @@ impl AccountManager {
             let revision = next.incoming_credential_revision.unwrap_or(0) + 1;
             let key = CredentialKey::new(id.to_string(), CredentialRole::Incoming, revision);
             let secret = credentials.as_ref().unwrap().incoming.clone();
-            self.stage_credential(&key, &secret, &staged)?;
+            self.stage_credential(&key, &secret, &staged).await?;
             staged.push(key);
             next.incoming_credential_revision = Some(revision);
         }
@@ -2597,7 +2936,7 @@ impl AccountManager {
                     .outgoing
                     .clone()
                     .ok_or_else(|| ManagerError::Invalid("separate 发信凭据缺失".into()))?;
-                self.stage_credential(&key, &secret, &staged)?;
+                self.stage_credential(&key, &secret, &staged).await?;
                 staged.push(key);
                 next.outgoing_credential_revision = Some(revision);
             }
@@ -2620,9 +2959,7 @@ impl AccountManager {
             })
             .await;
             if result.is_err() {
-                for key in &staged {
-                    let _ = self.store.delete(key);
-                }
+                self.delete_credentials_best_effort(&staged).await;
             }
             result?
         };
@@ -2637,9 +2974,7 @@ impl AccountManager {
             if let Err(error) = self.mount_runtime(&next) {
                 // 运行时构造失败：恢复上一版文件和凭据引用，并按旧配置重启 runtime。
                 let _ = self.restore_catalog(previous_catalog);
-                for key in &staged {
-                    let _ = self.store.delete(key);
-                }
+                self.delete_credentials_best_effort(&staged).await;
                 let restored = current.clone();
                 let _ = self.mount_runtime(&restored);
                 return Err(error);
@@ -2647,12 +2982,11 @@ impl AccountManager {
         }
 
         // 成功后删除被替换的旧 revision。
-        for key in &replaced_keys {
-            let _ = self.store.delete(key);
-        }
+        self.delete_credentials_best_effort(&replaced_keys).await;
 
         Ok(self
-            .profiles_view(true)
+            .profiles_view_async(true)
+            .await
             .into_iter()
             .find(|view| view.id == id)
             .expect("刚更新的 profile 必然在视图中"))
@@ -2686,15 +3020,14 @@ impl AccountManager {
                     let revision = next
                         .incoming_credential_revision
                         .ok_or_else(|| ManagerError::Invalid("账户缺少收信凭据引用".into()))?;
-                    self.store
-                        .load(&CredentialKey::new(
-                            next.id.clone(),
-                            CredentialRole::Incoming,
-                            revision,
-                        ))
-                        .map_err(ManagerError::Credential)?
-                        .expose()
-                        .to_vec()
+                    self.load_credential_blocking(CredentialKey::new(
+                        next.id.clone(),
+                        CredentialRole::Incoming,
+                        revision,
+                    ))
+                    .await?
+                    .expose()
+                    .to_vec()
                 }
             },
         };
@@ -2724,15 +3057,14 @@ impl AccountManager {
                     }
                     _ => match next.outgoing_credential_revision {
                         Some(revision) => Some(
-                            self.store
-                                .load(&CredentialKey::new(
-                                    next.id.clone(),
-                                    CredentialRole::Outgoing,
-                                    revision,
-                                ))
-                                .map_err(ManagerError::Credential)?
-                                .expose()
-                                .to_vec(),
+                            self.load_credential_blocking(CredentialKey::new(
+                                next.id.clone(),
+                                CredentialRole::Outgoing,
+                                revision,
+                            ))
+                            .await?
+                            .expose()
+                            .to_vec(),
                         ),
                         None => None,
                     },
@@ -2742,18 +3074,20 @@ impl AccountManager {
         Ok((incoming_secret, outgoing_secret))
     }
 
-    fn stage_credential(
+    async fn stage_credential(
         &self,
         key: &CredentialKey,
         secret: &[u8],
         staged: &[CredentialKey],
     ) -> Result<(), ManagerError> {
-        self.store.save(key, secret).map_err(|error| {
-            for key in staged {
-                let _ = self.store.delete(key);
-            }
-            ManagerError::Credential(error)
-        })
+        if let Err(error) = self
+            .save_credential_blocking(key.clone(), secret.to_vec())
+            .await
+        {
+            self.delete_credentials_best_effort(staged).await;
+            return Err(error);
+        }
+        Ok(())
     }
 
     // —— enable / disable ——
@@ -2785,7 +3119,8 @@ impl AccountManager {
         };
         if current.enabled == enabled {
             return Ok(self
-                .profiles_view(true)
+                .profiles_view_async(true)
+                .await
                 .into_iter()
                 .find(|view| view.id == id)
                 .expect("存在的 profile 必然在视图中"));
@@ -2814,7 +3149,8 @@ impl AccountManager {
         }
 
         Ok(self
-            .profiles_view(true)
+            .profiles_view_async(true)
+            .await
             .into_iter()
             .find(|view| view.id == id)
             .expect("刚更新的 profile 必然在视图中"))
@@ -2870,7 +3206,8 @@ impl AccountManager {
         // 1. 先 stage 新 generation 的 refresh_token（绝不删旧再写）。
         let staged_key =
             CredentialKey::new(id.to_string(), CredentialRole::OAuthRefresh, next_generation);
-        self.stage_credential(&staged_key, refresh_token, &[])?;
+        self.stage_credential(&staged_key, refresh_token, &[])
+            .await?;
 
         // 2. 原子发布目录；失败则清理 staged 项。
         let previous_catalog = {
@@ -2882,7 +3219,7 @@ impl AccountManager {
                 })
                 .await;
             if result.is_err() {
-                let _ = self.store.delete(&staged_key);
+                let _ = self.delete_credential_blocking(staged_key.clone()).await;
             }
             result?
         };
@@ -2896,7 +3233,7 @@ impl AccountManager {
             }
             if let Err(error) = self.mount_runtime(&next) {
                 let _ = self.restore_catalog(previous_catalog);
-                let _ = self.store.delete(&staged_key);
+                let _ = self.delete_credential_blocking(staged_key).await;
                 let _ = self.mount_runtime(&current);
                 return Err(error);
             }
@@ -2910,12 +3247,13 @@ impl AccountManager {
                     CredentialRole::OAuthRefresh,
                     old_ref.credential_generation,
                 );
-                let _ = self.store.delete(&old_key);
+                let _ = self.delete_credential_blocking(old_key).await;
             }
         }
 
         Ok(self
-            .profiles_view(true)
+            .profiles_view_async(true)
+            .await
             .into_iter()
             .find(|view| view.id == id)
             .expect("刚重授权的 profile 必然在视图中"))
@@ -2983,24 +3321,32 @@ impl AccountManager {
         let mut deleted = true;
         if let Some(revision) = current.incoming_credential_revision {
             deleted &= self
-                .store
-                .delete(&CredentialKey::new(id.to_string(), CredentialRole::Incoming, revision))
+                .delete_credential_blocking(CredentialKey::new(
+                    id.to_string(),
+                    CredentialRole::Incoming,
+                    revision,
+                ))
+                .await
                 .unwrap_or(false);
         }
         if let Some(revision) = current.outgoing_credential_revision {
             deleted &= self
-                .store
-                .delete(&CredentialKey::new(id.to_string(), CredentialRole::Outgoing, revision))
+                .delete_credential_blocking(CredentialKey::new(
+                    id.to_string(),
+                    CredentialRole::Outgoing,
+                    revision,
+                ))
+                .await
                 .unwrap_or(false);
         }
         if let Some(oauth_ref) = &current.oauth {
             deleted &= self
-                .store
-                .delete(&CredentialKey::new(
+                .delete_credential_blocking(CredentialKey::new(
                     id.to_string(),
                     CredentialRole::OAuthRefresh,
                     oauth_ref.credential_generation,
                 ))
+                .await
                 .unwrap_or(false);
         }
         self.oauth.clear_account_cache_locked(id);
@@ -3199,7 +3545,7 @@ impl AccountManager {
         let auth = outgoing.auth().unwrap_or(AuthMethod::Password);
         let password = match auth {
             AuthMethod::Password => {
-                let secret_bytes = self.outgoing_secret(profile, sharing)?;
+                let secret_bytes = self.outgoing_secret(profile, sharing).await?;
                 String::from_utf8(secret_bytes)
                     .map_err(|_| ManagerError::Invalid("发信密码不是有效的 UTF-8 文本".into()))?
             }
@@ -3234,7 +3580,7 @@ impl AccountManager {
         })
     }
 
-    fn outgoing_secret(
+    async fn outgoing_secret(
         &self,
         profile: &AccountProfile,
         sharing: CredentialSharing,
@@ -3254,9 +3600,8 @@ impl AccountManager {
             ),
         };
         Ok(self
-            .store
-            .load(&CredentialKey::new(profile.id.clone(), role, revision))
-            .map_err(ManagerError::Credential)?
+            .load_credential_blocking(CredentialKey::new(profile.id.clone(), role, revision))
+            .await?
             .expose()
             .to_vec())
     }
@@ -4045,6 +4390,7 @@ mod tests {
         ctx.provide(Arc::new(AccountManager {
             ctx: ctx.clone(),
             store,
+            credential_presence: Arc::new(Mutex::new(HashMap::new())),
             oauth,
             oauth_flows,
             catalog_path: PathBuf::new(),

@@ -219,13 +219,13 @@ impl NormalizedServiceIdentity {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HostClass {
+pub(crate) enum HostClass {
     Loopback,
     Lan,
     Public,
 }
 
-fn normalize_host(raw: &str) -> String {
+pub(crate) fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -283,7 +283,7 @@ fn normalize_api_root_path(raw_path: &str) -> Result<String, TranslateError> {
     }
 }
 
-fn classify_host(normalized_host: &str) -> HostClass {
+pub(crate) fn classify_host(normalized_host: &str) -> HostClass {
     if is_loopback_host(normalized_host) {
         return HostClass::Loopback;
     }
@@ -305,7 +305,7 @@ fn classify_host(normalized_host: &str) -> HostClass {
     HostClass::Public
 }
 
-fn is_forbidden_ip(ip: &IpAddr) -> bool {
+pub(crate) fn is_forbidden_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.octets()[0] == 0
@@ -315,6 +315,15 @@ fn is_forbidden_ip(ip: &IpAddr) -> bool {
                 return is_forbidden_ip(&IpAddr::V4(mapped));
             }
             v6.is_unspecified() || v6.is_multicast()
+        }
+    }
+}
+
+pub(crate) fn is_loopback_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
     }
 }

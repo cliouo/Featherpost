@@ -8,8 +8,8 @@ use maild_translate::{
     CacheWriteOutcome, ContentKind, ProbeResult, ProbeStage, ProviderCapabilities, ProviderKind,
     ProviderMetadata, TextBlock, TranslateDocumentRequest, TranslateError, TranslatedBlock,
     TranslationBatchRequest, TranslationBatchResponse, TranslationCache, TranslationEngine,
-    TranslationProvider, TranslationRegistry, CACHE_SCHEMA_VERSION, CHUNKER_AND_PLACEHOLDER_VERSION,
-    PROMPT_VERSION,
+    TranslationProvider, TranslationRegistry, CACHE_SCHEMA_VERSION,
+    CHUNKER_AND_PLACEHOLDER_VERSION, PROMPT_VERSION, READ_TOUCH_THROTTLE_MS,
 };
 
 struct MockProvider {
@@ -410,7 +410,7 @@ fn ttl_expiration_and_lru_eviction() {
         CacheConfig {
             max_entries: 2,
             max_logical_bytes: 1024 * 1024,
-            ttl: Duration::from_secs(60),
+            ttl: Duration::from_secs(24 * 60 * 60),
         },
         move || clock_c.load(Ordering::SeqCst),
     )
@@ -439,8 +439,8 @@ fn ttl_expiration_and_lru_eviction() {
     clock_ms.fetch_add(1_000, Ordering::SeqCst);
     cache.put_atomic(make_write("k2", "two"), epoch).unwrap();
 
-    // Touch k1 so k2 becomes least-recently-used.
-    clock_ms.fetch_add(1_000, Ordering::SeqCst);
+    // Advance past the 1-hour read-touch throttle and touch k1 so k2 becomes least-recently-used.
+    clock_ms.fetch_add(READ_TOUCH_THROTTLE_MS + 1_000, Ordering::SeqCst);
     assert!(cache
         .get(
             "k1",
@@ -482,8 +482,8 @@ fn ttl_expiration_and_lru_eviction() {
         .unwrap()
         .is_some());
 
-    // Advance past 60s TTL -> k1 and k3 expire!
-    clock_ms.fetch_add(70_000, Ordering::SeqCst);
+    // Advance past 24h TTL -> k1 and k3 expire!
+    clock_ms.fetch_add(25 * 60 * 60 * 1_000, Ordering::SeqCst);
     assert!(cache
         .get(
             "k1",
