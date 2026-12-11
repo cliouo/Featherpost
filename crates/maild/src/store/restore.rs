@@ -177,7 +177,7 @@ pub fn restore_database(
     // 畸形 v1/v2 输入都不能先覆盖正式数据库。
     {
         let mut candidate = Connection::open(replacement.path())?;
-        migrations::prepare(&mut candidate)?;
+        migrations::prepare(&mut candidate, Some(replacement.path()))?;
         let (busy, _, _): (i64, i64, i64) =
             candidate.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))

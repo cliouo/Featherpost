@@ -1261,10 +1261,70 @@ fn pseudo_random() -> u64 {
         .unwrap_or(0)
 }
 
-/// 合并建连后的 `CAPABILITY` 读取与可选 RFC 2971 `ID` 握手：至多发送 1 次 `CAPABILITY`，
-/// 从同一份结果中提取 `MOVE`/`UIDPLUS`/`CONDSTORE` 与 `ID` 能力（去重 Phase 1'A）。
+/// 默认单条 CONDSTORE 存在性对账压缩 UID-set 命令长度上限（~1 KiB）。
+pub const MAX_UID_SET_CHUNK_BYTES: usize = 1024;
+
+/// 非主文件夹与冷启动静默落库单事务最大批大小（`synchronous = FULL` 下减少 fsync 次数）。
+const SILENT_INSERT_BATCH_SIZE: usize = 50;
+
+/// 长连接会话内 CONDSTORE 低频 `EXPUNGE` 对账周期（不挂在 IDLE 热路径）。
+const CONDSTORE_EXPUNGE_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// 将本地数字 UID 压缩为 RFC 3501 sequence-set 分块（如 `50,100:150,50000:50020`），
+/// 每块严格 `<= max_chunk_bytes`（单区间超限时独自成块），绝不将稀疏空洞展开为 `min:max`。
+pub fn compress_uid_set_chunks(uids: &[u32], max_chunk_bytes: usize) -> Vec<String> {
+    if uids.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<u32> = uids.iter().copied().filter(|&uid| uid > 0).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    let max_bytes = max_chunk_bytes.max(1);
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut run_start = sorted[0];
+    let mut run_end = sorted[0];
+
+    let mut push_range = |start: u32, end: u32| {
+        let token = if start == end {
+            start.to_string()
+        } else {
+            format!("{start}:{end}")
+        };
+        if current.is_empty() {
+            current.push_str(&token);
+        } else if current.len() + 1 + token.len() <= max_bytes {
+            current.push(',');
+            current.push_str(&token);
+        } else {
+            chunks.push(std::mem::take(&mut current));
+            current.push_str(&token);
+        }
+    };
+
+    for &uid in &sorted[1..] {
+        if uid == run_end.saturating_add(1) {
+            run_end = uid;
+        } else {
+            push_range(run_start, run_end);
+            run_start = uid;
+            run_end = uid;
+        }
+    }
+    push_range(run_start, run_end);
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// 合并建连后的 `CAPABILITY` 读取与可选 RFC 2971 `ID` / RFC 7162 `ENABLE QRESYNC` 握手：
+/// 至多发送 1 次 `CAPABILITY`，从同一份结果中提取 `MOVE`/`UIDPLUS`/`CONDSTORE`/`QRESYNC` 与 `ID` 能力。
 ///
-/// ID 仍是可选扩展：服务器返回 `NO`/`BAD` 不终止会话；但任一命令超时导致帧失步时必须
+/// ID 与 QRESYNC 均为可选扩展：服务器返回 `NO`/`BAD` 不终止会话；但任一命令超时导致帧失步时必须
 /// 返回错误并作废重建会话（P1-5）。
 async fn negotiate_capabilities_and_id(
     session: &mut async_imap::Session<Conn>,
@@ -1279,18 +1339,20 @@ async fn negotiate_capabilities_and_id(
             CommandAbort::Shutdown => ReceiveError::new(AccountDetailCode::SyncFailed, "IMAP 握手因关断中止"),
             CommandAbort::TimedOut => ReceiveError::new(AccountDetailCode::SyncFailed, "IMAP CAPABILITY 超时"),
         })?;
-    let (capabilities, supports_id) = match caps_outcome {
+    let (mut capabilities, supports_id, advertises_qresync) = match caps_outcome {
         Ok(capabilities) => (
             ServerCapabilities {
                 move_command: capabilities.has_str("MOVE"),
                 uidplus: capabilities.has_str("UIDPLUS"),
                 condstore: capabilities.has_str("CONDSTORE"),
+                qresync: false,
             },
             capabilities.has_str("ID"),
+            capabilities.has_str("QRESYNC"),
         ),
         Err(error) => {
             eprintln!("[maild/receive] 账户 {account}: 读取 CAPABILITY 失败（按最小能力处理）: {error}");
-            (ServerCapabilities::default(), false)
+            (ServerCapabilities::default(), false, false)
         }
     };
     if supports_id {
@@ -1317,7 +1379,55 @@ async fn negotiate_capabilities_and_id(
             }
         }
     }
+    if advertises_qresync {
+        match enable_qresync(session, activity, receive).await {
+            Ok(enabled) => capabilities.qresync = enabled,
+            Err(error) => {
+                if activity.is_poisoned() || receive.is_shutdown() {
+                    return Err(error);
+                }
+                eprintln!("[maild/receive] 账户 {account}: ENABLE QRESYNC 失败（回退压缩 UID-set 对账）: {error}");
+            }
+        }
+    }
     Ok(capabilities)
+}
+
+async fn enable_qresync(
+    session: &mut async_imap::Session<Conn>,
+    activity: &IoActivity,
+    receive: &Receive,
+) -> Result<bool, ReceiveError> {
+    use async_imap::imap_proto::{Response, Status};
+
+    let timeout = stage_timeouts().control_command;
+    let request = with_control_timeout(activity, receive, timeout, session.run_command("ENABLE QRESYNC"))
+        .await
+        .map_err(fixed(AccountDetailCode::SyncFailed, "ENABLE QRESYNC 超时"))?
+        .map_err(sync_stage("ENABLE QRESYNC 失败"))?;
+    while let Some(response) =
+        with_control_timeout(activity, receive, timeout, session.read_response())
+            .await
+            .map_err(fixed(AccountDetailCode::SyncFailed, "ENABLE QRESYNC 响应超时"))?
+    {
+        let response = response.map_err(sync_stage("ENABLE QRESYNC 响应出错"))?;
+        match response.parsed() {
+            Response::Done { tag, status, .. } if tag == &request => {
+                return Ok(*status == Status::Ok);
+            }
+            Response::Data {
+                status: Status::Bye,
+                information,
+                ..
+            } => {
+                return Err(sync_stage("ENABLE QRESYNC 连接已断开")(
+                    information.as_deref().unwrap_or_default(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// 一次连接会话：登录 → SELECT → 抓取循环（IDLE 或轮询），直到断线或关断。
@@ -1467,6 +1577,11 @@ async fn serve(
             )
             .await?;
             drain_unsolicited(&session);
+            // 进入 IDLE 前清除 SELECT 缓存的 `uid_next`：IDLE 期间随时可能有新邮件到达，
+            // 唤醒后的 `sync_folder` 绝不能拿 IDLE 之前的旧 `uid_next` 短路跳过同步。
+            if let Some(current) = sync.selected.as_mut() {
+                current.uid_next = None;
+            }
 
             let mut idle = session.idle();
             tokio::time::timeout(stage_timeouts().idle_init, idle.init())
@@ -1603,6 +1718,9 @@ async fn serve(
 
         loop {
             drain_unsolicited(&session);
+            if let Some(current) = sync.selected.as_mut() {
+                current.uid_next = None;
+            }
             // 轮询路径的一轮完整同步：首个文件夹 → 到期则 sweep → 清写队列。
             let full_round = tokio::select! {
                 tick = tick_rx.recv() => {
@@ -1858,7 +1976,12 @@ async fn run_server_search(
     Ok(out)
 }
 
-/// 与服务器对账标记位，并（在全量轮次）发现已被其他客户端 `EXPUNGE` 的消息。
+/// 与服务器对账标记位，并发现已被其他客户端 `EXPUNGE` 的消息。
+///
+/// - 非 CONDSTORE 或首次对账（无 `stored_modseq`）：`UID FETCH 1:* (UID FLAGS)` 全量对账标记与存在性；
+/// - QRESYNC 服务器：`UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE M VANISHED)` 一次完成增量标记与 `VANISHED` 清理；
+/// - 普通 CONDSTORE 服务器：先按 `CHANGEDSINCE` 同步标记变化，再用压缩本地 UID 集合（分块 `<= 1 KiB`，
+///   绝不使用 `min:max`）发轻量 `UID FETCH <compressed_uids> (UID)` 做存在性对账，根除远端 `EXPUNGE` 僵尸邮件。
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_folder_flags(
     session: &mut async_imap::Session<Conn>,
@@ -1882,11 +2005,73 @@ async fn reconcile_folder_flags(
         None => return Ok(()),
     };
 
-    // CONDSTORE 短路：HIGHESTMODSEQ 未变 = 自上次同步以来没有任何标记变化。
+    let protect_after = now_unix().saturating_sub(RECONCILE_SKIP_SECS);
+    // CONDSTORE 短路：HIGHESTMODSEQ 未变 = 无标记变化；但普通 CONDSTORE 仍需低频检查远端 EXPUNGE。
     if capabilities.condstore && server_modseq.is_some() && server_modseq == stored_modseq {
+        if !capabilities.qresync {
+            let outcome = reconcile_condstore_expunged(
+                session,
+                target,
+                folder_id,
+                account,
+                ctx,
+                protect_after,
+                activity,
+                receive,
+            )
+            .await?;
+            if outcome.removed > 0 {
+                eprintln!(
+                    "[maild/receive] 账户 {account}: 文件夹 {} CONDSTORE 存在性对账 移除 {} / 保护 {}",
+                    target.display_name, outcome.removed, outcome.protected
+                );
+            }
+        }
         return Ok(());
     }
+
     let changed_since = capabilities.condstore.then_some(stored_modseq).flatten();
+
+    // QRESYNC 优先路径：利用 `CHANGEDSINCE <modseq> VANISHED` 同步标记与已删除 UID。
+    if capabilities.qresync {
+        if let Some(modseq) = changed_since {
+            match fetch_condstore_vanished(session, modseq, activity, receive).await {
+                Ok((observed, vanished)) => {
+                    let Some(store) = store_of(ctx) else {
+                        return Ok(());
+                    };
+                    let flag_outcome = store
+                        .reconcile_flags(folder_id, &observed, false, protect_after)
+                        .map_err(store_stage("对账写回失败"))?;
+                    let vanished_outcome = store
+                        .reconcile_vanished_uids(folder_id, &vanished, protect_after)
+                        .map_err(store_stage("QRESYNC VANISHED 写回失败"))?;
+                    store
+                        .set_folder_modseq(folder_id, server_modseq)
+                        .map_err(store_stage("写入 modseq 失败"))?;
+                    let removed = flag_outcome.removed + vanished_outcome.removed;
+                    let protected = flag_outcome.protected + vanished_outcome.protected;
+                    if flag_outcome.updated > 0 || removed > 0 {
+                        eprintln!(
+                            "[maild/receive] 账户 {account}: 文件夹 {} QRESYNC 对账 更新 {} / 移除 {} / 保护 {}",
+                            target.display_name, flag_outcome.updated, removed, protected
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    if activity.is_poisoned() || receive.is_shutdown() {
+                        return Err(error);
+                    }
+                    eprintln!(
+                        "[maild/receive] 账户 {account}: 文件夹 {} QRESYNC VANISHED 失败，回退压缩 UID-set 对账: {error}",
+                        target.display_name
+                    );
+                }
+            }
+        }
+    }
+
     let query = match changed_since {
         Some(modseq) => format!("(UID FLAGS) (CHANGEDSINCE {modseq})"),
         None => "(UID FLAGS)".to_string(),
@@ -1926,15 +2111,29 @@ async fn reconcile_folder_flags(
         }
     }
 
-    // 只有拿到了完整 UID 集合的轮次才做存在性对账。
+    // 非 CONDSTORE 或首次无 modseq 轮次已拿到完整 UID 集合；CONDSTORE CHANGEDSINCE 轮次再补压缩 UID-set 存在性检查。
     let full = changed_since.is_none();
-    let protect_after = now_unix().saturating_sub(RECONCILE_SKIP_SECS);
     let Some(store) = store_of(ctx) else {
         return Ok(());
     };
-    let outcome = store
+    let mut outcome = store
         .reconcile_flags(folder_id, &observed, full, protect_after)
         .map_err(store_stage("对账写回失败"))?;
+    if !full {
+        let expunge_outcome = reconcile_condstore_expunged(
+            session,
+            target,
+            folder_id,
+            account,
+            ctx,
+            protect_after,
+            activity,
+            receive,
+        )
+        .await?;
+        outcome.removed += expunge_outcome.removed;
+        outcome.protected += expunge_outcome.protected;
+    }
     store
         .set_folder_modseq(folder_id, server_modseq)
         .map_err(store_stage("写入 modseq 失败"))?;
@@ -1945,6 +2144,123 @@ async fn reconcile_folder_flags(
         );
     }
     Ok(())
+}
+
+/// 通过压缩本地 UID 集合（分块 `<= 1 KiB`，如 `50,50000:50020`）发 `UID FETCH <chunk> (UID)`，
+/// 清除服务器已 `EXPUNGE` 但本地残留的邮件（尊重 `pending_ops` 与 `protect_after` 护栏）。
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_condstore_expunged(
+    session: &mut async_imap::Session<Conn>,
+    _target: &SyncTarget,
+    folder_id: i64,
+    _account: &str,
+    ctx: &Context,
+    protect_after: u64,
+    activity: &IoActivity,
+    receive: &Receive,
+) -> Result<crate::pending::ReconcileOutcome, ReceiveError> {
+    let Some(store) = store_of(ctx) else {
+        return Ok(crate::pending::ReconcileOutcome::default());
+    };
+    let local_uids = store
+        .folder_numeric_uids(folder_id)
+        .map_err(store_stage("读取本地 UID 列表失败"))?;
+    if local_uids.is_empty() {
+        return Ok(crate::pending::ReconcileOutcome::default());
+    }
+    let chunks = compress_uid_set_chunks(&local_uids, MAX_UID_SET_CHUNK_BYTES);
+    let mut present_uids = std::collections::HashSet::with_capacity(local_uids.len());
+    for chunk in &chunks {
+        let returned = fetch_uid_list(session, chunk, activity, receive).await?;
+        present_uids.extend(returned);
+    }
+    store
+        .reconcile_expunged_uids(folder_id, &local_uids, &present_uids, protect_after)
+        .map_err(store_stage("清理远端 EXPUNGE 失败"))
+}
+
+/// QRESYNC `UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE <modseq> VANISHED)`。
+async fn fetch_condstore_vanished(
+    session: &mut async_imap::Session<Conn>,
+    modseq: u64,
+    activity: &IoActivity,
+    receive: &Receive,
+) -> Result<(Vec<(u32, ObservedFlags)>, Vec<std::ops::RangeInclusive<u32>>), ReceiveError> {
+    use async_imap::imap_proto::{AttributeValue, Response, Status};
+
+    let data_timeout = stage_timeouts().data_inactivity;
+    let cmd = format!("UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE {modseq} VANISHED)");
+    let request = with_inactivity_timeout(activity, receive, data_timeout, session.run_command(&cmd))
+        .await
+        .map_err(fixed(AccountDetailCode::SyncFailed, "QRESYNC FETCH 超时"))?
+        .map_err(sync_stage("QRESYNC FETCH 失败"))?;
+
+    let mut observed: Vec<(u32, ObservedFlags)> = Vec::new();
+    let mut vanished: Vec<std::ops::RangeInclusive<u32>> = Vec::new();
+    while let Some(response) =
+        with_inactivity_timeout(activity, receive, data_timeout, session.read_response())
+            .await
+            .map_err(fixed(AccountDetailCode::SyncFailed, "QRESYNC FETCH 流超时"))?
+    {
+        let response = response.map_err(sync_stage("QRESYNC FETCH 流出错"))?;
+        match response.parsed() {
+            Response::Done {
+                tag,
+                status,
+                information,
+                ..
+            } if tag == &request => {
+                if *status == Status::Ok {
+                    return Ok((observed, vanished));
+                }
+                return Err(sync_stage("QRESYNC FETCH 失败")(format_args!(
+                    "{status:?} {}",
+                    information.as_deref().unwrap_or_default()
+                )));
+            }
+            Response::Data {
+                status: Status::Bye,
+                information,
+                ..
+            } => {
+                return Err(sync_stage("QRESYNC FETCH 连接已断开")(
+                    information.as_deref().unwrap_or_default(),
+                ));
+            }
+            Response::Vanished { uids, .. } => {
+                vanished.extend(uids.iter().cloned());
+            }
+            Response::Fetch(_, attrs) => {
+                let mut uid = None;
+                let mut flags = ObservedFlags::default();
+                for attr in attrs {
+                    match attr {
+                        AttributeValue::Uid(value) => uid = Some(*value),
+                        AttributeValue::Flags(list) => {
+                            for flag in list {
+                                match flag.as_ref() {
+                                    "\\Seen" => flags.seen = true,
+                                    "\\Flagged" => flags.flagged = true,
+                                    "\\Answered" => flags.answered = true,
+                                    "\\Deleted" => flags.deleted = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(uid) = uid {
+                    observed.push((uid, flags));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(ReceiveError::new(
+        AccountDetailCode::SyncFailed,
+        "QRESYNC FETCH 未收到命令完成响应",
+    ))
 }
 
 /// 执行队列里的待办，直到清空。
@@ -2570,6 +2886,7 @@ struct ServerCapabilities {
     move_command: bool,
     uidplus: bool,
     condstore: bool,
+    qresync: bool,
 }
 
 /// 对账只跳过「最近这么久」内的本地乐观改写（ADR-0027 决策 6）。
@@ -2853,6 +3170,8 @@ struct FolderSession {
     cursor: Option<u32>,
     /// 本次会话是否已做过标记对账（对账是 O(mailbox)，每会话一次）。
     reconciled: bool,
+    /// 上次执行对账的时间戳（长连接内控制低频 CONDSTORE `EXPUNGE` 对账周期）。
+    last_reconciled_at: Option<tokio::time::Instant>,
     recent: RecentUids,
 }
 
@@ -2934,11 +3253,17 @@ impl SyncSession<'_> {
                 let result = match &request {
                     Some((_, Some(name))) => {
                         match refreshed.iter().find(|target| &target.name == name) {
-                            Some(target) => self.sync_folder(session, target).await,
+                            Some(target) => {
+                                self.folder_mut(&target.name).reconciled = false;
+                                self.sync_folder(session, target).await
+                            }
                             None => Ok(()),
                         }
                     }
                     Some((_, None)) if !refreshed.is_empty() => {
+                        for target in &refreshed {
+                            self.folder_mut(&target.name).reconciled = false;
+                        }
                         match self.sync_folder(session, &refreshed[0]).await {
                             Ok(()) => self
                                 .sweep_secondary_folders(session, &refreshed)
@@ -2947,7 +3272,12 @@ impl SyncSession<'_> {
                             Err(error) => Err(error),
                         }
                     }
-                    _ => Ok(()),
+                    _ => {
+                        for target in &refreshed {
+                            self.folder_mut(&target.name).reconciled = false;
+                        }
+                        Ok(())
+                    }
                 };
                 if !refreshed.is_empty() {
                     refreshed.truncate(MAX_SYNCED_FOLDERS);
@@ -3146,10 +3476,18 @@ impl SyncSession<'_> {
             }
         }
 
-        // 每个文件夹每次会话对账一次：对账是 O(mailbox)，不能挂在 IDLE 唤醒的热路径上。
+        // 每个文件夹每次会话对账一次；长连接 CONDSTORE 会话额外按低频周期执行存在性对账，
+        // 绝不挂在 IDLE 唤醒热路径上。
         if let Some(folder_id) = target.folder_id {
-            let first_time = !std::mem::replace(&mut self.folder_mut(&target.name).reconciled, true);
-            if first_time {
+            let condstore = self.capabilities.condstore;
+            let folder_state = self.folder_mut(&target.name);
+            let first_time = !std::mem::replace(&mut folder_state.reconciled, true);
+            let periodic_condstore_due = condstore
+                && folder_state
+                    .last_reconciled_at
+                    .is_some_and(|at| at.elapsed() >= CONDSTORE_EXPUNGE_RECONCILE_INTERVAL);
+            if first_time || periodic_condstore_due {
+                folder_state.last_reconciled_at = Some(tokio::time::Instant::now());
                 if let Err(error) = reconcile_folder_flags(
                     session,
                     target,
@@ -3510,11 +3848,34 @@ async fn fetch_and_deliver(
     futures::pin_mut!(fetches);
     let guard = parse_guard_of(ctx);
     let now = now_unix();
-    while let Some(fetch) = with_inactivity_timeout(activity, receive, data_timeout, fetches.next())
-        .await
-        .map_err(fixed(AccountDetailCode::SyncFailed, "FETCH 流超时"))?
-    {
-        let fetch = fetch.map_err(sync_stage("FETCH 流出错"))?;
+    let mut silent_batch: Vec<MailMessage> = Vec::new();
+    let flush_silent_batch = |batch: &mut Vec<MailMessage>| {
+        if batch.is_empty() {
+            return;
+        }
+        if let Some(store) = store_of(ctx) {
+            if let Err(error) = store.insert_messages_batch(batch) {
+                crate::diag_log::emit_line(&format!(
+                    "[maild/receive] 账户 {account}: 静默批量落库失败: {error}"
+                ));
+            }
+        }
+        batch.clear();
+    };
+    while let Some(fetch) = match with_inactivity_timeout(activity, receive, data_timeout, fetches.next()).await {
+        Ok(item) => item,
+        Err(abort) => {
+            flush_silent_batch(&mut silent_batch);
+            return Err(fixed(AccountDetailCode::SyncFailed, "FETCH 流超时")(abort));
+        }
+    } {
+        let fetch = match fetch {
+            Ok(fetch) => fetch,
+            Err(error) => {
+                flush_silent_batch(&mut silent_batch);
+                return Err(sync_stage("FETCH 流出错")(error));
+            }
+        };
         let Some(uid) = fetch.uid else { continue };
         // RFC 3501 的 `N:*`：当 N 大于最大 UID 时服务器仍会返回最大 UID 那一条。
         // 不过滤就会每次重复处理最后一封。
@@ -3545,28 +3906,52 @@ async fn fetch_and_deliver(
         apply_flags(&mut message, &fetch);
 
         if target.is_primary && uid >= notify_from {
-            // `mail/received` waterfall 过滤链；R4 无 filters 插件，终端默认 Accept
+            flush_silent_batch(&mut silent_batch);
+            // `mail/received` waterfall 过滤链：绝不跨 `.await` 持有 SQLite 写事务（P1-10）。
             let decision = ctx
                 .waterfall::<MailReceived, _>(message.clone(), |_m| {
                     Box::pin(async move { FilterDecision::Accept })
                 })
                 .await;
             if decision == FilterDecision::Accept {
-                ctx.emit::<MailFiltered>(message);
+                // 严格事件顺序不变量（P1-10）：先完成 SQLite 提交，再发出 `MailFiltered`，
+                // 避免前端收到 `message/received` 后立刻 `getMessage` 遇到 404。
+                let committed = match store_of(ctx) {
+                    Some(store) => match store.insert_message(&message) {
+                        Ok(_) => true,
+                        Err(error) => {
+                            crate::diag_log::emit_line(&format!(
+                                "[maild/receive] 账户 {account}: 主文件夹落库失败: {error}"
+                            ));
+                            false
+                        }
+                    },
+                    None => true,
+                };
+                if committed {
+                    ctx.emit::<MailFiltered>(message);
+                }
             }
-        } else if let Some(store) = store_of(ctx) {
-            if let Err(error) = store.insert_message(&message) {
-                crate::diag_log::emit_line(&format!(
-                    "[maild/receive] 账户 {account}: 静默落库失败: {error}"
-                ));
+            if !quarantined {
+                if let Some(g) = &guard {
+                    g.finish_parse(account, &target.name, uid);
+                }
             }
-        }
-        if !quarantined {
-            if let Some(g) = &guard {
-                g.finish_parse(account, &target.name, uid);
+        } else {
+            // 非主文件夹或冷启动静默回填：解析已完成，先清除单条 `in_flight` 标记，
+            // 再按最多 50 封合 1 次 `synchronous = FULL` 事务批量提交（不跨 `.await`）。
+            if !quarantined {
+                if let Some(g) = &guard {
+                    g.finish_parse(account, &target.name, uid);
+                }
+            }
+            silent_batch.push(message);
+            if silent_batch.len() >= SILENT_INSERT_BATCH_SIZE {
+                flush_silent_batch(&mut silent_batch);
             }
         }
     }
+    flush_silent_batch(&mut silent_batch);
     Ok(())
 }
 
@@ -4040,8 +4425,23 @@ async fn provider_drain(
                 })
                 .await;
             if decision == FilterDecision::Accept {
-                ctx.emit::<MailFiltered>(msg);
-                delivered += 1;
+                let committed = match store_of(ctx) {
+                    Some(store) => match store.insert_message(&msg) {
+                        Ok(_) => true,
+                        Err(error) => {
+                            crate::diag_log::emit_line(&format!(
+                                "[maild/receive] 账户 {}: 委托收信落库失败: {error}",
+                                spec.account
+                            ));
+                            false
+                        }
+                    },
+                    None => true,
+                };
+                if committed {
+                    ctx.emit::<MailFiltered>(msg);
+                    delivered += 1;
+                }
             }
         }
         if batch_len < PROVIDER_RECEIVE_BATCH_MAX || std::time::Instant::now() >= deadline {

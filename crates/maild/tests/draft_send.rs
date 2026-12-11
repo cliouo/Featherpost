@@ -147,7 +147,40 @@ fn v9_migrates_without_reinterpreting_existing_drafts() {
     );
     drop(s);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("ALTER TABLE drafts DROP COLUMN send_state; ALTER TABLE drafts DROP COLUMN sent_archive; PRAGMA user_version=9;").unwrap();
+    db.execute_batch(
+        "CREATE TABLE messages_v10 (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           uid TEXT NOT NULL, account TEXT NOT NULL, sender TEXT NOT NULL,
+           subject TEXT NOT NULL, body TEXT NOT NULL, received_at INTEGER NOT NULL,
+           recipient TEXT NOT NULL DEFAULT '', message_id TEXT NOT NULL DEFAULT '',
+           in_reply_to TEXT NOT NULL DEFAULT '', reference_ids TEXT NOT NULL DEFAULT '',
+           cc TEXT NOT NULL DEFAULT '', bcc TEXT NOT NULL DEFAULT '',
+           reply_to TEXT NOT NULL DEFAULT '', date_at INTEGER,
+           sort_at INTEGER NOT NULL DEFAULT 0, body_html TEXT NOT NULL DEFAULT '',
+           snippet TEXT NOT NULL DEFAULT '', has_attachments INTEGER NOT NULL DEFAULT 0,
+           seen INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0,
+           answered INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+           folder_id INTEGER NOT NULL DEFAULT 0, flags_local_at INTEGER,
+           pending_removal INTEGER NOT NULL DEFAULT 0, thread_id INTEGER NOT NULL DEFAULT 0
+         );
+         DROP TABLE messages;
+         DROP TABLE message_bodies;
+         ALTER TABLE messages_v10 RENAME TO messages;
+         CREATE UNIQUE INDEX idx_messages_account_folder_uid ON messages(account, folder_id, uid);
+         CREATE INDEX idx_messages_account_id ON messages(account, id DESC);
+         CREATE INDEX idx_messages_sort ON messages(sort_at DESC, id DESC);
+         CREATE INDEX idx_messages_account_sort ON messages(account, sort_at DESC, id DESC);
+         CREATE INDEX idx_messages_folder_sort ON messages(folder_id, sort_at DESC, id DESC);
+         CREATE INDEX idx_messages_thread ON messages(account, thread_id, sort_at DESC, id DESC);
+CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = OLD.id;
+  DELETE FROM thread_refs WHERE message_row_id = OLD.id;
+END;
+         ALTER TABLE drafts DROP COLUMN send_state;
+         ALTER TABLE drafts DROP COLUMN sent_archive;
+         PRAGMA user_version=9;",
+    )
+    .unwrap();
     drop(db);
     let s = Store::open(path.to_str().unwrap()).unwrap();
     let d = s.get_draft("d").unwrap().unwrap();
