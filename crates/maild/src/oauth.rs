@@ -34,8 +34,8 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
 use maild_proxy::{
-    ConnectOptions, ProxyConnector, ProxyContextDefaults, ProxyErrorKind, ProxyStream, ProxyTarget,
-    ResolvedRoute, TargetScheme,
+    ConnectOptions, ProxyConnector, ProxyContext, ProxyContextDefaults, ProxyErrorKind, ProxyStream,
+    ProxyTarget, ResolvedRoute, TargetScheme,
 };
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::Deserialize;
@@ -755,7 +755,7 @@ const PRE_REQUEST_RETRY_BACKOFFS: [Duration; 2] =
     [Duration::from_millis(50), Duration::from_millis(150)];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct HandshakeIoSnapshot {
+pub(crate) struct HandshakeIoSnapshot {
     bytes_read: usize,
     saw_eof: bool,
     io_error_kind: Option<io::ErrorKind>,
@@ -832,7 +832,7 @@ impl HandshakeIoHandle {
 
 /// 包装传入 `tls_connector.connect` 的底层流，仅在 TLS 握手期间记录已读字节数、0 字节 EOF 与底层 socket 错误，
 /// 以便区分“代理/网络提前断开隧道”与“真实源站 TLS 证书/主机名/协议错误”。
-struct HandshakeIoTracker<S> {
+pub(crate) struct HandshakeIoTracker<S> {
     inner: S,
     state: Arc<Mutex<HandshakeIoSnapshot>>,
     tracking: Arc<AtomicBool>,
@@ -941,7 +941,73 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HandshakeIoTracker<S> {
     }
 }
 
-type OAuthHttp1Io = TokioIo<tokio_native_tls::TlsStream<HandshakeIoTracker<ProxyStream>>>;
+pub(crate) type BoundedHttpsIo =
+    TokioIo<tokio_native_tls::TlsStream<HandshakeIoTracker<ProxyStream>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Http1ConnectError {
+    Proxy(ProxyErrorKind),
+    TlsHandshake {
+        route: ResolvedRoute,
+        snapshot: HandshakeIoSnapshot,
+    },
+    Http1Handshake,
+}
+
+/// 构造严格源站 TLS 连接器：绝不读取 `MAILD_TEST_ACCEPT_INVALID_CERTS`，绝不禁用证书或主机名校验。
+pub(crate) fn build_strict_tls_connector(
+    extra_root_ca_der: Option<&[u8]>,
+) -> Result<tokio_native_tls::TlsConnector, native_tls::Error> {
+    let mut tls_builder = native_tls::TlsConnector::builder();
+    if let Some(der) = extra_root_ca_der {
+        let cert = native_tls::Certificate::from_der(der)?;
+        tls_builder.add_root_certificate(cert);
+    }
+    Ok(tokio_native_tls::TlsConnector::from(tls_builder.build()?))
+}
+
+/// 建立经 `ProxyConnector` + 严格 `tokio-native-tls`（SNI/主机名校验）的 HTTP/1.1 连接。
+///
+/// 由 `oauth` 与 `unsubscribe` 共享，避免引入第二套 HTTP 客户端栈（零 `reqwest` 生产依赖）。
+pub(crate) async fn establish_https_http1_connection(
+    connector: &ProxyConnector,
+    proxy_ctx: &ProxyContext,
+    tls_connector: &tokio_native_tls::TlsConnector,
+    tls_server_name: &str,
+    connect_opts: ConnectOptions,
+    max_headers: usize,
+) -> Result<
+    (
+        hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        hyper::client::conn::http1::Connection<BoundedHttpsIo, Full<Bytes>>,
+    ),
+    Http1ConnectError,
+> {
+    let (stream, route) = connector
+        .connect_context(proxy_ctx, connect_opts)
+        .await
+        .map_err(|err| Http1ConnectError::Proxy(err.kind))?;
+
+    let (tracked, tracker_handle) = HandshakeIoTracker::new(stream);
+    let tls_stream = match tls_connector.connect(tls_server_name, tracked).await {
+        Ok(tls_stream) => {
+            tracker_handle.finish_handshake();
+            tls_stream
+        }
+        Err(_) => {
+            let snapshot = tracker_handle.snapshot();
+            return Err(Http1ConnectError::TlsHandshake { route, snapshot });
+        }
+    };
+
+    let io = TokioIo::new(tls_stream);
+    hyper::client::conn::http1::Builder::new()
+        .max_headers(max_headers)
+        .max_buf_size(16 * 1024)
+        .handshake(io)
+        .await
+        .map_err(|_| Http1ConnectError::Http1Handshake)
+}
 
 async fn establish_oauth_http1_connection(
     connector: &ProxyConnector,
@@ -953,11 +1019,15 @@ async fn establish_oauth_http1_connection(
 ) -> Result<
     (
         hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-        hyper::client::conn::http1::Connection<OAuthHttp1Io, Full<Bytes>>,
+        hyper::client::conn::http1::Connection<BoundedHttpsIo, Full<Bytes>>,
     ),
     (OAuthError, bool),
 > {
-    let target = ProxyTarget::new(connect_host, endpoint.port, TargetScheme::Https);
+    let proxy_ctx = ProxyContext::new(ProxyTarget::new(
+        connect_host,
+        endpoint.port,
+        TargetScheme::Https,
+    ));
     let opts = ConnectOptions {
         connect_per_addr: remaining.min(Duration::from_secs(10)),
         connect_total: remaining,
@@ -966,35 +1036,32 @@ async fn establish_oauth_http1_connection(
         tcp_keepalive: false,
         addr_policy: None,
     };
-    let (stream, route) = connector.connect(&target, opts).await.map_err(|err| {
-        let (kind, retryable) = classify_proxy_connect_error(err.kind);
-        (OAuthError::new(stage, kind), retryable)
-    })?;
-
-    let (tracked, tracker_handle) = HandshakeIoTracker::new(stream);
-    let tls_stream = match tls_connector.connect(&endpoint.host, tracked).await {
-        Ok(tls_stream) => {
-            tracker_handle.finish_handshake();
-            tls_stream
+    establish_https_http1_connection(
+        connector,
+        &proxy_ctx,
+        tls_connector,
+        &endpoint.host,
+        opts,
+        MAX_OAUTH_HTTP_HEADERS,
+    )
+    .await
+    .map_err(|err| match err {
+        Http1ConnectError::Proxy(kind) => {
+            let (oauth_kind, retryable) = classify_proxy_connect_error(kind);
+            (OAuthError::new(stage, oauth_kind), retryable)
         }
-        Err(_) => {
-            let snapshot = tracker_handle.snapshot();
+        Http1ConnectError::TlsHandshake { route, snapshot } => {
             let kind = classify_tls_handshake_failure(&route, snapshot);
             let retryable = matches!(
                 kind,
                 OAuthErrorKind::ProxyFailed | OAuthErrorKind::NetworkFailed
             );
-            return Err((OAuthError::new(stage, kind), retryable));
+            (OAuthError::new(stage, kind), retryable)
         }
-    };
-
-    let io = TokioIo::new(tls_stream);
-    hyper::client::conn::http1::Builder::new()
-        .max_headers(MAX_OAUTH_HTTP_HEADERS)
-        .max_buf_size(16 * 1024)
-        .handshake(io)
-        .await
-        .map_err(|_| (OAuthError::new(stage, OAuthErrorKind::NetworkFailed), true))
+        Http1ConnectError::Http1Handshake => {
+            (OAuthError::new(stage, OAuthErrorKind::NetworkFailed), true)
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -1048,16 +1115,8 @@ pub async fn bounded_https_request(
         .unwrap_or_else(ProxyConnector::direct_only);
 
     // 严格源站 TLS：绝不读取 MAILD_TEST_ACCEPT_INVALID_CERTS，绝不禁用证书/主机名校验。
-    let mut tls_builder = native_tls::TlsConnector::builder();
-    if let Some(der) = extra_root_ca_der {
-        let cert = native_tls::Certificate::from_der(der)
-            .map_err(|_| OAuthError::new(stage, OAuthErrorKind::TlsFailed))?;
-        tls_builder.add_root_certificate(cert);
-    }
-    let native_connector = tls_builder
-        .build()
+    let tls_connector = build_strict_tls_connector(extra_root_ca_der)
         .map_err(|_| OAuthError::new(stage, OAuthErrorKind::TlsFailed))?;
-    let tls_connector = tokio_native_tls::TlsConnector::from(native_connector);
 
     let body_bytes: Bytes = match form_body {
         Some(buf) => Bytes::copy_from_slice(&buf),
