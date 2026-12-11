@@ -11,10 +11,9 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-#[cfg(any(test, debug_assertions))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cordis::{Context, CordisError, Service};
 use maild_proxy::{
@@ -31,6 +30,8 @@ use crate::events::{ProxyPreferenceChanged, ProxyPreferenceEvent};
 pub const PREFERENCE_FILE: &str = "proxy_preference.toml";
 const FORMAT_VERSION: i64 = 1;
 const MAX_PREFERENCE_BYTES: u64 = 64 * 1024;
+/// 无原生推送监听器时（如非 macOS 或 watcher 未就绪）后台异步刷新的最小间隔。
+const FALLBACK_SYSTEM_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 磁盘形态。未知字段拒绝（fail-closed）。
 #[derive(Serialize, Deserialize)]
@@ -122,12 +123,13 @@ struct RegisteredResolver {
 pub struct ProxyService {
     path: PathBuf,
     state: Mutex<State>,
-    generation: watch::Sender<u64>,
+    generation: Arc<watch::Sender<u64>>,
     system_reader: SystemProxyReader,
-    last_system: Mutex<SystemProxySnapshot>,
+    last_system: Arc<Mutex<SystemProxySnapshot>>,
+    last_system_refreshed_at: Arc<Mutex<Instant>>,
+    fallback_refresh_in_flight: Arc<AtomicBool>,
     resolvers: Mutex<Vec<RegisteredResolver>>,
     next_resolver_id: AtomicU64,
-    #[cfg(target_os = "macos")]
     watch_os_changes: bool,
     #[cfg(target_os = "macos")]
     watcher: Mutex<Option<maild_proxy::SystemProxyWatcher>>,
@@ -170,17 +172,16 @@ impl ProxyService {
         };
         let initial_system = (system_reader)();
         let (generation, _) = watch::channel(0u64);
-        #[cfg(not(target_os = "macos"))]
-        let _ = watch_os_changes;
         Self {
             path,
             state: Mutex::new(state),
-            generation,
+            generation: Arc::new(generation),
             system_reader,
-            last_system: Mutex::new(initial_system),
+            last_system: Arc::new(Mutex::new(initial_system)),
+            last_system_refreshed_at: Arc::new(Mutex::new(Instant::now())),
+            fallback_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             resolvers: Mutex::new(Vec::new()),
             next_resolver_id: AtomicU64::new(1),
-            #[cfg(target_os = "macos")]
             watch_os_changes,
             #[cfg(target_os = "macos")]
             watcher: Mutex::new(None),
@@ -220,6 +221,7 @@ impl ProxyService {
                         }
                     };
                     if changed {
+                        *service.last_system_refreshed_at.lock().unwrap() = Instant::now();
                         let next_gen = service.bump_generation();
                         let event = service.build_event(&next_system, next_gen);
                         emit_ctx.emit::<ProxyPreferenceChanged>(event);
@@ -280,16 +282,79 @@ impl ProxyService {
         }
     }
 
-    /// 读取当前系统代理快照，并同步更新内部缓存的最后快照。
+    /// 读取当前缓存的系统代理快照（零同步 OS FFI，绝不阻塞 Tokio reactor）。
+    ///
+    /// - macOS 且 `SystemProxyWatcher` 运行中：直接读取推送监听器维护的实时快照（`SCDynamicStore`
+    ///   变更在后台 `dispatch2` 队列更新，零延迟响应且免除每次建连的 `SCDynamicStoreCopyProxies` FFI）。
+    /// - 无推送监听器时（Windows/Linux、或测试注入读取器）：立即返回内存缓存快照；在生产模式
+    ///   且缓存超过刷新窗口时，通过 `spawn_blocking` 在后台非阻塞刷新一次。
     pub fn effective_system(&self) -> SystemProxySnapshot {
-        let next = (self.system_reader)();
-        *self.last_system.lock().unwrap() = next.clone();
-        next
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(watcher) = self.watcher.lock().unwrap().as_ref() {
+                return watcher.snapshot();
+            }
+        }
+        let cached = self.last_system.lock().unwrap().clone();
+        if self.watch_os_changes {
+            self.maybe_schedule_background_system_refresh();
+        }
+        cached
     }
 
-    /// 供测试或手动刷新调用：重读系统代理，若与上次不同则递增 generation 并广播事件。
-    pub fn refresh_system_proxy(&self, ctx: Option<&Context>) -> bool {
-        let next = (self.system_reader)();
+    fn maybe_schedule_background_system_refresh(&self) {
+        let stale = self
+            .last_system_refreshed_at
+            .lock()
+            .unwrap()
+            .elapsed()
+            >= FALLBACK_SYSTEM_REFRESH_INTERVAL;
+        if !stale {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .fallback_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let reader = Arc::clone(&self.system_reader);
+        let last_system = Arc::clone(&self.last_system);
+        let refreshed_at = Arc::clone(&self.last_system_refreshed_at);
+        let generation = Arc::clone(&self.generation);
+        let in_flight = Arc::clone(&self.fallback_refresh_in_flight);
+        handle.spawn_blocking(move || {
+            struct ClearInFlight(Arc<AtomicBool>);
+            impl Drop for ClearInFlight {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ClearInFlight(in_flight);
+            let next = (reader)();
+            let changed = {
+                let mut guard = last_system.lock().unwrap();
+                if *guard == next {
+                    false
+                } else {
+                    *guard = next;
+                    true
+                }
+            };
+            *refreshed_at.lock().unwrap() = Instant::now();
+            if changed {
+                generation.send_modify(|value| {
+                    *value = value.wrapping_add(1);
+                });
+            }
+        });
+    }
+
+    fn apply_refreshed_system(&self, next: SystemProxySnapshot, ctx: Option<&Context>) -> bool {
         let changed = {
             let mut guard = self.last_system.lock().unwrap();
             if *guard == next {
@@ -299,6 +364,7 @@ impl ProxyService {
                 true
             }
         };
+        *self.last_system_refreshed_at.lock().unwrap() = Instant::now();
         if changed {
             let gen = self.bump_generation();
             if let Some(ctx) = ctx {
@@ -307,6 +373,22 @@ impl ProxyService {
             }
         }
         changed
+    }
+
+    /// 供测试或同步路径调用：重读系统代理，若与上次不同则递增 generation 并广播事件。
+    pub fn refresh_system_proxy(&self, ctx: Option<&Context>) -> bool {
+        let next = (self.system_reader)();
+        self.apply_refreshed_system(next, ctx)
+    }
+
+    /// 异步按需刷新系统代理：将 OS 系统代理查询迁移至 `spawn_blocking`，绝不阻塞 Tokio reactor。
+    pub async fn refresh_system_proxy_async(&self, ctx: Option<&Context>) -> bool {
+        let reader = Arc::clone(&self.system_reader);
+        let next = match tokio::task::spawn_blocking(move || (reader)()).await {
+            Ok(snapshot) => snapshot,
+            Err(_) => return false,
+        };
+        self.apply_refreshed_system(next, ctx)
     }
 
     /// 对外视图。`include_secret = false` 时剥离自定义代理密码与系统环境变量代理密码。

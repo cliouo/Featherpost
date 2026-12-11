@@ -519,6 +519,15 @@ mod macos {
 
             Some(Self { store, inner })
         }
+
+        /// Return the latest cached system proxy snapshot without invoking `SCDynamicStoreCopyProxies`.
+        pub fn snapshot(&self) -> SystemProxySnapshot {
+            self.inner
+                .last_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
     }
 
     impl Drop for SystemProxyWatcher {

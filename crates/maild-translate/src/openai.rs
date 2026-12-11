@@ -18,7 +18,10 @@
 //!   max expansion ratio, strict item count + unique/complete ID validation, and sanitized errors
 //!   (never leaking email text, API key, or raw upstream response body).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+#[cfg(any(test, debug_assertions))]
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -27,9 +30,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use maild_proxy::reqwest_adapter::{apply_proxy_with_resolver, resolve_url_route};
 use maild_proxy::{
-    ProxyConfig, ProxyContextDefaults, ProxyProtocol, ProxyResolver, ProxyTarget,
+    ProxyConfig, ProxyContextDefaults, ProxyMode, ProxyProtocol, ProxyResolver, ProxyTarget,
     ResolveOptions, ResolvedRoute, SystemProxySnapshot, TargetScheme,
 };
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -37,7 +41,10 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::config::ResolvedOpenAiConfig;
-use crate::endpoint::{is_public_ip, EndpointTransport, NormalizedServiceIdentity};
+use crate::endpoint::{
+    classify_host, is_forbidden_ip, is_loopback_ip, is_public_ip, normalize_host,
+    EndpointTransport, HostClass, NormalizedServiceIdentity,
+};
 use crate::error::{sanitize_http_status, sanitize_reqwest_error, TranslateError};
 use crate::types::{
     validate_batch_response, BatchExecutionContext, BatchLimits, ContentKind, ProbeResult,
@@ -524,6 +531,169 @@ fn compute_backoff_with_jitter(consecutive_429s: u32) -> Duration {
     Duration::from_millis(base_ms.saturating_add(jitter_ms).min(MAX_BACKOFF_MS))
 }
 
+#[derive(Debug)]
+struct SsrfDnsError(&'static str);
+
+impl fmt::Display for SsrfDnsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SSRF DNS guard blocked host: {}", self.0)
+    }
+}
+
+impl std::error::Error for SsrfDnsError {}
+
+#[cfg(any(test, debug_assertions))]
+pub type TestDnsLookupFn = Arc<dyn Fn(&str) -> Result<Vec<IpAddr>, std::io::Error> + Send + Sync>;
+
+/// Connect-time DNS resolver attached to the persistent [`reqwest::Client`].
+///
+/// Enforces SSRF & DNS-rebinding protection atomically at TCP connect time while preserving
+/// HTTP/1.1 keep-alive and HTTP/2 connection pooling across translation batches:
+/// - Public HTTPS endpoints (`HostClass::Public`): EVERY resolved IP must be globally routable
+///   (`is_public_ip`). Any loopback/RFC1918/link-local/CGNAT/ULA/reserved IP is rejected before
+///   connect.
+/// - Loopback endpoints (`HostClass::Loopback`, e.g. `localhost` for local Ollama): every resolved
+///   IP must be loopback.
+/// - Explicitly configured LAN endpoints (`HostClass::Lan`, e.g. `.local`/`.lan`/single-label):
+///   every resolved IP must be routable (`!is_forbidden_ip`).
+/// - Active proxy hosts (`allowed_proxy_hosts`): exempted from public-IP restriction so local/LAN
+///   proxies keep working while target endpoints remain strictly validated.
+struct TranslationDnsResolver {
+    allowed_proxy_hosts: Arc<RwLock<HashSet<String>>>,
+    #[cfg(any(test, debug_assertions))]
+    custom_lookup: Option<TestDnsLookupFn>,
+}
+
+impl Resolve for TranslationDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host_raw = name.as_str().to_string();
+        let host_norm = normalize_host(&host_raw);
+        let allowed_proxy_hosts = Arc::clone(&self.allowed_proxy_hosts);
+        #[cfg(any(test, debug_assertions))]
+        let custom_lookup = self.custom_lookup.clone();
+
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = {
+                #[cfg(any(test, debug_assertions))]
+                if let Some(lookup) = custom_lookup {
+                    lookup(&host_raw)
+                        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
+                            Box::new(err)
+                        })?
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, 0))
+                        .collect()
+                } else {
+                    tokio::net::lookup_host((host_raw.as_str(), 0))
+                        .await
+                        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
+                            Box::new(err)
+                        })?
+                        .collect()
+                }
+                #[cfg(not(any(test, debug_assertions)))]
+                {
+                    tokio::net::lookup_host((host_raw.as_str(), 0))
+                        .await
+                        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
+                            Box::new(err)
+                        })?
+                        .collect()
+                }
+            };
+
+            if addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no addresses resolved",
+                ));
+                return Err(err);
+            }
+
+            let is_proxy_host = allowed_proxy_hosts
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&host_norm);
+
+            if is_proxy_host {
+                if addrs.iter().any(|addr| is_forbidden_ip(&addr.ip())) {
+                    let err: Box<dyn std::error::Error + Send + Sync> =
+                        Box::new(SsrfDnsError("proxy host resolved to non-routable IP"));
+                    return Err(err);
+                }
+            } else {
+                match classify_host(&host_norm) {
+                    HostClass::Public => {
+                        if addrs.iter().any(|addr| !is_public_ip(&addr.ip())) {
+                            let err: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                                SsrfDnsError("DNS resolved public endpoint to non-public IP"),
+                            );
+                            return Err(err);
+                        }
+                    }
+                    HostClass::Loopback => {
+                        if addrs.iter().any(|addr| !is_loopback_ip(&addr.ip())) {
+                            let err: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                                SsrfDnsError("loopback hostname resolved to non-loopback IP"),
+                            );
+                            return Err(err);
+                        }
+                    }
+                    HostClass::Lan => {
+                        if addrs.iter().any(|addr| is_forbidden_ip(&addr.ip())) {
+                            let err: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                                SsrfDnsError("LAN hostname resolved to non-routable IP"),
+                            );
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn collect_proxy_hosts(config: &ProxyConfig, system: &SystemProxySnapshot) -> HashSet<String> {
+    let mut hosts = HashSet::new();
+    match config.mode {
+        ProxyMode::Direct => {}
+        ProxyMode::Custom => {
+            if let Some(custom) = &config.custom {
+                let host = normalize_host(&custom.host);
+                if !host.is_empty() {
+                    hosts.insert(host);
+                }
+            }
+        }
+        ProxyMode::System => {
+            for ep in [&system.http, &system.https, &system.socks5]
+                .into_iter()
+                .flatten()
+            {
+                let host = normalize_host(&ep.host);
+                if !host.is_empty() {
+                    hosts.insert(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+fn is_ssrf_dns_error(err: &dyn std::error::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err.source();
+    while let Some(source) = current {
+        if source.is::<SsrfDnsError>() {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
 #[derive(Default)]
 struct ProxySnapshotState {
     initialized: bool,
@@ -532,9 +702,12 @@ struct ProxySnapshotState {
     system: SystemProxySnapshot,
     resolver: Option<Arc<dyn ProxyResolver>>,
     resolve_options: ResolveOptions,
+    allowed_proxy_hosts: Arc<RwLock<HashSet<String>>>,
     client: Option<reqwest::Client>,
     #[cfg(any(test, debug_assertions))]
     accept_invalid_certs: bool,
+    #[cfg(any(test, debug_assertions))]
+    custom_dns_lookup: Option<TestDnsLookupFn>,
 }
 
 /// Result of calling [`OpenAiCompatibleProvider::apply_proxy_snapshot`].
@@ -602,16 +775,21 @@ impl OpenAiCompatibleProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.resolver = resolver;
         if guard.initialized {
+            let allowed_proxy_hosts =
+                Arc::new(RwLock::new(collect_proxy_hosts(&guard.config, &guard.system)));
             if let Ok(client) = build_http_client(
                 guard.config.clone(),
                 guard.system.clone(),
                 guard.resolver.clone(),
                 guard.resolve_options,
                 self.limits.connect_timeout,
-                None,
+                Arc::clone(&allowed_proxy_hosts),
                 #[cfg(any(test, debug_assertions))]
                 guard.accept_invalid_certs,
+                #[cfg(any(test, debug_assertions))]
+                guard.custom_dns_lookup.clone(),
             ) {
+                guard.allowed_proxy_hosts = allowed_proxy_hosts;
                 guard.client = Some(client);
             }
         }
@@ -620,6 +798,8 @@ impl OpenAiCompatibleProvider {
     /// Apply a new validated proxy snapshot from `maild` (or system snapshot).
     ///
     /// - Rejects stale updates (`generation <= current` once initialized).
+    /// - Reuses the persistent [`reqwest::Client`] (preserving warm connection pools) when
+    ///   effective proxy configuration and system proxy snapshot are unchanged.
     /// - If building the `reqwest::Client` fails, retains the previous valid snapshot and NEVER
     ///   silently falls back to `Direct`.
     pub fn apply_proxy_snapshot(
@@ -638,15 +818,26 @@ impl OpenAiCompatibleProvider {
                 current: guard.generation,
             });
         }
+        if guard.initialized
+            && guard.client.is_some()
+            && guard.config == config
+            && guard.system == system
+        {
+            guard.generation = generation;
+            return Ok(ProxySnapshotOutcome::Applied { generation });
+        }
+        let allowed_proxy_hosts = Arc::new(RwLock::new(collect_proxy_hosts(&config, &system)));
         let client = build_http_client(
             config.clone(),
             system.clone(),
             guard.resolver.clone(),
             guard.resolve_options,
             self.limits.connect_timeout,
-            None,
+            Arc::clone(&allowed_proxy_hosts),
             #[cfg(any(test, debug_assertions))]
             guard.accept_invalid_certs,
+            #[cfg(any(test, debug_assertions))]
+            guard.custom_dns_lookup.clone(),
         )
         .map_err(|_| TranslateError::Network("failed to build proxy HTTP client".into()))?;
 
@@ -654,6 +845,7 @@ impl OpenAiCompatibleProvider {
         guard.system = system;
         guard.generation = generation;
         guard.initialized = true;
+        guard.allowed_proxy_hosts = allowed_proxy_hosts;
         guard.client = Some(client);
         Ok(ProxySnapshotOutcome::Applied { generation })
     }
@@ -674,18 +866,52 @@ impl OpenAiCompatibleProvider {
             .proxy_state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = guard.resolve_options != resolve_options
+            || guard.accept_invalid_certs != accept_invalid_certs;
         guard.resolve_options = resolve_options;
         guard.accept_invalid_certs = accept_invalid_certs;
-        if guard.initialized {
+        if guard.initialized && (changed || guard.client.is_none()) {
+            let allowed_proxy_hosts =
+                Arc::new(RwLock::new(collect_proxy_hosts(&guard.config, &guard.system)));
             if let Ok(client) = build_http_client(
                 guard.config.clone(),
                 guard.system.clone(),
                 guard.resolver.clone(),
                 guard.resolve_options,
                 self.limits.connect_timeout,
-                None,
+                Arc::clone(&allowed_proxy_hosts),
                 guard.accept_invalid_certs,
+                guard.custom_dns_lookup.clone(),
             ) {
+                guard.allowed_proxy_hosts = allowed_proxy_hosts;
+                guard.client = Some(client);
+            }
+        }
+    }
+
+    /// Test/debug-only hook injecting a deterministic DNS lookup function into the persistent
+    /// connect-time SSRF `dns_resolver`.
+    #[cfg(any(test, debug_assertions))]
+    pub fn set_test_dns_lookup(&self, custom_lookup: Option<TestDnsLookupFn>) {
+        let mut guard = self
+            .proxy_state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.custom_dns_lookup = custom_lookup;
+        if guard.initialized {
+            let allowed_proxy_hosts =
+                Arc::new(RwLock::new(collect_proxy_hosts(&guard.config, &guard.system)));
+            if let Ok(client) = build_http_client(
+                guard.config.clone(),
+                guard.system.clone(),
+                guard.resolver.clone(),
+                guard.resolve_options,
+                self.limits.connect_timeout,
+                Arc::clone(&allowed_proxy_hosts),
+                guard.accept_invalid_certs,
+                guard.custom_dns_lookup.clone(),
+            ) {
+                guard.allowed_proxy_hosts = allowed_proxy_hosts;
                 guard.client = Some(client);
             }
         }
@@ -1035,7 +1261,7 @@ async fn execute_batch_inner(
         }
 
         let attempt_fut = async {
-            let client = build_attempt_client(proxy_state, limits, config, attempt_deadline).await?;
+            let client = build_attempt_client(proxy_state, config, attempt_deadline).await?;
             send_single_attempt(
                 &client,
                 &url,
@@ -1130,11 +1356,10 @@ async fn execute_batch_inner(
 
 async fn build_attempt_client(
     proxy_state: &RwLock<ProxySnapshotState>,
-    limits: &OpenAiHttpLimits,
     config: &ResolvedOpenAiConfig,
     attempt_deadline: Instant,
 ) -> Result<reqwest::Client, AttemptFailure> {
-    let (base_client, proxy_cfg, sys_snap, resolver, resolve_options, accept_invalid_certs) = {
+    let (base_client, proxy_cfg, sys_snap, resolver, resolve_options, allowed_proxy_hosts) = {
         let guard = proxy_state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1144,17 +1369,13 @@ async fn build_attempt_client(
         let Some(client) = guard.client.clone() else {
             return Err(AttemptFailure::Error(TranslateError::ProxyNotReady));
         };
-        #[cfg(any(test, debug_assertions))]
-        let invalid_certs = guard.accept_invalid_certs;
-        #[cfg(not(any(test, debug_assertions)))]
-        let invalid_certs = false;
         (
             client,
             guard.config.clone(),
             guard.system.clone(),
             guard.resolver.clone(),
             guard.resolve_options,
-            invalid_certs,
+            Arc::clone(&guard.allowed_proxy_hosts),
         )
     };
 
@@ -1168,48 +1389,39 @@ async fn build_attempt_client(
         resolve_options,
     );
 
-    let remaining_before_dns = attempt_deadline
-        .checked_duration_since(Instant::now())
-        .ok_or(AttemptFailure::Error(TranslateError::Timeout))?;
-
-    // For Direct or local-DNS SOCKS5 requests to a public HTTPS hostname, resolve DNS once,
-    // verify every IP is globally routable, and pin those addresses on the client so there
-    // is zero DNS-rebinding TOCTOU between verification and TCP connect.
-    if config.identity.transport.is_public() && !config.identity.is_ip_literal() {
-        let local_dns_used = match &route {
-            ResolvedRoute::Direct => true,
-            ResolvedRoute::Proxy(ep) => ep.protocol == ProxyProtocol::Socks5,
-        };
-        if local_dns_used {
-            let addrs = tokio::time::timeout(
+    if let ResolvedRoute::Proxy(ref ep) = route {
+        let proxy_host = normalize_host(&ep.host);
+        if !proxy_host.is_empty()
+            && (ep.protocol != ProxyProtocol::Socks5 || proxy_host != config.identity.host)
+        {
+            let mut hosts = allowed_proxy_hosts
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hosts.insert(proxy_host);
+        }
+        // For local-DNS `socks5` proxies (where reqwest resolves target outside the HTTP
+        // connector's `dns_resolver`), verify target DNS before sending while still reusing
+        // the persistent `reqwest::Client`.
+        if ep.protocol == ProxyProtocol::Socks5
+            && config.identity.transport.is_public()
+            && !config.identity.is_ip_literal()
+        {
+            let remaining_before_dns = attempt_deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(AttemptFailure::Error(TranslateError::Timeout))?;
+            tokio::time::timeout(
                 remaining_before_dns,
                 resolve_and_verify_public_dns(&config.identity.host, config.identity.port),
             )
             .await
             .map_err(|_| AttemptFailure::Error(TranslateError::Timeout))?
             .map_err(AttemptFailure::Error)?;
-            if matches!(route, ResolvedRoute::Direct) {
-                return build_http_client(
-                    proxy_cfg,
-                    sys_snap,
-                    resolver,
-                    resolve_options,
-                    limits.connect_timeout,
-                    Some((config.identity.host.as_str(), &addrs)),
-                    #[cfg(any(test, debug_assertions))]
-                    accept_invalid_certs,
-                )
-                .map_err(|_| {
-                    AttemptFailure::Error(TranslateError::Network(
-                        "failed to build pinned HTTP client".into(),
-                    ))
-                });
-            }
         }
-    } else {
-        let _ = accept_invalid_certs;
     }
 
+    // For `Direct` routes, connect-time DNS resolution & SSRF validation runs atomically inside
+    // `TranslationDnsResolver` attached to the persistent `reqwest::Client` — zero per-batch
+    // client rebuilds and full HTTP/1.1 & HTTP/2 connection pooling!
     Ok(base_client)
 }
 
@@ -1242,7 +1454,13 @@ async fn send_single_attempt(
     let mut response = tokio::time::timeout(remaining, req.send())
         .await
         .map_err(|_| AttemptFailure::Error(TranslateError::Timeout))?
-        .map_err(|err| AttemptFailure::Error(sanitize_reqwest_error(&err)))?;
+        .map_err(|err| {
+            if is_ssrf_dns_error(&err) {
+                AttemptFailure::Error(TranslateError::DnsBlocked)
+            } else {
+                AttemptFailure::Error(sanitize_reqwest_error(&err))
+            }
+        })?;
 
     let status = response.status();
     if status.is_redirection() {
@@ -1450,27 +1668,33 @@ impl TranslationProvider for OpenAiCompatibleProvider {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_http_client(
     config: ProxyConfig,
     system: SystemProxySnapshot,
     resolver: Option<Arc<dyn ProxyResolver>>,
     resolve_options: ResolveOptions,
     connect_timeout: Duration,
-    pinned_dns: Option<(&str, &[SocketAddr])>,
+    allowed_proxy_hosts: Arc<RwLock<HashSet<String>>>,
     #[cfg(any(test, debug_assertions))] accept_invalid_certs: bool,
+    #[cfg(any(test, debug_assertions))] custom_dns_lookup: Option<TestDnsLookupFn>,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = reqwest::Client::builder()
+    let safe_dns = TranslationDnsResolver {
+        allowed_proxy_hosts,
+        #[cfg(any(test, debug_assertions))]
+        custom_lookup: custom_dns_lookup,
+    };
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout);
-
-    if let Some((host, addrs)) = pinned_dns {
-        builder = builder.resolve_to_addrs(host, addrs);
-    }
+        .connect_timeout(connect_timeout)
+        .dns_resolver(Arc::new(safe_dns));
 
     #[cfg(any(test, debug_assertions))]
-    if accept_invalid_certs {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
+    let builder = if accept_invalid_certs {
+        builder.danger_accept_invalid_certs(true)
+    } else {
+        builder
+    };
 
     apply_proxy_with_resolver(
         builder,

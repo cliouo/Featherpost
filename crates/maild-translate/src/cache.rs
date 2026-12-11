@@ -35,8 +35,18 @@ use crate::types::{
 /// Standalone SQLite filename inside the caller-supplied data directory namespace.
 pub const TRANSLATION_CACHE_FILE: &str = "translation_cache.sqlite3";
 
-/// Current SQLite schema version (`PRAGMA user_version`) and cache key schema version.
+/// Cache key schema version (included in SHA-256 cache keys; kept stable across index-only DB
+/// migrations so existing cached entries remain valid with zero data loss).
 pub const CACHE_SCHEMA_VERSION: u32 = 1;
+
+/// Current SQLite schema version (`PRAGMA user_version`) for `translation_cache.sqlite3`.
+/// - v1: initial schema with narrow `idx_translation_entries_lru(last_accessed_at_ms)`
+/// - v2: covering LRU index `(last_accessed_at_ms, created_at_ms, cache_key, logical_bytes)`
+pub const CACHE_DB_SCHEMA_VERSION: u32 = 2;
+
+/// Minimum elapsed time (1 hour) before a cache read hit updates `last_accessed_at_ms`.
+/// Preserves 30-day LRU eviction semantics while eliminating >95% of read-path WAL writes.
+pub const READ_TOUCH_THROTTLE_MS: i64 = 3_600_000;
 
 /// Default maximum cached entries (logical quota).
 pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 2_000;
@@ -241,11 +251,11 @@ impl TranslationCache {
         let db_path = data_dir.join(TRANSLATION_CACHE_FILE);
         secure_sqlite_files(&db_path)?;
 
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .map_err(|_| TranslateError::Cache("failed to open translation cache DB".into()))?;
 
         apply_low_footprint_pragmas(&conn)?;
-        init_schema(&conn)?;
+        init_schema(&mut conn)?;
         // Enforce private permissions again after WAL/SHM creation.
         secure_sqlite_files(&db_path)?;
 
@@ -293,30 +303,34 @@ impl TranslationCache {
             target_lang: String,
             payload_json: String,
             created_at_ms: i64,
+            last_accessed_at_ms: i64,
             expires_at_ms: i64,
         }
 
-        let row: Option<CachedRow> = conn
-            .query_row(
-                "SELECT provider_id, provider_variant_revision, content_kind, source_lang, \
-                        target_lang, payload_json, created_at_ms, expires_at_ms \
-                 FROM translation_entries WHERE cache_key = ?1",
-                params![cache_key],
-                |r| {
-                    Ok(CachedRow {
-                        provider_id: r.get(0)?,
-                        provider_variant_revision: r.get(1)?,
-                        kind_str: r.get(2)?,
-                        source_lang: r.get(3)?,
-                        target_lang: r.get(4)?,
-                        payload_json: r.get(5)?,
-                        created_at_ms: r.get(6)?,
-                        expires_at_ms: r.get(7)?,
-                    })
-                },
-            )
+        let row: Option<CachedRow> = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT provider_id, provider_variant_revision, content_kind, source_lang, \
+                            target_lang, payload_json, created_at_ms, last_accessed_at_ms, expires_at_ms \
+                     FROM translation_entries WHERE cache_key = ?1",
+                )
+                .map_err(|_| TranslateError::Cache("cache lookup prepare failed".into()))?;
+            stmt.query_row(params![cache_key], |r| {
+                Ok(CachedRow {
+                    provider_id: r.get(0)?,
+                    provider_variant_revision: r.get(1)?,
+                    kind_str: r.get(2)?,
+                    source_lang: r.get(3)?,
+                    target_lang: r.get(4)?,
+                    payload_json: r.get(5)?,
+                    created_at_ms: r.get(6)?,
+                    last_accessed_at_ms: r.get(7)?,
+                    expires_at_ms: r.get(8)?,
+                })
+            })
             .optional()
-            .map_err(|_| TranslateError::Cache("cache lookup failed".into()))?;
+            .map_err(|_| TranslateError::Cache("cache lookup failed".into()))?
+        };
 
         let Some(CachedRow {
             provider_id,
@@ -326,6 +340,7 @@ impl TranslationCache {
             target_lang,
             payload_json,
             created_at_ms,
+            last_accessed_at_ms,
             expires_at_ms,
         }) = row
         else {
@@ -333,10 +348,7 @@ impl TranslationCache {
         };
 
         if expires_at_ms <= now_ms {
-            let _ = conn.execute(
-                "DELETE FROM translation_entries WHERE cache_key = ?1",
-                params![cache_key],
-            );
+            delete_cache_key(&conn, cache_key);
             return Ok(None);
         }
 
@@ -344,10 +356,7 @@ impl TranslationCache {
             "html" => ContentKind::Html,
             "plain" => ContentKind::Plain,
             _ => {
-                let _ = conn.execute(
-                    "DELETE FROM translation_entries WHERE cache_key = ?1",
-                    params![cache_key],
-                );
+                delete_cache_key(&conn, cache_key);
                 return Ok(None);
             }
         };
@@ -355,10 +364,7 @@ impl TranslationCache {
         let parsed: Vec<TranslatedBlock> = match serde_json::from_str(&payload_json) {
             Ok(v) => v,
             Err(_) => {
-                let _ = conn.execute(
-                    "DELETE FROM translation_entries WHERE cache_key = ?1",
-                    params![cache_key],
-                );
+                delete_cache_key(&conn, cache_key);
                 return Ok(None);
             }
         };
@@ -368,18 +374,18 @@ impl TranslationCache {
             match validate_batch_response(expected_blocks, &parsed, DEFAULT_MAX_EXPANSION_RATIO) {
                 Ok(items) => items,
                 Err(_) => {
-                    let _ = conn.execute(
-                        "DELETE FROM translation_entries WHERE cache_key = ?1",
-                        params![cache_key],
-                    );
+                    delete_cache_key(&conn, cache_key);
                     return Ok(None);
                 }
             };
 
-        let _ = conn.execute(
-            "UPDATE translation_entries SET last_accessed_at_ms = ?1 WHERE cache_key = ?2",
-            params![now_ms, cache_key],
-        );
+        if now_ms.saturating_sub(last_accessed_at_ms) >= READ_TOUCH_THROTTLE_MS {
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "UPDATE translation_entries SET last_accessed_at_ms = ?1 WHERE cache_key = ?2",
+            ) {
+                let _ = stmt.execute(params![now_ms, cache_key]);
+            }
+        }
 
         Ok(Some(CachedTranslation {
             cache_key: cache_key.to_string(),
@@ -437,34 +443,44 @@ impl TranslationCache {
             return Ok(CacheWriteOutcome::DiscardedByClear);
         }
 
-        tx.execute(
-            "INSERT OR REPLACE INTO translation_entries (
-                cache_key, provider_id, provider_variant_revision, content_kind,
-                source_lang, target_lang, payload_json, logical_bytes,
-                created_at_ms, last_accessed_at_ms, expires_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                input.cache_key,
-                input.provider_id,
-                input.provider_variant_revision,
-                input.content_kind.as_str(),
-                normalize_lang_tag(&input.source_lang),
-                normalize_lang_tag(&input.target_lang),
-                payload_json,
-                logical_bytes as i64,
-                now_ms,
-                now_ms,
-                expires_at_ms,
-            ],
-        )
-        .map_err(|_| TranslateError::Cache("failed to upsert cache entry".into()))?;
+        {
+            let mut upsert = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO translation_entries (
+                        cache_key, provider_id, provider_variant_revision, content_kind,
+                        source_lang, target_lang, payload_json, logical_bytes,
+                        created_at_ms, last_accessed_at_ms, expires_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )
+                .map_err(|_| TranslateError::Cache("failed to prepare cache upsert".into()))?;
+            upsert
+                .execute(params![
+                    input.cache_key,
+                    input.provider_id,
+                    input.provider_variant_revision,
+                    input.content_kind.as_str(),
+                    normalize_lang_tag(&input.source_lang),
+                    normalize_lang_tag(&input.target_lang),
+                    payload_json,
+                    logical_bytes as i64,
+                    now_ms,
+                    now_ms,
+                    expires_at_ms,
+                ])
+                .map_err(|_| TranslateError::Cache("failed to upsert cache entry".into()))?;
+        }
 
         // Evict expired rows first.
-        tx.execute(
-            "DELETE FROM translation_entries WHERE expires_at_ms <= ?1",
-            params![now_ms],
-        )
-        .map_err(|_| TranslateError::Cache("failed to evict expired cache entries".into()))?;
+        {
+            let mut prune = tx
+                .prepare_cached("DELETE FROM translation_entries WHERE expires_at_ms <= ?1")
+                .map_err(|_| {
+                    TranslateError::Cache("failed to prepare expired cache eviction".into())
+                })?;
+            prune.execute(params![now_ms]).map_err(|_| {
+                TranslateError::Cache("failed to evict expired cache entries".into())
+            })?;
+        }
 
         // Enforce logical entry-count and logical-bytes LRU quotas.
         enforce_lru_quotas(&tx, self.config.max_entries, self.config.max_logical_bytes)?;
@@ -562,13 +578,15 @@ impl TranslationCache {
                 .conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (count, bytes): (i64, i64) = conn
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(logical_bytes), 0) FROM translation_entries",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(|_| TranslateError::Cache("failed to query cache stats".into()))?;
+            let (count, bytes): (i64, i64) = {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT COUNT(*), COALESCE(SUM(logical_bytes), 0) FROM translation_entries",
+                    )
+                    .map_err(|_| TranslateError::Cache("failed to prepare cache stats".into()))?;
+                stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|_| TranslateError::Cache("failed to query cache stats".into()))?
+            };
             let epoch = read_clear_epoch(&conn)?;
             (count.max(0) as u64, bytes.max(0) as u64, epoch)
         };
@@ -617,18 +635,26 @@ fn apply_low_footprint_pragmas(conn: &Connection) -> Result<(), TranslateError> 
     Ok(())
 }
 
-fn init_schema(conn: &Connection) -> Result<(), TranslateError> {
+fn init_schema(conn: &mut Connection) -> Result<(), TranslateError> {
     let user_ver: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|_| TranslateError::Cache("failed to read cache schema version".into()))?;
 
-    if user_ver > CACHE_SCHEMA_VERSION {
+    if user_ver > CACHE_DB_SCHEMA_VERSION {
         return Err(TranslateError::Cache(format!(
             "unsupported future cache schema version {user_ver}"
         )));
     }
 
-    conn.execute_batch(
+    if user_ver == CACHE_DB_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| TranslateError::Cache("failed to start schema migration transaction".into()))?;
+
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS cache_meta (
             key TEXT PRIMARY KEY,
             value INTEGER NOT NULL
@@ -647,27 +673,36 @@ fn init_schema(conn: &Connection) -> Result<(), TranslateError> {
             last_accessed_at_ms INTEGER NOT NULL,
             expires_at_ms INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS idx_translation_entries_lru
-            ON translation_entries (last_accessed_at_ms ASC);
+         CREATE INDEX IF NOT EXISTS idx_translation_entries_lru_cover
+            ON translation_entries (last_accessed_at_ms ASC, created_at_ms ASC, cache_key ASC, logical_bytes);
+         DROP INDEX IF EXISTS idx_translation_entries_lru;
          CREATE INDEX IF NOT EXISTS idx_translation_entries_exp
             ON translation_entries (expires_at_ms ASC);",
     )
-    .map_err(|_| TranslateError::Cache("failed to initialize cache schema".into()))?;
+    .map_err(|_| TranslateError::Cache("failed to migrate cache schema".into()))?;
 
-    if user_ver == 0 {
-        conn.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)
-            .map_err(|_| TranslateError::Cache("failed to set cache user_version".into()))?;
-    }
+    tx.pragma_update(None, "user_version", CACHE_DB_SCHEMA_VERSION)
+        .map_err(|_| TranslateError::Cache("failed to set cache user_version".into()))?;
+
+    tx.commit()
+        .map_err(|_| TranslateError::Cache("failed to commit cache schema migration".into()))?;
     Ok(())
 }
 
+fn delete_cache_key(conn: &Connection, cache_key: &str) {
+    if let Ok(mut stmt) =
+        conn.prepare_cached("DELETE FROM translation_entries WHERE cache_key = ?1")
+    {
+        let _ = stmt.execute(params![cache_key]);
+    }
+}
+
 fn read_clear_epoch(conn: &Connection) -> Result<u64, TranslateError> {
-    let val: i64 = conn
-        .query_row(
-            "SELECT value FROM cache_meta WHERE key = 'clear_epoch'",
-            [],
-            |r| r.get(0),
-        )
+    let mut stmt = conn
+        .prepare_cached("SELECT value FROM cache_meta WHERE key = 'clear_epoch'")
+        .map_err(|_| TranslateError::Cache("failed to prepare clear_epoch query".into()))?;
+    let val: i64 = stmt
+        .query_row([], |r| r.get(0))
         .map_err(|_| TranslateError::Cache("failed to read clear_epoch".into()))?;
     Ok(val.max(0) as u64)
 }
@@ -680,38 +715,63 @@ fn enforce_lru_quotas(
     let max_entries = max_entries.max(1) as i64;
     let max_bytes = max_logical_bytes.max(1) as i64;
 
-    loop {
-        let (count, bytes): (i64, i64) = conn
-            .query_row(
+    let (mut count, mut bytes): (i64, i64) = {
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT COUNT(*), COALESCE(SUM(logical_bytes), 0) FROM translation_entries",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(|_| TranslateError::Cache("failed to check cache quotas".into()))?;
+            .map_err(|_| TranslateError::Cache("failed to prepare cache quota query".into()))?;
+        stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|_| TranslateError::Cache("failed to check cache quotas".into()))?
+    };
 
-        if count <= max_entries && bytes <= max_bytes {
-            break;
-        }
-
-        let oldest_key: Option<String> = conn
-            .query_row(
-                "SELECT cache_key FROM translation_entries \
-                 ORDER BY last_accessed_at_ms ASC, created_at_ms ASC, cache_key ASC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| TranslateError::Cache("failed to select LRU victim".into()))?;
-
-        let Some(victim) = oldest_key else {
-            break;
-        };
-        conn.execute(
-            "DELETE FROM translation_entries WHERE cache_key = ?1",
-            params![victim],
-        )
-        .map_err(|_| TranslateError::Cache("failed to evict LRU victim".into()))?;
+    if count <= max_entries && bytes <= max_bytes {
+        return Ok(());
     }
+
+    // Select the exact victims in one covering-index scan (no table scan, no temp B-tree).
+    let mut victims: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT cache_key, logical_bytes FROM translation_entries \
+                 ORDER BY last_accessed_at_ms ASC, created_at_ms ASC, cache_key ASC",
+            )
+            .map_err(|_| TranslateError::Cache("failed to prepare LRU victim scan".into()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|_| TranslateError::Cache("failed to scan LRU victims".into()))?;
+
+        while count > max_entries || bytes > max_bytes {
+            let Some(row) = rows
+                .next()
+                .map_err(|_| TranslateError::Cache("failed to read LRU victim row".into()))?
+            else {
+                break;
+            };
+            let key: String = row
+                .get(0)
+                .map_err(|_| TranslateError::Cache("failed to decode LRU victim key".into()))?;
+            let entry_bytes: i64 = row
+                .get(1)
+                .map_err(|_| TranslateError::Cache("failed to decode LRU victim bytes".into()))?;
+            victims.push(key);
+            count = count.saturating_sub(1);
+            bytes = bytes.saturating_sub(entry_bytes.max(0));
+        }
+    }
+
+    if !victims.is_empty() {
+        let mut del_stmt = conn
+            .prepare_cached("DELETE FROM translation_entries WHERE cache_key = ?1")
+            .map_err(|_| TranslateError::Cache("failed to prepare LRU victim delete".into()))?;
+        for victim in &victims {
+            del_stmt
+                .execute(params![victim])
+                .map_err(|_| TranslateError::Cache("failed to evict LRU victim".into()))?;
+        }
+    }
+
     Ok(())
 }
 

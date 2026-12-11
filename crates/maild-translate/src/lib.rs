@@ -32,9 +32,9 @@ pub mod types;
 
 pub use cache::{
     CacheClearReport, CacheConfig, CacheKeyInput, CacheStats, CacheWriteInput, CacheWriteOutcome,
-    CachedTranslation, PhysicalReclaimResult, TranslationCache, CACHE_SCHEMA_VERSION,
-    DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_LOGICAL_BYTES, DEFAULT_CACHE_TTL_DAYS,
-    TRANSLATION_CACHE_FILE,
+    CachedTranslation, PhysicalReclaimResult, TranslationCache, CACHE_DB_SCHEMA_VERSION,
+    CACHE_SCHEMA_VERSION, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_LOGICAL_BYTES,
+    DEFAULT_CACHE_TTL_DAYS, READ_TOUCH_THROTTLE_MS, TRANSLATION_CACHE_FILE,
 };
 pub use config::{
     OpenAiConfigUpdate, OpenAiConfigView, ResolvedOpenAiConfig, StoredOpenAiConfig,
@@ -59,6 +59,8 @@ pub use html_blocks::{
     decode_html_entities, escape_html_text_with_br, extract_html_blocks, render_html_translation,
     ExtractedHtmlBlocks, RenderedHtmlTranslation, TRUSTED_TR_ATTR, TRUSTED_TR_VALUE,
 };
+#[cfg(any(test, debug_assertions))]
+pub use openai::TestDnsLookupFn;
 pub use openai::{
     parse_retry_after, parse_retry_after_at, shared_endpoint_scheduler, EndpointScheduler,
     EndpointSchedulerSnapshot, OpenAiCompatibleProvider, OpenAiHttpLimits, ProxySnapshotOutcome,
