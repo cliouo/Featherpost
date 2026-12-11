@@ -2091,7 +2091,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     async fn wait_until(
         state: &mut watch::Receiver<ViewState>,
         mut predicate: impl FnMut(&ViewState) -> bool,

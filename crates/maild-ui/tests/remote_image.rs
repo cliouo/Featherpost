@@ -16,7 +16,6 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(unix)]
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -68,6 +67,7 @@ const TINY_PNG: &[u8] = &[
 struct MockProxy {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     targets: Arc<Mutex<Vec<String>>>,
     shutdown: watch::Sender<bool>,
 }
@@ -77,6 +77,7 @@ impl MockProxy {
         self.hits.load(Ordering::SeqCst)
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn targets(&self) -> Vec<String> {
         self.targets.lock().unwrap().clone()
     }
@@ -217,6 +218,7 @@ async fn handle_http_proxy(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn start_mock_socks5_proxy(
     expected_auth: Option<(String, String)>,
     rewrite_target: SocketAddr,
@@ -256,6 +258,7 @@ async fn start_mock_socks5_proxy(
     }
 }
 
+#[cfg(unix)]
 async fn handle_socks5(
     mut stream: TcpStream,
     expected_auth: Option<&(String, String)>,

@@ -31,7 +31,7 @@ const TCP_KEEPALIVE_IDLE_SECS: libc::c_int = 120;
 /// Underlying stream returned by [`ProxyConnector::connect`].
 pub enum ProxyStream {
     Direct(TcpStream),
-    Tls(tokio_native_tls::TlsStream<TcpStream>),
+    Tls(Box<tokio_native_tls::TlsStream<TcpStream>>),
 }
 
 impl fmt::Debug for ProxyStream {
@@ -462,7 +462,7 @@ pub async fn connect_via_endpoint(
             )
             .await
             .map_err(|_| ProxyError::proxy_timeout("HTTPS 代理 CONNECT 握手超时"))??;
-            Ok(ProxyStream::Tls(tls_stream))
+            Ok(ProxyStream::Tls(Box::new(tls_stream)))
         }
         ProxyProtocol::Socks5 | ProxyProtocol::Socks5h => {
             let mut tcp = tcp;

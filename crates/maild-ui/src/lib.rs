@@ -134,6 +134,12 @@ pub fn run_with_launch_options(
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
     let builder = builder.menu(macos_locale::menu);
+    // P1-15：使用 Tauri 2.11.5 原生 `Builder::on_web_content_process_terminate` 处理
+    // WKWebView WebContent 进程异常终止（仅 macOS/iOS WKWebView 支持），不触碰 wry 0.55.1 的 `WryNavigationDelegate`。
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        handle_web_content_process_terminate(webview);
+    });
     let app = builder
         .manage(AppState {
             bridge,
@@ -151,11 +157,6 @@ pub fn run_with_launch_options(
             crash_recovery: WebContentCrashRecovery::new(),
             locale: shell_locale::ShellLocale::default(),
             custom_connection: launch.custom_connection,
-        })
-        // P1-15：使用 Tauri 2.11.5 原生 `Builder::on_web_content_process_terminate` 处理
-        // WKWebView WebContent 进程异常终止，不触碰 wry 0.55.1 的 `WryNavigationDelegate`。
-        .on_web_content_process_terminate(|webview| {
-            handle_web_content_process_terminate(webview);
         })
         // ADR-0033 决策 4：文档与 part 只经令牌可达。处理器在 tokio 上异步跑——part 要经认证连接
         // 向 daemon 取字节；Phase 3 远程图片经 `RemoteImageFetcher`（走 `maild-proxy`）抓取。
@@ -420,15 +421,19 @@ pub(crate) const CLOSE_REQUEST_GRACE: Duration = Duration::from_millis(300);
 const DOCK_SETTLE: Duration = Duration::from_millis(50);
 
 /// P1-15：WebContent 崩溃恢复的退避序列、最大自动重试次数与健康复位窗口。
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 pub(crate) const MAX_WEBCONTENT_CRASH_RETRIES: u32 = 3;
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 const WEBCONTENT_RETRY_BACKOFFS: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_millis(1_000),
     Duration::from_millis(3_000),
 ];
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 const WEBCONTENT_HEALTHY_WINDOW: Duration = Duration::from_secs(60);
 
 /// WebContent 崩溃终止后的恢复决策（纯状态机输出，便于单测验证无无限循环）。
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CrashRecoveryAction {
     /// 正在退出或已有恢复重载在途，忽略。
@@ -441,6 +446,7 @@ pub(crate) enum CrashRecoveryAction {
     Halt,
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 #[derive(Default, Debug)]
 struct CrashRecoveryInner {
     consecutive_crashes: u32,
@@ -452,6 +458,7 @@ struct CrashRecoveryInner {
 /// WKWebView WebContent 进程崩溃恢复状态机（P1-15）。
 #[derive(Default, Debug)]
 pub struct WebContentCrashRecovery {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
     inner: Mutex<CrashRecoveryInner>,
 }
 
@@ -460,6 +467,7 @@ impl WebContentCrashRecovery {
         Self::default()
     }
 
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
     pub(crate) fn on_terminate(&self, now: Instant, exiting: bool) -> CrashRecoveryAction {
         if exiting {
             return CrashRecoveryAction::Ignore;
@@ -497,6 +505,7 @@ impl WebContentCrashRecovery {
         CrashRecoveryAction::Halt
     }
 
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
     pub(crate) fn finish_reload_attempt(&self) {
         let mut inner = self
             .inner
@@ -508,6 +517,7 @@ impl WebContentCrashRecovery {
 
 /// 构造崩溃恢复时要导航到的干净应用根 URL：剥离路径/查询/锚点（不自动重开上次邮件）；
 /// 若已达重试上限则附加 `?recovery=webcontent` 展示明确恢复页。
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 pub(crate) fn clean_recovery_url(
     current: Option<&Url>,
     dev_url: Option<&Url>,
@@ -545,6 +555,7 @@ pub(crate) fn clean_recovery_url(
 }
 
 /// Tauri 2.11.5 原生 `on_web_content_process_terminate` 回调（P1-15）。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn handle_web_content_process_terminate(webview: &tauri::Webview) {
     let app = webview.app_handle().clone();
     let state = app.state::<AppState>();

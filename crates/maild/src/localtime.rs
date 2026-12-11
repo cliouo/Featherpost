@@ -95,6 +95,7 @@ pub fn local_parts(_unix_secs: u64) -> Option<LocalDateTime> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
         let y = year - i64::from(month <= 2);
         let era = if y >= 0 { y } else { y - 399 } / 400;

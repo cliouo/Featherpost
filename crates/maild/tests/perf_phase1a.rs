@@ -9,6 +9,7 @@
 
 mod common;
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,9 +28,13 @@ use maild::oauth::{
 use maild::pending::MessageFlag;
 use maild::receive::Receive;
 use maild::store::Store;
+#[cfg(unix)]
 use maild::{run_daemon_until, DaemonOptions};
+#[cfg(unix)]
 use maild_client::{Endpoint, Incoming, RpcClient};
+#[cfg(unix)]
 use maild_paths::AppPaths;
+#[cfg(unix)]
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
