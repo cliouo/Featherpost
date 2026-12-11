@@ -9,8 +9,9 @@
 //! size, and timeout invariants, and hot-reloading its `reqwest::Client` whenever `maild`'s
 //! proxy configuration or OS system proxy changes.
 
+use std::collections::HashSet;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -20,12 +21,13 @@ use maild_proxy::{
     ProxyContextDefaults, ProxyEndpoint, ProxyMode, ProxyProtocol, ProxyResolver, ResolveOptions,
     ResolvedRoute, SystemProxySnapshot, TargetScheme,
 };
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderValue, ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::StatusCode;
 use url::Url;
 
 use crate::bridge::Bridge;
-use crate::documents::DocumentStore;
+use crate::documents::{CancelToken, DocumentStore, ResourceBudget, ResourceBudgetError};
 
 /// Maximum remote image body size (10 MiB).
 pub const MAX_REMOTE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -48,6 +50,8 @@ pub struct FetchedImage {
 pub enum RemoteImageError {
     NotFound,
     Blocked,
+    Cancelled,
+    BudgetExceeded,
     InvalidUrl(&'static str),
     SsrfBlocked(&'static str),
     TooManyRedirects,
@@ -63,6 +67,8 @@ impl fmt::Display for RemoteImageError {
         match self {
             Self::NotFound => f.write_str("document or remote image index not found"),
             Self::Blocked => f.write_str("remote content blocked for document"),
+            Self::Cancelled => f.write_str("remote image fetch cancelled"),
+            Self::BudgetExceeded => f.write_str("in-flight remote resource byte budget exceeded"),
             Self::InvalidUrl(reason) => write!(f, "invalid remote image url: {reason}"),
             Self::SsrfBlocked(reason) => write!(f, "blocked by SSRF guard: {reason}"),
             Self::TooManyRedirects => f.write_str("exceeded redirect limit"),
@@ -77,20 +83,149 @@ impl fmt::Display for RemoteImageError {
 
 impl std::error::Error for RemoteImageError {}
 
+#[derive(Debug)]
+struct SsrfDnsError(&'static str);
+
+impl fmt::Display for SsrfDnsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SSRF DNS guard blocked host: {}", self.0)
+    }
+}
+
+impl std::error::Error for SsrfDnsError {}
+
+#[cfg(any(test, debug_assertions))]
+pub type TestDnsLookupFn = Arc<dyn Fn(&str) -> Result<Vec<IpAddr>, std::io::Error> + Send + Sync>;
+
+/// Custom connect-time DNS resolver attached to the persistent shared `reqwest::Client`.
+///
+/// Rejects any non-public IP address right at TCP connect time so DNS-rebinding TOCTOU between
+/// pre-flight check and actual socket connect is impossible, while preserving HTTP connection
+/// pooling and TLS session reuse. Explicitly configured proxy hosts are exempted because the
+/// target URL itself is still validated by `check_ssrf_target`.
+struct SafeDnsResolver {
+    allowed_proxy_hosts: Arc<HashSet<String>>,
+    #[cfg(any(test, debug_assertions))]
+    custom_lookup: Option<TestDnsLookupFn>,
+}
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host_raw = name.as_str().to_string();
+        let host_norm = normalize_host(&host_raw);
+        let allowed_proxy_hosts = Arc::clone(&self.allowed_proxy_hosts);
+        #[cfg(any(test, debug_assertions))]
+        let custom_lookup = self.custom_lookup.clone();
+
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = {
+                #[cfg(any(test, debug_assertions))]
+                if let Some(lookup) = custom_lookup {
+                    lookup(&host_raw)
+                        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, 0))
+                        .collect()
+                } else {
+                    tokio::net::lookup_host((host_raw.as_str(), 0))
+                        .await
+                        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
+                        .collect()
+                }
+                #[cfg(not(any(test, debug_assertions)))]
+                {
+                    tokio::net::lookup_host((host_raw.as_str(), 0))
+                        .await
+                        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
+                        .collect()
+                }
+            };
+
+            if addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no addresses resolved",
+                ));
+                return Err(err);
+            }
+
+            if !allowed_proxy_hosts.contains(&host_norm)
+                && addrs.iter().any(|addr| !is_public_ip(&addr.ip()))
+            {
+                let err: Box<dyn std::error::Error + Send + Sync> =
+                    Box::new(SsrfDnsError("DNS resolved to non-public IP"));
+                return Err(err);
+            }
+
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn normalize_host(raw_host: &str) -> String {
+    raw_host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host.trim())
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn collect_proxy_hosts(config: &ProxyConfig, system: &SystemProxySnapshot) -> HashSet<String> {
+    let mut hosts = HashSet::new();
+    if let Some(custom) = &config.custom {
+        let host = normalize_host(&custom.host);
+        if !host.is_empty() {
+            hosts.insert(host);
+        }
+    }
+    for ep in [&system.http, &system.https, &system.socks5]
+        .into_iter()
+        .flatten()
+    {
+        let host = normalize_host(&ep.host);
+        if !host.is_empty() {
+            hosts.insert(host);
+        }
+    }
+    hosts
+}
+
+fn is_ssrf_dns_error(err: &dyn std::error::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err.source();
+    while let Some(source) = current {
+        if source.is::<SsrfDnsError>() {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
 struct FetcherState {
     config: ProxyConfig,
     system: SystemProxySnapshot,
     resolver: Option<Arc<dyn ProxyResolver>>,
-    client: reqwest::Client,
+    client: Arc<reqwest::Client>,
     generation: u64,
     resolve_options: ResolveOptions,
     #[cfg(any(test, debug_assertions))]
     accept_invalid_certs: bool,
+    #[cfg(any(test, debug_assertions))]
+    custom_dns_lookup: Option<TestDnsLookupFn>,
 }
 
 /// Thread-safe, hot-reloadable remote image fetcher backed by `maild-proxy`.
+///
+/// Reuses a single persistent `reqwest::Client` (preserving connection pooling & TLS sessions)
+/// with a connect-time `SafeDnsResolver`, bounded concurrency (`Semaphore(8)`), total in-flight
+/// byte budget (`32 MiB`), and per-document `CancelToken` cancellation. Intentionally holds NO
+/// resident in-memory image LRU cache.
 pub struct RemoteImageFetcher {
     state: RwLock<FetcherState>,
+    budget: Arc<ResourceBudget>,
     request_timeout: Duration,
 }
 
@@ -108,6 +243,15 @@ impl RemoteImageFetcher {
 
     /// Construct with explicit proxy config and system snapshot.
     pub fn with_proxy_config(config: ProxyConfig, system: SystemProxySnapshot) -> Self {
+        Self::with_proxy_config_and_budget(config, system, Arc::new(ResourceBudget::new()))
+    }
+
+    /// Construct with explicit proxy config, system snapshot, and shared [`ResourceBudget`].
+    pub fn with_proxy_config_and_budget(
+        config: ProxyConfig,
+        system: SystemProxySnapshot,
+        budget: Arc<ResourceBudget>,
+    ) -> Self {
         let resolve_options = ResolveOptions::default();
         let client = build_http_client(
             config.clone(),
@@ -116,6 +260,8 @@ impl RemoteImageFetcher {
             resolve_options,
             #[cfg(any(test, debug_assertions))]
             false,
+            #[cfg(any(test, debug_assertions))]
+            None,
         )
         .expect("build default remote image reqwest client");
         Self {
@@ -123,14 +269,22 @@ impl RemoteImageFetcher {
                 config,
                 system,
                 resolver: None,
-                client,
+                client: Arc::new(client),
                 generation: 0,
                 resolve_options,
                 #[cfg(any(test, debug_assertions))]
                 accept_invalid_certs: false,
+                #[cfg(any(test, debug_assertions))]
+                custom_dns_lookup: None,
             }),
+            budget,
             request_timeout: REQUEST_TIMEOUT,
         }
+    }
+
+    /// Shared concurrency + in-flight byte budget used by both `Route::Remote` and `Route::Part`.
+    pub fn budget(&self) -> Arc<ResourceBudget> {
+        Arc::clone(&self.budget)
     }
 
     /// Attach an optional [`ProxyResolver`] (e.g. conditional per-URL rules) evaluated before the
@@ -147,9 +301,11 @@ impl RemoteImageFetcher {
             guard.resolve_options,
             #[cfg(any(test, debug_assertions))]
             guard.accept_invalid_certs,
+            #[cfg(any(test, debug_assertions))]
+            guard.custom_dns_lookup.clone(),
         ) {
             guard.resolver = resolver;
-            guard.client = client;
+            guard.client = Arc::new(client);
         }
     }
 
@@ -166,9 +322,38 @@ impl RemoteImageFetcher {
             guard.resolver.clone(),
             guard.resolve_options,
             guard.accept_invalid_certs,
+            guard.custom_dns_lookup.clone(),
         ) {
-            guard.client = client;
+            guard.client = Arc::new(client);
         }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn set_custom_dns_lookup(&self, lookup: Option<TestDnsLookupFn>) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.custom_dns_lookup = lookup;
+        if let Ok(client) = build_http_client(
+            guard.config.clone(),
+            guard.system.clone(),
+            guard.resolver.clone(),
+            guard.resolve_options,
+            guard.accept_invalid_certs,
+            guard.custom_dns_lookup.clone(),
+        ) {
+            guard.client = Arc::new(client);
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn client_identity(&self) -> usize {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::as_ptr(&guard.client) as usize
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -205,11 +390,13 @@ impl RemoteImageFetcher {
             guard.resolve_options,
             #[cfg(any(test, debug_assertions))]
             guard.accept_invalid_certs,
+            #[cfg(any(test, debug_assertions))]
+            guard.custom_dns_lookup.clone(),
         ) {
             Ok(client) => {
                 guard.config = config;
                 guard.system = system;
-                guard.client = client;
+                guard.client = Arc::new(client);
                 guard.generation = generation;
             }
             Err(_) => {
@@ -246,36 +433,80 @@ impl RemoteImageFetcher {
         token: &str,
         index: usize,
     ) -> Result<FetchedImage, RemoteImageError> {
-        let url = {
+        let (url, cancel) = {
             let document = store.get(token).ok_or(RemoteImageError::NotFound)?;
             if !document.allow_remote {
                 return Err(RemoteImageError::Blocked);
             }
-            document
+            let url = document
                 .remote_urls
                 .get(index)
                 .cloned()
-                .ok_or(RemoteImageError::NotFound)?
+                .ok_or(RemoteImageError::NotFound)?;
+            (url, document.cancel_token())
         };
-        let result = self.fetch_url(&url).await;
+        let result = self.fetch_url_with_cancel(&url, Some(&cancel)).await;
         if let Err(ref err) = result {
-            let host = Url::parse(&url)
-                .ok()
-                .and_then(|u| u.host_str().map(ToOwned::to_owned))
-                .unwrap_or_else(|| "<invalid>".into());
-            eprintln!("[maild-ui/remote-image] 抓取失败 ({host}): {err}");
+            if !matches!(err, RemoteImageError::Cancelled) {
+                let host = Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(ToOwned::to_owned))
+                    .unwrap_or_else(|| "<invalid>".into());
+                eprintln!("[maild-ui/remote-image] 抓取失败 ({host}): {err}");
+            }
         }
         result
     }
 
     /// Fetch a single validated remote image URL through the active proxy configuration.
     pub async fn fetch_url(&self, raw_url: &str) -> Result<FetchedImage, RemoteImageError> {
-        tokio::time::timeout(self.request_timeout, self.fetch_url_inner(raw_url))
-            .await
-            .map_err(|_| RemoteImageError::Timeout)?
+        self.fetch_url_with_cancel(raw_url, None).await
     }
 
-    async fn fetch_url_inner(&self, raw_url: &str) -> Result<FetchedImage, RemoteImageError> {
+    /// Fetch a single validated remote image URL with optional cooperative cancellation.
+    pub async fn fetch_url_with_cancel(
+        &self,
+        raw_url: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<FetchedImage, RemoteImageError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(RemoteImageError::Cancelled);
+        }
+        let fut = self.fetch_url_bounded(raw_url, cancel);
+        let timed = tokio::time::timeout(self.request_timeout, fut);
+        if let Some(token) = cancel {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => Err(RemoteImageError::Cancelled),
+                res = timed => res.map_err(|_| RemoteImageError::Timeout)?,
+            }
+        } else {
+            timed.await.map_err(|_| RemoteImageError::Timeout)?
+        }
+    }
+
+    async fn fetch_url_bounded(
+        &self,
+        raw_url: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<FetchedImage, RemoteImageError> {
+        let _permit = self
+            .budget
+            .acquire_slot(cancel)
+            .await
+            .map_err(|err| match err {
+                ResourceBudgetError::Cancelled => RemoteImageError::Cancelled,
+                ResourceBudgetError::ByteBudgetExceeded => RemoteImageError::BudgetExceeded,
+                ResourceBudgetError::Closed => RemoteImageError::Network,
+            })?;
+        self.fetch_url_inner(raw_url, cancel).await
+    }
+
+    async fn fetch_url_inner(
+        &self,
+        raw_url: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<FetchedImage, RemoteImageError> {
         let mut current = parse_and_validate_url(raw_url)?;
         let (client, config, system, resolver, resolve_options) = {
             let guard = self
@@ -283,7 +514,7 @@ impl RemoteImageFetcher {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
-                guard.client.clone(),
+                Arc::clone(&guard.client),
                 guard.config.clone(),
                 guard.system.clone(),
                 guard.resolver.clone(),
@@ -293,6 +524,9 @@ impl RemoteImageFetcher {
 
         let mut redirects = 0usize;
         loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(RemoteImageError::Cancelled);
+            }
             let host = current
                 .host_str()
                 .ok_or(RemoteImageError::InvalidUrl("missing host"))?;
@@ -313,6 +547,9 @@ impl RemoteImageFetcher {
                     .with_purpose(maild_proxy::ProxyPurpose::RemoteImage),
                 resolve_options,
             );
+            // Syntactic SSRF validation (loopback / private literals / internal suffixes) runs
+            // before every hop; for Direct connections, connect-time IP validation is enforced
+            // atomically by `SafeDnsResolver` on the persistent `reqwest::Client` (no TOCTOU).
             check_ssrf_target(host, port, &route).await?;
 
             // Build a brand-new request on every hop so no sensitive headers (`Authorization`,
@@ -324,7 +561,9 @@ impl RemoteImageFetcher {
                 .send()
                 .await
                 .map_err(|err| {
-                    if err.is_timeout() {
+                    if is_ssrf_dns_error(&err) {
+                        RemoteImageError::SsrfBlocked("DNS resolved to non-public IP")
+                    } else if err.is_timeout() {
                         RemoteImageError::Timeout
                     } else {
                         RemoteImageError::Network
@@ -357,17 +596,21 @@ impl RemoteImageFetcher {
 
             let content_type = parse_image_content_type(response.headers())?;
 
-            if response
+            let declared_len = response
                 .headers()
                 .get(CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .is_some_and(|len| len > MAX_REMOTE_IMAGE_BYTES)
-            {
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            if declared_len.is_some_and(|len| len > MAX_REMOTE_IMAGE_BYTES) {
                 return Err(RemoteImageError::TooLarge);
             }
 
-            let mut bytes = Vec::new();
+            let mut byte_guard = self
+                .budget
+                .reserve_bytes(declared_len.unwrap_or(0))
+                .map_err(|_| RemoteImageError::BudgetExceeded)?;
+
+            let mut bytes = Vec::with_capacity(declared_len.unwrap_or(0).min(64 * 1024));
             while let Some(chunk) = response.chunk().await.map_err(|err| {
                 if err.is_timeout() {
                     RemoteImageError::Timeout
@@ -375,8 +618,17 @@ impl RemoteImageFetcher {
                     RemoteImageError::Network
                 }
             })? {
-                if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_IMAGE_BYTES {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(RemoteImageError::Cancelled);
+                }
+                let new_len = bytes.len().saturating_add(chunk.len());
+                if new_len > MAX_REMOTE_IMAGE_BYTES {
                     return Err(RemoteImageError::TooLarge);
+                }
+                if new_len > byte_guard.reserved() {
+                    byte_guard
+                        .try_grow(new_len - byte_guard.reserved())
+                        .map_err(|_| RemoteImageError::BudgetExceeded)?;
                 }
                 bytes.extend_from_slice(&chunk);
             }
@@ -395,11 +647,19 @@ fn build_http_client(
     resolver: Option<Arc<dyn ProxyResolver>>,
     resolve_options: ResolveOptions,
     #[cfg(any(test, debug_assertions))] accept_invalid_certs: bool,
+    #[cfg(any(test, debug_assertions))] custom_dns_lookup: Option<TestDnsLookupFn>,
 ) -> Result<reqwest::Client, reqwest::Error> {
+    let allowed_proxy_hosts = Arc::new(collect_proxy_hosts(&config, &system));
+    let safe_dns = SafeDnsResolver {
+        allowed_proxy_hosts,
+        #[cfg(any(test, debug_assertions))]
+        custom_lookup: custom_dns_lookup,
+    };
     let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT);
+        .timeout(REQUEST_TIMEOUT)
+        .dns_resolver(Arc::new(safe_dns));
     #[cfg(any(test, debug_assertions))]
     let builder = if accept_invalid_certs {
         builder.danger_accept_invalid_certs(true)
@@ -511,11 +771,15 @@ async fn check_ssrf_target(
         }
     }
 
-    let needs_local_dns_check = match route {
-        ResolvedRoute::Direct => true,
+    // For `Direct` routes, connect-time DNS resolution & IP validation is performed atomically
+    // inside `SafeDnsResolver` on the persistent `reqwest::Client`, eliminating the TOCTOU gap
+    // between pre-flight lookup and TCP connect. For local-DNS `socks5` proxies (where reqwest
+    // resolves locally outside the direct HTTP connector), we still validate DNS here.
+    let needs_preflight_socks5_dns = match route {
+        ResolvedRoute::Direct => false,
         ResolvedRoute::Proxy(ep) => ep.protocol == ProxyProtocol::Socks5,
     };
-    if needs_local_dns_check {
+    if needs_preflight_socks5_dns {
         let resolved = tokio::net::lookup_host((host.as_str(), port))
             .await
             .map_err(|_| RemoteImageError::Network)?;

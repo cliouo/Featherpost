@@ -73,6 +73,7 @@ export interface MailboxState {
   scope: Scope;
   account: string;
   folders: UiFolder[];
+  foldersVersion: number;
   folder: UiFolder | null;
   profiles: Profile[];
   rows: UiSummary[];
@@ -82,6 +83,7 @@ export interface MailboxState {
   selectedRow: UiSummary | null;
   detail: UiMessage | null;
   checked: MessageIdentity[];
+  checkedKeys: ReadonlySet<string>;
   busy: boolean;
   report: BatchReport | null;
   prompt: { kind: "move" | "delete"; rows: UiSummary[] } | null;
@@ -268,6 +270,7 @@ export class MailboxController {
       scope: { kind: "smart", name: "inbox" },
       account: "",
       folders: [],
+      foldersVersion: 0,
       folder: null,
       profiles: [],
       rows: [],
@@ -277,6 +280,7 @@ export class MailboxController {
       selectedRow: null,
       detail: null,
       checked: [],
+      checkedKeys: new Set(),
       busy: false,
       report: null,
       prompt: null,
@@ -332,6 +336,13 @@ export class MailboxController {
     return p?.display_name.trim() || p?.address.trim() || account;
   }
   private patch(p: Partial<MailboxState>) {
+    if (p.checked !== undefined && p.checkedKeys === undefined) {
+      this.store.patch({
+        ...p,
+        checkedKeys: new Set(p.checked.map(messageKey)),
+      });
+      return;
+    }
     this.store.patch(p);
   }
   stop() {
@@ -415,15 +426,17 @@ export class MailboxController {
         this.folders.set(account, folders);
         const current = this.state.scope.kind === "unread"
           ? this.state.scope.base : this.state.scope;
+        const nextFoldersVersion = this.state.foldersVersion + 1;
         this.patch(
           current.kind === "folder" && current.account === account
             ? {
                 folders,
+                foldersVersion: nextFoldersVersion,
                 folder:
                   folders.find((f) => f.name === current.folder) ??
                   this.state.folder,
               }
-            : {},
+            : { foldersVersion: nextFoldersVersion },
         );
       } catch (e) {
         if (!this.stopped && epoch === this.state.snapshot.connection_epoch)

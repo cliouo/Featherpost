@@ -1202,7 +1202,11 @@ export class ComposeController {
     if (this.store.getSnapshot().closing) return;
     this.store.patch({ closing: true });
     try {
-      if (!(await this.beforeClose())) { this.store.patch({closing:false}); return; }
+      if (!(await this.beforeClose())) {
+        this.store.patch({ closing: false });
+        void this.bridge.cancelClose?.().catch(() => {});
+        return;
+      }
       if (
         this.sending ||
         this.store.getSnapshot().draft?.send_state === "sending"
@@ -1214,6 +1218,7 @@ export class ComposeController {
       await this.bridge.close();
     } catch (e) {
       this.store.patch({ closing: false, error: failure(e) });
+      void this.bridge.cancelClose?.().catch(() => {});
       this.navigate(COMPOSE_VIEW);
       this.notify(failure(e));
     }

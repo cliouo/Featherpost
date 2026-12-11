@@ -1,4 +1,5 @@
 import { m } from "@featherpost/i18n/messages";
+import { Suspense, lazy } from "react";
 import { compatBlocksWrites, type UiSummary } from "./bridge/types";
 import type { Host } from "./host/host";
 import type { Bundle, HostScopeSummary } from "./host/types";
@@ -8,8 +9,6 @@ import type { Scope } from "./mailbox/types";
 import { DocumentController } from "./mailbox/document";
 import { TranslationController } from "./mailbox/translationController";
 import { ActivityController } from "./mailbox/activityController";
-import { Activity } from "./Activity";
-import { ReadingPrivacySection } from "./mailbox/ReadingPrivacy";
 import { followMailIntent } from "./mailbox/navigation";
 import type { ComposeController } from "./compose/controller";
 import { Workspace } from "./Workspace";
@@ -17,6 +16,15 @@ import { MAIL, ACTIVITY } from "./views";
 import { groupedBridge } from "./groupQuery";
 import { STUDIO_SHORTCUT_KEYS } from "./shortcuts";
 export { MAIL, ACTIVITY } from "./views";
+
+const LazyActivity = lazy(() =>
+  import("./Activity").then((mod) => ({ default: mod.Activity })),
+);
+const LazyReadingPrivacySection = lazy(() =>
+  import("./mailbox/ReadingPrivacy").then((mod) => ({
+    default: mod.ReadingPrivacySection,
+  })),
+);
 
 function summarizeScope(scope: Scope): HostScopeSummary {
   if (scope.kind === "unread") {
@@ -687,11 +695,13 @@ export function studioMailbox(
         },
         role: "activity",
         render: () => (
-          <Activity
-            controller={activity}
-            mailbox={controller}
-            openMailbox={() => host.openView(MAIL)}
-          />
+          <Suspense fallback={null}>
+            <LazyActivity
+              controller={activity}
+              mailbox={controller}
+              openMailbox={() => host.openView(MAIL)}
+            />
+          </Suspense>
         ),
       },
     ],
@@ -703,10 +713,12 @@ export function studioMailbox(
         },
         order: 15,
         render: () => (
-          <ReadingPrivacySection
-            host={host}
-            onChanged={() => controller.reloadSelected()}
-          />
+          <Suspense fallback={null}>
+            <LazyReadingPrivacySection
+              host={host}
+              onChanged={() => controller.reloadSelected()}
+            />
+          </Suspense>
         ),
       },
     ],

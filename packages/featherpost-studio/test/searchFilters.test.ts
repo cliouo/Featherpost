@@ -2,7 +2,7 @@
 import { applyEffectiveLocales } from "@featherpost/i18n";
 import { act, createElement as h, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { ComposeController } from "../src/compose/controller";
 import { composeModule } from "../src/compose/module";
@@ -104,6 +104,7 @@ function mount(node: ReactNode) {
 
 function flushPaint() {
   return act(async () => {
+    await vi.dynamicImportSettled();
     await new Promise((resolve) =>
       requestAnimationFrame(() => setTimeout(resolve, 0)),
     );

@@ -1,5 +1,5 @@
 import { m } from "@featherpost/i18n/messages";
-import { useState } from "react";
+import { Suspense, lazy, useState } from "react";
 import {
   StudioDropdownMenu,
   StudioDropdownMenuItem,
@@ -11,7 +11,7 @@ import {
   readingDocumentUrl,
   translatedReadingDocumentUrl,
 } from "./readingTheme";
-import { useStore } from "./host/hooks";
+import { shallowEqual, useStore } from "./host/hooks";
 import { useUiLocale } from "./i18n";
 import { Icon } from "./app/Icon";
 import { compatBlocksWrites } from "./bridge/types";
@@ -45,7 +45,6 @@ import {
   sourceKey,
   type ComposeController,
 } from "./compose/controller";
-import { Editor } from "./compose/Editor";
 import { useContextMenu } from "./ContextMenu";
 import { addressMenu, messageMenu } from "./menus";
 import { useStudioActions } from "./studioActions";
@@ -53,6 +52,10 @@ import { useMailMenu } from "./Workspace";
 import { ShortcutKeys } from "./ShortcutKeys";
 import { formatAriaKeyShortcuts, STUDIO_SHORTCUT_KEYS } from "./shortcuts";
 import { StudioTooltip } from "./ui";
+
+const LazyEditor = lazy(() =>
+  import("./compose/Editor").then((mod) => ({ default: mod.Editor })),
+);
 
 const EMPTY_TRANSLATION_STORE = new Store<TranslationState>({
   available: false,
@@ -161,12 +164,16 @@ export function ReadingPane({
   useUiLocale();
   const s = useStore(controller.store),
     d = useStore(documents.store),
-    compose = useStore(composer.store),
+    inlineCompose = useStore(
+      composer.store,
+      (c) => ({ inline: c.inline, source: c.source }),
+      shallowEqual,
+    ),
     t = useStore(translation ? translation.store : EMPTY_TRANSLATION_STORE);
   const row = s.selectedRow,
     detail = s.detail,
     body = presentation(detail, d);
-  const dark = useDarkShell(useStore(host.state).preferences.theme);
+  const dark = useDarkShell(useStore(host.state, (h) => h.preferences.theme));
   const [originalFor, setOriginalFor] = useState<string | null>(null);
   const originalColors = !!row && originalFor === messageKey(row);
   const writable =
@@ -183,7 +190,8 @@ export function ReadingPane({
   const profile = row
     ? s.profiles.find((p) => p.id === row.account)
     : undefined;
-  const inline = !!row && compose.inline && compose.source === sourceKey(row);
+  const inline =
+    !!row && inlineCompose.inline && inlineCompose.source === sourceKey(row);
   const menu = useContextMenu(),
     actions = useStudioActions(),
     menuDeps = useMailMenu(controller, composer);
@@ -614,7 +622,11 @@ export function ReadingPane({
                   </button>
                 </div>
               )}
-              {inline && <Editor controller={composer} inline />}
+              {inline && (
+                <Suspense fallback={null}>
+                  <LazyEditor controller={composer} inline />
+                </Suspense>
+              )}
             </section>
           </div>
         </div>

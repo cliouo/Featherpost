@@ -65,7 +65,10 @@ fn main() {
     };
 
     // 连接 actor 与 Tauri 共用一个 tokio runtime；runtime 活到进程结束。
+    // 将 worker 线程限制在 2..=4（而非默认等于全部逻辑核，例如 M4 上的 10 个），
+    // 在保持 Tauri 命令、连接 actor 与远程图片抓取并发余量的同时减少空闲线程与内存开销。
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_thread_count())
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -84,5 +87,23 @@ fn main() {
     if let Err(error) = maild_ui::run_with_launch_options(bridge, launch) {
         eprintln!("maild-ui: {error}");
         std::process::exit(1);
+    }
+}
+
+fn worker_thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::worker_thread_count;
+
+    #[test]
+    fn worker_thread_count_is_bounded_between_two_and_four() {
+        let count = worker_thread_count();
+        assert!((2..=4).contains(&count), "expected 2..=4, got {count}");
     }
 }

@@ -135,7 +135,7 @@ describe('DocumentController', () => {
     expect(bridge.prepareRequests).toHaveLength(5);
   });
 
-  it('prepares a document for html mail with the kernel decision and releases it on switch', async () => {
+  it('prepares a document for html mail with the kernel decision and keeps LRU entries alive across message switches', async () => {
     const bridge = new FakeBridge();
     const documents = new DocumentController(bridge);
     const detail = new Store<{ detail: UiMessage | null }>({ detail: null });
@@ -153,19 +153,19 @@ describe('DocumentController', () => {
     expect(ready.status).toBe('ready');
     expect(presentation(htmlMail('1'), ready)).toEqual({ mode: 'html', url: `${BRAND.uriScheme}://localhost/doc/t1`, token: 't1' });
 
-    // 换信：旧令牌立刻释放，新文档另起。
+    // 换信：不再急切释放旧令牌，留给 Rust 侧 8 槽 LRU 暖回访；新文档另起。
     detail.patch({ detail: htmlMail('2') });
-    expect(bridge.released).toEqual(['t1']);
+    expect(bridge.released).toEqual([]);
     expect(bridge.prepareRequests).toHaveLength(2);
     // 旧文档对新信不算「就绪」——不能把上一封的内容留给新选中项。
     expect(presentation(htmlMail('2'), documents.store.getSnapshot()).mode).toBe('loading');
 
-    // 清选择：作废在途请求，迟到的令牌也还回去。
+    // 清选择：作废在途请求，迟到的令牌仍立刻还回去。
     detail.patch({ detail: null });
     bridge.prepareRequests[1].d.resolve(doc('t2'));
     await flush();
     expect(documents.store.getSnapshot().status).toBe('idle');
-    expect(bridge.released).toEqual(['t1', 't2']);
+    expect(bridge.released).toEqual(['t2']);
   });
 
   it('shows plain text without a request when the mail has no html and notes truncation', async () => {

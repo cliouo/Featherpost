@@ -1,3 +1,4 @@
+import { m } from "@featherpost/i18n/messages";
 import { createRoot } from "react-dom/client";
 import { startupLocaleReady, tauriBridge } from "./bridge/tauri";
 import { Host } from "./host/host";
@@ -26,6 +27,32 @@ import "./search-filters.css";
 import "./shortcut-help.css";
 import "./tooltip.css";
 
+const webContentRecovery =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("recovery") === "webcontent";
+
+if (webContentRecovery) {
+  // P1-15：WebContent 连续崩溃达到重试上限时，只展示轻量手动恢复页，不自动重开任何邮件。
+  void startupLocaleReady().then(() => {
+    createRoot(document.getElementById("root")!).render(
+      <div className="page error-boundary" role="alert">
+        <div className="empty">
+          <h2>{m.common_error_boundary_title()}</h2>
+          <p>{m.common_error_boundary_body()}</p>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => {
+              window.location.replace(`${window.location.origin}/`);
+            }}
+          >
+            {m.common_error_boundary_reload()}
+          </button>
+        </div>
+      </div>,
+    );
+  });
+} else {
 const host = new Host(tauriBridge);
 const composer = new ComposeController(
   tauriBridge.compose,
@@ -100,3 +127,4 @@ void startupLocaleReady().then(() => {
     </ErrorBoundary>,
   );
 });
+}

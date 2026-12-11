@@ -102,6 +102,80 @@ export function SearchFilterPopover({
   container,
 }: SearchFilterPopoverProps) {
   useUiLocale();
+  const triggerLabel =
+    activeCount > 0
+      ? m.studio_search_filter_open_active({ count: activeCount })
+      : m.studio_search_filter_open();
+
+  return (
+    <StudioPopover
+      open={open}
+      onOpenChange={onOpenChange}
+      align="end"
+      side="bottom"
+      sideOffset={8}
+      collisionPadding={12}
+      contentClassName="search-filter-popover"
+      title={m.studio_search_filter_title()}
+      finalFocus={focusHandoff ? "none" : undefined}
+      container={container}
+      trigger={
+        <StudioTooltip
+          label={triggerLabel}
+          roleType="label"
+          side="bottom"
+          suppress={open}
+        >
+          <button
+            type="button"
+            className={`search-filter-trigger${activeCount > 0 ? " is-active" : ""}`}
+            data-tauri-drag-region="false"
+            aria-label={triggerLabel}
+          >
+            <Icon name="sliders" />
+            {activeCount > 0 && (
+              <span className="search-filter-badge" aria-hidden="true">
+                {activeCount}
+              </span>
+            )}
+          </button>
+        </StudioTooltip>
+      }
+    >
+      {open ? (
+        <SearchFilterForm
+          onOpenChange={onOpenChange}
+          appliedQuery={appliedQuery}
+          appliedMeta={appliedMeta}
+          scopeTier={scopeTier}
+          scopeContext={scopeContext}
+          scopeHints={scopeHints}
+          onApply={onApply}
+        />
+      ) : null}
+    </StudioPopover>
+  );
+}
+
+function SearchFilterForm({
+  onOpenChange,
+  appliedQuery,
+  appliedMeta,
+  scopeTier,
+  scopeContext,
+  scopeHints,
+  onApply,
+}: Pick<
+  SearchFilterPopoverProps,
+  | "onOpenChange"
+  | "appliedQuery"
+  | "appliedMeta"
+  | "scopeTier"
+  | "scopeContext"
+  | "scopeHints"
+  | "onApply"
+>) {
+  useUiLocale();
   const baseId = useId();
   const fromId = `${baseId}-from`;
   const toId = `${baseId}-to`;
@@ -129,21 +203,14 @@ export function SearchFilterPopover({
     "from" | "to" | "subject" | "startDate" | "endDate" | undefined
   >(undefined);
 
-  // Re-hydrate the draft from the applied search state every time the popover opens.
-  // Editing the draft while open never navigates or fires RPCs.
+  // Sync draft when applied search state updates while the popover is open.
   useEffect(() => {
-    if (open) {
-      setDraft(fromMailboxQuery(appliedQuery, appliedMeta, scopeTier));
-      setValidationError(null);
-      setInvalidField(undefined);
-    }
-  }, [open, appliedQuery, appliedMeta, scopeTier]);
+    setDraft(fromMailboxQuery(appliedQuery, appliedMeta, scopeTier));
+    setValidationError(null);
+    setInvalidField(undefined);
+  }, [appliedQuery, appliedMeta, scopeTier]);
 
   const tiers = availableScopeTiers(scopeContext);
-  const triggerLabel =
-    activeCount > 0
-      ? m.studio_search_filter_open_active({ count: activeCount })
-      : m.studio_search_filter_open();
 
   const clearError = () => {
     if (validationError !== null) {
@@ -206,40 +273,7 @@ export function SearchFilterPopover({
   };
 
   return (
-    <StudioPopover
-      open={open}
-      onOpenChange={onOpenChange}
-      align="end"
-      side="bottom"
-      sideOffset={8}
-      collisionPadding={12}
-      contentClassName="search-filter-popover"
-      title={m.studio_search_filter_title()}
-      finalFocus={focusHandoff ? "none" : undefined}
-      container={container}
-      trigger={
-        <StudioTooltip
-          label={triggerLabel}
-          roleType="label"
-          side="bottom"
-          suppress={open}
-        >
-          <button
-            type="button"
-            className={`search-filter-trigger${activeCount > 0 ? " is-active" : ""}`}
-            data-tauri-drag-region="false"
-            aria-label={triggerLabel}
-          >
-            <Icon name="sliders" />
-            {activeCount > 0 && (
-              <span className="search-filter-badge" aria-hidden="true">
-                {activeCount}
-              </span>
-            )}
-          </button>
-        </StudioTooltip>
-      }
-    >
+    <>
       <StudioTooltip
         label={m.studio_search_filter_close()}
         roleType="label"
@@ -492,6 +526,6 @@ export function SearchFilterPopover({
           </div>
         </footer>
       </form>
-    </StudioPopover>
+    </>
   );
 }

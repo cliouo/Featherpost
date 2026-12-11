@@ -1,19 +1,22 @@
 import { m } from "@featherpost/i18n/messages";
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import { compatBlocksWrites } from "../bridge/types";
 import type { Host } from "../host/host";
 import { useStore } from "../host/hooks";
 import type { Bundle } from "../host/types";
 import { ComposeController, COMPOSE_VIEW, DRAFTS_VIEW } from "./controller";
-import { Editor } from "./Editor";
-import { fullDate, isoDateTime, shortDate } from "../mailbox/format";
-import { bilingualKeywords, uiLocale, useUiLocale } from "../i18n";
+import { fullDate, isoDateTime, pluralRules, shortDate } from "../mailbox/format";
+import { bilingualKeywords, useUiLocale } from "../i18n";
 import {
   STUDIO_SHORTCUT_KEYS,
   isGlobalShortcutBlocked,
   isImeEvent,
 } from "../shortcuts";
 import { MAIL } from "../views";
+
+const LazyEditor = lazy(() =>
+  import("./Editor").then((mod) => ({ default: mod.Editor })),
+);
 
 const REPLY_TITLE = {
   reply: m.compose_command_reply,
@@ -34,7 +37,7 @@ const REPLY_KEYWORDS = {
 } as const;
 
 function draftCount(count: number): string {
-  return new Intl.PluralRules(uiLocale()).select(count) === "one"
+  return pluralRules().select(count) === "one"
     ? m.compose_drafts_count_one({ count })
     : m.compose_drafts_count_other({ count });
 }
@@ -99,7 +102,11 @@ export function composeModule(
   };
   void controller.start();
   function Workspace() {
-    return <Editor controller={controller} />;
+    return (
+      <Suspense fallback={null}>
+        <LazyEditor controller={controller} />
+      </Suspense>
+    );
   }
   function Drafts() {
     useUiLocale();

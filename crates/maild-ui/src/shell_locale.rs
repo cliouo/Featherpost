@@ -77,6 +77,8 @@ struct Inner {
     effective: Option<Vec<String>>,
     /// 最近一次得知的模式。取偏好偶尔失败（超时、断线）时沿用它，不在两种列表之间来回跳。
     mode: Option<String>,
+    /// 最近一次已向 daemon 拉取过完整偏好的 `daemon` 列表，避免相同列表重复发 `getLocalePreference`。
+    last_fetched_daemon: Option<Vec<String>>,
 }
 
 /// 壳的列表变了：转发给 webview 的载荷，以及协商结果变了时原生菜单要换成的语言。
@@ -95,12 +97,43 @@ impl ShellLocale {
         }
     }
 
+    /// 供主窗口 `initialization_script` 同步注入的初始语言列表，消除首帧前 300ms 白屏等待：
+    /// 优先用已结算的壳列表，其次用 actor 快照里已到达的 daemon 列表，再次在 macOS 上读取本进程
+    /// 首选语言（已含上次运行 M1 镜像的 `AppleLanguages` 或系统按 app 设置）。
+    pub fn initial_startup_effective(&self, daemon: Option<Vec<String>>) -> Option<Vec<String>> {
+        if let Some(effective) = self.lock().effective.clone() {
+            return Some(effective);
+        }
+        if let Some(daemon) = daemon {
+            return Some(daemon);
+        }
+        if READS_OWN_LANGUAGES {
+            let own: Vec<String> = process_languages()
+                .into_iter()
+                .filter(|tag| !tag.is_empty())
+                .take(MAX_LANGUAGES)
+                .collect();
+            if !own.is_empty() {
+                return Some(own);
+            }
+        }
+        None
+    }
+
     fn mode(&self) -> Option<String> {
         self.lock().mode.clone()
     }
 
     fn set_mode(&self, mode: Option<String>) {
         self.lock().mode = mode;
+    }
+
+    fn already_fetched_daemon(&self, daemon: &[String]) -> bool {
+        self.lock().last_fetched_daemon.as_deref() == Some(daemon)
+    }
+
+    fn set_last_fetched_daemon(&self, daemon: Option<Vec<String>>) {
+        self.lock().last_fetched_daemon = daemon;
     }
 
     /// 记下新列表；与上次相同返回 `None`（不重复转发）。
@@ -168,8 +201,17 @@ fn publish(app: &AppHandle, shell: &ShellLocale, effective: Option<Vec<String>>)
     }
 }
 
+/// 生成注入主窗口的同步初始语言脚本（严格经 `serde_json` 编码，无注入面）。
+pub(crate) fn startup_locale_init_script(effective: Option<&[String]>) -> String {
+    let payload = UiLocale {
+        effective: effective.map(|list| list.iter().take(MAX_LANGUAGES).cloned().collect()),
+    };
+    let json = serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"effective":null}"#.into());
+    format!("window.__FEATHERPOST_INITIAL_LOCALE__ = {json};")
+}
+
 /// 状态泵看到 daemon 的 `effective` 变了（含启动后首次取到）：推送只带 `effective`，所以经桥再取
-/// 一次完整偏好拿到模式 → 镜像 → 读本进程语言 → 转发。
+/// 一次完整偏好拿到模式 → 镜像 → 读本进程语言 → 转发。对同一个 daemon 列表去重，避免启动阶段重复 RPC。
 pub(crate) fn spawn_refresh(app: AppHandle, bridge: Arc<Bridge>, daemon: Option<Vec<String>>) {
     tauri::async_runtime::spawn(async move {
         let _serial = serial().lock().await;
@@ -178,12 +220,20 @@ pub(crate) fn spawn_refresh(app: AppHandle, bridge: Arc<Bridge>, daemon: Option<
             // 老 daemon（或换成了老版本）：没有偏好，也就没有模式；不碰镜像。
             None => {
                 shell.set_mode(None);
+                shell.set_last_fetched_daemon(None);
                 None
             }
-            Some(daemon) if !READS_OWN_LANGUAGES => Some(daemon),
+            Some(daemon) if !READS_OWN_LANGUAGES => {
+                shell.set_last_fetched_daemon(Some(daemon.clone()));
+                Some(daemon)
+            }
+            Some(daemon) if shell.already_fetched_daemon(&daemon) => {
+                resolve(shell.mode().as_deref(), Some(&daemon), process_languages)
+            }
             Some(daemon) => match bridge.locale_preference().await {
                 Ok(preference) => {
                     shell.set_mode(Some(preference.mode.clone()));
+                    shell.set_last_fetched_daemon(Some(daemon));
                     settle(Ok(preference), mirror, process_languages)
                         .ok()
                         .map(|preference| preference.effective)
@@ -208,10 +258,12 @@ pub(crate) async fn after_set(
     result: Result<UiLocalePreference, UiError>,
 ) -> Result<UiLocalePreference, UiError> {
     let _serial = serial().lock().await;
+    let raw_daemon_effective = result.as_ref().ok().map(|p| p.effective.clone());
     let result = settle(result, mirror, process_languages);
     if let Ok(preference) = &result {
         let shell = &app.state::<AppState>().locale;
         shell.set_mode(Some(preference.mode.clone()));
+        shell.set_last_fetched_daemon(raw_daemon_effective);
         publish(app, shell, Some(preference.effective.clone()));
     }
     result
@@ -373,5 +425,26 @@ mod tests {
         let change = shell.publish(None).expect("换成老 daemon：推送 null");
         assert_eq!(change.locale.effective, None);
         assert_eq!(change.menu, Some(Locale::ZhHans), "回落基础语言");
+    }
+
+    #[test]
+    fn startup_locale_init_script_serializes_safely_and_bounds_languages() {
+        let tags: Vec<String> = (0..12).map(|i| format!("en-{i}")).collect();
+        let script = startup_locale_init_script(Some(&tags));
+        assert!(script.starts_with("window.__FEATHERPOST_INITIAL_LOCALE__ = "));
+        assert!(script.ends_with(';'));
+        let json_part = script
+            .strip_prefix("window.__FEATHERPOST_INITIAL_LOCALE__ = ")
+            .unwrap()
+            .strip_suffix(';')
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json_part).unwrap();
+        assert_eq!(parsed["effective"].as_array().unwrap().len(), MAX_LANGUAGES);
+
+        let none_script = startup_locale_init_script(None);
+        assert_eq!(
+            none_script,
+            r#"window.__FEATHERPOST_INITIAL_LOCALE__ = {"effective":null};"#
+        );
     }
 }

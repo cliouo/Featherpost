@@ -92,7 +92,9 @@ export function createMessageListActions(
     );
 
   const isChecked = (key: string): boolean =>
-    controller.state.checked.some((item) => messageKey(item) === key);
+    controller.state.checkedKeys
+      ? controller.state.checkedKeys.has(key)
+      : controller.state.checked.some((item) => messageKey(item) === key);
 
   const openByKey = (key: string): ResolvedListRow | null => {
     const resolved = resolve(key);

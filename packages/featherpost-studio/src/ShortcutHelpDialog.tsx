@@ -29,6 +29,8 @@ export interface ShortcutHelpDialogProps {
  * - Toggles closed when pressing non-repeat, non-IME `?` inside the dialog.
  * - Keeps header and footer fixed while only `.shortcut-help-body` scrolls.
  */
+const NOOP_SUBSCRIBE = () => () => {};
+
 export function ShortcutHelpDialog({
   open,
   onOpenChange,
@@ -39,7 +41,7 @@ export function ShortcutHelpDialog({
 }: ShortcutHelpDialogProps) {
   const locale = useUiLocale();
   const registry = useExternal(
-    host.registry.subscribe,
+    open ? host.registry.subscribe : NOOP_SUBSCRIBE,
     host.registry.getSnapshot,
   );
   const resolvedPlatform = platform ?? detectShortcutPlatform();

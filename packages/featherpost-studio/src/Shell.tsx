@@ -1,22 +1,29 @@
 import { m } from "@featherpost/i18n/messages";
 import { useUiLocale } from "./i18n";
-import { Choice } from "./settings/Choice";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type Ref,
+} from "react";
 import type { Host } from "./host/host";
-import { useExternal, useStore } from "./host/hooks";
+import { shallowEqual, useExternal, useStore } from "./host/hooks";
 import { Icon } from "./app/Icon";
 import { applyTheme, useDarkShell } from "./app/theme";
 import type { MailboxController } from "./mailbox/controller";
-import type { MailboxQuery } from "./mailbox/types";
 import type { ComposeController } from "./compose/controller";
 import { DRAFTS_VIEW } from "./compose/controller";
 import { MAIL, ACTIVITY } from "./views";
 import { MailboxNavigation, type NavigationHandle } from "./MailboxNavigation";
 import { readStudioView, saveStudioView, type StudioView } from "./layout";
 import { ContextMenuHost, useContextMenu } from "./ContextMenu";
-import { CommandPalette } from "./CommandPalette";
-import { SearchFilterPopover } from "./SearchFilterPopover";
-import { ShortcutHelpDialog } from "./ShortcutHelpDialog";
+import { SearchBar, type SearchBarHandle } from "./SearchBar";
 import { ShortcutKeys } from "./ShortcutKeys";
 import { folderMenu, selectionMenu } from "./menus";
 import type { LanguageController } from "./settings/language";
@@ -37,19 +44,6 @@ import {
   studioShellModule,
 } from "./shortcuts";
 import {
-  activeFilterCount,
-  availableScopeTiers,
-  defaultScopeTier,
-  hasActiveSearch,
-  scopeFieldsForTier,
-  scopeTierFromQuery,
-  toMailboxQuery,
-  type SearchFilterDraft,
-  type SearchFilterMeta,
-  type SearchScopeContext,
-  type SearchScopeTier,
-} from "./searchFilters";
-import {
   StudioActionsContext,
   clipboardCopier,
   useStudioActions,
@@ -61,16 +55,216 @@ import {
   folderIcon,
   folderNavigationLabels,
   matchingFolderNames,
-  selectedFolder,
-  scopeContext,
   searchMail,
+  selectedFolder,
   type FolderNode,
 } from "./navigation";
+
+const LazyCommandPalette = lazy(() =>
+  import("./CommandPalette").then((mod) => ({ default: mod.CommandPalette })),
+);
+const LazyShortcutHelpDialog = lazy(() =>
+  import("./ShortcutHelpDialog").then((mod) => ({
+    default: mod.ShortcutHelpDialog,
+  })),
+);
 
 // i18n-lint-allow-cjk: 全角加号是按钮的装饰图标（aria-hidden），不是文案
 const PLUS = "＋";
 
 export { isGlobalShortcutBlocked } from "./shortcuts";
+
+function SyncStatusButton({
+  mailbox,
+  online,
+}: {
+  mailbox: MailboxController;
+  online: boolean;
+}) {
+  useUiLocale();
+  const { syncing, syncPending } = useStore(
+    mailbox.store,
+    () => ({
+      syncing: mailbox.isSyncing(),
+      syncPending: mailbox.isSyncPending(),
+    }),
+    shallowEqual,
+  );
+  return (
+    <StudioTooltip
+      label={m.studio_sync_now()}
+      roleType="description"
+      side="bottom"
+    >
+      <button
+        className={`sync-status ${syncing ? "spinning" : ""}`}
+        disabled={!online || syncPending}
+        onClick={() => void mailbox.syncNow()}
+      >
+        <Icon name="refresh" />
+        <span>
+          {syncing
+            ? m.studio_sync_status_syncing()
+            : online
+              ? m.studio_sync_status_online()
+              : m.studio_sync_status_connecting()}
+        </span>
+      </button>
+    </StudioTooltip>
+  );
+}
+
+function DraftsShortcutButton({
+  host,
+  composer,
+  active,
+}: {
+  host: Host;
+  composer: ComposeController;
+  active: boolean;
+}) {
+  useUiLocale();
+  const draftTotal = useStore(composer.store, (s) => s.draftTotal);
+  return (
+    <StudioTooltip
+      label={m.studio_drafts_label()}
+      roleType="description"
+      side="bottom"
+    >
+      <button
+        className={`icon-button drafts-shortcut ${active ? "active" : ""}`}
+        aria-label={
+          draftTotal
+            ? m.studio_drafts_label_count({ count: draftTotal })
+            : m.studio_drafts_label()
+        }
+        onClick={() => host.openView(DRAFTS_VIEW)}
+      >
+        <Icon name="drafts" />
+        {draftTotal > 0 && <span>{draftTotal}</span>}
+      </button>
+    </StudioTooltip>
+  );
+}
+
+function StudioToast({ host }: { host: Host }) {
+  const toast = useStore(host.state, (s) => s.toast);
+  const [toastText, setToastText] = useState<string | null>(null);
+  const toastRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (toast) setToastText(toast);
+  }, [toast]);
+  usePersistentOverlay(toastRef);
+  return (
+    <div
+      ref={toastRef}
+      className={`toast${toast ? " show" : ""}`}
+      role="status"
+      aria-live="polite"
+      aria-hidden={!toast || undefined}
+    >
+      {toast ?? toastText}
+    </div>
+  );
+}
+
+const SidebarNavigation = memo(function SidebarNavigation({
+  host,
+  mailbox,
+  view,
+  active,
+  online,
+  openMailbox,
+  navigationRef,
+  searchBarRef,
+  setup,
+  manageAccounts,
+}: {
+  host: Host;
+  mailbox: MailboxController;
+  view: StudioView;
+  active: boolean;
+  online: boolean;
+  openMailbox: (action: () => void) => Promise<boolean>;
+  navigationRef: Ref<NavigationHandle>;
+  searchBarRef: React.RefObject<SearchBarHandle | null>;
+  setup(): void;
+  manageAccounts(): void;
+}) {
+  useUiLocale();
+  const accounts = useStore(host.state, (s) => s.snapshot.accounts);
+  const { syncingScopes } = useStore(
+    mailbox.store,
+    (s) => ({
+      folders: s.folders,
+      foldersVersion: s.foldersVersion,
+      syncingScopes: s.syncingScopes,
+    }),
+    shallowEqual,
+  );
+  const unread = accounts.reduce(
+    (n, a) =>
+      n +
+      mailbox
+        .foldersOf(a.account)
+        .filter((f) => f.role === "inbox")
+        .reduce((acc, f) => acc + f.unseen, 0),
+    0,
+  );
+  const folderActions = useMemo<FolderActions>(
+    () => ({
+      open: (folder) => void openMailbox(() => mailbox.selectFolder(folder)),
+      openUnread: (folder) =>
+        void openMailbox(() => {
+          mailbox.selectFolder(folder);
+          mailbox.setUnreadFilter(true);
+        }),
+      searchIn: (folder) => searchBarRef.current?.searchInFolder(folder),
+      sync: (folder) =>
+        void mailbox.syncNow({ account: folder.account, folder: folder.name }),
+      canSync: (folder) => online && !mailbox.isSyncPending(folder.account),
+      syncing: (folder) =>
+        syncingScopes.get(folder.account)?.folder === folder.name,
+    }),
+    [mailbox, online, openMailbox, searchBarRef, syncingScopes],
+  );
+  return (
+    <MailboxNavigation
+      mailbox={mailbox}
+      view={view}
+      active={active}
+      unread={unread}
+      navigate={openMailbox}
+      focusRef={navigationRef}
+      setup={setup}
+      manageAccounts={manageAccounts}
+      folders={(account, filter) => (
+        <FolderBranches
+          nodes={folderTree(mailbox.foldersOf(account))}
+          depth={0}
+          filter={filter}
+          matchingNames={
+            filter
+              ? matchingFolderNames(mailbox.foldersOf(account), filter)
+              : undefined
+          }
+          messageContext={view === "unified"}
+          active={active}
+          mailbox={mailbox}
+          actions={folderActions}
+        />
+      )}
+    />
+  );
+});
+
+const ActiveViewHost = memo(function ActiveViewHost({
+  View,
+}: {
+  View: React.ComponentType<{ active: boolean }> | undefined;
+}) {
+  return View ? <View active /> : null;
+});
 
 export function Studio({
   host,
@@ -91,87 +285,43 @@ export function Studio({
 }) {
   // 订阅界面语言：切换时整棵树随根组件重新渲染（不重挂载、不丢状态）。
   useUiLocale();
-  const state = useStore(host.state),
-    mail = useStore(mailbox.store),
-    drafts = useStore(composer.store);
+  // 根组件仅订阅最小外壳切片：搜索输入、写信输入、邮件列表与正文变化均不触发根重渲染。
+  const shellState = useStore(
+    host.state,
+    (s) => ({
+      activeViewId: s.activeViewId,
+      preferences: s.preferences,
+      online: s.snapshot.phase === "online",
+      identityFailure: s.snapshot.identity_failure,
+      compat: s.snapshot.compat,
+    }),
+    shallowEqual,
+  );
   const registry = useExternal(
     host.registry.subscribe,
     host.registry.getSnapshot,
   );
   const active = registry.views.find(
-    (v) => v.value.id === state.activeViewId,
+    (v) => v.value.id === shellState.activeViewId,
   )?.value;
   const View = active?.render;
-  const dark = useDarkShell(state.preferences.theme);
-  const online = state.snapshot.phase === "online";
+  const dark = useDarkShell(shellState.preferences.theme);
+  const online = shellState.online;
   const [view, setView] = useState(readStudioView);
-  const [search, setSearch] = useState("");
-  const [searchScope, setSearchScope] = useState(mail.scope);
-  const [scopeTier, setScopeTier] = useState<SearchScopeTier>(() => {
-    const ctx = scopeContext(mailbox, mail.scope);
-    return defaultScopeTier({
-      account: ctx.account,
-      accounts: ctx.accounts,
-      folderName: ctx.folderName,
-    });
-  });
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const [filterFocusHandoff, setFilterFocusHandoff] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteMounted, setPaletteMounted] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [toastText, setToastText] = useState<string | null>(null);
-  useEffect(() => {
-    if (state.toast) setToastText(state.toast);
-  }, [state.toast]);
-  const searchInput = useRef<HTMLInputElement>(null),
+  const [shortcutsMounted, setShortcutsMounted] = useState(false);
+
+  const searchBarRef = useRef<SearchBarHandle>(null),
     navigation = useRef<NavigationHandle>(null),
     shortcutsTriggerRef = useRef<HTMLButtonElement>(null),
     paletteInvokerRef = useRef<HTMLElement | null>(null),
     shortcutsReturnFocusRef = useRef<HTMLElement | null>(null),
-    shortcutsOpenRef = useRef(shortcutsOpen),
-    toastRef = useRef<HTMLDivElement>(null);
+    shortcutsOpenRef = useRef(shortcutsOpen);
   shortcutsOpenRef.current = shortcutsOpen;
-  usePersistentOverlay(toastRef);
-  const searchContext = scopeContext(mailbox, searchScope);
-  const searchScopeContext: SearchScopeContext = useMemo(
-    () => ({
-      account: searchContext.account,
-      accounts: searchContext.accounts,
-      folderName: searchContext.folderName,
-    }),
-    [searchContext.account, searchContext.accounts, searchContext.folderName],
-  );
-  const availableTiers = availableScopeTiers(searchScopeContext);
-  const effectiveScopeTier: SearchScopeTier = availableTiers.includes(scopeTier)
-    ? scopeTier
-    : defaultScopeTier(searchScopeContext);
-  const appliedSearchQuery =
-    mail.scope.kind === "search" ? mail.scope.query : undefined;
-  const appliedSearchMeta =
-    mail.scope.kind === "search" ? mail.scope.meta : undefined;
-  const searchText = appliedSearchQuery?.query ?? "";
-  const isSearching =
-    mail.scope.kind === "search" && hasActiveSearch(mail.scope.query);
-  const filterCount = activeFilterCount(appliedSearchQuery);
-  useEffect(() => {
-    setSearch(searchText);
-  }, [searchText]);
-  useEffect(() => {
-    if (mail.scope.kind !== "search") {
-      setSearchScope(mail.scope);
-      const nextCtx = scopeContext(mailbox, mail.scope);
-      setScopeTier(
-        defaultScopeTier({
-          account: nextCtx.account,
-          accounts: nextCtx.accounts,
-          folderName: nextCtx.folderName,
-        }),
-      );
-    } else {
-      setScopeTier(scopeTierFromQuery(mail.scope.query, searchScopeContext));
-    }
-  }, [mail.scope, mailbox, searchScopeContext]);
-  useEffect(() => applyTheme(state.preferences), [state.preferences]);
+
+  useEffect(() => applyTheme(shellState.preferences), [shellState.preferences]);
   useEffect(() => {
     document.documentElement.dataset.studioTheme = dark ? "dark" : "light";
   }, [dark]);
@@ -179,6 +329,7 @@ export function Studio({
     document.title = "Featherpost Studio";
     void host.bridge.compose.ready().catch(() => {});
   }, [host]);
+
   const openMailbox = useCallback(
     (action: () => void): Promise<boolean> => {
       const current = mailbox.navigationGuard();
@@ -217,8 +368,7 @@ export function Studio({
     [mailbox, openMailbox],
   );
   const focusSearch = useCallback(() => {
-    searchInput.current?.focus();
-    searchInput.current?.select();
+    searchBarRef.current?.focus();
   }, []);
   const focusSidebarFilter = useCallback(() => {
     navigation.current?.focus();
@@ -234,67 +384,11 @@ export function Studio({
     [host, openSettingsSection],
   );
   const openSearchFilters = useCallback(() => {
-    setFilterFocusHandoff(false);
-    setFiltersOpen(true);
+    searchBarRef.current?.openFilters();
   }, []);
-  const handleFiltersOpenChange = useCallback((next: boolean) => {
-    if (next) setFilterFocusHandoff(false);
-    setFiltersOpen(next);
+  const runPaletteMailSearch = useCallback((query: string) => {
+    searchBarRef.current?.runPaletteMailSearch(query);
   }, []);
-  const buildPreservedSearch = useCallback(
-    (
-      keyword: string,
-      tier: SearchScopeTier,
-    ): { query: MailboxQuery; meta?: SearchFilterMeta } => {
-      const currentScope = mailbox.store.getSnapshot().scope;
-      const existing =
-        currentScope.kind === "search" ? currentScope.query : undefined;
-      const existingMeta =
-        currentScope.kind === "search" ? currentScope.meta : undefined;
-      const scopeFields = scopeFieldsForTier(tier, searchScopeContext);
-      const nextQuery: MailboxQuery = { ...scopeFields };
-      const trimmed = keyword.trim();
-      if (trimmed) nextQuery.query = trimmed;
-      if (existing) {
-        if (existing.from) nextQuery.from = existing.from;
-        if (existing.to) nextQuery.to = existing.to;
-        if (existing.subject) nextQuery.subject = existing.subject;
-        if (existing.seen !== undefined) nextQuery.seen = existing.seen;
-        if (existing.flagged !== undefined) nextQuery.flagged = existing.flagged;
-        if (existing.has_attachments !== undefined) {
-          nextQuery.has_attachments = existing.has_attachments;
-        }
-        if (existing.since !== undefined) nextQuery.since = existing.since;
-        if (existing.until !== undefined) nextQuery.until = existing.until;
-      }
-      return existingMeta ? { query: nextQuery, meta: existingMeta } : { query: nextQuery };
-    },
-    [mailbox, searchScopeContext],
-  );
-  const applyFilterDraft = useCallback(
-    (draft: SearchFilterDraft) => {
-      setFilterFocusHandoff(true);
-      setFiltersOpen(false);
-      void openMailbox(() => {
-        const result = toMailboxQuery(draft, search, searchScopeContext);
-        setScopeTier(draft.scope);
-        applySearchQuery(mailbox, result.query, result.meta);
-      });
-    },
-    [mailbox, openMailbox, search, searchScopeContext],
-  );
-  const runPaletteMailSearch = useCallback(
-    (query: string) => {
-      setFilterFocusHandoff(true);
-      setFiltersOpen(false);
-      void openMailbox(() => {
-        setSearch(query);
-        const next = buildPreservedSearch(query, effectiveScopeTier);
-        applySearchQuery(mailbox, next.query, next.meta);
-      });
-    },
-    [buildPreservedSearch, effectiveScopeTier, mailbox, openMailbox],
-  );
   const openPalette = useCallback((invoker?: HTMLElement | null) => {
     const active =
       invoker ??
@@ -303,6 +397,7 @@ export function Studio({
         ? document.activeElement
         : null);
     paletteInvokerRef.current = active;
+    setPaletteMounted(true);
     setPaletteOpen(true);
   }, []);
   const openShortcutsHelp = useCallback((invoker?: HTMLElement | null) => {
@@ -317,10 +412,12 @@ export function Studio({
         ? document.activeElement
         : null);
     shortcutsReturnFocusRef.current = active;
+    setShortcutsMounted(true);
     setShortcutsOpen(true);
   }, []);
   const openShortcutsHelpRef = useRef(openShortcutsHelp);
   openShortcutsHelpRef.current = openShortcutsHelp;
+
   useEffect(() => {
     // Runs after child CommandPalette's close effect so handoff actions can consume
     // paletteInvokerRef first, while normal palette closes clear any stale reference.
@@ -328,6 +425,7 @@ export function Studio({
       paletteInvokerRef.current = null;
     }
   }, [paletteOpen]);
+
   useEffect(() => {
     if (host.registry.has(STUDIO_SHELL_MODULE_ID)) return;
     const handle = host.registerBuiltin(
@@ -335,6 +433,7 @@ export function Studio({
     );
     return () => handle.dispose();
   }, [host]);
+
   const resolveShortcutsFinalFocus = useCallback((): HTMLElement | null => {
     const saved = shortcutsReturnFocusRef.current;
     shortcutsReturnFocusRef.current = null;
@@ -363,6 +462,7 @@ export function Studio({
     }
     return null;
   }, []);
+
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (isImeEvent(e) || isGlobalShortcutBlocked(e)) return;
@@ -419,419 +519,266 @@ export function Studio({
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [focusSearch, focusSidebarFilter, host, openPalette, openShortcutsHelp]);
-  const actions: StudioActions = {
-    search(text, all = false) {
-      setFilterFocusHandoff(true);
-      setFiltersOpen(false);
-      void openMailbox(() => {
-        const nextTier: SearchScopeTier = all ? "all" : effectiveScopeTier;
-        setScopeTier(nextTier);
-        setSearch(text);
-        searchMail(mailbox, text, nextTier, searchScope);
-      });
-    },
-    findFromSender(address) {
-      setFilterFocusHandoff(true);
-      setFiltersOpen(false);
-      void openMailbox(() => {
-        setScopeTier("all");
-        setSearch("");
-        applySearchQuery(mailbox, { from: address });
-      });
-    },
-    openSearchFilters,
-    updateSearchFilters(nextQuery, nextMeta) {
-      setFilterFocusHandoff(true);
-      setFiltersOpen(false);
-      void openMailbox(() => {
-        applySearchQuery(mailbox, nextQuery, nextMeta);
-      });
-    },
-    openShortcuts: () => openShortcutsHelp(),
-    openSettingsSection: navigateSettingsSection,
-    copy: clipboardCopier((text) => host.notify(text)),
-  };
-  const folderActions: FolderActions = {
-    open: (folder) => void openMailbox(() => mailbox.selectFolder(folder)),
-    openUnread: (folder) =>
-      void openMailbox(() => {
-        mailbox.selectFolder(folder);
-        mailbox.setUnreadFilter(true);
-      }),
-    searchIn: (folder) =>
-      void openMailbox(() => {
-        mailbox.selectFolder(folder);
-        setScopeTier("folder");
-        searchInput.current?.focus();
-        searchInput.current?.select();
-      }),
-    sync: (folder) => void mailbox.syncNow({ account: folder.account, folder: folder.name }),
-    canSync: (folder) => online && !mailbox.isSyncPending(folder.account),
-    syncing: (folder) => mail.syncingScopes.get(folder.account)?.folder === folder.name,
-  };
-  const syncing = mailbox.isSyncing();
-  const unread = state.snapshot.accounts.reduce(
-    (n, a) =>
-      n +
-      mailbox
-        .foldersOf(a.account)
-        .filter((f) => f.role === "inbox")
-        .reduce((m, f) => m + f.unseen, 0),
-    0,
+
+  const actions = useMemo<StudioActions>(
+    () => ({
+      search(text, all = false) {
+        if (searchBarRef.current) {
+          searchBarRef.current.search(text, all);
+          return;
+        }
+        void openMailbox(() => {
+          const scope = mailbox.store.getSnapshot().scope;
+          searchMail(mailbox, text, all ? "all" : "folder", scope);
+        });
+      },
+      findFromSender(address) {
+        if (searchBarRef.current) {
+          searchBarRef.current.findFromSender(address);
+          return;
+        }
+        void openMailbox(() => {
+          applySearchQuery(mailbox, { from: address });
+        });
+      },
+      openSearchFilters,
+      updateSearchFilters(nextQuery, nextMeta) {
+        void openMailbox(() => {
+          applySearchQuery(mailbox, nextQuery, nextMeta);
+        });
+      },
+      openShortcuts: () => openShortcutsHelp(),
+      openSettingsSection: navigateSettingsSection,
+      copy: clipboardCopier((text) => host.notify(text)),
+    }),
+    [
+      host,
+      mailbox,
+      navigateSettingsSection,
+      openMailbox,
+      openSearchFilters,
+      openShortcutsHelp,
+    ],
   );
+
+  const selectionMenuFactory = useCallback(
+    (text: string) =>
+      selectionMenu(text, {
+        copy: actions.copy,
+        search: (query) => actions.search(query, true),
+      }),
+    [actions],
+  );
+
   return (
     <StudioActionsContext.Provider value={actions}>
-    <StudioTooltipProvider>
-    <ContextMenuHost
-      selection={(text) =>
-        selectionMenu(text, {
-          copy: actions.copy,
-          search: (query) => actions.search(query, true),
-        })
-      }
-    >
-    <div className={`studio studio-${view}`} data-studio-view={view}>
-      <a className="skip-link" href="#workspace">
-        {m.studio_shell_skip_to_content()}
-      </a>
-      <header className="studio-topbar" data-tauri-drag-region>
-        <div className="studio-brand" data-tauri-drag-region>
-          <svg
-            className="brand-feather"
-            viewBox="0 0 24 24"
-            fill="none"
-            aria-hidden="true"
-          >
-            <path d="M20 3C11 1 4 8 5 17l-2 4 5-2C17 20 22 12 20 3ZM5 19 16 7M9 15v-5M9 15h5" />
-          </svg>
-          <strong data-tauri-drag-region>Featherpost</strong>
-        </div>
-        <form
-          className="studio-search"
-          role="search"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setFilterFocusHandoff(true);
-            setFiltersOpen(false);
-            void openMailbox(() => {
-              const next = buildPreservedSearch(search, effectiveScopeTier);
-              applySearchQuery(mailbox, next.query, next.meta);
-            });
-          }}
-        >
-          <Icon name="search" />
-          <input
-            ref={searchInput}
-            data-mail-search
-            aria-label={m.studio_search_label()}
-            placeholder={m.studio_search_label()}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <Choice
-            aria-label={m.studio_search_scope_label()}
-            value={effectiveScopeTier}
-            onValueChange={(value) => {
-              const nextTier = value as SearchScopeTier;
-              if (isSearching || search.trim()) {
-                setFilterFocusHandoff(true);
-                setFiltersOpen(false);
-                void openMailbox(() => {
-                  setScopeTier(nextTier);
-                  const next = buildPreservedSearch(search, nextTier);
-                  applySearchQuery(mailbox, next.query, next.meta);
-                });
-              } else {
-                setScopeTier(nextTier);
-              }
-            }}
-          >
-            {availableTiers.includes("folder") && (
-              <option value="folder">{searchContext.label}</option>
-            )}
-            {availableTiers.includes("account") && searchContext.account && (
-              <option value="account">
-                {m.studio_search_scope_account({
-                  account: mailbox.label(searchContext.account),
-                })}
-              </option>
-            )}
-            {availableTiers.includes("group") && (
-              <option value="group">
-                {m.studio_search_scope_group({
-                  group:
-                    searchContext.group ?? m.studio_scope_selected_group(),
-                })}
-              </option>
-            )}
-            <option value="all">{m.studio_search_scope_all()}</option>
-          </Choice>
-          <SearchFilterPopover
-            open={filtersOpen}
-            onOpenChange={handleFiltersOpenChange}
-            appliedQuery={appliedSearchQuery}
-            appliedMeta={appliedSearchMeta}
-            scopeTier={effectiveScopeTier}
-            scopeContext={searchScopeContext}
-            scopeHints={{
-              folder: searchContext.label,
-              account: searchContext.account
-                ? mailbox.label(searchContext.account)
-                : undefined,
-              group: searchContext.group ?? m.studio_scope_selected_group(),
-              all: m.studio_search_scope_all(),
-            }}
-            activeCount={filterCount}
-            focusHandoff={filterFocusHandoff}
-            onApply={applyFilterDraft}
-          />
-          {isSearching ? (
-            <StudioTooltip
-              label={m.studio_search_clear()}
-              roleType="label"
-              side="bottom"
-            >
-              <button
-                type="button"
-                aria-label={m.studio_search_clear()}
-                onClick={() => {
-                  setFilterFocusHandoff(true);
-                  setFiltersOpen(false);
-                  void openMailbox(() => {
-                    setSearch("");
-                    if (mailbox.store.getSnapshot().scope.kind === "search") {
-                      mailbox.exitSearch();
-                    }
-                  });
-                }}
-              >
-                ×
-              </button>
-            </StudioTooltip>
-          ) : (
-            <ShortcutKeys
-              shortcut={STUDIO_SHORTCUT_KEYS.focusSearch}
-              variant="inline"
-            />
-          )}
-        </form>
-        <div className="topbar-actions">
-          <StudioTooltip
-            label={m.studio_palette_open()}
-            roleType="description"
-            side="bottom"
-            suppress={paletteOpen}
-          >
-            <button
-              type="button"
-              className="palette-trigger"
-              aria-label={m.studio_palette_open()}
-              aria-keyshortcuts={formatAriaKeyShortcuts(
-                STUDIO_SHORTCUT_KEYS.openPalette,
-              )}
-              onClick={(e) =>
-                paletteOpen ? setPaletteOpen(false) : openPalette(e.currentTarget)
-              }
-            >
-              <Icon name="search" />
-              <span>{m.studio_palette_open()}</span>
-              <ShortcutKeys
-                shortcut={STUDIO_SHORTCUT_KEYS.openPalette}
-                variant="inline"
-              />
-            </button>
-          </StudioTooltip>
-          <div className="view-switch" role="group" aria-label={m.studio_view_switch_label()}>
-            <button
-              aria-pressed={view === "standard"}
-              onClick={() => changeView("standard")}
-            >
-              {m.studio_view_switch_standard()}
-            </button>
-            <button
-              aria-pressed={view === "unified"}
-              onClick={() => changeView("unified")}
-            >
-              {m.studio_view_switch_unified()}
-            </button>
-          </div>
-          <StudioTooltip
-            label={m.studio_sync_now()}
-            roleType="description"
-            side="bottom"
-          >
-            <button
-              className={`sync-status ${syncing ? "spinning" : ""}`}
-              disabled={!online || mailbox.isSyncPending()}
-              onClick={() => void mailbox.syncNow()}
-            >
-              <Icon name="refresh" />
-              <span>
-                {syncing
-                  ? m.studio_sync_status_syncing()
-                  : online
-                    ? m.studio_sync_status_online()
-                    : m.studio_sync_status_connecting()}
-              </span>
-            </button>
-          </StudioTooltip>
-          <StudioTooltip
-            label={m.studio_drafts_label()}
-            roleType="description"
-            side="bottom"
-          >
-            <button
-              className={`icon-button drafts-shortcut ${state.activeViewId === DRAFTS_VIEW ? "active" : ""}`}
-              aria-label={
-                drafts.draftTotal
-                  ? m.studio_drafts_label_count({ count: drafts.draftTotal })
-                  : m.studio_drafts_label()
-              }
-              onClick={() => host.openView(DRAFTS_VIEW)}
-            >
-              <Icon name="drafts" />
-              {drafts.draftTotal > 0 && <span>{drafts.draftTotal}</span>}
-            </button>
-          </StudioTooltip>
-          <StudioTooltip
-            label={m.studio_compose()}
-            shortcut={STUDIO_SHORTCUT_KEYS.composeNew}
-            roleType="description"
-            side="bottom"
-          >
-            <button
-              className="compose-button"
-              onClick={() => void composer.create()}
-            >
-              <span aria-hidden="true">{PLUS}</span> {m.studio_compose()}
-            </button>
-          </StudioTooltip>
-        </div>
-      </header>
-      <aside className="studio-sidebar" aria-label={m.studio_sidebar_label()}>
-        <div className="sidebar-scroll">
-          <MailboxNavigation
-            mailbox={mailbox}
-            view={view}
-            active={state.activeViewId === MAIL}
-            unread={unread}
-            navigate={openMailbox}
-            focusRef={navigation}
-            setup={setup}
-            manageAccounts={manageAccounts}
-            folders={(account, filter) => (
-              <FolderBranches
-                nodes={folderTree(mailbox.foldersOf(account))}
-                depth={0}
-                filter={filter}
-                matchingNames={filter ? matchingFolderNames(mailbox.foldersOf(account), filter) : undefined}
-                messageContext={view === "unified"}
-                active={state.activeViewId === MAIL}
+      <StudioTooltipProvider>
+        <ContextMenuHost selection={selectionMenuFactory}>
+          <div className={`studio studio-${view}`} data-studio-view={view}>
+            <a className="skip-link" href="#workspace">
+              {m.studio_shell_skip_to_content()}
+            </a>
+            <header className="studio-topbar" data-tauri-drag-region>
+              <div className="studio-brand" data-tauri-drag-region>
+                <svg
+                  className="brand-feather"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path d="M20 3C11 1 4 8 5 17l-2 4 5-2C17 20 22 12 20 3ZM5 19 16 7M9 15v-5M9 15h5" />
+                </svg>
+                <strong data-tauri-drag-region>Featherpost</strong>
+              </div>
+              <SearchBar
+                ref={searchBarRef}
                 mailbox={mailbox}
-                actions={folderActions}
+                openMailbox={openMailbox}
               />
+              <div className="topbar-actions">
+                <StudioTooltip
+                  label={m.studio_palette_open()}
+                  roleType="description"
+                  side="bottom"
+                  suppress={paletteOpen}
+                >
+                  <button
+                    type="button"
+                    className="palette-trigger"
+                    aria-label={m.studio_palette_open()}
+                    aria-keyshortcuts={formatAriaKeyShortcuts(
+                      STUDIO_SHORTCUT_KEYS.openPalette,
+                    )}
+                    onClick={(e) =>
+                      paletteOpen
+                        ? setPaletteOpen(false)
+                        : openPalette(e.currentTarget)
+                    }
+                  >
+                    <Icon name="search" />
+                    <span>{m.studio_palette_open()}</span>
+                    <ShortcutKeys
+                      shortcut={STUDIO_SHORTCUT_KEYS.openPalette}
+                      variant="inline"
+                    />
+                  </button>
+                </StudioTooltip>
+                <div
+                  className="view-switch"
+                  role="group"
+                  aria-label={m.studio_view_switch_label()}
+                >
+                  <button
+                    aria-pressed={view === "standard"}
+                    onClick={() => changeView("standard")}
+                  >
+                    {m.studio_view_switch_standard()}
+                  </button>
+                  <button
+                    aria-pressed={view === "unified"}
+                    onClick={() => changeView("unified")}
+                  >
+                    {m.studio_view_switch_unified()}
+                  </button>
+                </div>
+                <SyncStatusButton mailbox={mailbox} online={online} />
+                <DraftsShortcutButton
+                  host={host}
+                  composer={composer}
+                  active={shellState.activeViewId === DRAFTS_VIEW}
+                />
+                <StudioTooltip
+                  label={m.studio_compose()}
+                  shortcut={STUDIO_SHORTCUT_KEYS.composeNew}
+                  roleType="description"
+                  side="bottom"
+                >
+                  <button
+                    className="compose-button"
+                    onClick={() => void composer.create()}
+                  >
+                    <span aria-hidden="true">{PLUS}</span> {m.studio_compose()}
+                  </button>
+                </StudioTooltip>
+              </div>
+            </header>
+            <aside
+              className="studio-sidebar"
+              aria-label={m.studio_sidebar_label()}
+            >
+              <div className="sidebar-scroll">
+                <SidebarNavigation
+                  host={host}
+                  mailbox={mailbox}
+                  view={view}
+                  active={shellState.activeViewId === MAIL}
+                  online={online}
+                  openMailbox={openMailbox}
+                  navigationRef={navigation}
+                  searchBarRef={searchBarRef}
+                  setup={setup}
+                  manageAccounts={manageAccounts}
+                />
+              </div>
+              <footer className="sidebar-footer">
+                <button className="add-account" onClick={setup}>
+                  <span aria-hidden="true">{PLUS}</span>{" "}
+                  {m.studio_account_add()}
+                </button>
+                <StudioTooltip
+                  label={m.studio_shortcuts_open()}
+                  shortcut={STUDIO_SHORTCUT_KEYS.openShortcuts}
+                  roleType="label"
+                  side="top"
+                  suppress={shortcutsOpen}
+                >
+                  <button
+                    ref={shortcutsTriggerRef}
+                    type="button"
+                    className="icon-button"
+                    aria-label={m.studio_shortcuts_open()}
+                    onClick={(e) => openShortcutsHelp(e.currentTarget)}
+                  >
+                    <Icon name="keyboard" />
+                  </button>
+                </StudioTooltip>
+                <StudioTooltip
+                  label={m.studio_view_activity()}
+                  roleType="label"
+                  side="top"
+                >
+                  <button
+                    className={`icon-button${shellState.activeViewId === ACTIVITY ? " active" : ""}`}
+                    aria-label={m.studio_view_activity()}
+                    onClick={() => host.openView(ACTIVITY)}
+                  >
+                    <Icon name="activity" />
+                  </button>
+                </StudioTooltip>
+                <StudioTooltip
+                  label={m.studio_sidebar_settings()}
+                  shortcut={STUDIO_SHORTCUT_KEYS.openSettings}
+                  roleType="label"
+                  side="top"
+                >
+                  <button
+                    className="icon-button"
+                    aria-label={m.studio_sidebar_settings()}
+                    onClick={() => host.openRole("settings")}
+                  >
+                    <Icon name="settings" />
+                  </button>
+                </StudioTooltip>
+              </footer>
+            </aside>
+            <main id="workspace" className="studio-workspace">
+              {shellState.identityFailure && (
+                <div className="notice error" role="alert">
+                  {m.studio_notice_identity_failure()}
+                </div>
+              )}
+              {(shellState.compat === "app_outdated" ||
+                shellState.compat === "kernel_outdated") && (
+                <div className="notice" role="alert">
+                  {m.studio_notice_version_mismatch()}
+                </div>
+              )}
+              <ActiveViewHost View={View} />
+            </main>
+            {paletteMounted && (
+              <Suspense fallback={null}>
+                <LazyCommandPalette
+                  open={paletteOpen}
+                  onOpenChange={setPaletteOpen}
+                  host={host}
+                  mailbox={mailbox}
+                  composer={composer}
+                  view={view}
+                  language={language}
+                  focusSearch={focusSearch}
+                  openSearchFilters={openSearchFilters}
+                  focusSidebarFilter={focusSidebarFilter}
+                  changeView={changeView}
+                  openMailbox={openMailbox}
+                  openSettingsSection={navigateSettingsSection}
+                  runMailSearch={runPaletteMailSearch}
+                />
+              </Suspense>
             )}
-          />
-        </div>
-        <footer className="sidebar-footer">
-          <button className="add-account" onClick={setup}>
-            <span aria-hidden="true">{PLUS}</span>{" "}
-            {m.studio_account_add()}
-          </button>
-          <StudioTooltip
-            label={m.studio_shortcuts_open()}
-            shortcut={STUDIO_SHORTCUT_KEYS.openShortcuts}
-            roleType="label"
-            side="top"
-            suppress={shortcutsOpen}
-          >
-            <button
-              ref={shortcutsTriggerRef}
-              type="button"
-              className="icon-button"
-              aria-label={m.studio_shortcuts_open()}
-              onClick={(e) => openShortcutsHelp(e.currentTarget)}
-            >
-              <Icon name="keyboard" />
-            </button>
-          </StudioTooltip>
-          <StudioTooltip
-            label={m.studio_view_activity()}
-            roleType="label"
-            side="top"
-          >
-            <button
-              className={`icon-button${state.activeViewId === ACTIVITY ? " active" : ""}`}
-              aria-label={m.studio_view_activity()}
-              onClick={() => host.openView(ACTIVITY)}
-            >
-              <Icon name="activity" />
-            </button>
-          </StudioTooltip>
-          <StudioTooltip
-            label={m.studio_sidebar_settings()}
-            shortcut={STUDIO_SHORTCUT_KEYS.openSettings}
-            roleType="label"
-            side="top"
-          >
-            <button
-              className="icon-button"
-              aria-label={m.studio_sidebar_settings()}
-              onClick={() => host.openRole("settings")}
-            >
-              <Icon name="settings" />
-            </button>
-          </StudioTooltip>
-        </footer>
-      </aside>
-      <main id="workspace" className="studio-workspace">
-        {state.snapshot.identity_failure && (
-          <div className="notice error" role="alert">
-            {m.studio_notice_identity_failure()}
+            {shortcutsMounted && (
+              <Suspense fallback={null}>
+                <LazyShortcutHelpDialog
+                  open={shortcutsOpen}
+                  onOpenChange={setShortcutsOpen}
+                  host={host}
+                  finalFocus={resolveShortcutsFinalFocus}
+                />
+              </Suspense>
+            )}
+            <StudioToast host={host} />
           </div>
-        )}
-        {(state.snapshot.compat === "app_outdated" ||
-          state.snapshot.compat === "kernel_outdated") && (
-          <div className="notice" role="alert">
-            {m.studio_notice_version_mismatch()}
-          </div>
-        )}
-        {View && <View active />}
-      </main>
-      <CommandPalette
-        open={paletteOpen}
-        onOpenChange={setPaletteOpen}
-        host={host}
-        mailbox={mailbox}
-        composer={composer}
-        view={view}
-        language={language}
-        focusSearch={focusSearch}
-        openSearchFilters={openSearchFilters}
-        focusSidebarFilter={focusSidebarFilter}
-        changeView={changeView}
-        openMailbox={openMailbox}
-        openSettingsSection={navigateSettingsSection}
-        runMailSearch={runPaletteMailSearch}
-      />
-      <ShortcutHelpDialog
-        open={shortcutsOpen}
-        onOpenChange={setShortcutsOpen}
-        host={host}
-        finalFocus={resolveShortcutsFinalFocus}
-      />
-      <div
-        ref={toastRef}
-        className={`toast${state.toast ? " show" : ""}`}
-        role="status"
-        aria-live="polite"
-        aria-hidden={!state.toast || undefined}
-      >
-        {state.toast ?? toastText}
-      </div>
-    </div>
-    </ContextMenuHost>
-    </StudioTooltipProvider>
+        </ContextMenuHost>
+      </StudioTooltipProvider>
     </StudioActionsContext.Provider>
   );
 }
@@ -875,7 +822,14 @@ function FolderBranches({
       next.has(name) ? next.delete(name) : next.add(name);
       return next;
     });
-  const { scope, selectedRow } = useStore(mailbox.store);
+  const { scope, selectedRow } = useStore(
+    mailbox.store,
+    (s) => ({
+      scope: s.scope,
+      selectedRow: messageContext ? s.selectedRow : null,
+    }),
+    shallowEqual,
+  );
   const current = (account: string, name: string) =>
     selectedFolder(
       scope,
@@ -887,7 +841,10 @@ function FolderBranches({
     !filter ||
     !!matchingNames?.has(n.folder.name) ||
     n.children.some(matches);
-  const labels = folderNavigationLabels(nodes.map((n) => n.folder), depth > 0);
+  const labels = folderNavigationLabels(
+    nodes.map((n) => n.folder),
+    depth > 0,
+  );
   return (
     <div className={`folder-branches ${depth === 0 ? "folder-directory" : ""}`}>
       {nodes.filter(matches).map(({ folder, children }) => {
@@ -913,7 +870,7 @@ function FolderBranches({
                     expansion:
                       children.length && !filter
                         ? { expanded, toggle: () => toggle(folder.name) }
-                      : undefined,
+                        : undefined,
                   }),
                 )
               }
@@ -939,7 +896,9 @@ function FolderBranches({
                     aria-expanded={expanded}
                     onClick={() => toggle(folder.name)}
                   >
-                    <span className={expanded ? "chevron" : "chevron collapsed"}>
+                    <span
+                      className={expanded ? "chevron" : "chevron collapsed"}
+                    >
                       ⌄
                     </span>
                   </button>

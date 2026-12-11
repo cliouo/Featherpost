@@ -384,7 +384,19 @@ pub(crate) fn ui_finish_close(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
+pub(crate) fn ui_cancel_close(state: State<'_, AppState>) {
+    // 前端显式否决本次关闭（例如取消未保存设置确认或上传阻断），清除 pending 标志，
+    // 这样下次关闭仍是全新的首次关闭请求；仅在首次请求仍挂起未响应时第二次关闭才强退。
+    state
+        .close_pending
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
 pub(crate) fn ui_compose_ready(state: State<'_, AppState>) {
+    state
+        .close_pending
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     state
         .guard_ready
         .store(true, std::sync::atomic::Ordering::SeqCst);

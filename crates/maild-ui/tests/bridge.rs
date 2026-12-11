@@ -1734,3 +1734,94 @@ async fn bridge_oauth_start_status_cancel_over_authenticated_management_ipc() {
     let _ = shutdown.send(());
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn opening_html_message_uses_single_get_message_warm_lru_and_reprepares_on_policy_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = test_paths(directory.path());
+    write_config(&paths);
+    seed_store(&paths);
+    install_frontend_package(&paths);
+    let (mut task, shutdown) = spawn_daemon(&paths);
+    let socket = paths.runtime_dir.join("mail.sock");
+    wait_socket_or_fail(&mut task, &socket).await;
+
+    let bridge = Bridge::spawn(Endpoint::Unix { path: socket }).unwrap();
+    wait_for(&bridge, |s| s.phase == "online").await;
+
+    let documents = DocumentStore::new();
+    let base = ProtocolBase::for_platform();
+    let rpcs_before = bridge.get_message_rpc_count();
+
+    // 1. Open HTML message A: get_message + prepare_document must issue ONLY 1 getMessage RPC total.
+    let detail_a = bridge.get_message("demo", "INBOX", "2").await.unwrap();
+    assert!(detail_a.has_html);
+    assert_eq!(bridge.get_message_rpc_count(), rpcs_before + 1);
+
+    let prepared_a1 = bridge
+        .prepare_document(&documents, &base, "demo", "INBOX", "2", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        bridge.get_message_rpc_count(),
+        rpcs_before + 1,
+        "prepare_document must reuse the MessageResult from get_message instead of issuing a second getMessage RPC"
+    );
+    let token_a1 = prepared_a1.token.clone().expect("html token");
+    assert!(!prepared_a1.allow_remote);
+    assert_eq!(prepared_a1.remote_refs, 1);
+
+    // 2. Switch to another message and come back (warm A -> B -> A revisit) without releasing A:
+    //    hits the 8-entry DocumentStore LRU with 0 extra getMessage RPCs and reuses the warm token.
+    let _detail_b = bridge.get_message("demo", "INBOX", "1").await.unwrap();
+    let rpcs_after_b = bridge.get_message_rpc_count();
+    let prepared_a_warm = bridge
+        .prepare_document(&documents, &base, "demo", "INBOX", "2", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        bridge.get_message_rpc_count(),
+        rpcs_after_b,
+        "warm LRU revisit must issue 0 daemon getMessage RPCs"
+    );
+    assert_eq!(
+        prepared_a_warm.token.as_deref(),
+        Some(token_a1.as_str()),
+        "warm LRU revisit must reuse existing token"
+    );
+
+    // 3. Inline /part/ fetch populates per-document bounded part cache and serves revisit cleanly.
+    let (mime1, bytes1) = bridge.serve_part(&documents, &token_a1, 3).await.unwrap();
+    let (mime2, bytes2) = bridge.serve_part(&documents, &token_a1, 3).await.unwrap();
+    assert_eq!((mime1, bytes1), (mime2, bytes2));
+
+    // 4. Changing allow_remote from false -> true MUST re-prepare a fresh document with remote_urls allowed,
+    //    still reusing the cached MessageResult without a duplicate getMessage RPC.
+    let prepared_a_allowed = bridge
+        .prepare_document(&documents, &base, "demo", "INBOX", "2", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        bridge.get_message_rpc_count(),
+        rpcs_after_b,
+        "policy toggle re-prepare reuses recent MessageResult without redundant getMessage RPC"
+    );
+    assert!(prepared_a_allowed.allow_remote);
+    assert_ne!(
+        prepared_a_allowed.token.as_deref(),
+        Some(token_a1.as_str()),
+        "allow_remote toggle must mint a fresh token"
+    );
+    let allowed_doc = documents
+        .get(prepared_a_allowed.token.as_deref().unwrap())
+        .unwrap();
+    assert!(allowed_doc.allow_remote);
+    assert_eq!(
+        allowed_doc.remote_urls,
+        vec!["https://remote.example/t.gif"]
+    );
+
+    bridge.shutdown().await;
+    let _ = shutdown.send(());
+    task.await.unwrap().unwrap();
+}

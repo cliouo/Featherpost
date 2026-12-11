@@ -8,14 +8,8 @@ import {
   uiLocale,
   useUiLocale,
 } from "../i18n";
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { SettingsController } from "./controller";
-import { Accounts } from "./Accounts";
-import { Addresses } from "./Addresses";
-import { NetworkProxy } from "./NetworkProxy";
-import { Notifications } from "./Notifications";
-import { Translation } from "./Translation.tsx";
-import { Extensions as ManagedExtensions } from "./Extensions";
 import { Dialog } from "../mailbox/Dialog";
 
 import type { Host } from "../host/host";
@@ -27,6 +21,25 @@ import { Icon } from "../app/Icon";
 import { BRAND } from "../brand";
 import { STUDIO_SHORTCUT_KEYS } from "../shortcuts";
 import { StudioTooltip, Switch } from "../ui";
+
+const LazyAccounts = lazy(() =>
+  import("./Accounts").then((mod) => ({ default: mod.Accounts })),
+);
+const LazyAddresses = lazy(() =>
+  import("./Addresses").then((mod) => ({ default: mod.Addresses })),
+);
+const LazyNetworkProxy = lazy(() =>
+  import("./NetworkProxy").then((mod) => ({ default: mod.NetworkProxy })),
+);
+const LazyNotifications = lazy(() =>
+  import("./Notifications").then((mod) => ({ default: mod.Notifications })),
+);
+const LazyTranslation = lazy(() =>
+  import("./Translation.tsx").then((mod) => ({ default: mod.Translation })),
+);
+const LazyManagedExtensions = lazy(() =>
+  import("./Extensions").then((mod) => ({ default: mod.Extensions })),
+);
 
 export const SETTINGS_VIEW = "maild.settings.page";
 
@@ -358,7 +371,9 @@ export function settingsModule(
               {state.notice && <p className="settings-alert settings-notice" role="status">{state.notice}</p>}
               {(state.loading || state.busy) && <p className="settings-progress" role="status">{state.busy ? m.studio_settings_busy() : m.studio_settings_loading()}</p>}
               <fieldset key={active?.id} disabled={state.closeLocked} className={accounts || active?.id === "maild.settings.appearance" ? "studio-section-bare" : "studio-settings-section"}>
-                {Section && <Section active />}
+                <Suspense fallback={null}>
+                  {Section && <Section active />}
+                </Suspense>
               </fieldset>
             </div>
           </div>
@@ -496,7 +511,11 @@ export function settingsModule(
           return m.studio_settings_section_accounts();
         },
         order: 0,
-        render: () => <Accounts controller={controller} />,
+        render: () => (
+          <Suspense fallback={null}>
+            <LazyAccounts controller={controller} />
+          </Suspense>
+        ),
       },
       {
         id: "maild.settings.notifications",
@@ -504,7 +523,11 @@ export function settingsModule(
           return m.studio_settings_section_notifications();
         },
         order: 50,
-        render: () => <Notifications controller={controller} />,
+        render: () => (
+          <Suspense fallback={null}>
+            <LazyNotifications controller={controller} />
+          </Suspense>
+        ),
       },
       {
         id: "maild.settings.addresses",
@@ -512,7 +535,11 @@ export function settingsModule(
           return m.studio_settings_section_addresses();
         },
         order: 60,
-        render: () => <Addresses controller={controller} />,
+        render: () => (
+          <Suspense fallback={null}>
+            <LazyAddresses controller={controller} />
+          </Suspense>
+        ),
       },
       {
         id: "maild.settings.appearance",
@@ -528,7 +555,11 @@ export function settingsModule(
           return m.studio_settings_section_network();
         },
         order: 80,
-        render: () => <NetworkProxy controller={controller} />,
+        render: () => (
+          <Suspense fallback={null}>
+            <LazyNetworkProxy controller={controller} />
+          </Suspense>
+        ),
       },
       {
         id: "maild.settings.translation",
@@ -536,7 +567,11 @@ export function settingsModule(
           return m.studio_settings_section_translation();
         },
         order: 85,
-        render: () => <Translation controller={controller} />,
+        render: () => (
+          <Suspense fallback={null}>
+            <LazyTranslation controller={controller} />
+          </Suspense>
+        ),
       },
       {
         id: "maild.settings.connection",
@@ -553,9 +588,11 @@ export function settingsModule(
         },
         order: 70,
         render: () => (
-          <ManagedExtensions controller={controller}>
-            <Extensions active />
-          </ManagedExtensions>
+          <Suspense fallback={null}>
+            <LazyManagedExtensions controller={controller}>
+              <Extensions active />
+            </LazyManagedExtensions>
+          </Suspense>
         ),
       },
     ],

@@ -20,15 +20,67 @@ interface Formatters {
   full: Intl.DateTimeFormat;
 }
 
+/** 节流时区复检间隔（5 秒）：单次渲染 1,000 行只检 1 次，跨时区出行在窗口聚焦/可见或间隔到达后自动刷新。 */
+export const TZ_RECHECK_INTERVAL_MS = 5_000;
+
 let cachedFormatters: Formatters | null = null;
+let cachedTz: string | null = null;
+let tzDirty = true;
+let lastTzCheckMs = -Infinity;
+let lastEnvTz: string | undefined = readEnvTz();
+let tzListenersAttached = false;
+
+let cachedPluralRules: { locale: string; rules: Intl.PluralRules } | null = null;
+
+function readEnvTz(): string | undefined {
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  return proc?.env?.TZ;
+}
+
+/** 标记系统时区可能已变更（由 `visibilitychange` / `focus` 事件与测试调用）。 */
+export function invalidateTimezoneCache(): void {
+  tzDirty = true;
+}
+
+function ensureTimezoneListeners(): void {
+  if (tzListenersAttached) return;
+  tzListenersAttached = true;
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', invalidateTimezoneCache);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) invalidateTimezoneCache();
+    });
+  }
+}
+
+function currentTimeZone(): string {
+  ensureTimezoneListeners();
+  const envTz = readEnvTz();
+  const nowMs = Date.now();
+  const envChanged = envTz !== lastEnvTz;
+  if (
+    cachedTz === null ||
+    tzDirty ||
+    envChanged ||
+    nowMs - lastTzCheckMs >= TZ_RECHECK_INTERVAL_MS
+  ) {
+    cachedTz = Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';
+    lastEnvTz = envTz;
+    lastTzCheckMs = nowMs;
+    tzDirty = false;
+  }
+  return cachedTz;
+}
 
 /**
  * 按当前系统时区与界面语言惰性缓存 `Intl.DateTimeFormat`。
- * 绝不向选项传入固定 `timeZone`，以始终采用操作系统本地时区；当窗口最小化期间系统时区切换时，
- * `resolvedOptions().timeZone` 变化会自动触发重建，避免沿用旧时区实例；界面语言切换同理。
+ * 绝不向选项传入固定 `timeZone`，以始终采用操作系统本地时区；通过 `focus` / `visibilitychange`
+ * 与节流复检感知跨时区出行变化，避免 1,000 行列表渲染重复调用 1,000 次 `resolvedOptions()`。
  */
 function formatters(): Formatters {
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';
+  const tz = currentTimeZone();
   const locale = uiLocale();
   if (!cachedFormatters || cachedFormatters.tz !== tz || cachedFormatters.locale !== locale) {
     cachedFormatters = {
@@ -49,6 +101,14 @@ function formatters(): Formatters {
     };
   }
   return cachedFormatters;
+}
+
+/** 按当前界面语言缓存 `Intl.PluralRules`，避免列表与计数渲染重复构造。 */
+export function pluralRules(locale = uiLocale()): Intl.PluralRules {
+  if (!cachedPluralRules || cachedPluralRules.locale !== locale) {
+    cachedPluralRules = { locale, rules: new Intl.PluralRules(locale) };
+  }
+  return cachedPluralRules.rules;
 }
 
 /**
@@ -160,7 +220,7 @@ export function plural(
   count: number,
   messages: { one: (inputs: { count: number }) => string; other: (inputs: { count: number }) => string },
 ): string {
-  const category = new Intl.PluralRules(uiLocale()).select(count);
+  const category = pluralRules().select(count);
   return (category === 'one' ? messages.one : messages.other)({ count });
 }
 

@@ -155,12 +155,18 @@ export class DocumentController {
     return store.subscribe(sync);
   }
 
-  /** 选中一封信（详情已到）：按内核结论与会话放行准备文档。没有 HTML 的信不发请求。 */
+  /**
+   * 选中一封信（详情已到）：按内核结论与会话放行准备文档。没有 HTML 的信不发请求。
+   * 切换不同邮件（A→B）时不再急切调用 `releaseHtml`，让 Rust 侧有界 8 槽 `DocumentStore`
+   * LRU 保持暖态以秒开 A→B→A 回访；同信内容/附件/策略变动时仍显式释放旧令牌。
+   */
   show(detail: UiMessage) {
     const key = messageKey(detail);
     const state = this.store.getSnapshot();
     this.requests.invalidate();
-    this.release();
+    if (state.key === key) {
+      this.release();
+    }
     if (!detail.has_html) {
       this.store.patch({ key, status: 'ready', document: null, error: null, pendingLink: null });
       return;

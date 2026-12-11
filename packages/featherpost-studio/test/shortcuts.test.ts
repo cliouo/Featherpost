@@ -120,7 +120,7 @@ describe("Phase 0 shortcut gating and dead-code cleanup", () => {
     expect(clearSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("blocks Shell global shortcuts when target, activeElement, or a visible overlay carries data-shortcuts-off", () => {
+  it("blocks Shell global shortcuts when target, activeElement, or a visible overlay carries data-shortcuts-off", async () => {
     const bridge = new FakeBridge();
     const host = new Host(bridge);
     const mailbox = new MailboxController(bridge);
@@ -206,7 +206,7 @@ describe("Phase 0 shortcut gating and dead-code cleanup", () => {
     expect(document.activeElement).toBe(searchInput);
 
     // Cmd+K opens the Command Palette (allowed from normal inputs like mail search).
-    act(() => {
+    await act(async () => {
       searchInput.dispatchEvent(
         new KeyboardEvent("keydown", {
           key: "k",
@@ -215,6 +215,7 @@ describe("Phase 0 shortcut gating and dead-code cleanup", () => {
           cancelable: true,
         }),
       );
+      await vi.dynamicImportSettled();
     });
     const paletteDialog = document.body.querySelector<HTMLElement>(
       '[role="dialog"].command-palette-dialog',
