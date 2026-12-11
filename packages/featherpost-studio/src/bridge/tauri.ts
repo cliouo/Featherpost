@@ -287,6 +287,9 @@ export const tauriBridge: MailBridge = {
   openLink: (token, index) => call('ui_open_link', { token, index }),
   saveAttachment: ({ account, folder, uid }, partIndex) =>
     call('ui_save_attachment', { account, folder, uid, part_index: partIndex }),
+  previewAttachment: ({ account, folder, uid }, partIndex) =>
+    call<'opened' | 'closed'>('ui_preview_attachment', { account, folder, uid, part_index: partIndex }),
+  closeAttachmentPreview: () => call<void>('ui_close_attachment_preview'),
   readingPolicy: () => call('ui_reading_policy'),
   setReadingPolicy: (patch) => call('ui_set_reading_policy', { patch }),
   openExternalUrl,

@@ -59,8 +59,9 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "0.6.2", default-features = false, features = ["alloc"] }
 objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "block2", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "block2", "NSApplication", "NSEvent", "NSPanel", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSNotification", "NSString", "NSURL"] }
+objc2-quick-look-ui = { version = "0.3.2", default-features = false, features = ["std", "QLPreviewPanel", "QLPreviewItem", "objc2-app-kit"] }
 # ADR-0048 决策 8：把显式语言镜像到本 app 偏好域的 `AppleLanguages`（CFPreferences）；
 # 跟随系统时读本进程的首选语言（CFLocale，M2）。
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFLocale", "CFPreferences", "CFString"] }

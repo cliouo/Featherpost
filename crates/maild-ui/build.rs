@@ -60,6 +60,8 @@ fn main() {
             "ui_release_html",
             "ui_open_link",
             "ui_save_attachment",
+            "ui_preview_attachment",
+            "ui_close_attachment_preview",
             "ui_reading_policy",
             "ui_set_reading_policy",
             "ui_locale",

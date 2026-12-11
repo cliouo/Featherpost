@@ -332,6 +332,10 @@ export interface MailBridge {
   openLink(token: string, index: number): Promise<void>;
   /** 用户取消返回 null；成功返回写入路径。 */
   saveAttachment(identity: MessageIdentity, partIndex: number): Promise<string | null>;
+  /** macOS 原生 Quick Look 附件预览：打开或切换返回 `"opened"`，同附件再次触发关闭返回 `"closed"`。 */
+  previewAttachment?(identity: MessageIdentity, partIndex: number): Promise<'opened' | 'closed'>;
+  /** 关闭当前 Quick Look 附件预览并清理临时文件。 */
+  closeAttachmentPreview?(): Promise<void>;
   readingPolicy(): Promise<UiReadingPolicy>;
   setReadingPolicy(patch: UiReadingPolicyPatch): Promise<UiReadingPolicy>;
   /** 可选：经宿主打开固定的 https 帮助页（`ui_open_external_url`）；不用于邮件正文链接。 */

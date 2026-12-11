@@ -91,6 +91,9 @@ export class FakeBridge implements MailBridge {
   locale?: LocaleBridge;
   /** P0-PR2：可选主动领取导航意图，供冷启动排空测试挂接。 */
   claimIntent?: () => Promise<OpenIntent | null>;
+  /** P1-PR4：可选 macOS Quick Look 附件预览钩子。 */
+  previewAttachment?: (identity: MessageIdentity, partIndex: number) => Promise<'opened' | 'closed'>;
+  closeAttachmentPreview?: () => Promise<void>;
 
   async snapshot() {
     return online;

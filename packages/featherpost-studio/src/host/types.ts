@@ -21,7 +21,7 @@ export type CommandInputSchema = Record<string, unknown>;
 export type IconName =
   | 'inbox' | 'folder' | 'sent' | 'drafts' | 'archive' | 'trash' | 'spam' | 'star'
   | 'search' | 'sliders' | 'activity' | 'mail' | 'mail-open' | 'mail-unread' | 'close'
-  | 'reply' | 'forward' | 'paperclip' | 'settings' | 'refresh' | 'more' | 'clip' | 'back' | 'puzzle' | 'keyboard' | 'translate';
+  | 'reply' | 'forward' | 'paperclip' | 'settings' | 'refresh' | 'more' | 'clip' | 'back' | 'puzzle' | 'keyboard' | 'translate' | 'eye';
 
 /** 命令执行时宿主给的上下文；它是命令能知道的全部。 */
 export interface CommandContext {

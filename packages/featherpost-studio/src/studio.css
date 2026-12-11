@@ -1738,6 +1738,26 @@ kbd {
   min-width: 0;
   transition: border-color var(--motion-fast) var(--ease-standard);
 }
+.attachment:focus-visible {
+  outline: none;
+  border-color: var(--studio-accent);
+  box-shadow: 0 0 0 2px var(--hover-selected);
+}
+.attachment-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.attachment-preview-button {
+  width: 24px;
+  height: 24px;
+  color: var(--studio-muted);
+}
+.attachment-preview-button .icon {
+  width: 14px;
+  height: 14px;
+}
 .file-icon {
   display: grid;
   place-items: center;
