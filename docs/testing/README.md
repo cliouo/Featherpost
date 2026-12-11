@@ -526,6 +526,82 @@ Window → Minimize 菜单、`ui_minimize_to_menu` 命令与 capability、`is_mi
 - 未在本记录中执行：真实 `.app` / `.dmg` 生成与签名，以及真机 Dock / 菜单栏 / 注销观察
   （见 [PROGRESS 外部门禁 2](../PROGRESS.md#剩余外部门禁1-边界)）。
 
+## 2026-12-11：菜单栏轻量分诊资源与零唤醒实测（ADR-0051）
+
+本轮验证对应 v0.6 P2（PR `#84` 守护进程核心 + PR `#85` 原生菜单栏伴侣 UI + P2-PR3 收官验收，基线提交 `a156433`）。实测环境：**macOS 27.2.1（Build `26B131`）/ Apple M4（`arm64`）**，全量 release 产物（`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`）。
+
+### 1. macOS Release Bundle 与链接洁净度验证
+
+构建与验收命令（所有临时 bundle 建于仓库外临时目录并在验证后删除）：
+
+```sh
+pnpm --dir packages/featherpost-studio build
+cargo build --release --locked -p maild --bins --examples -p maild-launcher -p maild-menu
+cargo build --release --locked -p maild-ui --features embedded
+packaging/macos/build-bundle.sh --output "$WORK/Featherpost.app"
+packaging/macos/verify-bundle.sh "$WORK/Featherpost.app"
+otool -L "$WORK/Featherpost.app/Contents/Library/Helpers/Featherpost Menu.app/Contents/MacOS/featherpost-menu"
+bash scripts/sync-brand.sh --check
+bash -n packaging/macos/*.sh packaging/macos/tests/*.sh
+packaging/macos/dry-run.sh
+packaging/macos/tests/test_bundle.sh
+packaging/macos/tests/test_release.sh
+packaging/macos/tests/test_lifecycle.sh
+```
+
+- Release 二进制体积：`featherpostd` 11 MB、`featherpost-agent` 11 MB、`featherpost-launcher` 2.5 MB、`featherpost-menu` **2.2 MB**（2,289,664 字节）、`featherpost-studio` 18 MB。
+- Bundle 校验：`Featherpost.app`（56 MB）与内嵌 `Contents/Library/Helpers/Featherpost Menu.app`（3.5 MB，含 `Featherpost.icns`、`LSUIElement = true`、`CFBundleIdentifier = dev.featherpost.mail-menu`、`LSMinimumSystemVersion = 13.0`）通过 `verify-bundle.sh`；`sync-brand.sh --check` 12 份派生文件零漂移；`dry-run.sh`、`test_bundle.sh`、`test_release.sh`、`test_lifecycle.sh` 全部 PASS。
+- `otool -L` 链接核验：`featherpost-menu` **仅链接 6 个 macOS 系统原生库**（零 WebKit、零 JavaScriptCore、零 SwiftUI、零 SQLite/TLS）：
+  - `/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit`
+  - `/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation`
+  - `/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation`
+  - `/usr/lib/libSystem.B.dylib`、`/usr/lib/libiconv.2.dylib`、`/usr/lib/libobjc.A.dylib`
+
+### 2. 守护进程 `footprint_bench` 基线复测（`a156433`）
+
+```sh
+target/release/examples/footprint_bench
+```
+
+| 指标 | 实测（`a156433`，macOS 27.2.1 `arm64`） |
+|---|---|
+| 冷启动：socket 就绪 / 3 账户 `online` / 3×200 封 + FTS 收敛 | 401 ms / 457 ms / 529 ms |
+| 稳态空闲 RSS / `phys_footprint`（3 路 TLS IMAP IDLE + SQLite WAL） | **15.3 MiB / 7.0 MiB**（7,307,816 B） |
+| 5 秒空闲 CPU（`proc_pid_rusage`）/ 唤醒次数 / `ps pcpu` 峰值 | **0.0008 %**（0.04 ms / 5.09 s）/ **1** / **0.0 %** |
+| 30 封实时 IDLE 推送到达与延迟 P50 / P95 / max | 30/30；**10.2 / 18.2** / 44.8 ms |
+| 验证码通知（期望 6）/ 普通信限流通知（期望 12） | 6 / 12 |
+| 注入后 `phys_footprint` 增量 / WAL 大小 | **+0.09 MiB** / 3.94 MiB |
+| 守护进程 SMTPS 465 发信收回 / 窗口外第 5 封检索拉回 | 3 ms / 2 ms + 1 ms（正文一致） |
+| 验收断言 `failures` / `SIGTERM` 退出码 | `[]` / `0` |
+
+### 3. `featherpost-menu` + `featherpostd` 四场景 Live Release 资源与恢复实测
+
+对 release 产物 `target/release/featherpostd`（独立临时配置 + SQLite store + Unix Socket）与 `target/release/featherpost-menu`（经 `FEATHERPOST_SOCKET` 指向该回环 Unix Socket）采样 `proc_pid_rusage(RUSAGE_INFO_V4)`、`proc_pidinfo(PROC_PIDTASKINFO)`、`sample`、`ps` 与 `lsof`：
+
+| 场景 | 观测指标 | 实测结果 |
+|---|---|---|
+| **场景 1：60s 稳态空闲（菜单关闭，启动 15s 稳定后采样 60.363s）** | `featherpost-menu` `phys_footprint`（起 → 止）/ RSS | **12.97 → 12.94 MiB** / 61.06 MiB（见下方 macOS 27 AppKit 基线对照） |
+| | 同机 20 行空壳 ObjC `NSStatusItem` 基线（16s 稳态） | **12.03 MiB**（`featherpost-menu` 净增量仅 **+0.91 MiB**） |
+| | `featherpost-menu` 60s 累计 CPU（`proc_pid_rusage`）/ `ps %cpu` 峰值 | **0.0012 %**（0.705 ms / 60.363 s）/ **0.0 %** |
+| | `featherpost-menu` 60s 唤醒增量（`ri_pkg_idle_wkups` / `ri_interrupt_wkups`） | **1**（0.017/s，零应用定时器唤醒）/ **2** |
+| | `featherpost-menu` 线程（`sample`）/ Unix FD（`lsof`） | 应用线程 **严格 2 条**（`com.apple.main-thread` + `maild-menu-rpc`）+ AppKit `NSEventThread`（总 `pti_threadnum` 5 → 4）；Unix FD **4 → 4** |
+| | 配对 `featherpostd`（单库无外网）`phys_footprint` / 60s CPU / `idlew` | **4.06 → 4.06 MiB** / **0.0006 %**（0.389 ms）/ **1**（`ps %cpu` 0.0%） |
+| **场景 2：突发变更与 50ms 合并推送** | 269.9 ms 内连续发送 30 次 `setSettings` 变更 → 推送帧数 | 30 次变更合并为 **3 帧** `menu/snapshot`（`rev = 2, 3, 4`，10× 合并率） |
+| | `featherpost-menu` `phys_footprint`（突发前 → 峰值 → 8s 回落） | **12.94 → 13.03 → 13.00 MiB**（峰值 +0.09 MiB，无泄漏） |
+| | `featherpostd` `phys_footprint`（突发前 → 峰值 → 8s 回落） | **4.09 → 4.13 → 4.13 MiB**（+0.04 MiB） |
+| **场景 3：`featherpostd` `SIGKILL` + 重启自动恢复** | 守护进程被 `SIGKILL` 后（2s 窗口） | `featherpost-menu` 存活（`true`），自动关闭失效 socket（Unix FD **4 → 3**），`UiUpdate::Disconnected` 清空角标，`phys_footprint` **13.00 → 13.02 MiB** |
+| | 同路径重启 `featherpostd` 后（自动恢复，零人工干预） | 自动重连成功（守护侧 socket FD = 2，含监听 + 伴侣连接；菜单侧 Unix FD **3 → 4**），`phys_footprint` **13.05 MiB**，线程数 **5** |
+| **场景 4：5 轮连续断线/重连韧性与唤醒打断** | 连续 5 轮服务端断开 + 重启自动 `menuSubscribe` | 全部 5 轮自动恢复（累计订阅 **6 次**），重连耗时 **221.5 / 178.5 / 185.4 / 174.3 / 133.1 ms** |
+| | 5 轮前后泄漏核验（Unix FD / 线程 / `phys_footprint`） | Unix FD **4 → 4**（零泄漏）；线程 **6 → 6**（`sample` 仍仅 **2 条应用线程** `main-thread` + `maild-menu-rpc` + AppKit `NSEventThread` + 1 GCD）；`phys_footprint` **13.28 → 13.61 MiB** |
+| | `NSWorkspaceDidWakeNotification` 唤醒打断长退避 | 由 `subscriber::tests::disconnect_enters_backoff_and_wake_reconnects_immediately` 确定性验证 PASS |
+
+> **macOS 27 `phys_footprint` 基线说明**：v0.6 早期预算 `<= 6.5 MiB` 基于 macOS 15 AppKit 约 4.5–5.5 MiB 的基础占用估算。在实测主机 **macOS 27.2.1（Liquid Glass AppKit）** 上，一段仅调用 `NSStatusBar.systemStatusBar().statusItemWithLength:` 的 20 行纯 Objective-C 空壳程序稳态 `phys_footprint` 即达 **12.03 MiB**（12,616,472 B，即使调用 `malloc_zone_pressure_relief(NULL, 0)` 后亦然）；完整 Rust `featherpost-menu`（含 Tokio 单线程运行时、Unix Socket 长连接、`dispatch2`、矢量 PDF 图标、`maild-l10n` 双语与分诊状态机）稳态为 **12.94 MiB**，相对同机裸 AppKit 基线净增量仅 **+0.91 MiB**，且全程无内存爬升或线程/句柄泄漏。
+
+### 4. 单元测试门禁
+
+- `cargo test -p maild-l10n -p maild-menu --all-targets --locked`：**28 passed / 0 failed**（`maild-l10n` 13 passed + `maild-menu` 15 passed，含安全剪贴板 `TransientType` + `ConcealedType`、Bidi/控制字符清洗、5 分钟 OTP 过期、旧版 `-32601` 降级、并发双击去重与 `Wake` 打断退避）。
+- `cargo test -p maild --lib --locked menu_summary`：**4 passed / 0 failed**（覆盖指针式无明文 `OtpCache`、按需现算、`muted_accounts`/停用/已移除过滤、`show_sensitive` 脱敏与相同快照跳推）。
+
 ### 剩余边界（需正式凭据或真机）
 
 正式 bundle ID + Developer ID / notary 实跑与干净 macOS 13+ Gatekeeper；真机图形会话（LaunchServices 激活、
