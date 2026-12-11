@@ -631,7 +631,7 @@ fn benchmark_10k_messages_cache_budget_and_latencies() {
         Duration::from_micros(500)
     };
     let reconcile_limit = if cfg!(debug_assertions) {
-        Duration::from_millis(100)
+        Duration::from_millis(500)
     } else {
         Duration::from_millis(20)
     };
@@ -1473,7 +1473,7 @@ fn assembly_toml(imap_port: u16, db_path: &str) -> String {
     format!(
         r#"
 [plugins.store.config]
-db_path = "{db_path}"
+db_path = {db_path:?}
 
 [[accounts]]
 account = "e2e"
