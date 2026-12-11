@@ -662,7 +662,11 @@ fn create_v10_database_with_messages(path: &Path, count: u32) {
     }
     let mut conn = Connection::open(path).unwrap();
     conn.execute_batch(
-        "CREATE TABLE messages_v10 (
+        "DROP TRIGGER IF EXISTS messages_unsubscribe_delete;
+         DROP TABLE IF EXISTS message_unsubscribe;
+         DROP TABLE IF EXISTS unsubscribe_history;
+         DROP TABLE IF EXISTS muted_thread_refs;
+         CREATE TABLE messages_v10 (
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            uid TEXT NOT NULL, account TEXT NOT NULL, sender TEXT NOT NULL,
            subject TEXT NOT NULL, body TEXT NOT NULL, received_at INTEGER NOT NULL,
@@ -998,13 +1002,82 @@ END;",
         )
         .unwrap();
     }
+    if target_version >= 11 {
+        conn.execute_batch(
+            "CREATE TABLE messages_v11 (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               folder_id INTEGER NOT NULL DEFAULT 0,
+               sort_at INTEGER NOT NULL DEFAULT 0,
+               received_at INTEGER NOT NULL,
+               date_at INTEGER,
+               seen INTEGER NOT NULL DEFAULT 0,
+               flagged INTEGER NOT NULL DEFAULT 0,
+               answered INTEGER NOT NULL DEFAULT 0,
+               deleted INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               pending_removal INTEGER NOT NULL DEFAULT 0,
+               thread_id INTEGER NOT NULL DEFAULT 0,
+               flags_local_at INTEGER,
+               account TEXT NOT NULL,
+               uid TEXT NOT NULL,
+               sender TEXT NOT NULL,
+               recipient TEXT NOT NULL DEFAULT '',
+               subject TEXT NOT NULL,
+               snippet TEXT NOT NULL DEFAULT '',
+               message_id TEXT NOT NULL DEFAULT '',
+               in_reply_to TEXT NOT NULL DEFAULT '',
+               reference_ids TEXT NOT NULL DEFAULT '',
+               cc TEXT NOT NULL DEFAULT '',
+               bcc TEXT NOT NULL DEFAULT '',
+               reply_to TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE message_bodies (
+               message_id INTEGER PRIMARY KEY,
+               body TEXT NOT NULL DEFAULT '',
+               body_html TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO messages_v11 (
+               id, folder_id, sort_at, received_at, date_at,
+               seen, flagged, answered, deleted, has_attachments,
+               pending_removal, thread_id, flags_local_at,
+               account, uid, sender, recipient, subject, snippet,
+               message_id, in_reply_to, reference_ids, cc, bcc, reply_to
+             )
+             SELECT
+               id, folder_id, sort_at, received_at, date_at,
+               seen, flagged, answered, deleted, has_attachments,
+               pending_removal, thread_id, flags_local_at,
+               account, uid, sender, recipient, subject, snippet,
+               message_id, in_reply_to, reference_ids, cc, bcc, reply_to
+             FROM messages;
+             INSERT INTO message_bodies (message_id, body, body_html)
+             SELECT id, body, body_html FROM messages;
+             DROP TABLE messages;
+             ALTER TABLE messages_v11 RENAME TO messages;
+             CREATE UNIQUE INDEX idx_messages_account_folder_uid ON messages(account, folder_id, uid);
+             CREATE INDEX idx_messages_account_id ON messages(account, id DESC);
+             CREATE INDEX idx_messages_thread ON messages(account, thread_id, sort_at DESC, id DESC);
+             CREATE INDEX idx_messages_sort ON messages(sort_at DESC, id DESC, folder_id, seen, flagged) WHERE pending_removal = 0;
+             CREATE INDEX idx_messages_account_sort ON messages(account, sort_at DESC, id DESC, folder_id, seen, flagged) WHERE pending_removal = 0;
+             CREATE INDEX idx_messages_folder_sort ON messages(folder_id, sort_at DESC, id DESC, seen, flagged) WHERE pending_removal = 0;
+             CREATE INDEX idx_messages_account_folder_sort ON messages(account, folder_id, sort_at DESC, id DESC, seen, flagged) WHERE pending_removal = 0;
+CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = OLD.id;
+  DELETE FROM thread_refs WHERE message_row_id = OLD.id;
+END;
+CREATE TRIGGER messages_bodies_delete AFTER DELETE ON messages BEGIN
+  DELETE FROM message_bodies WHERE message_id = OLD.id;
+END;",
+        )
+        .unwrap();
+    }
     conn.pragma_update(None, "user_version", target_version)
         .unwrap();
 }
 
 #[test]
-fn all_v1_through_v10_backups_restore_to_v11_with_integrity_check() {
-    for version in 1..=10 {
+fn all_v1_through_v11_backups_restore_to_v12_with_integrity_check() {
+    for version in 1..=11 {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("live.sqlite3");
         let input = dir.path().join(format!("backup-v{version}.sqlite3"));

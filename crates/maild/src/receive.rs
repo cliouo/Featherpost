@@ -45,7 +45,7 @@ use crate::mime;
 use crate::parse_guard::{ParseDisposition, ParseGuard};
 use crate::pending::{ObservedFlags, OpKind, OpState, PendingOp};
 use crate::scheduler::{InitialDelay, JitterPolicy, ScheduleError, ScheduleSpec, Scheduler};
-use crate::store::Store;
+use crate::store::{InsertOutcome, Store};
 
 /// async-imap 要求的连接：tokio 异步读写 + Debug（组合 trait 对象）。
 pub(crate) trait ImapIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug {}
@@ -4401,17 +4401,20 @@ impl SyncSession<'_> {
         }
 
         let mut start_uid: u32 = 1;
-        match (store_of(ctx), target.folder_id) {
+        let mut rebuilt_this_sync = false;
+        let is_cold_start = match (store_of(ctx), target.folder_id) {
             (Some(store), Some(folder_id)) => {
                 let record = store
                     .folder_by_name(account, &target.name)
                     .map_err(store_stage("读取文件夹游标失败"))?;
+                let cold = record.as_ref().is_none_or(|r| r.last_seen_uid.is_none());
                 if let Some(record) = record {
                     if record.uid_validity.is_some_and(|value| value != uid_validity) {
                         // UIDVALIDITY 翻转 = UID 空间已重编号，旧 UID 与新 UID 没有对应关系。
                         let removed = store
                             .rebuild_folder(folder_id, uid_validity)
                             .map_err(store_stage("重建文件夹失败"))?;
+                        rebuilt_this_sync = true;
                         self.folder_mut(&target.name).recent.reset();
                         eprintln!(
                             "[maild/receive] 账户 {account}: 文件夹 {} UIDVALIDITY 变化，重建 {removed} 行",
@@ -4421,13 +4424,18 @@ impl SyncSession<'_> {
                         start_uid = last.saturating_add(1);
                     }
                 }
+                cold
             }
             _ => {
-                if let Some(last) = self.folders.get(&target.name).and_then(|state| state.cursor) {
+                let cursor = self.folders.get(&target.name).and_then(|state| state.cursor);
+                if let Some(last) = cursor {
                     start_uid = last.saturating_add(1);
                 }
+                cursor.is_none()
             }
-        }
+        };
+        let is_live_arrival =
+            compute_is_live_arrival(target.is_primary, is_cold_start, rebuilt_this_sync);
 
         let plan = self
             .plan_fetch(session, start_uid, exists, fresh_uid_next)
@@ -4448,6 +4456,7 @@ impl SyncSession<'_> {
                     &query,
                     start_uid,
                     0,
+                    is_live_arrival,
                     &mut highest,
                     &activity,
                     receive,
@@ -4491,6 +4500,7 @@ impl SyncSession<'_> {
                             &set,
                             start_uid,
                             notify_from,
+                            is_live_arrival,
                             &mut highest,
                             &activity,
                             receive,
@@ -4507,6 +4517,7 @@ impl SyncSession<'_> {
                             uid,
                             start_uid,
                             notify_from,
+                            is_live_arrival,
                             &mut highest,
                             &activity,
                             receive,
@@ -4780,11 +4791,15 @@ impl SyncSession<'_> {
             }
         }
         let message = match found {
-            Some((message, quarantined)) => {
+            Some((mut message, quarantined)) => {
                 if let Some(store) = store_of(self.ctx) {
-                    store
-                        .insert_message(&message)
+                    let outcome = store
+                        .insert_message_returning(&message)
                         .map_err(|error| format!("按需拉取落库失败: {error}"))?;
+                    if outcome.inserted {
+                        message.thread_id = outcome.thread_id;
+                        message.thread_muted = outcome.thread_muted;
+                    }
                 }
                 if !quarantined {
                     if let Some(g) = &guard {
@@ -5273,6 +5288,7 @@ fn assemble_selective_message(
     let date_at = mime::parse_date_header(&get("Date"));
     let sort_at = mime::sort_key(date_at, received_at);
     let has_attachments = attachments.iter().any(|attachment| !attachment.inline);
+    let unsubscribe = mime::parse_unsubscribe_headers(&headers);
 
     Some(MailMessage {
         account: account.to_string(),
@@ -5307,6 +5323,8 @@ fn assemble_selective_message(
         folder: String::new(),
         folder_role: String::new(),
         thread_id: 0,
+        unsubscribe,
+        thread_muted: false,
     })
 }
 
@@ -5541,6 +5559,31 @@ fn classify_bodystructure_error(
     }
 }
 
+/// 判定当前同步批次是否为真正的「主文件夹增量实时到达」：
+/// 仅当同步目标为主文件夹、既非冷启动（已有持久化 `last_seen_uid`）又未在本轮发生 `UIDVALIDITY` 重建时为真。
+pub(crate) fn compute_is_live_arrival(
+    is_primary: bool,
+    is_cold_start: bool,
+    rebuilt_this_sync: bool,
+) -> bool {
+    is_primary && !is_cold_start && !rebuilt_this_sync
+}
+
+/// 统一落库后钩子（为 P3-PR4 的收件箱整理与静音自动归档留出单一权威入口）。
+fn on_message_stored(
+    ctx: &Context,
+    message: &MailMessage,
+    outcome: InsertOutcome,
+    is_live_arrival: bool,
+) {
+    #[cfg(test)]
+    if let Some(log) = ctx.get::<tests::TestArrivalLog>() {
+        log.record(message, outcome, is_live_arrival);
+    }
+    #[cfg(not(test))]
+    let _ = (ctx, message, outcome, is_live_arrival);
+}
+
 /// 对 `> 512 KiB` 大邮件尝试 `BODYSTRUCTURE` 选择性抓取（跳过超过 `mime.rs` 上限的大附件，
 /// 保留附件元数据）；若服务器不支持或响应异常，立即安全回退到 `BODY.PEEK[]` 且零漏信。
 #[allow(clippy::too_many_arguments)]
@@ -5553,6 +5596,7 @@ async fn fetch_oversized_and_deliver(
     uid: u32,
     start_uid: u32,
     notify_from: u32,
+    is_live_arrival: bool,
     highest: &mut u32,
     activity: &IoActivity,
     receive: &Receive,
@@ -5564,7 +5608,7 @@ async fn fetch_oversized_and_deliver(
         .await
     {
         SelectiveAttempt::Delivered(boxed) => {
-            let message = *boxed;
+            let mut message = *boxed;
             *highest = (*highest).max(uid);
             if !state.recent.insert(uid) {
                 return Ok(());
@@ -5577,8 +5621,15 @@ async fn fetch_oversized_and_deliver(
                     .await;
                 if decision == FilterDecision::Accept {
                     let committed = match store_of(ctx) {
-                        Some(store) => match store.insert_message(&message) {
-                            Ok(_) => true,
+                        Some(store) => match store.insert_message_returning(&message) {
+                            Ok(outcome) => {
+                                if outcome.inserted {
+                                    message.thread_id = outcome.thread_id;
+                                    message.thread_muted = outcome.thread_muted;
+                                }
+                                on_message_stored(ctx, &message, outcome, is_live_arrival);
+                                true
+                            }
                             Err(error) => {
                                 crate::diag_log::emit_line(&format!(
                                     "[maild/receive] 账户 {account}: 主文件夹落库失败: {error}"
@@ -5593,9 +5644,15 @@ async fn fetch_oversized_and_deliver(
                     }
                 }
             } else if let Some(store) = store_of(ctx) {
-                match store.insert_message(&message) {
-                    Ok(true) => emit_folder_mailbox_changed(ctx, account, &target.name),
-                    Ok(false) => {}
+                match store.insert_message_returning(&message) {
+                    Ok(outcome) => {
+                        if outcome.inserted {
+                            message.thread_id = outcome.thread_id;
+                            message.thread_muted = outcome.thread_muted;
+                            emit_folder_mailbox_changed(ctx, account, &target.name);
+                        }
+                        on_message_stored(ctx, &message, outcome, is_live_arrival);
+                    }
                     Err(error) => {
                         crate::diag_log::emit_line(&format!(
                             "[maild/receive] 账户 {account}: 次级文件夹选择性落库失败: {error}"
@@ -5616,6 +5673,7 @@ async fn fetch_oversized_and_deliver(
                 &set,
                 start_uid,
                 notify_from,
+                is_live_arrival,
                 highest,
                 activity,
                 receive,
@@ -5630,6 +5688,7 @@ fn flush_silent_batch(
     ctx: &Context,
     account: &str,
     folder: &str,
+    is_live_arrival: bool,
     batch: &mut Vec<MailMessage>,
 ) -> usize {
     if batch.is_empty() {
@@ -5638,8 +5697,15 @@ fn flush_silent_batch(
     let mut inserted = 0;
     if let Some(store) = store_of(ctx) {
         match store.insert_messages_batch(batch) {
-            Ok(count) => {
-                inserted = count;
+            Ok(outcomes) => {
+                for (msg, outcome) in batch.iter_mut().zip(outcomes) {
+                    if outcome.inserted {
+                        inserted += 1;
+                        msg.thread_id = outcome.thread_id;
+                        msg.thread_muted = outcome.thread_muted;
+                    }
+                    on_message_stored(ctx, msg, outcome, is_live_arrival);
+                }
                 if inserted > 0 {
                     emit_folder_mailbox_changed(ctx, account, folder);
                 }
@@ -5669,6 +5735,7 @@ async fn fetch_and_deliver(
     uid_set: &str,
     start_uid: u32,
     notify_from: u32,
+    is_live_arrival: bool,
     highest: &mut u32,
     activity: &IoActivity,
     receive: &Receive,
@@ -5690,14 +5757,14 @@ async fn fetch_and_deliver(
     while let Some(fetch) = match with_inactivity_timeout(activity, receive, data_timeout, fetches.next()).await {
         Ok(item) => item,
         Err(abort) => {
-            flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
+            flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
             return Err(fixed(AccountDetailCode::SyncFailed, "FETCH 流超时")(abort));
         }
     } {
         let fetch = match fetch {
             Ok(fetch) => fetch,
             Err(error) => {
-                flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
+                flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
                 return Err(sync_stage("FETCH 流出错")(error));
             }
         };
@@ -5731,7 +5798,7 @@ async fn fetch_and_deliver(
         apply_flags(&mut message, &fetch);
 
         if target.is_primary && uid >= notify_from {
-            flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
+            flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
             // `mail/received` waterfall 过滤链：绝不跨 `.await` 持有 SQLite 写事务（P1-10）。
             let decision = ctx
                 .waterfall::<MailReceived, _>(message.clone(), |_m| {
@@ -5742,8 +5809,15 @@ async fn fetch_and_deliver(
                 // 严格事件顺序不变量（P1-10）：先完成 SQLite 提交，再发出 `MailFiltered`，
                 // 避免前端收到 `message/received` 后立刻 `getMessage` 遇到 404。
                 let committed = match store_of(ctx) {
-                    Some(store) => match store.insert_message(&message) {
-                        Ok(_) => true,
+                    Some(store) => match store.insert_message_returning(&message) {
+                        Ok(outcome) => {
+                            if outcome.inserted {
+                                message.thread_id = outcome.thread_id;
+                                message.thread_muted = outcome.thread_muted;
+                            }
+                            on_message_stored(ctx, &message, outcome, is_live_arrival);
+                            true
+                        }
                         Err(error) => {
                             crate::diag_log::emit_line(&format!(
                                 "[maild/receive] 账户 {account}: 主文件夹落库失败: {error}"
@@ -5772,11 +5846,11 @@ async fn fetch_and_deliver(
             }
             silent_batch.push(message);
             if silent_batch.len() >= SILENT_INSERT_BATCH_SIZE {
-                flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
+                flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
             }
         }
     }
-    flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
+    flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
     Ok(())
 }
 
@@ -5846,6 +5920,9 @@ pub fn parse_message_at(account: &str, uid: &str, raw: &[u8], received_at: u64) 
     let sort_at = mime::sort_key(date_at, received_at);
     let attachments = parts.attachments;
     let has_attachments = attachments.iter().any(|attachment| !attachment.inline);
+    let unsubscribe = parsed
+        .as_ref()
+        .and_then(|mail| mime::parse_unsubscribe_headers(&mail.headers));
 
     MailMessage {
         account: account.to_string(),
@@ -5884,6 +5961,8 @@ pub fn parse_message_at(account: &str, uid: &str, raw: &[u8], received_at: u64) 
         folder_role: String::new(),
         // 线程由 store 在落库时归并：它要查库里已有的边，解析阶段判定不了。
         thread_id: 0,
+        unsubscribe,
+        thread_muted: false,
     }
 }
 
@@ -5911,6 +5990,7 @@ fn parse_degraded_depth_exceeded_at(
     let sort_at = mime::sort_key(date_at, received_at);
     let attachments = vec![raw_fallback_attachment(raw)];
     let has_attachments = degraded_top_level_has_attachment(&get("Content-Disposition"));
+    let unsubscribe = mime::parse_unsubscribe_headers(&headers);
 
     MailMessage {
         account: account.to_string(),
@@ -5945,6 +6025,8 @@ fn parse_degraded_depth_exceeded_at(
         folder: String::new(),
         folder_role: String::new(),
         thread_id: 0,
+        unsubscribe,
+        thread_muted: false,
     }
 }
 
@@ -6001,6 +6083,8 @@ pub fn parse_quarantined_message_at(
         folder: String::new(),
         folder_role: String::new(),
         thread_id: 0,
+        unsubscribe: None,
+        thread_muted: false,
     }
 }
 
@@ -6221,10 +6305,12 @@ async fn provider_drain(
     let store = ctx
         .get::<Store>()
         .ok_or_else(|| ReceiveError::new(AccountDetailCode::Internal, "store 服务未装配"))?;
-    let mut since = store
+    let initial_since = store
         .max_numeric_uid(&spec.account)
         .map_err(store_stage("游标查询失败"))?
         .unwrap_or(0);
+    let is_live_arrival = initial_since > 0;
+    let mut since = initial_since;
 
     receive.set_state(ctx, AccountStateKind::Online);
     receive.set_online(true);
@@ -6251,7 +6337,7 @@ async fn provider_drain(
             return Ok(delivered);
         }
         let batch_len = messages.len() as u64;
-        for msg in messages {
+        for mut msg in messages {
             if let Ok(uid) = msg.uid.parse::<u64>() {
                 since = since.max(uid);
             }
@@ -6263,8 +6349,15 @@ async fn provider_drain(
                 .await;
             if decision == FilterDecision::Accept {
                 let committed = match store_of(ctx) {
-                    Some(store) => match store.insert_message(&msg) {
-                        Ok(_) => true,
+                    Some(store) => match store.insert_message_returning(&msg) {
+                        Ok(outcome) => {
+                            if outcome.inserted {
+                                msg.thread_id = outcome.thread_id;
+                                msg.thread_muted = outcome.thread_muted;
+                            }
+                            on_message_stored(ctx, &msg, outcome, is_live_arrival);
+                            true
+                        }
                         Err(error) => {
                             crate::diag_log::emit_line(&format!(
                                 "[maild/receive] 账户 {}: 委托收信落库失败: {error}",
@@ -6380,6 +6473,47 @@ fn sanitize_detail_owned(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct TestArrivalRecord {
+        pub(super) account: String,
+        pub(super) folder: String,
+        pub(super) uid: String,
+        pub(super) is_live_arrival: bool,
+        pub(super) outcome: InsertOutcome,
+    }
+
+    #[derive(Default)]
+    pub(super) struct TestArrivalLog {
+        entries: Mutex<Vec<TestArrivalRecord>>,
+    }
+
+    impl Service for TestArrivalLog {
+        fn name(&self) -> &'static str {
+            "receive.test_arrival_log"
+        }
+    }
+
+    impl TestArrivalLog {
+        pub(super) fn record(
+            &self,
+            message: &MailMessage,
+            outcome: InsertOutcome,
+            is_live_arrival: bool,
+        ) {
+            self.entries.lock().unwrap().push(TestArrivalRecord {
+                account: message.account.clone(),
+                folder: message.folder.clone(),
+                uid: message.uid.clone(),
+                is_live_arrival,
+                outcome,
+            });
+        }
+
+        pub(super) fn snapshot(&self) -> Vec<TestArrivalRecord> {
+            self.entries.lock().unwrap().clone()
+        }
+    }
 
     #[test]
     fn recent_uids_stay_bounded_and_reject_replays() {
@@ -7898,7 +8032,7 @@ mod tests {
 
         // 1. Empty batch -> 0 inserted, 0 events.
         let mut batch = Vec::new();
-        assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", &mut batch), 0);
+        assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", false, &mut batch), 0);
         assert!(events.lock().unwrap().is_empty());
 
         // 2. Fresh messages -> inserted == 2, emits 1 folder event and clears batch.
@@ -7911,7 +8045,7 @@ mod tests {
         };
         batch.push(mk("101"));
         batch.push(mk("102"));
-        assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", &mut batch), 2);
+        assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", false, &mut batch), 2);
         assert!(batch.is_empty());
         {
             let recorded = events.lock().unwrap();
@@ -7924,7 +8058,7 @@ mod tests {
         // 3. All duplicates -> inserted == 0, emits nothing and clears batch.
         batch.push(mk("101"));
         batch.push(mk("102"));
-        assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", &mut batch), 0);
+        assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", false, &mut batch), 0);
         assert!(batch.is_empty());
         assert_eq!(events.lock().unwrap().len(), 1);
     }
@@ -7975,5 +8109,432 @@ Content-Disposition: inline\r\n\
 \r\n\
 hello\r\n";
         assert!(!parse_quarantined_message_at("acc", "5", top_inline, 1_700_000_000).has_attachments);
+    }
+
+    #[test]
+    fn unsubscribe_headers_wired_across_normal_selective_degraded_and_skipped_in_quarantined() {
+        let raw = b"From: news@example.com\r\n\
+To: user@example.test\r\n\
+Subject: Weekly Digest\r\n\
+List-Unsubscribe: <https://unsub.example.com/u/1>, <mailto:unsub@example.com?subject=Stop>\r\n\
+List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Hello newsletter\r\n";
+        let expected = Some(mime::UnsubscribeMeta {
+            https_url: "https://unsub.example.com/u/1".into(),
+            mailto_uri: "mailto:unsub@example.com?subject=Stop".into(),
+            one_click: true,
+        });
+
+        // 1. Normal path (`parse_message_at`)
+        let normal = parse_message_at("acc", "1", raw, 1_700_000_000);
+        assert_eq!(normal.unsubscribe, expected);
+
+        // 2. Selective path (`assemble_selective_message`)
+        let mut sections = HashMap::new();
+        sections.insert(vec![1], b"Hello newsletter".to_vec());
+        let plan = SelectiveFetchPlan {
+            parts: vec![SelectivePartPlan {
+                part_index: 0,
+                section: vec![1],
+                content_type: "text/plain".into(),
+                charset: "utf-8".into(),
+                transfer_encoding: "7bit".into(),
+                role: SelectivePartRole::BodyText,
+            }],
+        };
+        let selective =
+            assemble_selective_message("acc", 2, 1_700_000_000, raw, &plan, &sections).unwrap();
+        assert_eq!(selective.unsubscribe, expected);
+
+        // 3. Degraded depth-exceeded path (`parse_degraded_depth_exceeded_at`)
+        let degraded = parse_degraded_depth_exceeded_at("acc", "3", raw, 1_700_000_000);
+        assert_eq!(degraded.unsubscribe, expected);
+
+        // 4. Quarantined path (`parse_quarantined_message_at`) MUST stay `None`
+        let quarantined = parse_quarantined_message_at("acc", "4", raw, 1_700_000_000);
+        assert_eq!(quarantined.unsubscribe, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_folder_tracks_cold_start_rebuilt_this_sync_and_live_arrival_with_mute_backfill() {
+        assert!(!compute_is_live_arrival(true, true, false));
+        assert!(!compute_is_live_arrival(true, false, true));
+        assert!(!compute_is_live_arrival(false, false, false));
+        assert!(compute_is_live_arrival(true, false, false));
+
+        #[derive(Clone)]
+        struct MockMsg {
+            uid: u32,
+            raw: Vec<u8>,
+        }
+        struct MockMailbox {
+            uid_validity: u32,
+            messages: Vec<MockMsg>,
+        }
+
+        let mk_raw = |msg_id: &str, in_reply_to: &str, subject: &str| -> Vec<u8> {
+            let mut s = format!(
+                "From: sender@example.test\r\nTo: me@example.test\r\nSubject: {subject}\r\nMessage-ID: <{msg_id}>\r\n"
+            );
+            if !in_reply_to.is_empty() {
+                s.push_str(&format!("In-Reply-To: <{in_reply_to}>\r\nReferences: <{in_reply_to}>\r\n"));
+            }
+            s.push_str("\r\nHello body\r\n");
+            s.into_bytes()
+        };
+
+        // Start with 3 messages (<= 200 cold start limit!) in INBOX.
+        let mailbox = Arc::new(Mutex::new(MockMailbox {
+            uid_validity: 100,
+            messages: vec![
+                MockMsg { uid: 1, raw: mk_raw("m1@example.test", "", "cold-1") },
+                MockMsg { uid: 2, raw: mk_raw("m2@example.test", "", "cold-2") },
+                MockMsg { uid: 3, raw: mk_raw("m3@example.test", "", "cold-3") },
+            ],
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_mailbox = Arc::clone(&mailbox);
+        let server_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut r = tokio::io::BufReader::new(r);
+            w.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n").await.unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let tag = parts[0];
+                let cmd = parts[1].to_ascii_uppercase();
+                match cmd.as_str() {
+                    "CAPABILITY" => {
+                        w.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "LOGIN" => {
+                        w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "SELECT" => {
+                        let (exists, uid_next, uv) = {
+                            let mb = server_mailbox.lock().unwrap();
+                            (
+                                mb.messages.len(),
+                                mb.messages.iter().map(|m| m.uid).max().unwrap_or(0) + 1,
+                                mb.uid_validity,
+                            )
+                        };
+                        w.write_all(
+                            format!(
+                                "* {exists} EXISTS\r\n\
+                                 * OK [UIDVALIDITY {uv}] ok\r\n\
+                                 * OK [UIDNEXT {uid_next}] ok\r\n\
+                                 {tag} OK [READ-WRITE] SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "UID" if parts.get(2).map(|s| s.to_ascii_uppercase()).as_deref() == Some("FETCH") => {
+                        let range = parts.get(3).copied().unwrap_or("1:*");
+                        let upper = trimmed.to_ascii_uppercase();
+                        let want_body = upper.contains("BODY.PEEK[]");
+                        let want_flags_only = upper.contains("FLAGS") && !want_body;
+                        let msgs = {
+                            let mb = server_mailbox.lock().unwrap();
+                            mb.messages.clone()
+                        };
+                        let matching: Vec<(usize, &MockMsg)> = msgs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| {
+                                if let Some((start_s, end_s)) = range.split_once(':') {
+                                    let start: u32 = start_s.parse().unwrap_or(1);
+                                    let end: u32 = if end_s == "*" {
+                                        u32::MAX
+                                    } else {
+                                        end_s.parse().unwrap_or(u32::MAX)
+                                    };
+                                    m.uid >= start && m.uid <= end
+                                } else {
+                                    range
+                                        .split(',')
+                                        .filter_map(|s| s.parse::<u32>().ok())
+                                        .any(|u| u == m.uid)
+                                }
+                            })
+                            .collect();
+                        for (idx, m) in matching {
+                            let seq = idx + 1;
+                            if want_body {
+                                let header = format!(
+                                    "* {seq} FETCH (UID {} FLAGS () BODY[] {{{}}}\r\n",
+                                    m.uid,
+                                    m.raw.len()
+                                );
+                                w.write_all(header.as_bytes()).await.unwrap();
+                                w.write_all(&m.raw).await.unwrap();
+                                w.write_all(b")\r\n").await.unwrap();
+                            } else if want_flags_only {
+                                w.write_all(
+                                    format!("* {seq} FETCH (UID {} FLAGS ())\r\n", m.uid).as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            } else {
+                                w.write_all(
+                                    format!(
+                                        "* {seq} FETCH (UID {} RFC822.SIZE {})\r\n",
+                                        m.uid,
+                                        m.raw.len()
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                        }
+                        w.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "LOGOUT" => {
+                        w.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                    _ => {
+                        w.write_all(format!("{tag} OK\r\n").as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        let inbox_id = store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        ctx.provide::<Store>(Arc::clone(&store));
+        let arrival_log = Arc::new(TestArrivalLog::default());
+        ctx.provide::<TestArrivalLog>(Arc::clone(&arrival_log));
+
+        let filtered_seen = Arc::new(Mutex::new(Vec::<(String, i64, bool)>::new()));
+        let filtered_seen_c = Arc::clone(&filtered_seen);
+        let _filtered_listener = ctx.on_emit::<MailFiltered>(move |msg| {
+            filtered_seen_c
+                .lock()
+                .unwrap()
+                .push((msg.uid, msg.thread_id, msg.thread_muted));
+        });
+
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let activity = IoActivity::new();
+        let io: Conn = Box::new(ActivityIo {
+            inner: Box::new(stream),
+            activity: Arc::clone(&activity),
+        });
+        let client = Client::new(io);
+        let mut session = client.login("u", "p").await.map_err(|(e, _)| e).unwrap();
+        let receive = Receive::new("acc");
+        let target = SyncTarget {
+            name: "INBOX".into(),
+            display_name: "INBOX".into(),
+            role: Some(FolderRole::Inbox),
+            folder_id: Some(inbox_id),
+            is_primary: true,
+        };
+        let mut sync_ctx = SyncSession {
+            account: "acc",
+            ctx: &ctx,
+            receive: &receive,
+            activity,
+            capabilities: ServerCapabilities::default(),
+            selected: None,
+            folders: HashMap::new(),
+            initial_sync_limit: DEFAULT_INITIAL_SYNC_LIMIT,
+            secondary_sweep_done: false,
+        };
+
+        // 1. Cold start (<= 200 messages, 3 messages): MUST have `is_live_arrival == false`.
+        sync_ctx.sync_folder(&mut session, &target).await.unwrap();
+        let after_cold = arrival_log.snapshot();
+        assert_eq!(after_cold.len(), 3);
+        for rec in &after_cold {
+            assert!(!rec.is_live_arrival, "cold start <= 200 msgs must NOT be live arrival: {rec:?}");
+            assert!(rec.outcome.inserted);
+            assert!(!rec.outcome.thread_muted);
+        }
+
+        // Mute thread of UID 1 (`m1@example.test`).
+        assert!(store.mute_thread("acc", "INBOX", "1", 1000).unwrap().found);
+
+        // 2. Incremental arrival (UID 4 replying to muted `m1@example.test`):
+        //    MUST have `is_live_arrival == true`, `outcome.inserted == true`, `outcome.thread_muted == true`,
+        //    and `MailFiltered` carries backfilled `thread_id > 0` and `thread_muted == true`!
+        {
+            let mut mb = mailbox.lock().unwrap();
+            mb.messages.push(MockMsg {
+                uid: 4,
+                raw: mk_raw("m4@example.test", "m1@example.test", "live-muted-reply"),
+            });
+        }
+        sync_ctx.sync_folder(&mut session, &target).await.unwrap();
+        let after_inc = arrival_log.snapshot();
+        assert_eq!(after_inc.len(), 4);
+        let live_rec = &after_inc[3];
+        assert_eq!(live_rec.uid, "4");
+        assert!(live_rec.is_live_arrival, "incremental arrival must be live arrival");
+        assert!(live_rec.outcome.inserted);
+        assert!(live_rec.outcome.thread_muted);
+        assert!(live_rec.outcome.thread_id > 0);
+        let filtered_4 = filtered_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(uid, _, _)| uid == "4")
+            .cloned()
+            .expect("UID 4 should emit MailFiltered");
+        assert_eq!(filtered_4.1, live_rec.outcome.thread_id);
+        assert!(filtered_4.2, "MailFiltered must backfill thread_muted = true");
+
+        // 3. UIDVALIDITY flip (`100 -> 200`): triggers `rebuild_folder` -> `rebuilt_this_sync == true`
+        //    so `is_live_arrival == false`, while muted thread reply STILL has `outcome.thread_muted == true`!
+        {
+            let mut mb = mailbox.lock().unwrap();
+            mb.uid_validity = 200;
+            mb.messages = vec![
+                MockMsg {
+                    uid: 10,
+                    raw: mk_raw("m5@example.test", "m4@example.test", "after-uv-flip"),
+                },
+            ];
+        }
+        // Clear `selected` so `ensure_selected` issues a fresh SELECT seeing the new UIDVALIDITY.
+        sync_ctx.selected = None;
+        sync_ctx.sync_folder(&mut session, &target).await.unwrap();
+        let after_rebuild = arrival_log.snapshot();
+        assert_eq!(after_rebuild.len(), 5);
+        let rebuild_rec = &after_rebuild[4];
+        assert_eq!(rebuild_rec.uid, "10");
+        assert!(
+            !rebuild_rec.is_live_arrival,
+            "UIDVALIDITY rebuild sync must keep is_live_arrival == false"
+        );
+        assert!(rebuild_rec.outcome.inserted);
+        assert!(
+            rebuild_rec.outcome.thread_muted,
+            "muted_thread_refs must survive rebuild_folder and catch new reply"
+        );
+
+        // 4. Subsequent incremental arrival after rebuild completes: `is_live_arrival == true`!
+        {
+            let mut mb = mailbox.lock().unwrap();
+            mb.messages.push(MockMsg {
+                uid: 11,
+                raw: mk_raw("m6@example.test", "", "live-after-rebuild"),
+            });
+        }
+        sync_ctx.sync_folder(&mut session, &target).await.unwrap();
+        let after_post = arrival_log.snapshot();
+        assert_eq!(after_post.len(), 6);
+        let post_rec = &after_post[5];
+        assert_eq!(post_rec.uid, "11");
+        assert!(post_rec.is_live_arrival, "post-rebuild incremental arrival must be live");
+        assert!(post_rec.outcome.inserted);
+        assert!(!post_rec.outcome.thread_muted);
+
+        let _ = session.logout().await;
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_drain_tracks_initial_vs_incremental_live_arrival() {
+        let (ctx, endpoint, mut frames) = provider_context();
+        let arrival_log = Arc::new(TestArrivalLog::default());
+        ctx.provide::<TestArrivalLog>(Arc::clone(&arrival_log));
+
+        let responder = tokio::spawn(async move {
+            // 1st drain: initial_since == 0 -> returns UID 10
+            let frame1 = frames.recv().await.unwrap();
+            let v1: serde_json::Value = serde_json::from_str(&frame1).unwrap();
+            let id1 = v1["id"].to_string();
+            assert_eq!(v1["params"]["since_uid"], "0");
+            assert!(endpoint.calls().route(
+                id1.trim_matches('"'),
+                crate::provider::ProviderReply::Ok(serde_json::json!({
+                    "messages": [{
+                        "uid": "10",
+                        "sender": "s@example.test",
+                        "subject": "initial",
+                        "body": "hello",
+                        "received_at": 1_700_000_000u64,
+                        "message_id": "<p10@example.test>"
+                    }]
+                })),
+            ));
+
+            // 2nd drain: initial_since == 10 -> returns UID 11
+            let frame2 = frames.recv().await.unwrap();
+            let v2: serde_json::Value = serde_json::from_str(&frame2).unwrap();
+            let id2 = v2["id"].to_string();
+            assert_eq!(v2["params"]["since_uid"], "10");
+            assert!(endpoint.calls().route(
+                id2.trim_matches('"'),
+                crate::provider::ProviderReply::Ok(serde_json::json!({
+                    "messages": [{
+                        "uid": "11",
+                        "sender": "s@example.test",
+                        "subject": "incremental",
+                        "body": "world",
+                        "received_at": 1_700_000_010u64,
+                        "message_id": "<p11@example.test>"
+                    }]
+                })),
+            ));
+        });
+
+        let receive = Receive::new("acc");
+        let n1 = provider_drain(&provider_spec(), &ctx, &receive)
+            .await
+            .unwrap();
+        assert_eq!(n1, 1);
+
+        let n2 = provider_drain(&provider_spec(), &ctx, &receive)
+            .await
+            .unwrap();
+        assert_eq!(n2, 1);
+
+        responder.await.unwrap();
+        let records = arrival_log.snapshot();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].uid, "10");
+        assert!(
+            !records[0].is_live_arrival,
+            "initial provider drain (since=0) must keep is_live_arrival == false"
+        );
+        assert!(records[0].outcome.inserted);
+        assert_eq!(records[1].uid, "11");
+        assert!(
+            records[1].is_live_arrival,
+            "incremental provider drain (since>0) must set is_live_arrival == true"
+        );
+        assert!(records[1].outcome.inserted);
     }
 }

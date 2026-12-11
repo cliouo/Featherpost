@@ -74,6 +74,42 @@ pub struct StoreMetrics {
     pub stored_attachment_bytes: u64,
 }
 
+/// 单封消息落库结果（v0.6 P3-PR2）：调用方据此获取权威的 `inserted`、`thread_id` 与 `thread_muted`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InsertOutcome {
+    pub inserted: bool,
+    pub row_id: i64,
+    pub folder_id: i64,
+    pub thread_id: i64,
+    pub thread_muted: bool,
+}
+
+/// 单条静音线程写入 `muted_thread_refs` 的引用上限（保留首条根引用与最新若干引用）。
+pub const MAX_MUTED_REFS_PER_THREAD: usize = 128;
+
+/// [`Store::mute_thread`] 的返回结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MuteThreadOutcome {
+    /// 是否找到可见目标消息。
+    pub found: bool,
+    /// 目标消息所属线程 id（原为 0 时已先补算 `assign_thread`）。
+    pub thread_id: i64,
+    /// 本次写入/更新的 `muted_thread_refs` 引用数。
+    pub muted_ref_count: usize,
+    /// 该线程当前仍位于收件箱（`role = 'inbox'`）且可见的 `(folder, uid)` 列表，供调用方按需归档。
+    pub inbox_messages: Vec<(String, String)>,
+}
+
+/// [`Store::lookup_unsubscribe_target`] / [`Store::get_unsubscribe_target`] 返回的退订目标。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnsubscribeTarget {
+    pub message_id: i64,
+    pub https_url: String,
+    pub mailto_uri: String,
+    pub one_click: bool,
+    pub unsubscribed_at: Option<u64>,
+}
+
 /// 写连接与 2 个只读 WAL 连接共享 1,024 KiB 总页缓存预算（512 + 2 × 256 = 1,024 KiB）。
 const RO_READER_COUNT: usize = 2;
 const WRITER_CACHE_KIB: i64 = 512;
@@ -251,22 +287,33 @@ const MESSAGE_COLUMNS: &str = "m.uid, m.account, m.sender, m.recipient, m.subjec
      COALESCE(b.body, ''), m.received_at, m.message_id, m.in_reply_to, m.reference_ids, \
      m.cc, m.bcc, m.reply_to, m.date_at, m.sort_at, m.snippet, m.has_attachments, \
      m.seen, m.flagged, m.answered, m.deleted, COALESCE(f.name, ''), COALESCE(f.role, ''), \
-     m.thread_id";
+     m.thread_id, \
+     EXISTS(SELECT 1 FROM thread_refs tr \
+            JOIN muted_thread_refs tm ON tm.account = tr.account AND tm.ref_id = tr.ref_id \
+            WHERE tr.account = m.account AND tr.message_row_id = m.id)";
 
 /// 单文件夹点查列（已预解析 `folder_id` / `name` / `role`，无需 `LEFT JOIN folders`）。
 const MESSAGE_DETAIL_BY_FOLDER_ID_SQL: &str = "SELECT \
      m.id, m.uid, m.account, m.sender, m.recipient, m.subject, COALESCE(b.body, ''), \
      m.received_at, m.message_id, m.in_reply_to, m.reference_ids, m.cc, m.bcc, m.reply_to, \
      m.date_at, m.sort_at, m.snippet, m.has_attachments, m.seen, m.flagged, m.answered, \
-     m.deleted, m.thread_id, COALESCE(b.body_html, '') \
+     m.deleted, m.thread_id, COALESCE(b.body_html, ''), \
+     EXISTS(SELECT 1 FROM thread_refs tr \
+            JOIN muted_thread_refs tm ON tm.account = tr.account AND tm.ref_id = tr.ref_id \
+            WHERE tr.account = m.account AND tr.message_row_id = m.id), \
+     COALESCE(u.https_url, ''), COALESCE(u.mailto_uri, ''), COALESCE(u.one_click, 0) \
      FROM messages m \
      LEFT JOIN message_bodies b ON b.message_id = m.id \
+     LEFT JOIN message_unsubscribe u ON u.message_id = m.id \
      WHERE m.account = ?1 AND m.folder_id = ?2 AND m.uid = ?3 AND m.pending_removal = 0";
 
 /// `MessageSummary` 的读取列。
 const SUMMARY_COLUMNS: &str = "m.uid, m.account, m.sender, m.recipient, m.subject, \
      m.received_at, m.date_at, m.sort_at, m.snippet, m.has_attachments, m.seen, m.flagged, \
-     m.answered, m.deleted, COALESCE(f.name, ''), COALESCE(f.role, ''), m.thread_id";
+     m.answered, m.deleted, COALESCE(f.name, ''), COALESCE(f.role, ''), m.thread_id, \
+     EXISTS(SELECT 1 FROM thread_refs tr \
+            JOIN muted_thread_refs tm ON tm.account = tr.account AND tm.ref_id = tr.ref_id \
+            WHERE tr.account = m.account AND tr.message_row_id = m.id)";
 
 /// 列表排序：可信发信时间在前，同秒时以落库序稳定（ADR-0025 决策 3）。
 const MESSAGE_ORDER: &str = "ORDER BY m.sort_at DESC, m.id DESC";
@@ -341,9 +388,11 @@ fn decode_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessage> 
         folder: row.get(21)?,
         folder_role: row.get(22)?,
         thread_id: row.get(23)?,
-        // 只有 `get_message` 选取 body_html 与附件；列表路径保持轻量。
+        // 只有 `get_message` 选取 body_html、退订元数据与附件；列表路径保持轻量。
         body_html: String::new(),
         attachments: Vec::new(),
+        unsubscribe: None,
+        thread_muted: row.get(24)?,
     })
 }
 
@@ -366,6 +415,7 @@ fn decode_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummar
         folder: row.get(14)?,
         folder_role: row.get(15)?,
         thread_id: row.get(16)?,
+        thread_muted: row.get(17)?,
     })
 }
 
@@ -734,6 +784,17 @@ fn decode_message_detail_row(
     folder_role: &str,
 ) -> rusqlite::Result<(i64, MailMessage)> {
     let row_id: i64 = row.get(0)?;
+    let thread_muted: bool = row.get(24)?;
+    let unsub_https: String = row.get(25)?;
+    let unsub_mailto: String = row.get(26)?;
+    let unsub_one_click: bool = row.get(27)?;
+    let unsubscribe = (!unsub_https.is_empty() || !unsub_mailto.is_empty()).then_some(
+        mime::UnsubscribeMeta {
+            https_url: unsub_https,
+            mailto_uri: unsub_mailto,
+            one_click: unsub_one_click,
+        },
+    );
     let message = MailMessage {
         uid: row.get(1)?,
         account: row.get(2)?,
@@ -761,6 +822,8 @@ fn decode_message_detail_row(
         thread_id: row.get(22)?,
         body_html: row.get(23)?,
         attachments: Vec::new(),
+        unsubscribe,
+        thread_muted,
     };
     Ok((row_id, message))
 }
@@ -1053,6 +1116,15 @@ fn assign_thread(
     msg: &MailMessage,
 ) -> Result<i64, rusqlite::Error> {
     let refs = thread_ref_ids(&msg.message_id, &msg.in_reply_to, &msg.references);
+    assign_thread_with_refs(conn, account, row_id, &refs)
+}
+
+fn assign_thread_with_refs(
+    conn: &Connection,
+    account: &str,
+    row_id: i64,
+    refs: &[String],
+) -> Result<i64, rusqlite::Error> {
     let mut threads: Vec<i64> = Vec::new();
     if !refs.is_empty() {
         let mut stmt = conn.prepare_cached(
@@ -1060,7 +1132,7 @@ fn assign_thread(
              JOIN messages m ON m.id = r.message_row_id
              WHERE r.account = ?1 AND r.ref_id = ?2 AND m.thread_id != 0 AND m.id != ?3",
         )?;
-        for id in &refs {
+        for id in refs {
             let rows = stmt.query_map(params![account, id, row_id], |row| row.get::<_, i64>(0))?;
             for thread in rows {
                 let thread = thread?;
@@ -1087,19 +1159,19 @@ fn assign_thread(
             "INSERT OR IGNORE INTO thread_refs (account, ref_id, message_row_id)
              VALUES (?1, ?2, ?3)",
         )?;
-        for id in &refs {
+        for id in refs {
             ref_stmt.execute(params![account, id, row_id])?;
         }
     }
     Ok(thread_id)
 }
 
-/// 在既有 IMMEDIATE 事务内写入单条消息元数据、`message_bodies`、FTS5、线程与附件。
+/// 在既有 IMMEDIATE 事务内写入单条消息元数据、`message_bodies`、FTS5、线程、静音传播、退订元数据与附件。
 fn insert_message_in_tx(
     tx: &Connection,
     folder_id: i64,
     msg: &MailMessage,
-) -> Result<bool, rusqlite::Error> {
+) -> Result<InsertOutcome, rusqlite::Error> {
     let sort_at = mime::sort_key(msg.date_at, msg.received_at);
     let inserted = tx
         .prepare_cached(
@@ -1136,39 +1208,99 @@ fn insert_message_in_tx(
             msg.bcc,
             msg.reply_to,
         ])?;
-    if inserted > 0 {
-        let row_id = tx.last_insert_rowid();
-        tx.prepare_cached(
-            "INSERT INTO message_bodies (message_id, body, body_html)
-             VALUES (?1, ?2, ?3)",
-        )?
-        .execute(params![row_id, msg.body, msg.body_html])?;
-        index_message(tx, row_id, msg)?;
-        assign_thread(tx, &msg.account, row_id, msg)?;
-        if !msg.attachments.is_empty() {
-            let mut att_stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO attachments
-                   (account, folder_id, uid, part_index, filename, mime_type, content_id,
-                    inline, size, content)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?;
-            for attachment in &msg.attachments {
-                att_stmt.execute(params![
-                    msg.account,
-                    folder_id,
-                    msg.uid,
-                    attachment.part_index,
-                    attachment.filename,
-                    attachment.mime_type,
-                    attachment.content_id,
-                    attachment.inline,
-                    attachment.size as i64,
-                    attachment.content,
-                ])?;
+    if inserted == 0 {
+        return Ok(InsertOutcome {
+            inserted: false,
+            row_id: 0,
+            folder_id,
+            thread_id: 0,
+            thread_muted: false,
+        });
+    }
+
+    let row_id = tx.last_insert_rowid();
+    tx.prepare_cached(
+        "INSERT INTO message_bodies (message_id, body, body_html)
+         VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![row_id, msg.body, msg.body_html])?;
+    index_message(tx, row_id, msg)?;
+    let refs = thread_ref_ids(&msg.message_id, &msg.in_reply_to, &msg.references);
+    let thread_id = assign_thread_with_refs(tx, &msg.account, row_id, &refs)?;
+
+    let mut matched_muted_at: Option<i64> = None;
+    if !refs.is_empty() {
+        let mut mute_stmt = tx.prepare_cached(
+            "SELECT muted_at FROM muted_thread_refs WHERE account = ?1 AND ref_id = ?2 LIMIT 1",
+        )?;
+        for ref_id in &refs {
+            if let Some(at) = mute_stmt
+                .query_row(params![msg.account, ref_id], |row| row.get::<_, i64>(0))
+                .optional()?
+            {
+                matched_muted_at = Some(at);
+                break;
             }
         }
     }
-    Ok(inserted > 0)
+    let thread_muted = matched_muted_at.is_some();
+    if let Some(muted_at) = matched_muted_at {
+        // 命中静音线程时，将本消息的全部引用（含自身 Message-ID）同步写入 `muted_thread_refs`，
+        // 确保后续仅引用本消息 `In-Reply-To` 的回复及乱序桥接合并后的兄弟回复均保持静音。
+        let mut propagate_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO muted_thread_refs (account, ref_id, muted_at)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        let safe_muted_at = muted_at.max(0);
+        for ref_id in &refs {
+            propagate_stmt.execute(params![msg.account, ref_id, safe_muted_at])?;
+        }
+    }
+
+    if let Some(unsub) = msg.unsubscribe.as_ref().filter(|u| !u.is_empty()) {
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO message_unsubscribe
+               (message_id, https_url, mailto_uri, one_click)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![
+            row_id,
+            unsub.https_url,
+            unsub.mailto_uri,
+            i64::from(unsub.one_click),
+        ])?;
+    }
+
+    if !msg.attachments.is_empty() {
+        let mut att_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO attachments
+               (account, folder_id, uid, part_index, filename, mime_type, content_id,
+                inline, size, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for attachment in &msg.attachments {
+            att_stmt.execute(params![
+                msg.account,
+                folder_id,
+                msg.uid,
+                attachment.part_index,
+                attachment.filename,
+                attachment.mime_type,
+                attachment.content_id,
+                attachment.inline,
+                attachment.size as i64,
+                attachment.content,
+            ])?;
+        }
+    }
+
+    Ok(InsertOutcome {
+        inserted: true,
+        row_id,
+        folder_id,
+        thread_id,
+        thread_muted,
+    })
 }
 
 /// 一次本地检索的全部维度（ADR-0029 决策 4、5）。
@@ -1454,30 +1586,41 @@ impl Store {
         .unwrap_or_default()
     }
 
-    /// 落库一条消息及其附件；重复 (account, uid) 幂等返回 `Ok(false)`。
+    /// 落库一条消息并返回权威 [`InsertOutcome`]；重复 `(account, folder, uid)` 返回 `inserted = false`。
     ///
     /// `sort_at` 在此**重新计算**而不是照抄载荷：排序键的可信度判定只有一处来源，
     /// 任何构造路径（IMAP、provider、回填）都不可能把它写错（ADR-0025 决策 3）。
-    /// 消息行、正文行与附件行在同一 IMMEDIATE 事务内提交。
-    pub fn insert_message(&self, msg: &MailMessage) -> Result<bool, rusqlite::Error> {
+    /// 消息行、正文行、退订元数据、静音传播与附件行在同一 IMMEDIATE 事务内提交。
+    pub fn insert_message_returning(
+        &self,
+        msg: &MailMessage,
+    ) -> Result<InsertOutcome, rusqlite::Error> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let folder_id = resolve_folder(&tx, &msg.account, &msg.folder)?;
-        let inserted = insert_message_in_tx(&tx, folder_id, msg)?;
+        let outcome = insert_message_in_tx(&tx, folder_id, msg)?;
         tx.commit()?;
-        Ok(inserted)
+        Ok(outcome)
+    }
+
+    /// 落库一条消息及其附件；重复 (account, uid) 幂等返回 `Ok(false)`。
+    pub fn insert_message(&self, msg: &MailMessage) -> Result<bool, rusqlite::Error> {
+        Ok(self.insert_message_returning(msg)?.inserted)
     }
 
     /// 批量落库静默消息（仅用于非主文件夹或冷启动静默回填批次）：单次 `synchronous = FULL`
-    /// IMMEDIATE 事务提交整批，不跨 `.await`，返回新插入条数。
-    pub fn insert_messages_batch(&self, messages: &[MailMessage]) -> Result<usize, rusqlite::Error> {
+    /// IMMEDIATE 事务提交整批，不跨 `.await`，按输入顺序返回每封消息的 [`InsertOutcome`]。
+    pub fn insert_messages_batch(
+        &self,
+        messages: &[MailMessage],
+    ) -> Result<Vec<InsertOutcome>, rusqlite::Error> {
         if messages.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut folder_cache: HashMap<(&str, &str), i64> = HashMap::new();
-        let mut inserted = 0usize;
+        let mut outcomes = Vec::with_capacity(messages.len());
         for msg in messages {
             let folder_name = normalized_folder(&msg.folder);
             let folder_id = match folder_cache.get(&(msg.account.as_str(), folder_name)) {
@@ -1488,12 +1631,341 @@ impl Store {
                     id
                 }
             };
-            if insert_message_in_tx(&tx, folder_id, msg)? {
-                inserted += 1;
+            outcomes.push(insert_message_in_tx(&tx, folder_id, msg)?);
+        }
+        tx.commit()?;
+        Ok(outcomes)
+    }
+
+    // —— v0.6 线程静音与退订元数据 ——
+
+    /// 静音目标消息所在的整条线程（单表 `muted_thread_refs`）：
+    /// - 若目标消息尚无 `thread_id`（`thread_id == 0`），先在同一事务内执行 `assign_thread`；
+    /// - 收集该 `(account, thread_id)` 的全部 `thread_refs` 及目标消息自身引用（上限
+    ///   [`MAX_MUTED_REFS_PER_THREAD`]，保留首条根引用与最新引用），写入 `muted_thread_refs`；
+    /// - 返回该线程当前仍位于收件箱（`role = 'inbox'`）且可见的 `(folder, uid)` 列表，供调用方按需归档。
+    pub fn mute_thread(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+        now: u64,
+    ) -> Result<MuteThreadOutcome, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(folder_id) = lookup_folder(&tx, account, folder)? else {
+            tx.commit()?;
+            return Ok(MuteThreadOutcome::default());
+        };
+        let target_row: Option<(i64, i64, String, String, String)> = tx
+            .prepare_cached(
+                "SELECT id, thread_id, message_id, in_reply_to, reference_ids
+                 FROM messages
+                 WHERE account = ?1 AND folder_id = ?2 AND uid = ?3 AND pending_removal = 0",
+            )?
+            .query_row(params![account, folder_id, uid], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((row_id, mut thread_id, message_id, in_reply_to, reference_ids)) = target_row
+        else {
+            tx.commit()?;
+            return Ok(MuteThreadOutcome::default());
+        };
+
+        let own_refs = thread_ref_ids(&message_id, &in_reply_to, &reference_ids);
+        if thread_id == 0 {
+            thread_id = assign_thread_with_refs(&tx, account, row_id, &own_refs)?;
+        }
+
+        let mut refs: Vec<String> = Vec::new();
+        let mut seen_refs: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT tr.ref_id
+                 FROM thread_refs tr
+                 JOIN messages m ON m.id = tr.message_row_id
+                 WHERE tr.account = ?1 AND m.account = ?1 AND m.thread_id = ?2
+                 ORDER BY m.sort_at ASC, m.id ASC, tr.id ASC",
+            )?;
+            let rows = stmt.query_map(params![account, thread_id], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                let ref_id = r?;
+                if !ref_id.is_empty() && seen_refs.insert(ref_id.clone()) {
+                    refs.push(ref_id);
+                }
+            }
+        }
+        for ref_id in own_refs {
+            if !ref_id.is_empty() && seen_refs.insert(ref_id.clone()) {
+                refs.push(ref_id);
+            }
+        }
+
+        if refs.len() > MAX_MUTED_REFS_PER_THREAD {
+            let root = refs[0].clone();
+            let tail_start = refs.len() - (MAX_MUTED_REFS_PER_THREAD - 1);
+            let mut kept = Vec::with_capacity(MAX_MUTED_REFS_PER_THREAD);
+            kept.push(root);
+            kept.extend_from_slice(&refs[tail_start..]);
+            let own_id = crate::compose::sanitize_message_id(&message_id);
+            if !own_id.is_empty() && !kept.contains(&own_id) && kept.len() > 1 {
+                kept[1] = own_id;
+            }
+            refs = kept;
+        }
+
+        let muted_at = i64::try_from(now).unwrap_or(i64::MAX).max(0);
+        if !refs.is_empty() {
+            let mut upsert_stmt = tx.prepare_cached(
+                "INSERT INTO muted_thread_refs (account, ref_id, muted_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account, ref_id) DO UPDATE SET muted_at = excluded.muted_at",
+            )?;
+            for ref_id in &refs {
+                upsert_stmt.execute(params![account, ref_id, muted_at])?;
+            }
+        }
+
+        let inbox_messages: Vec<(String, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT f.name, m.uid
+                 FROM messages m
+                 JOIN folders f ON f.id = m.folder_id
+                 WHERE m.account = ?1 AND m.thread_id = ?2
+                   AND m.pending_removal = 0 AND f.role = 'inbox'
+                 ORDER BY m.sort_at ASC, m.id ASC",
+            )?;
+            let rows = stmt.query_map(params![account, thread_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        tx.commit()?;
+        Ok(MuteThreadOutcome {
+            found: true,
+            thread_id,
+            muted_ref_count: refs.len(),
+            inbox_messages,
+        })
+    }
+
+    /// 取消静音目标消息所在的整条线程：删除该线程全部 `ref_id`（及目标消息自身引用）对应的 `muted_thread_refs` 行。
+    /// 返回是否实际删除了至少一条静音记录。
+    pub fn unmute_thread(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(folder_id) = lookup_folder(&tx, account, folder)? else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let target_row: Option<(i64, i64, String, String, String)> = tx
+            .prepare_cached(
+                "SELECT id, thread_id, message_id, in_reply_to, reference_ids
+                 FROM messages
+                 WHERE account = ?1 AND folder_id = ?2 AND uid = ?3 AND pending_removal = 0",
+            )?
+            .query_row(params![account, folder_id, uid], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((row_id, thread_id, message_id, in_reply_to, reference_ids)) = target_row else {
+            tx.commit()?;
+            return Ok(false);
+        };
+
+        let mut refs: HashSet<String> = HashSet::new();
+        if thread_id != 0 {
+            let mut stmt = tx.prepare_cached(
+                "SELECT DISTINCT tr.ref_id
+                 FROM thread_refs tr
+                 JOIN messages m ON m.id = tr.message_row_id
+                 WHERE tr.account = ?1 AND m.account = ?1 AND m.thread_id = ?2",
+            )?;
+            let rows = stmt.query_map(params![account, thread_id], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                refs.insert(r?);
+            }
+        }
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT ref_id FROM thread_refs WHERE account = ?1 AND message_row_id = ?2",
+            )?;
+            let rows = stmt.query_map(params![account, row_id], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                refs.insert(r?);
+            }
+        }
+        for ref_id in thread_ref_ids(&message_id, &in_reply_to, &reference_ids) {
+            refs.insert(ref_id);
+        }
+
+        let mut removed = 0usize;
+        if !refs.is_empty() {
+            let mut del_stmt = tx.prepare_cached(
+                "DELETE FROM muted_thread_refs WHERE account = ?1 AND ref_id = ?2",
+            )?;
+            for ref_id in &refs {
+                removed += del_stmt.execute(params![account, ref_id])?;
             }
         }
         tx.commit()?;
-        Ok(inserted)
+        Ok(removed > 0)
+    }
+
+    /// 查询指定可见消息所属线程当前是否处于静音状态。
+    pub fn is_thread_muted(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        self.with_read_conn(|conn| {
+            let Some(folder_id) = lookup_folder(conn, account, folder)? else {
+                return Ok(false);
+            };
+            conn.prepare_cached(
+                "SELECT EXISTS(
+                   SELECT 1
+                   FROM messages m
+                   JOIN thread_refs tr ON tr.account = m.account AND tr.message_row_id = m.id
+                   JOIN muted_thread_refs tm ON tm.account = tr.account AND tm.ref_id = tr.ref_id
+                   WHERE m.account = ?1 AND m.folder_id = ?2 AND m.uid = ?3 AND m.pending_removal = 0
+                 )",
+            )?
+            .query_row(params![account, folder_id, uid], |row| row.get::<_, bool>(0))
+        })
+    }
+
+    /// 按 `(account, folder, uid)` 查询可见消息的退订目标元数据。
+    pub fn lookup_unsubscribe_target(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+    ) -> Result<Option<UnsubscribeTarget>, rusqlite::Error> {
+        self.with_read_conn(|conn| {
+            let Some(folder_id) = lookup_folder(conn, account, folder)? else {
+                return Ok(None);
+            };
+            conn.prepare_cached(
+                "SELECT u.message_id, u.https_url, u.mailto_uri, u.one_click, u.unsubscribed_at
+                 FROM messages m
+                 JOIN message_unsubscribe u ON u.message_id = m.id
+                 WHERE m.account = ?1 AND m.folder_id = ?2 AND m.uid = ?3 AND m.pending_removal = 0",
+            )?
+            .query_row(params![account, folder_id, uid], |row| {
+                Ok(UnsubscribeTarget {
+                    message_id: row.get(0)?,
+                    https_url: row.get(1)?,
+                    mailto_uri: row.get(2)?,
+                    one_click: row.get(3)?,
+                    unsubscribed_at: row
+                        .get::<_, Option<i64>>(4)?
+                        .and_then(|v| u64::try_from(v).ok()),
+                })
+            })
+            .optional()
+        })
+    }
+
+    /// [`Store::lookup_unsubscribe_target`] 的别名入口。
+    pub fn get_unsubscribe_target(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+    ) -> Result<Option<UnsubscribeTarget>, rusqlite::Error> {
+        self.lookup_unsubscribe_target(account, folder, uid)
+    }
+
+    /// 记录一次成功的退订：更新目标消息的 `message_unsubscribe.unsubscribed_at` 并按 `(account, sender_addr)` 写入 `unsubscribe_history`。
+    pub fn record_unsubscribed(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+        sender_addr: &str,
+        target_host: &str,
+        now: u64,
+    ) -> Result<bool, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(folder_id) = lookup_folder(&tx, account, folder)? else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let row_id: Option<i64> = tx
+            .prepare_cached(
+                "SELECT id FROM messages
+                 WHERE account = ?1 AND folder_id = ?2 AND uid = ?3 AND pending_removal = 0",
+            )?
+            .query_row(params![account, folder_id, uid], |row| row.get(0))
+            .optional()?;
+        let Some(row_id) = row_id else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let ts = i64::try_from(now).unwrap_or(i64::MAX).max(0);
+        tx.prepare_cached(
+            "UPDATE message_unsubscribe SET unsubscribed_at = ?2 WHERE message_id = ?1",
+        )?
+        .execute(params![row_id, ts])?;
+
+        let sender_norm = sender_addr.trim().to_ascii_lowercase();
+        if !sender_norm.is_empty() {
+            let host_norm = target_host.trim().to_ascii_lowercase();
+            tx.prepare_cached(
+                "INSERT INTO unsubscribe_history (account, sender_addr, target_host, unsubscribed_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account, sender_addr) DO UPDATE SET
+                   target_host = excluded.target_host,
+                   unsubscribed_at = excluded.unsubscribed_at",
+            )?
+            .execute(params![account, sender_norm, host_norm, ts])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 查询账户是否已记录过某发件人的退订历史（返回最近退订时间戳）。
+    pub fn unsubscribed_sender_at(
+        &self,
+        account: &str,
+        sender_addr: &str,
+    ) -> Result<Option<u64>, rusqlite::Error> {
+        let sender_norm = sender_addr.trim().to_ascii_lowercase();
+        if sender_norm.is_empty() {
+            return Ok(None);
+        }
+        self.with_read_conn(|conn| {
+            conn.prepare_cached(
+                "SELECT unsubscribed_at FROM unsubscribe_history
+                 WHERE account = ?1 AND sender_addr = ?2",
+            )?
+            .query_row(params![account, sender_norm], |row| {
+                Ok(row.get::<_, i64>(0)?.max(0) as u64)
+            })
+            .optional()
+        })
     }
 
     /// 一条消息的附件元数据（不含字节），part 序。
@@ -4091,5 +4563,401 @@ mod tests {
                 "{label} COUNT(*) must not use TEMP B-TREE, got: {joined}"
             );
         }
+    }
+
+    fn threaded_msg(
+        account: &str,
+        folder: &str,
+        uid: &str,
+        message_id: &str,
+        in_reply_to: &str,
+        references: &str,
+        at: u64,
+    ) -> MailMessage {
+        MailMessage {
+            account: account.into(),
+            folder: folder.into(),
+            uid: uid.into(),
+            sender: "alice@example.test".into(),
+            subject: format!("msg {uid}"),
+            body: format!("body {uid}"),
+            received_at: at,
+            sort_at: at,
+            message_id: message_id.into(),
+            in_reply_to: in_reply_to.into(),
+            references: references.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn single_table_mute_handles_out_of_order_merge_rebuild_chained_replies_and_isolation() {
+        let store = Store::open("").unwrap();
+        let inbox_a = store
+            .upsert_folder("acc_a", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        store
+            .upsert_folder("acc_a", "Sent", "Sent", Some(FolderRole::Sent))
+            .unwrap();
+        store
+            .upsert_folder("acc_b", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+
+        // 1. Out-of-order: reply arrives before root; mute reply -> root arrives later and is caught!
+        let r1 = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "10",
+                "r1@example.test",
+                "root@example.test",
+                "<root@example.test>",
+                100,
+            ))
+            .unwrap();
+        assert!(r1.inserted);
+        assert!(!r1.thread_muted);
+        assert!(r1.thread_id > 0);
+
+        // Sent copy in the same thread should NOT be returned in `inbox_messages`.
+        store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "Sent",
+                "1",
+                "sent1@example.test",
+                "r1@example.test",
+                "<root@example.test> <r1@example.test>",
+                101,
+            ))
+            .unwrap();
+
+        let muted = store.mute_thread("acc_a", "INBOX", "10", 500).unwrap();
+        assert!(muted.found);
+        assert_eq!(muted.thread_id, r1.thread_id);
+        assert!(muted.muted_ref_count >= 3);
+        assert_eq!(
+            muted.inbox_messages,
+            vec![("INBOX".to_string(), "10".to_string())]
+        );
+        assert!(store.is_thread_muted("acc_a", "INBOX", "10").unwrap());
+        assert!(
+            store
+                .get_message("acc_a", Some("INBOX"), "10")
+                .unwrap()
+                .unwrap()
+                .thread_muted
+        );
+        let summaries = store
+            .list_message_summaries(Some("acc_a"), Some("INBOX"), 10, 0)
+            .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].thread_muted);
+
+        // Root arrives out-of-order: MUST hit muted_thread_refs.
+        let root_out = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "11",
+                "root@example.test",
+                "",
+                "",
+                90,
+            ))
+            .unwrap();
+        assert!(root_out.inserted);
+        assert!(root_out.thread_muted);
+
+        // Duplicate insert returns `inserted = false`.
+        let dup = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "11",
+                "root@example.test",
+                "",
+                "",
+                90,
+            ))
+            .unwrap();
+        assert!(!dup.inserted);
+        assert!(!dup.thread_muted);
+
+        // 2. Chained reply referencing ONLY previous reply's Message-ID (truncated References):
+        //    r2 references r1 -> r2's own id is propagated; r3 references ONLY r2 -> STILL caught!
+        let r2 = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "12",
+                "r2@example.test",
+                "r1@example.test",
+                "",
+                110,
+            ))
+            .unwrap();
+        assert!(r2.inserted && r2.thread_muted);
+        let r3 = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "13",
+                "r3@example.test",
+                "r2@example.test",
+                "",
+                120,
+            ))
+            .unwrap();
+        assert!(r3.inserted && r3.thread_muted);
+
+        // 3. Bridging out-of-order merge: independent thread B arrives unmuted, then bridge C
+        //    connects muted root and B -> C is muted, B becomes muted, and reply to B is muted!
+        let b_out = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "20",
+                "b@example.test",
+                "",
+                "",
+                130,
+            ))
+            .unwrap();
+        assert!(b_out.inserted && !b_out.thread_muted);
+        let bridge_out = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "21",
+                "bridge@example.test",
+                "b@example.test",
+                "<root@example.test> <b@example.test>",
+                140,
+            ))
+            .unwrap();
+        assert!(bridge_out.inserted && bridge_out.thread_muted);
+        assert!(store.is_thread_muted("acc_a", "INBOX", "20").unwrap());
+        let reply_to_b = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "22",
+                "b-child@example.test",
+                "b@example.test",
+                "",
+                150,
+            ))
+            .unwrap();
+        assert!(reply_to_b.inserted && reply_to_b.thread_muted);
+
+        // 4. Multi-account isolation: same Message-ID in acc_b MUST NOT be muted!
+        let acc_b_out = store
+            .insert_message_returning(&threaded_msg(
+                "acc_b",
+                "INBOX",
+                "1",
+                "r4@example.test",
+                "root@example.test",
+                "<root@example.test>",
+                160,
+            ))
+            .unwrap();
+        assert!(acc_b_out.inserted && !acc_b_out.thread_muted);
+        assert!(!store.is_thread_muted("acc_b", "INBOX", "1").unwrap());
+
+        // 5. Full thread deletion / UIDVALIDITY rebuild: delete ALL local messages in INBOX,
+        //    then receive a brand-new reply -> STILL returns `thread_muted == true`!
+        let removed = store.rebuild_folder(inbox_a, 999).unwrap();
+        assert!(removed >= 6);
+        let after_rebuild = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "1",
+                "post-rebuild@example.test",
+                "r3@example.test",
+                "",
+                200,
+            ))
+            .unwrap();
+        assert!(after_rebuild.inserted && after_rebuild.thread_muted);
+
+        // 6. Batch insert accurately reports per-message `InsertOutcome` (`inserted`, `thread_id`, `thread_muted`).
+        let batch_outcomes = store
+            .insert_messages_batch(&[
+                threaded_msg(
+                    "acc_a",
+                    "INBOX",
+                    "2",
+                    "batch-muted@example.test",
+                    "post-rebuild@example.test",
+                    "",
+                    201,
+                ),
+                threaded_msg(
+                    "acc_a",
+                    "INBOX",
+                    "3",
+                    "batch-fresh@example.test",
+                    "",
+                    "",
+                    202,
+                ),
+                threaded_msg(
+                    "acc_a",
+                    "INBOX",
+                    "3",
+                    "batch-fresh@example.test",
+                    "",
+                    "",
+                    202,
+                ),
+            ])
+            .unwrap();
+        assert_eq!(batch_outcomes.len(), 3);
+        assert!(batch_outcomes[0].inserted && batch_outcomes[0].thread_muted);
+        assert!(batch_outcomes[1].inserted && !batch_outcomes[1].thread_muted);
+        assert!(!batch_outcomes[2].inserted);
+
+        // 7. `unmute_thread` clears refs and restores `thread_muted == false`.
+        assert!(store.unmute_thread("acc_a", "INBOX", "1").unwrap());
+        assert!(!store.is_thread_muted("acc_a", "INBOX", "1").unwrap());
+        assert!(!store.is_thread_muted("acc_a", "INBOX", "2").unwrap());
+        let after_unmute = store
+            .insert_message_returning(&threaded_msg(
+                "acc_a",
+                "INBOX",
+                "4",
+                "after-unmute@example.test",
+                "batch-muted@example.test",
+                "",
+                210,
+            ))
+            .unwrap();
+        assert!(after_unmute.inserted && !after_unmute.thread_muted);
+    }
+
+    #[test]
+    fn mute_thread_backfills_zero_thread_id_and_caps_refs_preserving_root_and_newest() {
+        let store = Store::open("").unwrap();
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+
+        // 1. Legacy row with `thread_id == 0` (simulated pre-backfill state).
+        store
+            .insert_message(&threaded_msg(
+                "acc",
+                "INBOX",
+                "1",
+                "legacy-root@example.test",
+                "",
+                "",
+                100,
+            ))
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM thread_refs", []).unwrap();
+            conn.execute("UPDATE messages SET thread_id = 0", [])
+                .unwrap();
+        }
+        assert_eq!(store.thread_of("acc", Some("INBOX"), "1").unwrap(), Some(0));
+
+        let muted = store.mute_thread("acc", "INBOX", "1", 1000).unwrap();
+        assert!(muted.found);
+        assert!(muted.thread_id > 0, "thread_id == 0 必须在静音前先补算");
+        assert_eq!(
+            store.thread_of("acc", Some("INBOX"), "1").unwrap(),
+            Some(muted.thread_id)
+        );
+        assert!(store.is_thread_muted("acc", "INBOX", "1").unwrap());
+
+        // 2. Cap at MAX_MUTED_REFS_PER_THREAD (128) preserving root + newest.
+        let mut chain = Vec::new();
+        for i in 0..160usize {
+            let msg_id = format!("cap-{i}@example.test");
+            let prev = if i == 0 {
+                String::new()
+            } else {
+                format!("cap-{}@example.test", i - 1)
+            };
+            chain.push(threaded_msg(
+                "acc",
+                "INBOX",
+                &format!("c{i}"),
+                &msg_id,
+                &prev,
+                "",
+                200 + i as u64,
+            ));
+        }
+        store.insert_messages_batch(&chain).unwrap();
+        let capped = store.mute_thread("acc", "INBOX", "c159", 2000).unwrap();
+        assert!(capped.found);
+        assert_eq!(capped.muted_ref_count, MAX_MUTED_REFS_PER_THREAD);
+        // Root `cap-0` and newest `cap-159` must both be muted.
+        assert!(store.is_thread_muted("acc", "INBOX", "c0").unwrap());
+        assert!(store.is_thread_muted("acc", "INBOX", "c159").unwrap());
+    }
+
+    #[test]
+    fn unsubscribe_storage_and_mail_message_wire_json_isolation() {
+        let store = Store::open("").unwrap();
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+
+        let mut msg = threaded_msg("acc", "INBOX", "1", "u1@example.test", "", "", 100);
+        msg.unsubscribe = Some(mime::UnsubscribeMeta {
+            https_url: "https://unsub.example.com/one".into(),
+            mailto_uri: "mailto:unsub@example.com?subject=Bye".into(),
+            one_click: true,
+        });
+        msg.thread_muted = true;
+
+        // Wire JSON MUST NOT serialize sideband `#[serde(skip)]` fields.
+        let wire = serde_json::to_value(&msg).unwrap();
+        assert!(wire.get("unsubscribe").is_none());
+        assert!(wire.get("thread_muted").is_none());
+
+        let outcome = store.insert_message_returning(&msg).unwrap();
+        assert!(outcome.inserted);
+        let target = store
+            .lookup_unsubscribe_target("acc", "INBOX", "1")
+            .unwrap()
+            .expect("unsubscribe target stored");
+        assert_eq!(target.message_id, outcome.row_id);
+        assert_eq!(target.https_url, "https://unsub.example.com/one");
+        assert_eq!(target.mailto_uri, "mailto:unsub@example.com?subject=Bye");
+        assert!(target.one_click);
+        assert_eq!(target.unsubscribed_at, None);
+        assert_eq!(
+            store.get_unsubscribe_target("acc", "INBOX", "1").unwrap(),
+            Some(target)
+        );
+
+        assert!(store
+            .record_unsubscribed(
+                "acc",
+                "INBOX",
+                "1",
+                "News@Example.COM",
+                "UNSUB.Example.COM",
+                1_700_000_555,
+            )
+            .unwrap());
+        let updated = store
+            .lookup_unsubscribe_target("acc", "INBOX", "1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.unsubscribed_at, Some(1_700_000_555));
+        assert_eq!(
+            store
+                .unsubscribed_sender_at("acc", "news@example.com")
+                .unwrap(),
+            Some(1_700_000_555)
+        );
     }
 }

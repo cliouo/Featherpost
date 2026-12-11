@@ -148,7 +148,11 @@ fn v9_migrates_without_reinterpreting_existing_drafts() {
     drop(s);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
-        "CREATE TABLE messages_v10 (
+        "DROP TRIGGER IF EXISTS messages_unsubscribe_delete;
+         DROP TABLE IF EXISTS message_unsubscribe;
+         DROP TABLE IF EXISTS unsubscribe_history;
+         DROP TABLE IF EXISTS muted_thread_refs;
+         CREATE TABLE messages_v10 (
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            uid TEXT NOT NULL, account TEXT NOT NULL, sender TEXT NOT NULL,
            subject TEXT NOT NULL, body TEXT NOT NULL, received_at INTEGER NOT NULL,

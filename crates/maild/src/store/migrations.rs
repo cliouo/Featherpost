@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::DatabaseLockError;
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// 恢复输入接受的最低历史版本：v1 备份可进新库，发布后迁移到当前版本。
 pub const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 1;
@@ -410,6 +410,43 @@ CREATE INDEX idx_messages_thread
     )
 }
 
+/// v12：删除消息行时同步清理 `message_unsubscribe`，无论 `PRAGMA foreign_keys` 开关状态均零孤儿。
+const UNSUBSCRIBE_DELETE_TRIGGER_SQL: &str = "CREATE TRIGGER messages_unsubscribe_delete \
+AFTER DELETE ON messages BEGIN
+  DELETE FROM message_unsubscribe WHERE message_id = OLD.id;
+END";
+
+/// v11 → v12（v0.6 P3-PR2 退订与线程静音，纯增量 3 张表 + 1 触发器，零 `messages` 重建）：
+/// - `message_unsubscribe`：每封含合法 `List-Unsubscribe` 头部邮件的退订元数据；
+/// - `unsubscribe_history`：账户内已退订发件人记录；
+/// - `muted_thread_refs`：单表按 `(account, ref_id)` 追踪静音线程，天然穿透乱序合并、整线程删除与 `UIDVALIDITY` 重建。
+const SCHEMA_V12_TABLES: &str = "
+CREATE TABLE message_unsubscribe (
+  message_id INTEGER PRIMARY KEY,
+  https_url TEXT NOT NULL DEFAULT '',
+  mailto_uri TEXT NOT NULL DEFAULT '',
+  one_click INTEGER NOT NULL DEFAULT 0 CHECK(one_click IN (0, 1)),
+  unsubscribed_at INTEGER CHECK(unsubscribed_at IS NULL OR unsubscribed_at >= 0)
+);
+CREATE TABLE unsubscribe_history (
+  account TEXT NOT NULL,
+  sender_addr TEXT NOT NULL,
+  target_host TEXT NOT NULL DEFAULT '',
+  unsubscribed_at INTEGER NOT NULL CHECK(unsubscribed_at >= 0),
+  PRIMARY KEY (account, sender_addr)
+);
+CREATE TABLE muted_thread_refs (
+  account TEXT NOT NULL,
+  ref_id TEXT NOT NULL,
+  muted_at INTEGER NOT NULL CHECK(muted_at >= 0),
+  PRIMARY KEY (account, ref_id)
+);
+";
+
+fn schema_v12() -> String {
+    format!("{SCHEMA_V12_TABLES}{UNSUBSCRIBE_DELETE_TRIGGER_SQL};\n")
+}
+
 #[derive(Debug)]
 pub enum StoreOpenError {
     Lock(DatabaseLockError),
@@ -549,6 +586,10 @@ pub(super) fn prepare_with_space_probe(
     if version < 11 {
         validate_schema_v10(&tx)?;
         tx.execute_batch(&schema_v11())?;
+    }
+    if version < 12 {
+        validate_schema_v11(&tx)?;
+        tx.execute_batch(&schema_v12())?;
     }
     validate_schema(&tx)?;
     ensure_optional_indexes(&tx)?;
@@ -878,6 +919,33 @@ fn message_bodies_columns_v11() -> Vec<Column> {
     ]
 }
 
+fn message_unsubscribe_columns_v12() -> Vec<Column> {
+    vec![
+        Column::new("message_id", "INTEGER", false, 1),
+        Column::new("https_url", "TEXT", true, 0),
+        Column::new("mailto_uri", "TEXT", true, 0),
+        Column::new("one_click", "INTEGER", true, 0),
+        Column::new("unsubscribed_at", "INTEGER", false, 0),
+    ]
+}
+
+fn unsubscribe_history_columns_v12() -> Vec<Column> {
+    vec![
+        Column::new("account", "TEXT", true, 1),
+        Column::new("sender_addr", "TEXT", true, 2),
+        Column::new("target_host", "TEXT", true, 0),
+        Column::new("unsubscribed_at", "INTEGER", true, 0),
+    ]
+}
+
+fn muted_thread_refs_columns_v12() -> Vec<Column> {
+    vec![
+        Column::new("account", "TEXT", true, 1),
+        Column::new("ref_id", "TEXT", true, 2),
+        Column::new("muted_at", "INTEGER", true, 0),
+    ]
+}
+
 fn thread_refs_columns() -> Vec<Column> {
     vec![
         Column::new("id", "INTEGER", false, 1),
@@ -1142,7 +1210,8 @@ fn validate_schema_v3(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V7_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
 fn validate_schema_v4(conn: &Connection) -> Result<(), StoreOpenError> {
@@ -1161,7 +1230,8 @@ fn validate_schema_v4(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V7_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
 fn validate_schema_v5(conn: &Connection) -> Result<(), StoreOpenError> {
@@ -1181,7 +1251,8 @@ fn validate_schema_v5(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V7_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
 fn validate_pending_ops_indexes(conn: &Connection) -> Result<(), StoreOpenError> {
@@ -1218,7 +1289,8 @@ fn validate_schema_v6(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V7_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
 /// v7 的完整结构。v8 在它之上只加两张表，因此两条路径共用这一段。
@@ -1281,7 +1353,8 @@ fn validate_schema_v7(conn: &Connection) -> Result<(), StoreOpenError> {
     validate_schema_core_v7(conn)?;
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
 /// v8（ADR-0034）：草稿两张表。
@@ -1320,7 +1393,8 @@ fn validate_draft_tables_v8(
 fn validate_schema_v8(conn: &Connection) -> Result<(), StoreOpenError> {
     validate_schema_core_v8(conn, &draft_attachments_columns(), &drafts_columns())?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
 fn draft_attachments_columns_v9() -> Vec<Column> {
@@ -1358,15 +1432,17 @@ fn validate_schema_core_v9(
 
 fn validate_schema_v9(conn: &Connection) -> Result<(), StoreOpenError> {
     validate_schema_core_v9(conn, &drafts_columns())?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
 fn validate_schema_v10(conn: &Connection) -> Result<(), StoreOpenError> {
     validate_schema_core_v9(conn, &drafts_columns_v10())?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
-fn validate_schema(conn: &Connection) -> Result<(), StoreOpenError> {
+fn validate_schema_core_v11(conn: &Connection) -> Result<(), StoreOpenError> {
     validate_table(conn, "messages", &messages_columns_v11())?;
     validate_table(conn, "message_bodies", &message_bodies_columns_v11())?;
     validate_table(conn, "otp_notifications", &otp_notifications_columns())?;
@@ -1493,11 +1569,34 @@ fn validate_schema(conn: &Connection) -> Result<(), StoreOpenError> {
     )
 }
 
+fn validate_schema_v11(conn: &Connection) -> Result<(), StoreOpenError> {
+    validate_schema_core_v11(conn)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+}
+
+fn validate_schema(conn: &Connection) -> Result<(), StoreOpenError> {
+    validate_schema_core_v11(conn)?;
+    validate_table(conn, "message_unsubscribe", &message_unsubscribe_columns_v12())?;
+    validate_table(conn, "unsubscribe_history", &unsubscribe_history_columns_v12())?;
+    validate_table(conn, "muted_thread_refs", &muted_thread_refs_columns_v12())?;
+    validate_object_sql(
+        conn,
+        "messages_unsubscribe_delete",
+        UNSUBSCRIBE_DELETE_TRIGGER_SQL,
+    )
+}
+
 const RESERVED_V9_OBJECTS: &[&str] = &["idx_draft_attachments_upload"];
 const RESERVED_V11_OBJECTS: &[&str] = &[
     "message_bodies",
     "messages_bodies_delete",
     "idx_messages_account_folder_sort",
+];
+const RESERVED_V12_OBJECTS: &[&str] = &[
+    "message_unsubscribe",
+    "messages_unsubscribe_delete",
+    "unsubscribe_history",
+    "muted_thread_refs",
 ];
 
 /// FTS5 自建的影子表。它们不是我们写的，但缺一个就说明虚表被外部改过。
@@ -1575,6 +1674,7 @@ pub(super) fn validate_restore_input(conn: &Connection) -> Result<(), StoreOpenE
         8 => validate_schema_v8(conn),
         9 => validate_schema_v9(conn),
         10 => validate_schema_v10(conn),
+        11 => validate_schema_v11(conn),
         SCHEMA_VERSION => validate_schema(conn),
         _ => Err(StoreOpenError::InvalidSchema(format!(
             "备份 schema 版本 {version} 不在可恢复集合中"
@@ -1663,7 +1763,8 @@ fn validate_schema_v2(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V7_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
 fn validate_schema_v1(conn: &Connection) -> Result<(), StoreOpenError> {
@@ -1677,7 +1778,8 @@ fn validate_schema_v1(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V7_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
 }
 
 fn validate_table(
