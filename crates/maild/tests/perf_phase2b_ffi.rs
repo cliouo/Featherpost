@@ -496,5 +496,11 @@ async fn system_proxy_resolution_uses_cached_snapshot_and_async_refresh_without_
     );
 
     let (_max_jitter, ticks) = monitor.finish().await;
-    assert!(ticks >= 10);
+    // Windows default timer granularity is ~15.6 ms, so a ~135 ms window delivers ~7-9 ticks
+    // instead of ~25 (whereas blocking the reactor for 120 ms would still drop to <= 1 tick).
+    let min_ticks = if cfg!(windows) { 5 } else { 10 };
+    assert!(
+        ticks >= min_ticks,
+        "expected heartbeat ticks to run concurrently (ticks={ticks}, min={min_ticks})"
+    );
 }
