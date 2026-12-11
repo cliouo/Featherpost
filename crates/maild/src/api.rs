@@ -2288,7 +2288,12 @@ fn build_message_detail_payload(
     remote_content: RemoteContentDecision,
     unsubscribe: Option<crate::unsubscribe::UnsubscribeView>,
 ) -> HandlerResult {
-    let mut payload = json!({ "message": message, "remote_content": remote_content });
+    let thread_muted = message.thread_muted;
+    let mut payload = json!({
+        "message": message,
+        "remote_content": remote_content,
+        "thread_muted": thread_muted,
+    });
     if let Some(unsub) = unsubscribe {
         payload["unsubscribe"] = serde_json::to_value(unsub)
             .map_err(|e| internal(format!("序列化退订元数据失败: {e}")))?;
@@ -12176,6 +12181,100 @@ mod tests {
                 "method {method} must enforce capability"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_message_exposes_top_level_thread_muted_without_changing_mail_message_wire_json() {
+        let store = Arc::new(Store::open("").unwrap());
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+        let mut msg = unsub_test_message("acc", "1", "alice@example.test", "Hello", "body", 100);
+        msg.message_id = "<root@example.test>".into();
+        store.insert_message(&msg).unwrap();
+
+        let ctx = Context::new();
+        ctx.provide(store);
+
+        let before = dispatch(
+            &ctx,
+            &request(
+                "getMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "1" }),
+                json!(1),
+            ),
+        )
+        .await
+        .result
+        .expect("getMessage before mute");
+        assert_eq!(before["thread_muted"], json!(false));
+        assert!(
+            before["message"].get("thread_muted").is_none(),
+            "MailMessage wire JSON must remain unchanged"
+        );
+
+        dispatch(
+            &ctx,
+            &request(
+                "setThreadMuted",
+                json!({
+                    "account": "acc",
+                    "folder": "INBOX",
+                    "uid": "1",
+                    "muted": true,
+                    "archiveExisting": false,
+                }),
+                json!(2),
+            ),
+        )
+        .await
+        .result
+        .expect("setThreadMuted ok");
+
+        let muted = dispatch(
+            &ctx,
+            &request(
+                "getMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "1" }),
+                json!(3),
+            ),
+        )
+        .await
+        .result
+        .expect("getMessage after mute");
+        assert_eq!(muted["thread_muted"], json!(true));
+        assert!(muted["message"].get("thread_muted").is_none());
+
+        dispatch(
+            &ctx,
+            &request(
+                "setThreadMuted",
+                json!({
+                    "account": "acc",
+                    "folder": "INBOX",
+                    "uid": "1",
+                    "muted": false,
+                }),
+                json!(4),
+            ),
+        )
+        .await
+        .result
+        .expect("unmute ok");
+
+        let after = dispatch(
+            &ctx,
+            &request(
+                "getMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "1" }),
+                json!(5),
+            ),
+        )
+        .await
+        .result
+        .expect("getMessage after unmute");
+        assert_eq!(after["thread_muted"], json!(false));
+        assert!(after["message"].get("thread_muted").is_none());
     }
 
     #[cfg(windows)]

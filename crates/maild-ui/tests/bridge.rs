@@ -1904,3 +1904,184 @@ async fn opening_html_message_uses_single_get_message_warm_lru_and_reprepares_on
     let _ = shutdown.send(());
     task.await.unwrap().unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn declutter_bridge_end_to_end_rules_backfill_mute_and_unsubscribe() {
+    use maild_client::{InboxRule, RuleAction, RuleMatchKind};
+    use maild_ui::mailbox::{UiSetThreadMutedRequest, UiUnsubscribeRequest};
+    use maild_ui::settings::{UiInboxRuleBackfillRequest, UiSetInboxRulesRequest};
+
+    let directory = tempfile::tempdir().unwrap();
+    let paths = test_paths(directory.path());
+    write_config(&paths);
+    seed_store(&paths);
+    // Add one message with mailto unsubscribe metadata & message_id for mute/unsubscribe verification.
+    {
+        let db = paths.data_dir.join("mail.sqlite3");
+        let store = Store::open(db.to_str().unwrap()).unwrap();
+        let mut newsletter = seeded("demo", "INBOX", "10", "Weekly digest", 1_757_200_000);
+        newsletter.sender = "Digest <news@digest.example>".into();
+        newsletter.message_id = "<digest-1@digest.example>".into();
+        newsletter.seen = false;
+        newsletter.unsubscribe = Some(maild::mime::UnsubscribeMeta {
+            https_url: String::new(),
+            mailto_uri: "mailto:unsub@digest.example?subject=Leave".into(),
+            one_click: false,
+        });
+        store.insert_message(&newsletter).unwrap();
+    }
+    install_frontend_package(&paths);
+    let (mut task, shutdown) = spawn_daemon(&paths);
+    let socket = paths.runtime_dir.join("mail.sock");
+    wait_socket_or_fail(&mut task, &socket).await;
+
+    let bridge = Bridge::spawn(Endpoint::Unix { path: socket }).unwrap();
+    wait_for(&bridge, |s| s.phase == "online").await;
+
+    // 1. `get_message` surfaces `unsubscribe` & `thread_muted == false`.
+    let detail = bridge.get_message("demo", "INBOX", "10").await.unwrap();
+    assert!(!detail.summary.thread_muted);
+    let unsub = detail.unsubscribe.as_ref().expect("unsubscribe info");
+    assert_eq!(unsub.kind, "mailto");
+    assert_eq!(unsub.target_host, "digest.example");
+    assert_eq!(unsub.mailto.as_ref().unwrap().to, "unsub@digest.example");
+    assert!(unsub.unsubscribed_at.is_none());
+
+    // 2. `unsubscribe_message` rejects one-click on mailto-only message with `one_click_unsupported`,
+    //    and succeeds with `record_manual = true`, updating `get_message` metadata.
+    let err = bridge
+        .unsubscribe_message(UiUnsubscribeRequest {
+            account: "demo".into(),
+            folder: "INBOX".into(),
+            uid: "10".into(),
+            record_manual: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!((err.code, err.reason), (UiErrorCode::Invalid, "one_click_unsupported"));
+
+    let manual = bridge
+        .unsubscribe_message(UiUnsubscribeRequest {
+            account: "demo".into(),
+            folder: "INBOX".into(),
+            uid: "10".into(),
+            record_manual: true,
+        })
+        .await
+        .unwrap();
+    assert!(manual.ok);
+    assert_eq!(manual.mode, "manual");
+    assert!(manual.unsubscribed_at.is_some());
+    assert_eq!(manual.target_host.as_deref(), Some("digest.example"));
+
+    let detail_after_unsub = bridge.get_message("demo", "INBOX", "10").await.unwrap();
+    assert_eq!(
+        detail_after_unsub.unsubscribe.unwrap().unsubscribed_at,
+        manual.unsubscribed_at
+    );
+
+    // 3. `set_thread_muted` mutes without archiving, reflected on both `list_messages` and `get_message`,
+    //    then unmutes cleanly.
+    let muted = bridge
+        .set_thread_muted(UiSetThreadMutedRequest {
+            account: "demo".into(),
+            folder: "INBOX".into(),
+            uid: "10".into(),
+            muted: true,
+            archive_existing: Some(false),
+        })
+        .await
+        .unwrap();
+    assert!(muted.ok && muted.muted);
+    assert_eq!(muted.archived, 0);
+    assert!(!muted.archive_unavailable);
+
+    let list = bridge.list_messages("demo", "INBOX", 0, 20).await.unwrap();
+    let summary_10 = list.messages.iter().find(|m| m.uid == "10").unwrap();
+    assert!(summary_10.thread_muted);
+    let detail_muted = bridge.get_message("demo", "INBOX", "10").await.unwrap();
+    assert!(detail_muted.summary.thread_muted);
+
+    let unmuted = bridge
+        .set_thread_muted(UiSetThreadMutedRequest {
+            account: "demo".into(),
+            folder: "INBOX".into(),
+            uid: "10".into(),
+            muted: false,
+            archive_existing: None,
+        })
+        .await
+        .unwrap();
+    assert!(unmuted.ok && !unmuted.muted);
+    assert_eq!(unmuted.changed, Some(true));
+    assert!(!bridge.get_message("demo", "INBOX", "10").await.unwrap().summary.thread_muted);
+
+    // 4. `get_inbox_rules`, `set_inbox_rules` (with optimistic conflict check), `preview` and `apply`.
+    let snap0 = bridge.get_inbox_rules().await.unwrap();
+    assert_eq!(snap0.revision, 0);
+    assert!(snap0.rules.is_empty());
+    assert!(snap0.persisted);
+
+    let rule = InboxRule {
+        id: "digest-read".into(),
+        enabled: true,
+        account: None,
+        match_kind: RuleMatchKind::Domain,
+        pattern: "digest.example".into(),
+        action: RuleAction::MarkRead,
+    };
+    let snap1 = bridge
+        .set_inbox_rules(UiSetInboxRulesRequest {
+            rules: vec![rule.clone()],
+            expected_revision: Some(0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(snap1.revision, 1);
+    assert_eq!(snap1.rules, vec![rule.clone()]);
+
+    let conflict = bridge
+        .set_inbox_rules(UiSetInboxRulesRequest {
+            rules: vec![],
+            expected_revision: Some(0),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!((conflict.code, conflict.reason), (UiErrorCode::Conflict, "rules_conflict"));
+
+    let invalid = bridge
+        .set_inbox_rules(UiSetInboxRulesRequest {
+            rules: vec![InboxRule {
+                id: "bad-tld".into(),
+                enabled: true,
+                account: None,
+                match_kind: RuleMatchKind::Domain,
+                pattern: "com".into(),
+                action: RuleAction::Archive,
+            }],
+            expected_revision: Some(1),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!((invalid.code, invalid.reason), (UiErrorCode::Invalid, "invalid_rule"));
+
+    let preview = bridge
+        .preview_inbox_rule_backfill(UiInboxRuleBackfillRequest { rule: rule.clone() })
+        .await
+        .unwrap();
+    assert_eq!(preview.matched, 1);
+    assert!(!preview.truncated);
+
+    let applied = bridge
+        .apply_inbox_rule_backfill(UiInboxRuleBackfillRequest { rule })
+        .await
+        .unwrap();
+    assert_eq!(applied.matched, 1);
+    assert_eq!(applied.queued, 1);
+    assert!(!applied.archive_unavailable);
+
+    bridge.shutdown().await;
+    let _ = shutdown.send(());
+    task.await.unwrap().unwrap();
+}

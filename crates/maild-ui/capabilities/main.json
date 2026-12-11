@@ -92,6 +92,12 @@
     "allow-ui-translation-translate-plain",
     "allow-ui-translation-cancel",
     "allow-ui-translation-cache-stats",
-    "allow-ui-translation-clear-cache"
+    "allow-ui-translation-clear-cache",
+    "allow-ui-unsubscribe-message",
+    "allow-ui-set-thread-muted",
+    "allow-ui-get-inbox-rules",
+    "allow-ui-set-inbox-rules",
+    "allow-ui-preview-inbox-rule-backfill",
+    "allow-ui-apply-inbox-rule-backfill"
   ]
 }

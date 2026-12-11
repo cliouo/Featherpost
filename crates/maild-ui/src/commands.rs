@@ -969,6 +969,55 @@ pub(crate) async fn ui_translation_clear_cache(
     state.translation.clear_cache().await
 }
 
+// —— v0.6 P3（ADR-0052）：退订、线程静音与扁平收件箱规则 ——
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_unsubscribe_message(
+    state: State<'_, AppState>,
+    request: crate::mailbox::UiUnsubscribeRequest,
+) -> Result<crate::mailbox::UiUnsubscribeResult, UiError> {
+    state.bridge.unsubscribe_message(request).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_set_thread_muted(
+    state: State<'_, AppState>,
+    request: crate::mailbox::UiSetThreadMutedRequest,
+) -> Result<crate::mailbox::UiSetThreadMutedResult, UiError> {
+    state.bridge.set_thread_muted(request).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_get_inbox_rules(
+    state: State<'_, AppState>,
+) -> Result<crate::settings::UiInboxRulesSnapshot, UiError> {
+    state.bridge.get_inbox_rules().await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_set_inbox_rules(
+    state: State<'_, AppState>,
+    request: crate::settings::UiSetInboxRulesRequest,
+) -> Result<crate::settings::UiInboxRulesSnapshot, UiError> {
+    state.bridge.set_inbox_rules(request).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_preview_inbox_rule_backfill(
+    state: State<'_, AppState>,
+    request: crate::settings::UiInboxRuleBackfillRequest,
+) -> Result<crate::settings::UiBackfillPreviewResult, UiError> {
+    state.bridge.preview_inbox_rule_backfill(request).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_apply_inbox_rule_backfill(
+    state: State<'_, AppState>,
+    request: crate::settings::UiInboxRuleBackfillRequest,
+) -> Result<crate::settings::UiBackfillApplyResult, UiError> {
+    state.bridge.apply_inbox_rule_backfill(request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::{package_folder_title, save_attachment_to_path};

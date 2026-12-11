@@ -89,6 +89,12 @@ fn main() {
             "ui_translation_cancel",
             "ui_translation_cache_stats",
             "ui_translation_clear_cache",
+            "ui_unsubscribe_message",
+            "ui_set_thread_muted",
+            "ui_get_inbox_rules",
+            "ui_set_inbox_rules",
+            "ui_preview_inbox_rule_backfill",
+            "ui_apply_inbox_rule_backfill",
         ]),
     ))
     .expect("tauri-build：tauri.conf.json 或 capabilities 无效");

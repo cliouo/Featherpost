@@ -558,6 +558,10 @@ pub struct MailMessage {
     /// 所属线程 id（账户内唯一）。0 = 该消息尚未进入索引回填。
     #[serde(default)]
     pub thread_id: i64,
+
+    // —— v0.6 P3：线程静音标记。旧 daemon 缺省 false。——
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub thread_muted: bool,
 }
 
 /// Reverse-transport request/response DTOs shared by the host and providers.
@@ -663,6 +667,10 @@ pub struct MessageSummary {
     /// 所属线程 id（账户内唯一）。0 = 该消息尚未进入索引回填。
     #[serde(default)]
     pub thread_id: i64,
+
+    // —— v0.6 P3：线程静音标记。旧 daemon 缺省 false。——
+    #[serde(default)]
+    pub thread_muted: bool,
 }
 
 /// 一个文件夹（ADR-0026）。
@@ -710,6 +718,7 @@ impl From<&MailMessage> for MessageSummary {
             folder: message.folder.clone(),
             folder_role: message.folder_role.clone(),
             thread_id: message.thread_id,
+            thread_muted: message.thread_muted,
         }
     }
 }
@@ -1408,6 +1417,163 @@ pub struct MessageResult {
     /// 此刻对这封信远程内容的策略结论（ADR-0032 决策 5）。旧 daemon 缺省 `None`。
     #[serde(default)]
     pub remote_content: Option<RemoteContentDecision>,
+    /// 规范化退订元数据（v0.6 P3-PR3）。无退订头或旧 daemon 缺省 `None`。
+    #[serde(default)]
+    pub unsubscribe: Option<UnsubscribeInfo>,
+    /// 所属线程是否被用户静音（v0.6 P3）。旧 daemon 缺省 `false`。
+    #[serde(default)]
+    pub thread_muted: bool,
+}
+
+// —— v0.6 P3：收件箱整理（退订 / 线程静音 / 扁平收件箱规则，ADR-0052） ——
+
+/// `getMessage.unsubscribe.mailto`：`mailto:` 退订目标。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsubscribeMailto {
+    #[serde(default)]
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// `getMessage.unsubscribe`：规范化退订元数据（优先级 `one_click > https > mailto`）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsubscribeInfo {
+    /// `"one_click"` | `"https"` | `"mailto"`
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub target_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailto: Option<UnsubscribeMailto>,
+    #[serde(default)]
+    pub unsubscribed_at: Option<u64>,
+    #[serde(default)]
+    pub sender_unsubscribed_at: Option<u64>,
+}
+
+/// `unsubscribeMessage` 应答：涵盖成功（`one_click` / `manual`）与结构化执行失败（`ok = false`）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsubscribeResult {
+    #[serde(default)]
+    pub ok: bool,
+    /// `"one_click"` | `"manual"`
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsubscribed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    /// 失败时的稳定原因码：`redirect_requires_browser` / `ssrf_blocked` / `http_status` /
+    /// `timeout` / `network_failed`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+/// `setThreadMuted` 应答。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetThreadMutedResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted_ref_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    #[serde(default)]
+    pub archived: usize,
+    #[serde(default)]
+    pub archive_unavailable: bool,
+}
+
+/// 扁平收件箱规则匹配维度（零正则）。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleMatchKind {
+    Sender,
+    Domain,
+    SubjectContains,
+}
+
+/// 扁平收件箱规则动作（First-Match-Wins）。
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuleAction {
+    MarkRead,
+    Archive,
+    MoveToFolder { folder: String },
+    MuteNotify,
+}
+
+fn default_rule_enabled() -> bool {
+    true
+}
+
+/// 单条扁平收件箱规则（ADR-0052）。
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct InboxRule {
+    pub id: String,
+    #[serde(default = "default_rule_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub match_kind: RuleMatchKind,
+    pub pattern: String,
+    pub action: RuleAction,
+}
+
+/// `getInboxRules` / `setInboxRules` 应答（含乐观并发 `revision` 与持久化状态 `persisted`）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct InboxRulesSnapshot {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub rules: Vec<InboxRule>,
+    #[serde(default)]
+    pub persisted: bool,
+}
+
+/// `previewInboxRuleBackfill` 应答。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct BackfillPreviewResult {
+    #[serde(default)]
+    pub matched: usize,
+    #[serde(default)]
+    pub cap: usize,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// `applyInboxRuleBackfill` 应答。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackfillApplyResult {
+    #[serde(default)]
+    pub matched: usize,
+    #[serde(default)]
+    pub queued: usize,
+    #[serde(default)]
+    pub unchanged: usize,
+    #[serde(default)]
+    pub remaining: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub archive_unavailable: bool,
 }
 
 // —— ADR-0032：附件字节通道与阅读策略 ——
@@ -3721,6 +3887,88 @@ impl RpcClient {
         .await
     }
 
+    /// v0.6 P3：执行 RFC 8058 One-Click 退订或记录手动退订（`record_manual = true`）。
+    pub async fn unsubscribe_message(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+        record_manual: bool,
+    ) -> Result<UnsubscribeResult, ClientError> {
+        if account.is_empty() || folder.is_empty() || uid.is_empty() {
+            return Err(ClientError::rpc("account、folder、uid 均不能为空"));
+        }
+        let mut params = json!({
+            "account": account,
+            "folder": folder,
+            "uid": uid,
+        });
+        if record_manual {
+            params["recordManual"] = json!(true);
+        }
+        self.call_typed("unsubscribeMessage", params).await
+    }
+
+    /// v0.6 P3：静音或取消静音指定邮件所属的整条线程（ADR-0052）。
+    pub async fn set_thread_muted(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+        muted: bool,
+        archive_existing: Option<bool>,
+    ) -> Result<SetThreadMutedResult, ClientError> {
+        if account.is_empty() || folder.is_empty() || uid.is_empty() {
+            return Err(ClientError::rpc("account、folder、uid 均不能为空"));
+        }
+        let mut params = json!({
+            "account": account,
+            "folder": folder,
+            "uid": uid,
+            "muted": muted,
+        });
+        if let Some(archive_existing) = archive_existing {
+            params["archiveExisting"] = json!(archive_existing);
+        }
+        self.call_typed("setThreadMuted", params).await
+    }
+
+    /// v0.6 P3：读取当前收件箱扁平规则快照与乐观并发版本号（ADR-0052）。
+    pub async fn get_inbox_rules(&self) -> Result<InboxRulesSnapshot, ClientError> {
+        self.call_typed("getInboxRules", json!({})).await
+    }
+
+    /// v0.6 P3：整组校验并原子发布 `inbox_rules.toml`，支持乐观并发 `expected_revision`（ADR-0052）。
+    pub async fn set_inbox_rules(
+        &self,
+        rules: &[InboxRule],
+        expected_revision: Option<u64>,
+    ) -> Result<InboxRulesSnapshot, ClientError> {
+        let mut params = json!({ "rules": rules });
+        if let Some(expected_revision) = expected_revision {
+            params["expectedRevision"] = json!(expected_revision);
+        }
+        self.call_typed("setInboxRules", params).await
+    }
+
+    /// v0.6 P3：只读预览单条规则在收件箱上的命中数（ADR-0052）。
+    pub async fn preview_inbox_rule_backfill(
+        &self,
+        rule: &InboxRule,
+    ) -> Result<BackfillPreviewResult, ClientError> {
+        self.call_typed("previewInboxRuleBackfill", json!({ "rule": rule }))
+            .await
+    }
+
+    /// v0.6 P3：对收件箱最新最多 500 封匹配邮件入队写操作（ADR-0052）。
+    pub async fn apply_inbox_rule_backfill(
+        &self,
+        rule: &InboxRule,
+    ) -> Result<BackfillApplyResult, ClientError> {
+        self.call_typed("applyInboxRuleBackfill", json!({ "rule": rule }))
+            .await
+    }
+
     pub async fn settings(&self) -> Result<SettingsResult, ClientError> {
         let result: SettingsResult = self.call_typed("getSettings", json!({})).await?;
         validate_settings_result(&result, false)
@@ -4003,6 +4251,88 @@ impl StreamConnection {
             }),
         )
         .await
+    }
+
+    /// v0.6 P3：在本流式连接上执行 RFC 8058 One-Click 退订或记录手动退订。
+    pub async fn unsubscribe_message(
+        &mut self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+        record_manual: bool,
+    ) -> Result<UnsubscribeResult, ClientError> {
+        if account.is_empty() || folder.is_empty() || uid.is_empty() {
+            return Err(ClientError::rpc("account、folder、uid 均不能为空"));
+        }
+        let mut params = json!({
+            "account": account,
+            "folder": folder,
+            "uid": uid,
+        });
+        if record_manual {
+            params["recordManual"] = json!(true);
+        }
+        self.call_typed("unsubscribeMessage", params).await
+    }
+
+    /// v0.6 P3：在本流式连接上静音或取消静音指定邮件所属的整条线程。
+    pub async fn set_thread_muted(
+        &mut self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+        muted: bool,
+        archive_existing: Option<bool>,
+    ) -> Result<SetThreadMutedResult, ClientError> {
+        if account.is_empty() || folder.is_empty() || uid.is_empty() {
+            return Err(ClientError::rpc("account、folder、uid 均不能为空"));
+        }
+        let mut params = json!({
+            "account": account,
+            "folder": folder,
+            "uid": uid,
+            "muted": muted,
+        });
+        if let Some(archive_existing) = archive_existing {
+            params["archiveExisting"] = json!(archive_existing);
+        }
+        self.call_typed("setThreadMuted", params).await
+    }
+
+    /// v0.6 P3：在本流式连接上读取当前收件箱扁平规则快照。
+    pub async fn get_inbox_rules(&mut self) -> Result<InboxRulesSnapshot, ClientError> {
+        self.call_typed("getInboxRules", json!({})).await
+    }
+
+    /// v0.6 P3：在本流式连接上保存收件箱扁平规则。
+    pub async fn set_inbox_rules(
+        &mut self,
+        rules: &[InboxRule],
+        expected_revision: Option<u64>,
+    ) -> Result<InboxRulesSnapshot, ClientError> {
+        let mut params = json!({ "rules": rules });
+        if let Some(expected_revision) = expected_revision {
+            params["expectedRevision"] = json!(expected_revision);
+        }
+        self.call_typed("setInboxRules", params).await
+    }
+
+    /// v0.6 P3：在本流式连接上预览单条规则的收件箱回填命中数。
+    pub async fn preview_inbox_rule_backfill(
+        &mut self,
+        rule: &InboxRule,
+    ) -> Result<BackfillPreviewResult, ClientError> {
+        self.call_typed("previewInboxRuleBackfill", json!({ "rule": rule }))
+            .await
+    }
+
+    /// v0.6 P3：在本流式连接上执行单条规则的收件箱回填。
+    pub async fn apply_inbox_rule_backfill(
+        &mut self,
+        rule: &InboxRule,
+    ) -> Result<BackfillApplyResult, ClientError> {
+        self.call_typed("applyInboxRuleBackfill", json!({ "rule": rule }))
+            .await
     }
 
     /// 在同一长连接上查询账户列表。
@@ -7360,6 +7690,342 @@ mod tests {
         .unwrap();
         assert_eq!(policy.policy.trusted_senders[0].kind, "address");
         assert!(policy.persisted);
+    }
+
+    #[test]
+    fn declutter_dtos_tolerate_old_daemons_and_round_trip_wire_schemas() {
+        // 1. Old daemon JSON without `thread_muted` / `unsubscribe` still deserializes cleanly.
+        let old_summary: MessageSummary = serde_json::from_value(json!({
+            "account": "acc",
+            "uid": "1",
+            "sender": "a@example.test",
+            "subject": "hi",
+            "received_at": 100
+        }))
+        .unwrap();
+        assert!(!old_summary.thread_muted);
+
+        let old_detail: MessageResult = serde_json::from_value(json!({
+            "message": {
+                "account": "acc",
+                "uid": "1",
+                "sender": "a@example.test",
+                "subject": "hi",
+                "body": "hello",
+                "received_at": 100
+            }
+        }))
+        .unwrap();
+        assert!(!old_detail.thread_muted);
+        assert!(!old_detail.message.thread_muted);
+        assert!(old_detail.unsubscribe.is_none());
+
+        // 2. New daemon JSON with `thread_muted` + `unsubscribe` (one_click & mailto).
+        let new_detail: MessageResult = serde_json::from_value(json!({
+            "message": {
+                "account": "acc",
+                "uid": "2",
+                "sender": "news@example.com",
+                "subject": "Weekly",
+                "body": "hello",
+                "received_at": 200
+            },
+            "thread_muted": true,
+            "unsubscribe": {
+                "kind": "one_click",
+                "targetHost": "unsub.example.com",
+                "url": "https://unsub.example.com/1",
+                "mailto": {
+                    "to": "unsub@example.com",
+                    "subject": "Leave",
+                    "body": null
+                },
+                "unsubscribedAt": 1700000001u64,
+                "senderUnsubscribedAt": 1700000001u64
+            }
+        }))
+        .unwrap();
+        assert!(new_detail.thread_muted);
+        let unsub = new_detail.unsubscribe.as_ref().unwrap();
+        assert_eq!(unsub.kind, "one_click");
+        assert_eq!(unsub.target_host, "unsub.example.com");
+        assert_eq!(unsub.url.as_deref(), Some("https://unsub.example.com/1"));
+        assert_eq!(unsub.mailto.as_ref().unwrap().to, "unsub@example.com");
+        assert_eq!(unsub.mailto.as_ref().unwrap().subject.as_deref(), Some("Leave"));
+        assert_eq!(unsub.mailto.as_ref().unwrap().body, None);
+        assert_eq!(unsub.unsubscribed_at, Some(1700000001));
+        assert_eq!(unsub.sender_unsubscribed_at, Some(1700000001));
+
+        // 3. `UnsubscribeResult` success + structured failure.
+        let unsub_ok: UnsubscribeResult = serde_json::from_value(json!({
+            "ok": true,
+            "mode": "one_click",
+            "unsubscribedAt": 1700000002u64,
+            "targetHost": "unsub.example.com"
+        }))
+        .unwrap();
+        assert!(unsub_ok.ok);
+        assert_eq!(unsub_ok.mode, "one_click");
+        assert_eq!(unsub_ok.unsubscribed_at, Some(1700000002));
+        assert_eq!(unsub_ok.target_host.as_deref(), Some("unsub.example.com"));
+        assert!(unsub_ok.reason.is_none());
+
+        let unsub_fail: UnsubscribeResult = serde_json::from_value(json!({
+            "ok": false,
+            "mode": "one_click",
+            "reason": "http_status",
+            "httpStatus": 410
+        }))
+        .unwrap();
+        assert!(!unsub_fail.ok);
+        assert_eq!(unsub_fail.reason.as_deref(), Some("http_status"));
+        assert_eq!(unsub_fail.http_status, Some(410));
+
+        // 4. `SetThreadMutedResult` mute + unmute.
+        let muted: SetThreadMutedResult = serde_json::from_value(json!({
+            "ok": true,
+            "muted": true,
+            "threadId": 42,
+            "mutedRefCount": 3,
+            "archived": 2,
+            "archiveUnavailable": false
+        }))
+        .unwrap();
+        assert!(muted.ok && muted.muted);
+        assert_eq!(muted.thread_id, Some(42));
+        assert_eq!(muted.muted_ref_count, Some(3));
+        assert_eq!(muted.archived, 2);
+        assert!(!muted.archive_unavailable);
+
+        let unmuted: SetThreadMutedResult = serde_json::from_value(json!({
+            "ok": true,
+            "muted": false,
+            "changed": true,
+            "archived": 0,
+            "archiveUnavailable": false
+        }))
+        .unwrap();
+        assert!(unmuted.ok && !unmuted.muted);
+        assert_eq!(unmuted.changed, Some(true));
+
+        // 5. `InboxRule`, `RuleMatchKind`, `RuleAction`, `InboxRulesSnapshot` round-trip.
+        let rule = InboxRule {
+            id: "r1".into(),
+            enabled: true,
+            account: Some("acc1".into()),
+            match_kind: RuleMatchKind::SubjectContains,
+            pattern: "[digest]".into(),
+            action: RuleAction::MoveToFolder {
+                folder: "Newsletters".into(),
+            },
+        };
+        let wire_rule = serde_json::to_value(&rule).unwrap();
+        assert_eq!(
+            wire_rule,
+            json!({
+                "id": "r1",
+                "enabled": true,
+                "account": "acc1",
+                "match_kind": "subject_contains",
+                "pattern": "[digest]",
+                "action": { "type": "move_to_folder", "folder": "Newsletters" }
+            })
+        );
+        let decoded_rule: InboxRule = serde_json::from_value(wire_rule).unwrap();
+        assert_eq!(decoded_rule, rule);
+
+        // `InboxRule` rejects unknown fields & defaults `enabled = true`.
+        let defaulted_rule: InboxRule = serde_json::from_value(json!({
+            "id": "r2",
+            "match_kind": "domain",
+            "pattern": "example.com",
+            "action": { "type": "archive" }
+        }))
+        .unwrap();
+        assert!(defaulted_rule.enabled);
+        assert!(defaulted_rule.account.is_none());
+        assert!(serde_json::from_value::<InboxRule>(json!({
+            "id": "r3",
+            "match_kind": "sender",
+            "pattern": "a@b.c",
+            "action": { "type": "mark_read" },
+            "extra": 1
+        }))
+        .is_err());
+
+        let snapshot: InboxRulesSnapshot = serde_json::from_value(json!({
+            "revision": 4,
+            "rules": [rule],
+            "persisted": true
+        }))
+        .unwrap();
+        assert_eq!(snapshot.revision, 4);
+        assert!(snapshot.persisted);
+        assert_eq!(snapshot.rules.len(), 1);
+
+        // 6. Backfill preview & apply DTOs.
+        let preview: BackfillPreviewResult = serde_json::from_value(json!({
+            "matched": 500,
+            "cap": 500,
+            "truncated": true
+        }))
+        .unwrap();
+        assert_eq!(preview.matched, 500);
+        assert_eq!(preview.cap, 500);
+        assert!(preview.truncated);
+
+        let applied: BackfillApplyResult = serde_json::from_value(json!({
+            "matched": 12,
+            "queued": 10,
+            "unchanged": 2,
+            "remaining": 0,
+            "truncated": false,
+            "archiveUnavailable": true
+        }))
+        .unwrap();
+        assert_eq!(applied.queued, 10);
+        assert_eq!(applied.unchanged, 2);
+        assert!(applied.archive_unavailable);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn declutter_rpc_client_methods_send_exact_wire_contracts() {
+        use tokio::net::UnixListener;
+
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "maild-client-declutter-{}-{suffix}.sock",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..6 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = tokio::io::split(stream);
+                let mut read = BufReader::new(read);
+                let mut line = String::new();
+                read.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                let params = req["params"].clone();
+                let result = match method.as_str() {
+                    "unsubscribeMessage" => json!({
+                        "ok": true,
+                        "mode": "manual",
+                        "unsubscribedAt": 1700000100u64,
+                        "targetHost": "news.example.com"
+                    }),
+                    "setThreadMuted" => json!({
+                        "ok": true,
+                        "muted": true,
+                        "threadId": 9,
+                        "mutedRefCount": 2,
+                        "archived": 1,
+                        "archiveUnavailable": false
+                    }),
+                    "getInboxRules" => json!({
+                        "revision": 1,
+                        "rules": [],
+                        "persisted": true
+                    }),
+                    "setInboxRules" => json!({
+                        "revision": 2,
+                        "rules": params["rules"],
+                        "persisted": true
+                    }),
+                    "previewInboxRuleBackfill" => json!({
+                        "matched": 7,
+                        "cap": 500,
+                        "truncated": false
+                    }),
+                    "applyInboxRuleBackfill" => json!({
+                        "matched": 7,
+                        "queued": 6,
+                        "unchanged": 1,
+                        "remaining": 0,
+                        "truncated": false,
+                        "archiveUnavailable": false
+                    }),
+                    other => panic!("unexpected RPC method: {other}"),
+                };
+                seen.push((method, params));
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "result": result,
+                    "id": req["id"]
+                });
+                write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            seen
+        });
+
+        let client = RpcClient::new(Endpoint::Unix { path: path.clone() }).unwrap();
+        let rule = InboxRule {
+            id: "r1".into(),
+            enabled: true,
+            account: None,
+            match_kind: RuleMatchKind::Domain,
+            pattern: "news.example.com".into(),
+            action: RuleAction::Archive,
+        };
+
+        let unsub = client
+            .unsubscribe_message("acc", "INBOX", "10", true)
+            .await
+            .unwrap();
+        assert!(unsub.ok && unsub.mode == "manual");
+
+        let mute = client
+            .set_thread_muted("acc", "INBOX", "10", true, Some(false))
+            .await
+            .unwrap();
+        assert!(mute.ok && mute.muted && mute.archived == 1);
+
+        let snap0 = client.get_inbox_rules().await.unwrap();
+        assert_eq!(snap0.revision, 1);
+
+        let snap1 = client
+            .set_inbox_rules(std::slice::from_ref(&rule), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(snap1.revision, 2);
+        assert_eq!(snap1.rules, vec![rule.clone()]);
+
+        let preview = client.preview_inbox_rule_backfill(&rule).await.unwrap();
+        assert_eq!(preview.matched, 7);
+
+        let applied = client.apply_inbox_rule_backfill(&rule).await.unwrap();
+        assert_eq!(applied.queued, 6);
+
+        let seen = server.await.unwrap();
+        assert_eq!(
+            seen[0],
+            (
+                "unsubscribeMessage".into(),
+                json!({ "account": "acc", "folder": "INBOX", "uid": "10", "recordManual": true })
+            )
+        );
+        assert_eq!(
+            seen[1],
+            (
+                "setThreadMuted".into(),
+                json!({ "account": "acc", "folder": "INBOX", "uid": "10", "muted": true, "archiveExisting": false })
+            )
+        );
+        assert_eq!(seen[2], ("getInboxRules".into(), json!({})));
+        assert_eq!(seen[3].0, "setInboxRules");
+        assert_eq!(seen[3].1["expectedRevision"], json!(1));
+        assert_eq!(seen[4].0, "previewInboxRuleBackfill");
+        assert_eq!(seen[5].0, "applyInboxRuleBackfill");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(windows)]
