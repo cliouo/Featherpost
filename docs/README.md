@@ -77,6 +77,7 @@ Featherpost 的文档按“入口、架构、设计、状态、路线、运维�
 | [decisions/0048-locale-preference-and-decoupled-i18n.md](decisions/0048-locale-preference-and-decoupled-i18n.md) | 语言偏好与解耦 i18n：用户语言选择持久化、前后端与系统菜单语言协商、`packages/i18n` 目录与构建期校验门禁 | 语言协商规则、catalog schema 或 i18n 门禁变化时更新 |
 | [decisions/0049-retire-legacy-ui-studio-sole-builtin.md](decisions/0049-retire-legacy-ui-studio-sole-builtin.md) | 退役原版 `dev.featherpost.ui`，以 `dev.featherpost.studio` 为唯一内置前端：workspace 升至 `0.4.0` 避免 `0.3.4` 降级陷阱、旧配置只读迁移且不静默删磁盘目录、移除 `studio` feature 与双前端打包脚本、前端收口为单一包 | 内置前端身份、退役前端迁移语义或单载荷打包布局变化时更新 |
 | [decisions/0050-email-translation-and-provider-plugins.md](decisions/0050-email-translation-and-provider-plugins.md) | 邮件翻译架构与热插拔外部翻译 Provider 插件总线：双层 Cordis 体系、`translation_provider` 可撤销代次、非阻塞可取消 IPC、凭据与端点绑定、防隐式闭合安全 HTML 重写与极简阅读区 UX | 翻译总线协议、权限边界、缓存或安全重写契约变化时更新 |
+| [decisions/0051-menubar-lightweight-triage.md](decisions/0051-menubar-lightweight-triage.md) | macOS 原生菜单栏轻量分诊与零轮询伴侣架构：纯标准 `NSMenuItem` + `submenu`、`muted_accounts` 排除口径、`SessionEventMode::MenuCompanion` 2-RPC 零轮询协议、指针式无明文 `OtpCache`、`show_sensitive` 防肩窥边界、`dispatch2` 0ms 主线程渲染与冷启动 `OpenIntent::Message` 协同 | 菜单栏协议、未读/静音口径、OTP 缓存与剪贴板策略或主线程渲染约束变化时更新 |
 | [rust-port-design.md](rust-port-design.md) | cordis 方法论到 Rust 的设计映射 | 内核语义或 API 变化时更新 |
 | [m0-spike.md](m0-spike.md) | TS M0 spike 的历史结果与规格对照 | 仅在重新验证 M0 时更新 |
 
