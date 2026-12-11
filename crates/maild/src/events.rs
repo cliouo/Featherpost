@@ -587,6 +587,39 @@ impl EmitEvent for MailboxChanged {
     type Args = MailboxChangedEvent;
 }
 
+static MAILBOX_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 分配单调递增的本地信箱变更序号（供 [`MailboxChanged`] 与前端合并路径共享）。
+pub(crate) fn next_mailbox_rev() -> u64 {
+    MAILBOX_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 广播一条 [`MailboxChanged`] 事件，自动附带单调递增 `rev`。
+pub(crate) fn emit_mailbox_changed(
+    ctx: &Context,
+    scope: &str,
+    account: Option<String>,
+    folder: Option<String>,
+) {
+    let rev = next_mailbox_rev();
+    ctx.emit::<MailboxChanged>(MailboxChangedEvent {
+        scope: scope.to_string(),
+        account,
+        folder,
+        rev,
+    });
+}
+
+/// `rules/settings-changed`：影响展示或视图策略的 rules 字段（`show_sensitive` / `muted_accounts`）
+/// 实际发生变化时广播的进程内失效事件。
+///
+/// 与 [`MailboxChanged`] 刻意分离：不触发前端消息列表重载，仅供下游规则/伴侣消费者按需刷新。
+pub struct RulesSettingsChanged;
+
+impl EmitEvent for RulesSettingsChanged {
+    type Args = ();
+}
+
 /// `draft/state`：草稿后台投递状态发生变迁（`sending` → `sent` / `failed` / `unknown`）时广播。
 /// API 层按 `drafts_read` capability 过滤后推送至控制道。
 pub struct DraftStateChanged;
