@@ -190,8 +190,98 @@ fn attribution_date_snapshot() {
 
 #[test]
 fn menu_snapshot() {
-    assert_eq!((ZH_HANS.menu.quit)("Featherpost"), "退出 Featherpost");
-    assert_eq!((EN.menu.quit)("Featherpost"), "Quit Featherpost");
+    let zh = &ZH_HANS.menu;
+    let en = &EN.menu;
+
+    assert_eq!((zh.quit)("Featherpost"), "退出 Featherpost");
+    assert_eq!((en.quit)("Featherpost"), "Quit Featherpost");
+
+    assert_eq!(
+        (zh.copy_recent_otp)("GitHub", "刚刚"),
+        "复制最近验证码（GitHub · 刚刚）"
+    );
+    assert_eq!((zh.copy_recent_otp)("", "刚刚"), "复制最近验证码（刚刚）");
+    assert_eq!(
+        (en.copy_recent_otp)("GitHub", "Just now"),
+        "Copy Recent Code (GitHub · Just now)"
+    );
+    assert_eq!(
+        (en.copy_recent_otp)("", "Just now"),
+        "Copy Recent Code (Just now)"
+    );
+
+    // 脱敏文案只接受账户名与相对时间，绝不含明文验证码、发件人或主题。
+    assert_eq!(
+        (zh.copy_recent_otp_masked)(Some("work")),
+        "复制最近验证码（work）"
+    );
+    assert_eq!((zh.copy_recent_otp_masked)(None), "复制最近验证码");
+    assert_eq!((zh.copy_recent_otp_masked)(Some("")), "复制最近验证码");
+    assert_eq!(
+        (en.copy_recent_otp_masked)(Some("work")),
+        "Copy Recent Code (work)"
+    );
+    assert_eq!((en.copy_recent_otp_masked)(None), "Copy Recent Code");
+
+    assert_eq!(
+        (zh.masked_unread_item)(Some("work"), "3分钟前"),
+        "来自 work 的未读邮件 · 3分钟前"
+    );
+    assert_eq!((zh.masked_unread_item)(None, "刚刚"), "未读邮件 · 刚刚");
+    assert_eq!(
+        (en.masked_unread_item)(Some("work"), "3m ago"),
+        "Unread in work · 3m ago"
+    );
+    assert_eq!(
+        (en.masked_unread_item)(None, "Just now"),
+        "Unread message · Just now"
+    );
+
+    assert_eq!(zh.unread_section_header, "最近未读");
+    assert_eq!(en.unread_section_header, "Recent Unread");
+    assert_eq!(zh.no_unread, "暂无未读邮件");
+    assert_eq!(en.no_unread, "No Unread Messages");
+    assert_eq!(zh.no_subject, "（无主题）");
+    assert_eq!(en.no_subject, "(No Subject)");
+    assert_eq!(zh.action_open_in_window, "在主窗口打开");
+    assert_eq!(en.action_open_in_window, "Open in Window");
+    assert_eq!(zh.action_mark_read, "标记已读");
+    assert_eq!(en.action_mark_read, "Mark as Read");
+    assert_eq!(zh.action_archive, "归档");
+    assert_eq!(en.action_archive, "Archive");
+    assert_eq!(zh.action_copy_otp, "复制验证码");
+    assert_eq!(en.action_copy_otp, "Copy Verification Code");
+    assert_eq!(zh.status_reconnecting, "后台连接中…");
+    assert_eq!(en.status_reconnecting, "Connecting to background…");
+
+    assert_eq!((zh.badge_tooltip)("Featherpost", 0), "Featherpost — 暂无未读");
+    assert_eq!(
+        (zh.badge_tooltip)("Featherpost", 5),
+        "Featherpost — 5 封未读"
+    );
+    assert_eq!(
+        (en.badge_tooltip)("Featherpost", 0),
+        "Featherpost — No unread messages"
+    );
+    assert_eq!((en.badge_tooltip)("Featherpost", 5), "Featherpost — 5 unread");
+}
+
+#[test]
+fn menu_relative_time_boundaries() {
+    let cases: &[(u64, &str, &str)] = &[
+        (0, "刚刚", "Just now"),
+        (59, "刚刚", "Just now"),
+        (60, "1分钟前", "1m ago"),
+        (3599, "59分钟前", "59m ago"),
+        (3600, "1小时前", "1h ago"),
+        (86_399, "23小时前", "23h ago"),
+        (86_400, "1天前", "1d ago"),
+        (172_800, "2天前", "2d ago"),
+    ];
+    for &(secs, expected_zh, expected_en) in cases {
+        assert_eq!(Locale::ZhHans.relative_time(secs), expected_zh, "secs={secs}");
+        assert_eq!(Locale::En.relative_time(secs), expected_en, "secs={secs}");
+    }
 }
 
 #[test]

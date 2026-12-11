@@ -2,6 +2,12 @@
 mod locale;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod pasteboard;
+#[cfg(any(target_os = "macos", test))]
+mod state;
+#[cfg(any(target_os = "macos", test))]
+mod subscriber;
 
 #[cfg(target_os = "macos")]
 fn main() {

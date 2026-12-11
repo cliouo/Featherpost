@@ -24,6 +24,19 @@ pub const ZH_HANS: Messages = Messages {
         background_and_notifications: "后台与通知…",
         repair_and_background: "修复与后台管理…",
         quit,
+        copy_recent_otp,
+        copy_recent_otp_masked,
+        unread_section_header: "最近未读",
+        no_unread: "暂无未读邮件",
+        masked_unread_item,
+        no_subject: "（无主题）",
+        action_open_in_window: "在主窗口打开",
+        action_mark_read: "标记已读",
+        action_archive: "归档",
+        action_copy_otp: "复制验证码",
+        status_reconnecting: "后台连接中…",
+        badge_tooltip,
+        relative_time,
     },
     launcher: Launcher {
         window_title,
@@ -155,6 +168,48 @@ fn attribution_date(date: &AttributionDate) -> String {
 
 fn quit(product: &str) -> String {
     format!("退出 {product}")
+}
+
+fn copy_recent_otp(source: &str, age: &str) -> String {
+    if source.is_empty() {
+        format!("复制最近验证码（{age}）")
+    } else {
+        format!("复制最近验证码（{source} · {age}）")
+    }
+}
+
+fn copy_recent_otp_masked(account: Option<&str>) -> String {
+    match account {
+        Some(account) if !account.is_empty() => format!("复制最近验证码（{account}）"),
+        _ => "复制最近验证码".into(),
+    }
+}
+
+fn masked_unread_item(account: Option<&str>, age: &str) -> String {
+    match account {
+        Some(account) if !account.is_empty() => format!("来自 {account} 的未读邮件 · {age}"),
+        _ => format!("未读邮件 · {age}"),
+    }
+}
+
+fn badge_tooltip(product: &str, unread_count: u64) -> String {
+    if unread_count == 0 {
+        format!("{product} — 暂无未读")
+    } else {
+        format!("{product} — {unread_count} 封未读")
+    }
+}
+
+fn relative_time(elapsed_secs: u64) -> String {
+    if elapsed_secs < 60 {
+        "刚刚".into()
+    } else if elapsed_secs < 3600 {
+        format!("{}分钟前", elapsed_secs / 60)
+    } else if elapsed_secs < 86_400 {
+        format!("{}小时前", elapsed_secs / 3600)
+    } else {
+        format!("{}天前", elapsed_secs / 86_400)
+    }
 }
 
 fn window_title(product: &str) -> String {

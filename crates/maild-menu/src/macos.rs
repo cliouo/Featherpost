@@ -1,30 +1,32 @@
-use std::cell::{Cell, OnceCell};
-use std::time::Duration;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use maild_client::{
-    discover_endpoint, DiscoveryOptions, Endpoint, OpenIntent, RpcClient,
-};
-use maild_l10n::Locale;
+use dispatch2::DispatchQueue;
+use maild_client::{discover_endpoint, DiscoveryOptions, Endpoint, OpenIntent, RpcClient};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, ClassType, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDelegate, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSRunningApplication, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationDelegate, NSCellImagePosition, NSFont, NSFontWeightMedium, NSImage,
+    NSMenu, NSMenuDelegate, NSMenuItem, NSRunningApplication, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSData, NSLocale, NSNotification, NSObject, NSObjectProtocol, NSString,
 };
 use tokio::runtime::{Builder, Handle};
+use tokio::sync::mpsc;
 
-use crate::locale::{resolve, LatestLocale};
+use crate::locale::resolve;
+use crate::pasteboard;
+use crate::state::{MenuAction, MenuState, MenuTopSection};
+use crate::subscriber::{run_subscriber, SubscriberCmd, UiUpdate};
 
 #[used]
 static MENU_ID_CONTRACT: &str = maild_brand::menu_id_contract!();
 
-/// The RPC worker only ever runs a couple of short local requests, so it is a single
-/// current-thread runtime driven by one small background thread instead of a multi-thread
-/// scheduler (no idle worker pool, no blocking-pool threads kept warm).
+/// The RPC + subscriber worker runs on a single current-thread runtime pinned to one small
+/// background thread (zero extra OS threads, no idle worker pool, no blocking-pool threads).
 const RPC_THREAD_STACK_BYTES: usize = 256 * 1024;
 
 /// Upper bound for the `stopManagedAgent` round trip; a wedged daemon must not wedge "Quit".
@@ -32,27 +34,29 @@ const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// After asking the Agent to stop, it reaps this process ~350ms later during teardown. If we are
 /// still alive after this grace period (e.g. the Agent was not running), exit ourselves.
 const SELF_EXIT_GRACE: Duration = Duration::from_millis(600);
-/// Upper bound for one `getLocalePreference` round trip on the RPC thread.
-const LOCALE_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long opening the menu waits for that answer on the main thread. A local socket normally
-/// answers in a few milliseconds; past this the menu opens in the last known language and a late
-/// answer applies on the next opening.
-const LOCALE_MENU_WAIT: Duration = Duration::from_millis(250);
 
 /// Status item glyph: the brand envelope-and-feather as a vector template PDF (18 pt tall).
 /// Regenerate with `swift scripts/render-menu-bar-icon.swift assets/brand/menubar-template.pdf`.
 static STATUS_ICON_PDF: &[u8] = include_bytes!("../../../assets/brand/menubar-template.pdf");
 
+thread_local! {
+    /// Main-thread-only handle to the live `MenuDelegate`, read by `DispatchQueue::main().exec_async`
+    /// callbacks pushed from the `"maild-menu-rpc"` background thread.
+    static MAIN_DELEGATE: RefCell<Option<Retained<MenuDelegate>>> = const { RefCell::new(None) };
+}
+
 struct MenuDelegateIvars {
     runtime: Handle,
-    endpoint: Option<Endpoint>,
+    cmd_tx: mpsc::UnboundedSender<SubscriberCmd>,
     status_item: OnceCell<Retained<NSStatusItem>>,
     menu: OnceCell<Retained<NSMenu>>,
     quitting: Cell<bool>,
-    /// Latest negotiated language (written by the RPC thread, read on the main thread).
-    locale: LatestLocale,
-    /// Language the current menu item titles were built in.
-    shown: Cell<Option<Locale>>,
+    /// Tracks whether the status item's NSMenu is currently open; never mutate NSMenu while true.
+    menu_is_open: Cell<bool>,
+    /// Cached snapshot, connection mode, and negotiated locale updated via `dispatch2` on main thread.
+    state: RefCell<MenuState>,
+    /// Dynamic item actions indexed by `NSMenuItem::tag()`, rebuilt strictly inside `menuNeedsUpdate:`.
+    actions: RefCell<Vec<MenuAction>>,
 }
 
 define_class!(
@@ -71,19 +75,48 @@ define_class!(
     }
 
     unsafe impl NSMenuDelegate for MenuDelegate {
-        /// AppKit calls this right before the menu is displayed: re-read the language preference
-        /// (ADR-0048 decision 6) and retitle the items if it changed since the last opening.
+        /// AppKit calls this right before opening the menu: render in 0ms from cached state
+        /// (zero synchronous IPC, zero timers — 5-minute OTP expiry is checked on the spot).
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
-            let locale = self.refresh_locale(LOCALE_MENU_WAIT);
-            if self.ivars().shown.get() != Some(locale) {
-                menu.removeAllItems();
-                self.populate(menu, locale);
+            if self.ivars().menu_is_open.get() {
+                return;
             }
+            menu.removeAllItems();
+            self.populate(menu);
+        }
+
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, _menu: &NSMenu) {
+            self.ivars().menu_is_open.set(true);
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            self.ivars().menu_is_open.set(false);
         }
     }
 
     impl MenuDelegate {
+        #[unsafe(method(workspaceDidWake:))]
+        fn workspace_did_wake(&self, _notification: &NSNotification) {
+            let _ = self.ivars().cmd_tx.send(SubscriberCmd::Wake);
+        }
+
+        #[unsafe(method(handleDynamicAction:))]
+        fn handle_dynamic_action(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|obj| obj.downcast_ref::<NSMenuItem>()) else {
+                return;
+            };
+            let Ok(index) = usize::try_from(item.tag()) else {
+                return;
+            };
+            let action = self.ivars().actions.borrow().get(index).cloned();
+            if let Some(action) = action {
+                self.dispatch_menu_action(action);
+            }
+        }
+
         #[unsafe(method(openInbox:))]
         fn open_inbox(&self, _sender: Option<&AnyObject>) {
             self.submit(OpenIntent::Inbox { account: None });
@@ -91,7 +124,7 @@ define_class!(
 
         #[unsafe(method(syncMail:))]
         fn sync_mail(&self, _sender: Option<&AnyObject>) {
-            self.sync_now();
+            let _ = self.ivars().cmd_tx.send(SubscriberCmd::SyncNow);
         }
 
         #[unsafe(method(openCompose:))]
@@ -127,19 +160,29 @@ define_class!(
 impl MenuDelegate {
     fn new(mtm: MainThreadMarker) -> Result<Retained<Self>, String> {
         let runtime = spawn_rpc_runtime()?;
-        let endpoint = discover_endpoint(&DiscoveryOptions::default()).ok();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let initial_locale = resolve(None, system_languages);
+
         let this = Self::alloc(mtm).set_ivars(MenuDelegateIvars {
-            runtime,
-            endpoint,
+            runtime: runtime.clone(),
+            cmd_tx,
             status_item: OnceCell::new(),
             menu: OnceCell::new(),
             quitting: Cell::new(false),
-            // Until the daemon answers, the OS preferred languages decide.
-            locale: LatestLocale::new(resolve(None, system_languages)),
-            shown: Cell::new(None),
+            menu_is_open: Cell::new(false),
+            state: RefCell::new(MenuState::new(initial_locale)),
+            actions: RefCell::new(Vec::new()),
         });
         // SAFETY: NSObject's init signature is correct and all ivars are initialized.
-        Ok(unsafe { msg_send![super(this), init] })
+        let delegate: Retained<Self> = unsafe { msg_send![super(this), init] };
+
+        runtime.spawn(run_subscriber(
+            || discover_endpoint(&DiscoveryOptions::default()).ok(),
+            cmd_rx,
+            dispatch_update_to_main,
+        ));
+
+        Ok(delegate)
     }
 
     fn install_menu(&self) {
@@ -147,8 +190,16 @@ impl MenuDelegate {
         let status_item =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = status_item.button(mtm) {
+            // SAFETY: `NSFontWeightMedium` is a valid AppKit static constant.
+            let font =
+                NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
+            button.setFont(Some(&font));
             match status_icon() {
-                Some(icon) => button.setImage(Some(&icon)),
+                Some(icon) => {
+                    button.setImage(Some(&icon));
+                    button.setImagePosition(NSCellImagePosition::ImageOnly);
+                    button.setTitle(&NSString::new());
+                }
                 None => button.setTitle(&NSString::from_str("✉")),
             }
             button.setToolTip(Some(&NSString::from_str(maild_brand::PRODUCT_NAME)));
@@ -157,20 +208,156 @@ impl MenuDelegate {
             NSMenu::alloc(mtm),
             &NSString::from_str(maild_brand::PRODUCT_NAME),
         );
-        self.populate(&menu, self.ivars().locale.get());
+        self.populate(&menu);
         // The menu holds its delegate weakly; this delegate lives as long as the application.
         menu.setDelegate(Some(ProtocolObject::from_ref(self)));
         status_item.setMenu(Some(&menu));
         let _ = self.ivars().menu.set(menu);
         let _ = self.ivars().status_item.set(status_item);
-        // Ask the daemon now so the first opening usually already has its answer.
-        let _ = self.request_locale();
+        self.sync_status_button();
+
+        // Register for macOS sleep/wake so reconnect backoff is interrupted immediately on wake.
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        // SAFETY: `self` implements `workspaceDidWake:` and is removed from the center on exit.
+        unsafe {
+            center.addObserver_selector_name_object(
+                self,
+                sel!(workspaceDidWake:),
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+            );
+        }
     }
 
-    /// Fill `menu` with every item titled in `locale`.
-    fn populate(&self, menu: &NSMenu, locale: Locale) {
+    /// Apply a pushed `UiUpdate` on the AppKit main thread.
+    /// Never mutates `NSMenu` items directly (those rebuild in 0ms inside `menuNeedsUpdate:`),
+    /// so open menus and pending action tags are never disturbed.
+    fn apply_ui_update(&self, update: UiUpdate) {
+        match update {
+            UiUpdate::OtpCode(code) => {
+                if !pasteboard::copy_transient_concealed(code.as_str()) {
+                    maild_client::diag_log::emit_line("[maild-menu] pasteboard write failed");
+                }
+                // `code` drops here, zeroizing its UTF-8 buffer immediately.
+                drop(code);
+            }
+            UiUpdate::Snapshot(snapshot) => {
+                self.ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_snapshot(snapshot, system_languages);
+                self.sync_status_button();
+            }
+            UiUpdate::LocalePreference(effective) => {
+                self.ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_locale(&effective, system_languages);
+                self.sync_status_button();
+            }
+            UiUpdate::Disconnected => {
+                self.ivars().state.borrow_mut().apply_disconnected();
+                self.sync_status_button();
+            }
+            UiUpdate::LegacyDaemon => {
+                self.ivars().state.borrow_mut().apply_legacy_daemon();
+                self.sync_status_button();
+            }
+        }
+    }
+
+    /// Update status bar button badge typography (`ImageOnly` when 0/offline, `ImageLeading` +
+    /// monospaced digits when 1..=99 / `99+`) and localized tooltip.
+    fn sync_status_button(&self) {
+        let Some(status_item) = self.ivars().status_item.get() else {
+            return;
+        };
+        let Some(button) = status_item.button(self.mtm()) else {
+            return;
+        };
+        let state = self.ivars().state.borrow();
+        let has_icon = button.image().is_some();
+        match state.badge_text() {
+            Some(badge) => {
+                if has_icon {
+                    button.setImagePosition(NSCellImagePosition::ImageLeading);
+                    button.setTitle(&NSString::from_str(&badge));
+                } else {
+                    button.setTitle(&NSString::from_str(&format!("✉ {badge}")));
+                }
+            }
+            None => {
+                if has_icon {
+                    button.setImagePosition(NSCellImagePosition::ImageOnly);
+                    button.setTitle(&NSString::new());
+                } else {
+                    button.setTitle(&NSString::from_str("✉"));
+                }
+            }
+        }
+        let tooltip = state.tooltip(maild_brand::PRODUCT_NAME);
+        button.setToolTip(Some(&NSString::from_str(&tooltip)));
+    }
+
+    /// Populate `menu` with 100% pure standard `NSMenuItem` + `submenu` entries in 0ms.
+    fn populate(&self, menu: &NSMenu) {
         let mtm = self.mtm();
-        let m = &locale.messages().menu;
+        let state = self.ivars().state.borrow();
+        let m = &state.locale().messages().menu;
+        let model = state.build_menu_model(now_unix_secs());
+
+        let mut actions = self.ivars().actions.borrow_mut();
+        actions.clear();
+
+        // 1. Pinned recent OTP item (shown only when present and within 5-minute TTL).
+        if let Some(pinned) = model.pinned_otp {
+            self.add_dynamic_item(menu, &pinned.title, pinned.action, &mut actions);
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+
+        // 2. Dynamic unread triage section or reconnecting indicator (omitted in LegacyStatic).
+        match model.section {
+            MenuTopSection::Legacy => {}
+            MenuTopSection::Reconnecting { label } => {
+                self.add_disabled_item(menu, &label);
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+            MenuTopSection::Online {
+                header,
+                unread_items,
+                empty_label,
+            } => {
+                if unread_items.is_empty() {
+                    self.add_disabled_item(menu, empty_label.as_deref().unwrap_or(m.no_unread));
+                } else {
+                    self.add_disabled_item(menu, &header);
+                    for msg_item in unread_items {
+                        let parent = unsafe {
+                            NSMenuItem::initWithTitle_action_keyEquivalent(
+                                NSMenuItem::alloc(mtm),
+                                &NSString::from_str(&msg_item.title),
+                                None,
+                                &NSString::new(),
+                            )
+                        };
+                        let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::new());
+                        for entry in msg_item.submenu {
+                            self.add_dynamic_item(
+                                &submenu,
+                                &entry.title,
+                                entry.action,
+                                &mut actions,
+                            );
+                        }
+                        parent.setSubmenu(Some(&submenu));
+                        menu.addItem(&parent);
+                    }
+                }
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+        }
+
+        // 3. Standard static items.
         self.add_item(menu, m.open_inbox, sel!(openInbox:));
         self.add_item(menu, m.sync_now, sel!(syncMail:));
         self.add_item(menu, m.compose, sel!(openCompose:));
@@ -180,37 +367,42 @@ impl MenuDelegate {
         self.add_item(menu, m.repair_and_background, sel!(openBuiltinInbox:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_item(menu, &(m.quit)(maild_brand::PRODUCT_NAME), sel!(quitApp:));
-        self.ivars().shown.set(Some(locale));
     }
 
-    /// Re-negotiate the menu language and wait up to `wait` for the answer; past that, return
-    /// the last known language (the late answer is still recorded for the next opening).
-    fn refresh_locale(&self, wait: Duration) -> Locale {
-        match self.request_locale() {
-            Some(answer) => answer
-                .recv_timeout(wait)
-                .unwrap_or_else(|_| self.ivars().locale.get()),
-            None => self.ivars().locale.get(),
-        }
-    }
-
-    /// Start one language refresh: the daemon's `effective` list when it answers, otherwise the
-    /// OS preferred languages. The result is recorded in `locale` and also sent on the returned
-    /// channel. `None` when no RPC could be started (the OS languages were applied directly).
-    fn request_locale(&self) -> Option<std::sync::mpsc::Receiver<Locale>> {
-        let latest = self.ivars().locale.clone();
-        let Some(endpoint) = self.ivars().endpoint.clone() else {
-            latest.set(resolve(None, system_languages));
-            return None;
+    fn add_disabled_item(&self, menu: &NSMenu, title: &str) {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(self.mtm()),
+                &NSString::from_str(title),
+                None,
+                &NSString::new(),
+            )
         };
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        self.ivars().runtime.spawn(async move {
-            let effective = daemon_effective(endpoint).await;
-            let locale = resolve(effective.as_deref(), system_languages);
-            latest.set(locale);
-            let _ = sender.try_send(locale);
-        });
-        Some(receiver)
+        item.setEnabled(false);
+        menu.addItem(&item);
+    }
+
+    fn add_dynamic_item(
+        &self,
+        menu: &NSMenu,
+        title: &str,
+        action: MenuAction,
+        actions: &mut Vec<MenuAction>,
+    ) {
+        let tag = actions.len() as isize;
+        actions.push(action);
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(self.mtm()),
+                &NSString::from_str(title),
+                Some(sel!(handleDynamicAction:)),
+                &NSString::new(),
+            )
+        };
+        item.setTag(tag);
+        // SAFETY: the delegate outlives the menu and implements `handleDynamicAction:`.
+        unsafe { item.setTarget(Some(self)) };
+        menu.addItem(&item);
     }
 
     fn add_item(&self, menu: &NSMenu, title: &str, action: objc2::runtime::Sel) {
@@ -227,26 +419,54 @@ impl MenuDelegate {
         menu.addItem(&item);
     }
 
-    /// Ask the daemon to sync now. Failures are one short stderr line; the menu never crashes.
-    fn sync_now(&self) {
-        let Some(endpoint) = self.ivars().endpoint.clone() else {
-            maild_client::diag_log::emit_line("[maild-menu] local API endpoint unavailable");
-            return;
+    fn dispatch_menu_action(&self, action: MenuAction) {
+        let cmd = match action {
+            MenuAction::OpenMessage {
+                account,
+                folder,
+                uid,
+            } => SubscriberCmd::OpenMessage {
+                account,
+                folder,
+                uid,
+            },
+            MenuAction::MarkRead {
+                account,
+                folder,
+                uid,
+            } => SubscriberCmd::MarkRead {
+                account,
+                folder,
+                uid,
+            },
+            MenuAction::Archive {
+                account,
+                folder,
+                uid,
+                archive_folder,
+            } => SubscriberCmd::Archive {
+                account,
+                folder,
+                uid,
+                archive_folder,
+            },
+            MenuAction::CopyOtp {
+                account,
+                folder,
+                uid,
+            } => SubscriberCmd::CopyOtp {
+                account,
+                folder,
+                uid,
+            },
         };
-        self.ivars().runtime.spawn(async move {
-            let result = match RpcClient::new(endpoint) {
-                // `{}` params. maild-menu deliberately has no direct serde_json dependency;
-                // `Value: FromIterator<(K, V)>` builds an empty JSON object from the inferred
-                // parameter type instead.
-                Ok(client) => client
-                    .call("syncMessages", std::iter::empty::<(String, bool)>().collect())
-                    .await
-                    .map(|_| ()),
-                Err(error) => Err(error),
-            };
-            if result.is_err() {
-                maild_client::diag_log::emit_line("[maild-menu] sync request failed");
-            }
+        let _ = self.ivars().cmd_tx.send(cmd);
+    }
+
+    fn submit(&self, intent: OpenIntent) {
+        let _ = self.ivars().cmd_tx.send(SubscriberCmd::OpenFrontend {
+            frontend: None,
+            intent,
         });
     }
 
@@ -260,7 +480,8 @@ impl MenuDelegate {
         if self.ivars().quitting.replace(true) {
             return;
         }
-        let endpoint = self.ivars().endpoint.clone();
+        let _ = self.ivars().cmd_tx.send(SubscriberCmd::Quit);
+        let endpoint = discover_endpoint(&DiscoveryOptions::default()).ok();
         self.ivars().runtime.spawn(async move {
             let stopped = match endpoint.clone() {
                 Some(endpoint) => request_agent_stop(endpoint).await,
@@ -276,37 +497,24 @@ impl MenuDelegate {
             std::process::exit(0);
         });
     }
-
-    fn submit(&self, intent: OpenIntent) {
-        self.submit_to(None, intent);
-    }
-
-    fn submit_to(&self, frontend: Option<&'static str>, intent: OpenIntent) {
-        let Some(endpoint) = self.ivars().endpoint.clone() else {
-            maild_client::diag_log::emit_line("[maild-menu] local API endpoint unavailable");
-            return;
-        };
-        self.ivars().runtime.spawn(async move {
-            let result = match RpcClient::new(endpoint) {
-                Ok(client) => client
-                    .open_frontend_with(frontend, &intent)
-                    .await
-                    .map(|_| ()),
-                Err(error) => Err(error),
-            };
-            if result.is_err() {
-                eprintln!("[maild-menu] frontend request failed");
-            }
-        });
-    }
 }
 
-/// The daemon's `effective` language list, or `None` when it is unreachable, too slow, or an
-/// older Agent without `getLocalePreference`.
-async fn daemon_effective(endpoint: Endpoint) -> Option<Vec<String>> {
-    let client = RpcClient::new(endpoint).ok()?;
-    let answer = tokio::time::timeout(LOCALE_REQUEST_TIMEOUT, client.locale_preference()).await;
-    Some(answer.ok()?.ok()?.effective)
+fn dispatch_update_to_main(update: UiUpdate) {
+    DispatchQueue::main().exec_async(move || {
+        let _mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+        MAIN_DELEGATE.with(|slot| {
+            if let Some(delegate) = slot.borrow().as_ref() {
+                delegate.apply_ui_update(update);
+            }
+        });
+    });
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// This process's OS preferred languages (`+[NSLocale preferredLanguages]`, the same source the
@@ -335,7 +543,7 @@ async fn request_agent_stop(endpoint: Endpoint) -> bool {
     let Ok(client) = RpcClient::new(endpoint) else {
         return false;
     };
-    // `{}` params, built without a direct serde_json dependency (see `sync_now`).
+    // `{}` params, built without a direct serde_json dependency.
     let call = client.call(
         "stopManagedAgent",
         std::iter::empty::<(String, bool)>().collect(),
@@ -392,7 +600,7 @@ fn leftover_main_ui_pids(runtime_dir: &std::path::Path, self_pid: u32) -> Vec<i3
 }
 
 /// Build a current-thread runtime and park it on one named background thread for the life of
-/// the process; callers only keep the [`Handle`] to spawn requests onto it.
+/// the process; callers only keep the [`Handle`] to spawn tasks onto it.
 fn spawn_rpc_runtime() -> Result<Handle, String> {
     let runtime = Builder::new_current_thread()
         .enable_all()
@@ -423,9 +631,22 @@ pub(super) fn run() {
             return;
         }
     };
+    MAIN_DELEGATE.with(|slot| {
+        *slot.borrow_mut() = Some(delegate.clone());
+    });
     let application = NSApplication::sharedApplication(mtm);
     application.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     application.run();
+    // Clean up observer & thread-local reference on exit.
+    // SAFETY: `delegate` is a valid NSObject previously registered as an observer.
+    unsafe {
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .removeObserver(&delegate);
+    }
+    MAIN_DELEGATE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
 }
 
 #[cfg(test)]

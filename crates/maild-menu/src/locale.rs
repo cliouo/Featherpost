@@ -1,10 +1,8 @@
 //! 菜单栏文案的语言（ADR-0048 决策 6）。
 //!
-//! 来源顺序：能连上 daemon 时用它 `getLocalePreference` 应答里的 `effective` 列表；连不上、超时、
-//! 旧 Agent 不认识该方法（`-32601`）或应答为空时，用本进程读到的系统首选语言
-//! （`+[NSLocale preferredLanguages]`）。两条路径都交给 [`maild_l10n::negotiate`] 协商。
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+//! 来源顺序：能连上 daemon 时用 `menu/snapshot` / `preferences/locale` 推送的 `effective` 列表；
+//! 连不上或列表为空时，用本进程读到的系统首选语言（`+[NSLocale preferredLanguages]`）。
+//! 两条路径都交给 [`maild_l10n::negotiate`] 协商。
 
 use maild_l10n::Locale;
 
@@ -17,35 +15,6 @@ pub(crate) fn resolve(
         Some(effective) if !effective.is_empty() => maild_l10n::negotiate(effective),
         _ => maild_l10n::negotiate(&system()),
     }
-}
-
-/// 最近一次协商出的语言；RPC 线程写、主线程读，跨线程共享。
-#[derive(Clone, Debug)]
-pub(crate) struct LatestLocale(Arc<AtomicU8>);
-
-impl LatestLocale {
-    pub(crate) fn new(locale: Locale) -> Self {
-        Self(Arc::new(AtomicU8::new(index_of(locale))))
-    }
-
-    pub(crate) fn get(&self) -> Locale {
-        Locale::ALL
-            .get(usize::from(self.0.load(Ordering::Relaxed)))
-            .copied()
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn set(&self, locale: Locale) {
-        self.0.store(index_of(locale), Ordering::Relaxed);
-    }
-}
-
-fn index_of(locale: Locale) -> u8 {
-    Locale::ALL
-        .iter()
-        .position(|candidate| *candidate == locale)
-        .and_then(|index| u8::try_from(index).ok())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -66,16 +35,6 @@ mod tests {
         assert_eq!(resolve(Some(&[]), english_os), Locale::En);
         assert_eq!(resolve(None, Vec::new), Locale::ZhHans);
         assert_eq!(resolve(None, || vec!["ja-JP".into()]), Locale::ZhHans);
-    }
-
-    #[test]
-    fn latest_locale_is_shared_between_clones() {
-        let latest = LatestLocale::new(Locale::ZhHans);
-        let writer = latest.clone();
-        writer.set(Locale::En);
-        assert_eq!(latest.get(), Locale::En);
-        writer.set(Locale::ZhHans);
-        assert_eq!(latest.get(), Locale::ZhHans);
     }
 
     #[test]

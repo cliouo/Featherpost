@@ -24,6 +24,19 @@ pub const EN: Messages = Messages {
         background_and_notifications: "Background & Notifications…",
         repair_and_background: "Repair & Background…",
         quit,
+        copy_recent_otp,
+        copy_recent_otp_masked,
+        unread_section_header: "Recent Unread",
+        no_unread: "No Unread Messages",
+        masked_unread_item,
+        no_subject: "(No Subject)",
+        action_open_in_window: "Open in Window",
+        action_mark_read: "Mark as Read",
+        action_archive: "Archive",
+        action_copy_otp: "Copy Verification Code",
+        status_reconnecting: "Connecting to background…",
+        badge_tooltip,
+        relative_time,
     },
     launcher: Launcher {
         window_title,
@@ -163,6 +176,48 @@ fn attribution_date(date: &AttributionDate) -> String {
 
 fn quit(product: &str) -> String {
     format!("Quit {product}")
+}
+
+fn copy_recent_otp(source: &str, age: &str) -> String {
+    if source.is_empty() {
+        format!("Copy Recent Code ({age})")
+    } else {
+        format!("Copy Recent Code ({source} · {age})")
+    }
+}
+
+fn copy_recent_otp_masked(account: Option<&str>) -> String {
+    match account {
+        Some(account) if !account.is_empty() => format!("Copy Recent Code ({account})"),
+        _ => "Copy Recent Code".into(),
+    }
+}
+
+fn masked_unread_item(account: Option<&str>, age: &str) -> String {
+    match account {
+        Some(account) if !account.is_empty() => format!("Unread in {account} · {age}"),
+        _ => format!("Unread message · {age}"),
+    }
+}
+
+fn badge_tooltip(product: &str, unread_count: u64) -> String {
+    if unread_count == 0 {
+        format!("{product} — No unread messages")
+    } else {
+        format!("{product} — {unread_count} unread")
+    }
+}
+
+fn relative_time(elapsed_secs: u64) -> String {
+    if elapsed_secs < 60 {
+        "Just now".into()
+    } else if elapsed_secs < 3600 {
+        format!("{}m ago", elapsed_secs / 60)
+    } else if elapsed_secs < 86_400 {
+        format!("{}h ago", elapsed_secs / 3600)
+    } else {
+        format!("{}d ago", elapsed_secs / 86_400)
+    }
 }
 
 fn window_title(product: &str) -> String {
