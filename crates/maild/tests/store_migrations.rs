@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use maild::events::MailMessage;
-use maild::store::{Store, StoreOpenError, SCHEMA_VERSION};
+use maild::store::{backup_database, restore_database, Store, StoreOpenError, SCHEMA_VERSION};
 use rusqlite::{params, Connection};
 
 static NEXT_DB_ID: AtomicU64 = AtomicU64::new(1);
@@ -616,4 +616,79 @@ fn malformed_current_schema_is_rejected_without_repair() {
         )
         .unwrap();
     assert_eq!(index_count, 0, "当前版本损坏时不能静默修补");
+}
+
+#[test]
+fn optional_partial_indexes_keep_schema_v11_and_support_v05_rollback_and_restore() {
+    assert_eq!(
+        SCHEMA_VERSION, 11,
+        "v0.6 P1-PR1 不得递增 SCHEMA_VERSION，必须保持 v0.5 回滚兼容"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("live.sqlite3");
+    let backup_path = dir.path().join("backup-with-opt.sqlite3");
+    let v05_backup_path = dir.path().join("v05-backup-no-opt.sqlite3");
+    let rollback1 = dir.path().join("rollback1.sqlite3");
+    let rollback2 = dir.path().join("rollback2.sqlite3");
+
+    let has_index = |path: &Path, name: &str| -> bool {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+
+    // 1. 新建库停留在 SCHEMA_VERSION=11 且自动创建两个可选部分索引。
+    {
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+        let mut msg = message("1");
+        msg.flagged = true;
+        msg.has_attachments = true;
+        assert!(store.insert_message(&msg).unwrap());
+    }
+    assert_eq!(schema_version(&db_path), 11);
+    assert!(has_index(&db_path, "idx_messages_flagged_sort"));
+    assert!(has_index(&db_path, "idx_messages_attachments_sort"));
+
+    // 2. 带可选索引的库完整执行 backup_database → restore_database 往返无报错。
+    backup_database(&db_path, &backup_path).expect("带可选索引的库备份必须通过校验");
+    restore_database(&db_path, &backup_path, &rollback1)
+        .expect("带可选索引的备份恢复必须通过 validate_restore_input 与 validate_schema");
+    assert_eq!(schema_version(&db_path), 11);
+    assert!(has_index(&db_path, "idx_messages_flagged_sort"));
+    assert!(has_index(&db_path, "idx_messages_attachments_sort"));
+
+    // 3. 模拟 v0.5 备份（user_version=11 但不含这两个可选索引）：
+    //    既能通过 restore_database 恢复并自动补建索引，也能被 Store::open 无缝打开并补建索引。
+    std::fs::copy(&backup_path, &v05_backup_path).unwrap();
+    {
+        let conn = Connection::open(&v05_backup_path).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_messages_flagged_sort;
+             DROP INDEX idx_messages_attachments_sort;",
+        )
+        .unwrap();
+    }
+    assert!(!has_index(&v05_backup_path, "idx_messages_flagged_sort"));
+    assert!(!has_index(&v05_backup_path, "idx_messages_attachments_sort"));
+
+    restore_database(&db_path, &v05_backup_path, &rollback2)
+        .expect("不含可选索引的 v0.5 备份恢复必须成功并自动补建索引");
+    assert_eq!(schema_version(&db_path), 11);
+    assert!(has_index(&db_path, "idx_messages_flagged_sort"));
+    assert!(has_index(&db_path, "idx_messages_attachments_sort"));
+
+    // 4. 直接打开不含可选索引的 v0.5 数据库也会幂等创建两个可选索引且数据无损。
+    let opened = Store::open(v05_backup_path.to_str().unwrap())
+        .expect("直接打开不含可选索引的 v0.5 库必须成功");
+    assert_eq!(opened.count().unwrap(), 1);
+    drop(opened);
+    assert_eq!(schema_version(&v05_backup_path), 11);
+    assert!(has_index(&v05_backup_path, "idx_messages_flagged_sort"));
+    assert!(has_index(&v05_backup_path, "idx_messages_attachments_sort"));
 }

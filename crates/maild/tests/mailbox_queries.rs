@@ -188,3 +188,122 @@ fn write_receipts_distinguish_noop_missing_and_newly_queued_in_one_transaction()
         1
     );
 }
+
+#[test]
+fn summary_filter_supports_has_attachments_and_exclude_trash_spam_edges() {
+    let store = Store::open("").unwrap();
+    for (account, folder, role) in [
+        ("a", "INBOX", FolderRole::Inbox),
+        ("a", "Archive", FolderRole::Archive),
+        ("a", "Trash", FolderRole::Trash),
+        ("a", "Junk", FolderRole::Spam),
+        ("b", "INBOX", FolderRole::Inbox),
+        ("b", "Trash", FolderRole::Trash),
+    ] {
+        store
+            .upsert_folder(account, folder, folder, Some(role))
+            .unwrap();
+    }
+    let insert = |acc: &str, folder: &str, uid: &str, at: u64, att: bool, flagged: bool| {
+        let mut m = message(acc, folder, uid, at);
+        m.has_attachments = att;
+        m.flagged = flagged;
+        store.insert_message(&m).unwrap();
+    };
+    insert("a", "INBOX", "1", 100, true, true);
+    insert("a", "Archive", "2", 110, false, true);
+    insert("a", "Trash", "3", 120, true, true);
+    insert("a", "Junk", "4", 130, true, false);
+    insert("b", "INBOX", "5", 140, true, false);
+    insert("b", "Trash", "6", 150, true, true);
+
+    // 全局 has_attachments=true：包含 Trash/Junk 共 5 封；开启 exclude_trash_spam 后仅剩 2 封（a/1, b/5）。
+    let (all_att, total_all) = store
+        .summary_page(
+            &SummaryFilter {
+                has_attachments: Some(true),
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .unwrap();
+    assert_eq!((all_att.len(), total_all), (5, 5));
+
+    let (clean_att, total_clean) = store
+        .summary_page(
+            &SummaryFilter {
+                has_attachments: Some(true),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .unwrap();
+    assert_eq!((clean_att.len(), total_clean), (2, 2));
+    assert_eq!(clean_att[0].uid, "5");
+    assert_eq!(clean_att[1].uid, "1");
+
+    // has_attachments=false 只返回无附件行（a/Archive/2）。
+    let (no_att, total_no_att) = store
+        .summary_page(
+            &SummaryFilter {
+                has_attachments: Some(false),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .unwrap();
+    assert_eq!((no_att.len(), total_no_att), (1, 1));
+    assert_eq!(no_att[0].uid, "2");
+
+    // 单账户 + flagged=true + exclude_trash_spam=true：仅返回 a/INBOX/1 与 a/Archive/2。
+    let (acc_flagged, total_acc_flagged) = store
+        .summary_page(
+            &SummaryFilter {
+                account: Some("a".into()),
+                flagged: Some(true),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .unwrap();
+    assert_eq!((acc_flagged.len(), total_acc_flagged), (2, 2));
+    assert_eq!(acc_flagged[0].uid, "2");
+    assert_eq!(acc_flagged[1].uid, "1");
+
+    // 显式指定 role=trash 或 folder=Trash 且 exclude_trash_spam=true：返回空集合而非冲突报错。
+    let (trash_excl, total_trash_excl) = store
+        .summary_page(
+            &SummaryFilter {
+                role: Some("trash".into()),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .unwrap();
+    assert!(trash_excl.is_empty());
+    assert_eq!(total_trash_excl, 0);
+
+    let (folder_trash_excl, total_folder_trash_excl) = store
+        .summary_page(
+            &SummaryFilter {
+                account: Some("a".into()),
+                folder: Some("Trash".into()),
+                exclude_trash_spam: true,
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .unwrap();
+    assert!(folder_trash_excl.is_empty());
+    assert_eq!(total_folder_trash_excl, 0);
+}

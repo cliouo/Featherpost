@@ -5909,6 +5909,7 @@ fn parse_degraded_depth_exceeded_at(
     let date_at = mime::parse_date_header(&get("Date"));
     let sort_at = mime::sort_key(date_at, received_at);
     let attachments = vec![raw_fallback_attachment(raw)];
+    let has_attachments = degraded_top_level_has_attachment(&get("Content-Disposition"));
 
     MailMessage {
         account: account.to_string(),
@@ -5934,7 +5935,7 @@ fn parse_degraded_depth_exceeded_at(
         sort_at,
         body_html: String::new(),
         snippet,
-        has_attachments: true,
+        has_attachments,
         seen: false,
         flagged: false,
         answered: false,
@@ -5964,6 +5965,7 @@ pub fn parse_quarantined_message_at(
     let body = "[此邮件因上次解析异常已被安全隔离，仅保留基础头部与原始附件]".to_string();
     let snippet = mime::snippet_of(&body);
     let attachments = vec![raw_fallback_attachment(raw)];
+    let has_attachments = degraded_top_level_has_attachment(&get("Content-Disposition"));
 
     MailMessage {
         account: account.to_string(),
@@ -5989,7 +5991,7 @@ pub fn parse_quarantined_message_at(
         sort_at: received_at,
         body_html: String::new(),
         snippet,
-        has_attachments: true,
+        has_attachments,
         seen: false,
         flagged: false,
         answered: false,
@@ -5999,6 +6001,16 @@ pub fn parse_quarantined_message_at(
         folder_role: String::new(),
         thread_id: 0,
     }
+}
+
+/// 降级/隔离解析不展开深层 MIME 树；合成的 `message.eml` 仅作为原始报文恢复件，
+/// 不得将纯文本或深度超限邮件误标为 `has_attachments = true`（污染「带附件」快速视图）。
+/// 仅当顶层 `Content-Disposition` 显式声明为 `attachment` 时才返回 `true`。
+fn degraded_top_level_has_attachment(content_disposition: &str) -> bool {
+    content_disposition
+        .split(';')
+        .next()
+        .is_some_and(|token| token.trim().eq_ignore_ascii_case("attachment"))
 }
 
 fn raw_fallback_attachment(raw: &[u8]) -> crate::events::MailAttachment {
@@ -7914,5 +7926,53 @@ mod tests {
         assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", &mut batch), 0);
         assert!(batch.is_empty());
         assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn degraded_and_quarantined_parse_do_not_pollute_has_attachments_for_plain_messages() {
+        let plain = b"From: alice@example.test\r\n\
+To: bob@example.test\r\n\
+Subject: Plain Quarantined\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Just a plain message with no attachments.\r\n";
+        let quarantined = parse_quarantined_message_at("acc", "1", plain, 1_700_000_000);
+        assert!(
+            !quarantined.has_attachments,
+            "纯文本隔离报文不得因合成 message.eml 污染 has_attachments=true"
+        );
+        assert_eq!(quarantined.attachments.len(), 1);
+        assert_eq!(quarantined.attachments[0].filename, "message.eml");
+
+        let depth_degraded = parse_degraded_depth_exceeded_at("acc", "2", plain, 1_700_000_000);
+        assert!(
+            !depth_degraded.has_attachments,
+            "纯文本深度降级报文不得污染 has_attachments=true"
+        );
+        assert_eq!(depth_degraded.attachments.len(), 1);
+        assert_eq!(depth_degraded.attachments[0].filename, "message.eml");
+
+        // 顶层显式 Content-Disposition: attachment 仍应识别为带附件。
+        let top_att = b"From: alice@example.test\r\n\
+To: bob@example.test\r\n\
+Subject: Single Part Attachment\r\n\
+Content-Type: application/pdf\r\n\
+Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n\
+\r\n\
+%PDF-1.7\r\n";
+        let quarantined_att = parse_quarantined_message_at("acc", "3", top_att, 1_700_000_000);
+        assert!(quarantined_att.has_attachments);
+        let depth_att = parse_degraded_depth_exceeded_at("acc", "4", top_att, 1_700_000_000);
+        assert!(depth_att.has_attachments);
+
+        // 顶层 Content-Disposition: inline 不计入 has_attachments。
+        let top_inline = b"From: alice@example.test\r\n\
+To: bob@example.test\r\n\
+Subject: Inline Only\r\n\
+Content-Type: text/plain\r\n\
+Content-Disposition: inline\r\n\
+\r\n\
+hello\r\n";
+        assert!(!parse_quarantined_message_at("acc", "5", top_inline, 1_700_000_000).has_attachments);
     }
 }

@@ -325,6 +325,19 @@ const IDX_MESSAGES_ACCOUNT_FOLDER_SORT_V11_SQL: &str = "CREATE INDEX idx_message
 ON messages(account, folder_id, sort_at DESC, id DESC, seen, flagged) \
 WHERE pending_removal = 0";
 
+/// v0.6 可选部分覆盖索引（不升 `SCHEMA_VERSION`，保持与 v0.5 回滚及备份双向兼容）：
+/// - 支撑全局/单账户/多账户「已星标」「带附件」快速视图的 `COUNT(*)` 零回表覆盖与 keyset 零 TEMP B-TREE；
+/// - 包含 `account`、`folder_id`、`seen` 列，覆盖单账户过滤、排除 trash/spam 与未读组合计数；
+/// - 仅在可写打开通过 `validate_schema` 后幂等创建，不纳入 `validate_schema` 强校验。
+const OPTIONAL_INDEXES_V11_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_messages_flagged_sort
+  ON messages(sort_at DESC, id DESC, account, folder_id, seen)
+  WHERE pending_removal = 0 AND flagged = 1;
+CREATE INDEX IF NOT EXISTS idx_messages_attachments_sort
+  ON messages(sort_at DESC, id DESC, account, folder_id, seen)
+  WHERE pending_removal = 0 AND has_attachments = 1;
+";
+
 /// v10 → v11（精简版冷热拆表 + 覆盖索引）：
 /// - 拆出 `message_bodies(message_id, body, body_html)`（未压缩，不触碰 FTS5 虚表结构）；
 /// - `messages` 固定宽度整数元数据列前置，避免热查询翻越溢出页链；
@@ -538,6 +551,7 @@ pub(super) fn prepare_with_space_probe(
         tx.execute_batch(&schema_v11())?;
     }
     validate_schema(&tx)?;
+    ensure_optional_indexes(&tx)?;
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -559,6 +573,10 @@ pub(super) fn prepare_with_space_probe(
 
 pub(super) fn prepare(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), StoreOpenError> {
     prepare_with_space_probe(conn, db_path, &available_disk_space)
+}
+
+fn ensure_optional_indexes(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(OPTIONAL_INDEXES_V11_SQL)
 }
 
 /// v11 拆表重建会在同一卷上产生近 DB 体积的新页与 WAL；迁移前确认所在卷剩余空间 >= 2× DB 总大小。

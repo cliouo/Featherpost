@@ -1072,6 +1072,7 @@ async fn mailbox_workspace_queries_writes_threads_and_large_activity_use_fronten
             ("b", "INBOX", FolderRole::Inbox),
             ("a", "Sent", FolderRole::Sent),
             ("a", "Archive", FolderRole::Archive),
+            ("a", "Trash", FolderRole::Trash),
         ] {
             store
                 .upsert_folder(account, folder, folder, Some(role))
@@ -1081,7 +1082,11 @@ async fn mailbox_workspace_queries_writes_threads_and_large_activity_use_fronten
         root.message_id = "press-root@test".into();
         root.recipient = "team@example.test".into();
         root.seen = false;
+        root.has_attachments = true;
         store.insert_message(&root).unwrap();
+        let mut trash_att = seeded("a", "Trash", "99", "垃圾箱附件", 1080);
+        trash_att.has_attachments = true;
+        store.insert_message(&trash_att).unwrap();
         let mut reply = seeded("a", "Sent", "7", "Re: 印刷确认", 1100);
         reply.message_id = "press-reply@test".into();
         reply.in_reply_to = "press-root@test".into();
@@ -1176,6 +1181,33 @@ async fn mailbox_workspace_queries_writes_threads_and_large_activity_use_fronten
         .unwrap();
     assert_eq!(starred.total, 1);
     assert_eq!(starred.messages[0].account, "a");
+
+    // 非搜索列表直通 has_attachments 与 exclude_trash_spam（过滤掉 Trash 内的带附件邮件）。
+    let all_with_att = bridge
+        .mailbox_query(
+            MailboxQuery {
+                has_attachments: Some(true),
+                ..Default::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_with_att.total, 2);
+
+    let clean_with_att = bridge
+        .mailbox_query(
+            MailboxQuery {
+                has_attachments: Some(true),
+                exclude_trash_spam: Some(true),
+                ..Default::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(clean_with_att.total, 1);
+    assert_eq!(clean_with_att.messages[0].folder, "Incoming");
 
     // 扩展搜索过滤：search=true 允许 to（含 Cc 仅命中）、subject、seen=Some(false)、flagged=Some(true)。
     let unread_flagged = bridge

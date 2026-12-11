@@ -681,7 +681,15 @@ mod tests {
                 assert_eq!(msg.sender, "attacker@example.test");
                 assert_eq!(msg.subject, "Deep Nested Multipart");
                 assert!(msg.body_html.is_empty());
-                assert!(msg.has_attachments);
+                assert!(
+                    !msg.has_attachments,
+                    "纯文本叶子的深度超限降级报文不得误标 has_attachments=true"
+                );
+                assert_eq!(msg.attachments.len(), 1);
+                assert_eq!(
+                    msg.attachments.first().map(|a| a.filename.as_str()),
+                    Some("message.eml")
+                );
             })
             .unwrap();
         handle.join().unwrap();
