@@ -16,8 +16,11 @@ mod macos_app_languages;
 #[cfg(target_os = "macos")]
 mod macos_locale;
 #[cfg(target_os = "macos")]
+mod macos_quicklook;
+#[cfg(target_os = "macos")]
 mod macos_window;
 pub mod mailbox;
+pub mod quicklook;
 pub mod remote_image;
 pub mod system;
 pub mod settings;
@@ -68,6 +71,7 @@ pub struct AppState {
     pub documents: Arc<DocumentStore>,
     pub remote_images: Arc<remote_image::RemoteImageFetcher>,
     pub translation: Arc<TranslationManager>,
+    pub quicklook: Arc<quicklook::QuickLookStore>,
     pub base: ProtocolBase,
     pub files: compose_files::FileSelections,
     pub packages: settings_packages::PackageSelections,
@@ -115,6 +119,7 @@ pub fn run_with_launch_options(
         TranslationManager::new(launch.translation_paths, bridge.clone())
             .map_err(|err| tauri::Error::Io(std::io::Error::other(err.to_string())))?,
     );
+    let quicklook = Arc::new(quicklook::QuickLookStore::new());
     let base = ProtocolBase::for_platform();
     let for_setup = bridge.clone();
     let for_proxy = bridge.clone();
@@ -135,6 +140,7 @@ pub fn run_with_launch_options(
             documents,
             remote_images,
             translation,
+            quicklook,
             base,
             files: compose_files::FileSelections::default(),
             packages: settings_packages::PackageSelections::default(),
@@ -253,6 +259,8 @@ pub fn run_with_launch_options(
             commands::ui_release_html,
             commands::ui_open_link,
             commands::ui_save_attachment,
+            commands::ui_preview_attachment,
+            commands::ui_close_attachment_preview,
             commands::ui_reading_policy,
             commands::ui_set_reading_policy,
             commands::ui_locale,
@@ -293,6 +301,10 @@ pub fn run_with_launch_options(
             // 补上 `applicationShouldTerminate:`，统一路由进下面的退出流水线。
             #[cfg(target_os = "macos")]
             macos_window::install_terminate_handler(app.handle().clone());
+            // P1-PR4 阶段 4：启动后台清扫上次 SIGKILL / 断电残留的 Quick Look 临时目录。
+            tauri::async_runtime::spawn_blocking(|| {
+                let _ = quicklook::sweep_stale_preview_dirs(&std::env::temp_dir());
+            });
             spawn_state_pump(
                 app.handle().clone(),
                 for_setup,
@@ -351,6 +363,11 @@ pub fn run_with_launch_options(
             emit_intent_available(handle, &bridge);
         }
         if let tauri::RunEvent::Exit = event {
+            // P1-PR4 阶段 3：退出前关闭 Quick Look 面板并清空会话临时目录。
+            let ql = handle.state::<AppState>().quicklook.clone();
+            #[cfg(target_os = "macos")]
+            macos_quicklook::close_panel_on_main_thread(&ql);
+            ql.cleanup_session_dir();
             // ADR-0046 最后一道防线：无论经哪条路走到这里，进程死前都已是 `Accessory`，
             // `launchservicesd` 不会把它记成 `exited-with-subordinates`。`Exit` 在主线程派发。
             #[cfg(target_os = "macos")]
@@ -529,9 +546,22 @@ fn handle_web_content_process_terminate(webview: &tauri::Webview) {
     state.guard_ready.store(false, Ordering::SeqCst);
     state.close_allowed.store(false, Ordering::SeqCst);
     state.close_pending.store(false, Ordering::SeqCst);
-    // 2. 清空全部打开的文档与交接缓存，取消在途翻译/远图抓取，杜绝自动重开引发崩溃的邮件。
+    // 2. 清空全部打开的文档与交接缓存，取消在途翻译/远图抓取，关闭 Quick Look 并清理会话目录，
+    // 杜绝自动重开引发崩溃的邮件或残留临时附件。
     let cancelled_jobs = state.documents.clear_all();
     state.bridge.clear_recent_messages();
+    {
+        let ql = state.quicklook.clone();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app.run_on_main_thread(move || {
+                macos_quicklook::close_panel_on_main_thread(&ql);
+                ql.cleanup_session_dir();
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        ql.cleanup_session_dir();
+    }
     if !cancelled_jobs.is_empty() {
         let translation = state.translation.clone();
         tauri::async_runtime::spawn(async move {
@@ -707,6 +737,10 @@ pub(crate) fn retire_and_exit(app: tauri::AppHandle) {
         let (done, retired) = tokio::sync::oneshot::channel();
         let handle = app.clone();
         let scheduled = app.run_on_main_thread(move || {
+            let ql = handle.state::<AppState>().quicklook.clone();
+            #[cfg(target_os = "macos")]
+            macos_quicklook::close_panel_on_main_thread(&ql);
+            ql.cleanup_session_dir();
             let window = handle.get_webview_window("main");
             #[cfg(target_os = "macos")]
             macos_window::demote_to_accessory_on_main_thread(window.as_ref());

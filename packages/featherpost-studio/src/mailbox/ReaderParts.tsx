@@ -2,10 +2,12 @@ import { m } from '@featherpost/i18n/messages';
 import { useEffect, useRef, useState } from 'react';
 
 import { StudioDialog } from '../app/Dialog';
+import { Icon } from '../app/Icon';
 import type { MailBridge, UiAttachment, UiLink, UiMessage } from '../bridge/types';
-import { errorCode } from '../bridge/errors';
+import { BridgeError, bridgeErrorText, errorCode } from '../bridge/errors';
 import type { Host } from '../host/host';
 import { useUiLocale } from '../i18n';
+import { detectShortcutPlatform } from '../shortcuts';
 import { addressOnly, humanSize, plural } from './format';
 import type { DocumentController, DocumentState } from './document';
 import { messageKey } from './controller';
@@ -292,14 +294,20 @@ interface StripProps {
   detail: UiMessage;
   notify: (text: string) => void;
   compose?: (address: string) => void;
+  onPreviewTriggered?: () => void;
 }
 
-/** 附件条（决策 8）：只列非内联附件；`stored` 才有「保存」，否则如实写「尚未保存此附件」。 */
-export function AttachmentStrip({ bridge, detail, notify }: StripProps) {
+/** 附件条（决策 8 / P1-PR4）：只列非内联附件；`stored` 才有「保存」，macOS 上同时提供 Quick Look 预览与 Space 快捷键。 */
+export function AttachmentStrip({ bridge, detail, notify, onPreviewTriggered }: StripProps) {
   useUiLocale();
   const [saving, setSaving] = useState<number | null>(null);
+  const [previewing, setPreviewing] = useState<number | null>(null);
+  const previewSeqRef = useRef(0);
   const visible = detail.attachments.filter((attachment) => !attachment.inline);
   if (visible.length === 0) return null;
+
+  const isMacPlatform = detectShortcutPlatform() === 'mac';
+  const hasPreviewBridge = isMacPlatform && typeof bridge.previewAttachment === 'function';
 
   const save = async (attachment: UiAttachment) => {
     setSaving(attachment.part_index);
@@ -313,25 +321,91 @@ export function AttachmentStrip({ bridge, detail, notify }: StripProps) {
     }
   };
 
+  const preview = async (attachment: UiAttachment) => {
+    if (!bridge.previewAttachment) return;
+    const seq = ++previewSeqRef.current;
+    setPreviewing(attachment.part_index);
+    onPreviewTriggered?.();
+    try {
+      await bridge.previewAttachment(
+        { account: detail.account, folder: detail.folder, uid: detail.uid },
+        attachment.part_index,
+      );
+    } catch (error) {
+      if (previewSeqRef.current === seq) {
+        notify(
+          error instanceof BridgeError
+            ? bridgeErrorText(error.detail)
+            : m.mailbox_attachment_preview_failed(),
+        );
+      }
+    } finally {
+      if (previewSeqRef.current === seq) {
+        setPreviewing(null);
+      }
+    }
+  };
+
   return (
     <div className="attachment-strip" aria-label={m.mailbox_attachment_strip_label()}>
-      {visible.map((attachment) => (
-        <div key={attachment.part_index} className="attachment">
-          <span className="file-icon" aria-hidden="true">{(attachment.mime_type.split('/')[1] ?? 'file').slice(0, 4).toUpperCase()}</span>
-          <span className="attachment-copy">
-            <strong>{attachment.filename || m.mailbox_attachment_untitled({ index: attachment.part_index })}</strong>
-            <small>
-              {humanSize(attachment.size)}
-              {attachment.stored ? '' : ` · ${m.mailbox_attachment_not_stored()}`}
-            </small>
-          </span>
-          {attachment.stored && (
-            <button type="button" className="text-button" disabled={saving !== null} onClick={() => void save(attachment)}>
-              {saving === attachment.part_index ? m.mailbox_attachment_saving() : m.mailbox_attachment_save()}
-            </button>
-          )}
-        </div>
-      ))}
+      {visible.map((attachment) => {
+        const displayTitle = attachment.filename || m.mailbox_attachment_untitled({ index: attachment.part_index });
+        const canPreview = attachment.stored && hasPreviewBridge;
+        const isPreviewing = previewing === attachment.part_index;
+        return (
+          <div
+            key={attachment.part_index}
+            className="attachment"
+            role="group"
+            tabIndex={0}
+            aria-label={displayTitle}
+            onKeyDown={(event) => {
+              if (!canPreview) return;
+              if (event.key !== ' ' && event.code !== 'Space') return;
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+              const target = event.target as HTMLElement | null;
+              if (target && target.closest('button')) return;
+              event.preventDefault();
+              void preview(attachment);
+            }}
+          >
+            <span className="file-icon" aria-hidden="true">{(attachment.mime_type.split('/')[1] ?? 'file').slice(0, 4).toUpperCase()}</span>
+            <span className="attachment-copy">
+              <strong>{displayTitle}</strong>
+              <small>
+                {humanSize(attachment.size)}
+                {attachment.stored ? '' : ` · ${m.mailbox_attachment_not_stored()}`}
+              </small>
+            </span>
+            {attachment.stored && (
+              <span className="attachment-actions">
+                {canPreview && (
+                  <StudioTooltip
+                    label={isPreviewing ? m.mailbox_attachment_previewing() : m.mailbox_attachment_preview()}
+                    shortcut="space"
+                    roleType="label"
+                    side="top"
+                  >
+                    <button
+                      type="button"
+                      className="icon-button attachment-preview-button"
+                      aria-label={isPreviewing ? m.mailbox_attachment_previewing() : m.mailbox_attachment_preview()}
+                      aria-busy={isPreviewing || undefined}
+                      onClick={() => void preview(attachment)}
+                    >
+                      <Icon name="eye" />
+                    </button>
+                  </StudioTooltip>
+                )}
+                <button type="button" className="text-button" disabled={saving !== null} onClick={() => void save(attachment)}>
+                  {saving === attachment.part_index ? m.mailbox_attachment_saving() : m.mailbox_attachment_save()}
+                </button>
+              </span>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }

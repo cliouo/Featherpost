@@ -39,6 +39,8 @@
     "allow-ui-release-html",
     "allow-ui-open-link",
     "allow-ui-save-attachment",
+    "allow-ui-preview-attachment",
+    "allow-ui-close-attachment-preview",
     "allow-ui-reading-policy",
     "allow-ui-set-reading-policy",
     "allow-ui-locale",

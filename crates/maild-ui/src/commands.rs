@@ -143,6 +143,27 @@ pub(crate) fn ui_open_link(
         .map_err(|error| UiError::failed("open_external", error, "browser_failed", "无法打开系统浏览器。"))
 }
 
+/// 原子写入已保存的附件，并在 macOS 上附加 `com.apple.quarantine` 触发 Gatekeeper 防护。
+pub(crate) fn save_attachment_to_path(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    let written = system::write_atomically(path, bytes)?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::quicklook::apply_macos_quarantine(&written) {
+        let unsupported = matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP)
+        );
+        if unsupported {
+            eprintln!("[maild-ui] 目标文件系统不支持 com.apple.quarantine，已跳过: {error}");
+        } else {
+            eprintln!("[maild-ui] 为已保存附件写入 com.apple.quarantine 失败: {error}");
+        }
+    }
+    Ok(written)
+}
+
 /// 保存附件：先取字节，再在主线程弹系统保存面板（rfd 的 macOS 后端要求），最后原子写入。
 /// 用户取消返回 `Ok(None)`。
 #[tauri::command(rename_all = "snake_case")]
@@ -172,7 +193,7 @@ pub(crate) async fn ui_save_attachment(
         return Ok(None);
     };
     let bytes = saved.bytes;
-    let written = tokio::task::spawn_blocking(move || system::write_atomically(&path, &bytes))
+    let written = tokio::task::spawn_blocking(move || save_attachment_to_path(&path, &bytes))
         .await
         .map_err(|error| UiError::failed("save_attachment", error, "save_failed", "保存未完成。"))?
         .map_err(|error| {
@@ -184,6 +205,199 @@ pub(crate) async fn ui_save_attachment(
             )
         })?;
     Ok(Some(written.display().to_string()))
+}
+
+/// macOS 原生 Quick Look 附件预览（P1-PR4）。
+///
+/// - 同一附件在面板已可见时再次触发会关闭面板并返回 `"closed"`（toggle）；
+/// - 首次打开或切换到其他附件返回 `"opened"`；
+/// - 非 macOS 平台返回 `preview_unsupported_platform`。
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn ui_preview_attachment(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    account: String,
+    folder: String,
+    uid: String,
+    part_index: u32,
+) -> Result<String, UiError> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state, account, folder, uid, part_index);
+        Err(UiError::invalid(
+            "preview_unsupported_platform",
+            "快速预览仅在 macOS 上可用，请先保存附件。",
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::Manager as _;
+
+        if account.is_empty() || folder.is_empty() || uid.is_empty() {
+            return Err(UiError::invalid(
+                "message_identity_required",
+                "account、folder、uid 不能为空",
+            ));
+        }
+
+        let identity = crate::quicklook::PreviewIdentity {
+            account: account.clone(),
+            folder: folder.clone(),
+            uid: uid.clone(),
+            part_index,
+        };
+
+        // 同附件且面板可见 → 直接 toggle 关闭，无需重新下载。
+        if state.quicklook.is_active_identity(&identity) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let ql = state.quicklook.clone();
+            app.run_on_main_thread(move || {
+                let closed = crate::macos_quicklook::close_if_visible_on_main_thread(&ql);
+                let _ = tx.send(closed);
+            })
+            .map_err(|error| {
+                UiError::failed(
+                    "preview_attachment",
+                    error,
+                    "preview_failed",
+                    "无法打开附件预览，请稍后重试或先保存附件。",
+                )
+            })?;
+            if rx.await.unwrap_or(false) {
+                return Ok("closed".into());
+            }
+        }
+
+        let generation = state.quicklook.next_generation();
+        let outcome = state
+            .bridge
+            .stream_attachment_to_file(
+                &state.quicklook,
+                &account,
+                &folder,
+                &uid,
+                part_index,
+                crate::quicklook::MAX_PREVIEW_BYTES,
+                || state.quicklook.current_generation() != generation,
+            )
+            .await?;
+
+        let crate::quicklook::StreamOutcome::Ready {
+            subdir, file_path, ..
+        } = outcome
+        else {
+            return Ok("closed".into());
+        };
+
+        let prev_subdir = match state.quicklook.install_active(crate::quicklook::ActivePreview {
+            identity,
+            generation,
+            subdir,
+            file_path: file_path.clone(),
+        }) {
+            Ok(prev) => prev,
+            Err(stale_subdir) => {
+                let _ = std::fs::remove_dir_all(stale_subdir);
+                return Ok("closed".into());
+            }
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let ql = state.quicklook.clone();
+        let handle = app.clone();
+        let schedule_result = app.run_on_main_thread(move || {
+            if ql.current_generation() != generation {
+                ql.clear_active_if_generation(generation);
+                if let Some(prev) = prev_subdir {
+                    let _ = std::fs::remove_dir_all(prev);
+                }
+                let _ = tx.send(Ok(false));
+                return;
+            }
+            let window = handle.get_webview_window("main");
+            let present_result = crate::macos_quicklook::present_preview_on_main_thread(
+                window.as_ref(),
+                &ql,
+                &file_path,
+                generation,
+            );
+            if let Some(prev) = prev_subdir {
+                let _ = std::fs::remove_dir_all(prev);
+            }
+            match present_result {
+                Ok(()) => {
+                    let _ = tx.send(Ok(true));
+                }
+                Err(detail) => {
+                    ql.clear_active_if_generation(generation);
+                    let _ = tx.send(Err(detail));
+                }
+            }
+        });
+
+        if let Err(error) = schedule_result {
+            state.quicklook.clear_active_if_generation(generation);
+            return Err(UiError::failed(
+                "preview_attachment",
+                error,
+                "preview_failed",
+                "无法打开附件预览，请稍后重试或先保存附件。",
+            ));
+        }
+
+        match rx.await {
+            Ok(Ok(true)) => Ok("opened".into()),
+            Ok(Ok(false)) => Ok("closed".into()),
+            Ok(Err(detail)) => Err(UiError::failed(
+                "preview_attachment",
+                detail,
+                "preview_failed",
+                "无法打开附件预览，请稍后重试或先保存附件。",
+            )),
+            Err(error) => {
+                state.quicklook.clear_active_if_generation(generation);
+                Err(UiError::failed(
+                    "preview_attachment",
+                    error,
+                    "preview_failed",
+                    "无法打开附件预览，请稍后重试或先保存附件。",
+                ))
+            }
+        }
+    }
+}
+
+/// 关闭当前附件预览面板并清理临时预览子目录（切换邮件 / 组件卸载时由前端触发）。
+#[tauri::command]
+pub(crate) async fn ui_close_attachment_preview(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), UiError> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        state.quicklook.next_generation();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let ql = state.quicklook.clone();
+        if app
+            .run_on_main_thread(move || {
+                crate::macos_quicklook::close_panel_on_main_thread(&ql);
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = rx.await;
+        } else {
+            state.quicklook.clear_active_preview();
+        }
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -757,7 +971,7 @@ pub(crate) async fn ui_translation_clear_cache(
 
 #[cfg(test)]
 mod tests {
-    use super::package_folder_title;
+    use super::{package_folder_title, save_attachment_to_path};
     use maild_l10n::Locale;
 
     #[test]
@@ -767,5 +981,40 @@ mod tests {
             package_folder_title(Locale::En),
             "Choose the complete Featherpost extension package folder"
         );
+    }
+
+    #[test]
+    fn saved_attachment_writes_bytes_and_sets_macos_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("invoice.pdf");
+        let written = save_attachment_to_path(&target, b"%PDF-1.7\ntest").unwrap();
+        assert_eq!(written, target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\ntest");
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let c_path = CString::new(target.as_os_str().as_bytes()).unwrap();
+            let attr = c"com.apple.quarantine";
+            let mut buf = [0u8; 256];
+            let len = unsafe {
+                libc::getxattr(
+                    c_path.as_ptr(),
+                    attr.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                )
+            };
+            assert!(len > 0, "saved attachment must carry com.apple.quarantine");
+            let value = std::str::from_utf8(&buf[..len as usize]).unwrap();
+            assert!(
+                value.starts_with("0081;") && value.ends_with(";Featherpost;"),
+                "unexpected quarantine value: {value}"
+            );
+        }
     }
 }

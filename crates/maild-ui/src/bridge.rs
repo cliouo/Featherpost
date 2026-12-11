@@ -1132,6 +1132,53 @@ impl Bridge {
         .map_err(|error| UiError::from_client("readAttachment", error))
     }
 
+    /// 经认证连接按 512 KiB 分块流式落盘到受控 Quick Look 临时文件（P1-PR4）。
+    ///
+    /// 首块先校验体积上限（`max_bytes`）与 `(Extension + MIME)` 严格双白名单，未通过时零落盘；
+    /// 落盘后施加 `com.apple.quarantine`（macOS）与 `0o400` 权限（Unix）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_attachment_to_file<C>(
+        &self,
+        store: &crate::quicklook::QuickLookStore,
+        account: &str,
+        folder: &str,
+        uid: &str,
+        part_index: u32,
+        max_bytes: u64,
+        is_cancelled: C,
+    ) -> Result<crate::quicklook::StreamOutcome, UiError>
+    where
+        C: Fn() -> bool,
+    {
+        if account.is_empty() || folder.is_empty() || uid.is_empty() {
+            return Err(UiError::invalid(
+                "message_identity_required",
+                "account、folder、uid 不能为空",
+            ));
+        }
+        crate::quicklook::stream_chunks_to_preview_file(
+            store,
+            part_index,
+            max_bytes,
+            is_cancelled,
+            |offset| async move {
+                self.handle
+                    .request_typed::<AttachmentChunk>(
+                        "readAttachment",
+                        json!({
+                            "account": account,
+                            "folder": folder,
+                            "uid": uid,
+                            "part_index": part_index,
+                            "offset": offset,
+                        }),
+                    )
+                    .await
+            },
+        )
+        .await
+    }
+
     /// 准备一封信的隔离文档（ADR-0033 决策 3/4）：优先命中 `DocumentStore` 暖 LRU；
     /// 未命中或 `allow_remote` 变化时复用 `get_message` 刚取回的 `MessageResult`（避免第二次
     /// `getMessage` UDS RPC），并在 `spawn_blocking` 中运行 `lol_html` 重写。

@@ -1,5 +1,5 @@
 import { m } from "@featherpost/i18n/messages";
-import { Suspense, lazy, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   StudioDropdownMenu,
   StudioDropdownMenuItem,
@@ -176,6 +176,16 @@ export function ReadingPane({
   const dark = useDarkShell(useStore(host.state, (h) => h.preferences.theme));
   const [originalFor, setOriginalFor] = useState<string | null>(null);
   const originalColors = !!row && originalFor === messageKey(row);
+  const activeMessageKey = row ? messageKey(row) : null;
+  const previewTriggeredRef = useRef(false);
+  useEffect(() => {
+    return () => {
+      if (previewTriggeredRef.current) {
+        previewTriggeredRef.current = false;
+        void host.bridge.closeAttachmentPreview?.().catch(() => {});
+      }
+    };
+  }, [activeMessageKey, host.bridge]);
   const writable =
     s.snapshot.phase === "online" && !compatBlocksWrites(s.snapshot) && !s.busy;
   const otp = row
@@ -583,6 +593,9 @@ export function ReadingPane({
                 bridge={host.bridge}
                 detail={detail}
                 notify={(text) => host.notify(text)}
+                onPreviewTriggered={() => {
+                  previewTriggeredRef.current = true;
+                }}
               />
             )}
             {s.threadOpen && <Thread controller={controller} />}
