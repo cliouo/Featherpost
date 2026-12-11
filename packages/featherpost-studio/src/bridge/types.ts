@@ -317,6 +317,8 @@ export interface MailBridge {
   snapshot(): Promise<UiSnapshot>;
   subscribe(handler: (snapshot: UiSnapshot) => void): Promise<() => void>;
   onIntent(handler: (intent: OpenIntent) => void): Promise<() => void>;
+  /** 可选：主动从后端一次性领取一条待处理导航意图（冷启动与唤醒后排空队列，空队列返回 null）。 */
+  claimIntent?(): Promise<OpenIntent | null>;
   folders(account: string): Promise<UiFolder[]>;
   messages(folder: FolderIdentity, offset: number, limit: number): Promise<UiPage>;
   message(identity: MessageIdentity): Promise<UiMessage>;

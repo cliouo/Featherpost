@@ -38,11 +38,70 @@ import { isUiError } from './types';
 import { BRAND } from '../brand';
 
 const STATE_EVENT = 'maild://state';
-const INTENT_EVENT = 'maild://intent';
+export const INTENT_AVAILABLE_EVENT = 'maild://intent-available';
 const LINK_EVENT = 'maild://link';
 const LOCALE_EVENT = 'maild://locale';
 const PROXY_EVENT = 'maild://proxy';
 const MAILBOX_CHANGED_EVENT = 'maild://mailbox-changed';
+export const MAX_INTENTS_PER_DRAIN = 16;
+
+let claimIntentTail: Promise<unknown> = Promise.resolve();
+
+function claimIntentSerialized(): Promise<OpenIntent | null> {
+  const run = () => call<OpenIntent | null>('ui_claim_intent');
+  const next = claimIntentTail.then(run, run);
+  claimIntentTail = next.catch(() => {});
+  return next;
+}
+
+/**
+ * 串行化且有界地排空后端一次性导航意图队列：
+ * - 单轮最多领取 `maxPerDrain`（默认 16）条，遇到 `null` 或错误即停；
+ * - 排空进行中再次收到唤醒信号时，只记录重跑标记而不并发重入，确保 FIFO 顺序与零丢唤醒。
+ */
+export function createIntentDrainer(
+  claim: () => Promise<OpenIntent | null>,
+  deliver: (intent: OpenIntent) => void,
+  isActive: () => boolean = () => true,
+  maxPerDrain = MAX_INTENTS_PER_DRAIN,
+): () => Promise<void> {
+  let inFlight: Promise<void> | null = null;
+  let rerun = false;
+
+  const run = async () => {
+    try {
+      let delivered = 0;
+      do {
+        rerun = false;
+        while (delivered < maxPerDrain) {
+          if (!isActive()) return;
+          let intent: OpenIntent | null;
+          try {
+            intent = await claim();
+          } catch {
+            return;
+          }
+          if (!isActive()) return;
+          if (!intent) break;
+          delivered++;
+          deliver(intent);
+        }
+      } while (rerun && delivered < maxPerDrain && isActive());
+    } finally {
+      inFlight = null;
+    }
+  };
+
+  return () => {
+    if (!isActive()) return Promise.resolve();
+    if (inFlight) {
+      rerun = true;
+      return inFlight;
+    }
+    inFlight = run();
+    return inFlight;
+  };
+}
 
 // 每次调用时成文，跟随当前界面语言。
 const notInTauri = (): UiError => ({
@@ -190,9 +249,22 @@ export const tauriBridge: MailBridge = {
     if (!isTauri()) return () => {};
     return listen<UiSnapshot>(STATE_EVENT, (event) => handler(event.payload));
   },
+  claimIntent: () => claimIntentSerialized(),
   onIntent: async (handler) => {
     if (!isTauri()) return () => {};
-    return listen<OpenIntent>(INTENT_EVENT, (event) => handler(event.payload));
+    let active = true;
+    const drain = createIntentDrainer(
+      () => claimIntentSerialized(),
+      (intent) => handler(intent),
+      () => active,
+    );
+    const unlisten = await listen<void>(INTENT_AVAILABLE_EVENT, () => {
+      void drain();
+    });
+    return () => {
+      active = false;
+      unlisten();
+    };
   },
   folders: (account) => call('ui_list_folders', { account }),
   messages: ({ account, folder }, offset, limit) => call('ui_list_messages', { account, folder, offset, limit }),

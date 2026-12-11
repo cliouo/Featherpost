@@ -36,8 +36,9 @@ use crate::html::{self, LinkKind};
 pub const FRONTEND_ID: &str = maild_brand::BUNDLED_FRONTEND_ID;
 /// 连接快照事件；载荷是 [`UiSnapshot`]。
 pub const STATE_EVENT: &str = "maild://state";
-/// 导航意图事件；载荷是 `OpenIntent`（ADR-0014 seam 的消费侧）。
-pub const INTENT_EVENT: &str = "maild://intent";
+/// 导航意图唤醒事件；无载荷（`()`），只提示前端经 `ui_claim_intent` 自主领取一次性意图。
+/// Rust 壳绝不代前端消费意图，避免冷启动或 WebContent 崩溃重载期间丢失 `OpenIntent`。
+pub const INTENT_AVAILABLE_EVENT: &str = "maild://intent-available";
 /// 邮件里的链接被点击；载荷是 [`UiLink`]（ADR-0033 决策 6）。
 pub const LINK_EVENT: &str = "maild://link";
 /// 语言偏好变了；载荷是 [`UiLocale`]（ADR-0048）。
