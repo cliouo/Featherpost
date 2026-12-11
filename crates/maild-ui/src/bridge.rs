@@ -44,6 +44,8 @@ pub const LINK_EVENT: &str = "maild://link";
 pub const LOCALE_EVENT: &str = "maild://locale";
 /// 全局代理偏好或系统代理变了；载荷是 [`crate::settings::UiProxyEvent`]（不含任何密码）。
 pub const PROXY_EVENT: &str = "maild://proxy";
+/// Phase 3'B（P1-12）：提交后的轻量信箱失效提示或数据滞后事件；载荷是 [`UiMailboxInvalidation`]。
+pub const MAILBOX_CHANGED_EVENT: &str = "maild://mailbox-changed";
 
 const MAX_PAGE: u64 = 200;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -406,10 +408,41 @@ impl From<MessageSummary> for UiSummary {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UiSummaryCursor {
+    pub sort_at: u64,
+    pub id: i64,
+}
+
+impl From<maild_client::SummaryCursor> for UiSummaryCursor {
+    fn from(cursor: maild_client::SummaryCursor) -> Self {
+        Self {
+            sort_at: cursor.sort_at,
+            id: cursor.id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiMailboxInvalidation {
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    pub rev: u64,
+    pub lagged: bool,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct UiPage {
     pub messages: Vec<UiSummary>,
     pub total: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<UiSummaryCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<UiSummaryCursor>,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -813,6 +846,8 @@ impl Bridge {
             identity: Some(FrontendIdentity {
                 frontend_id: FRONTEND_ID.into(),
             }),
+            // Phase 3'B：桌面壳不消费 `ViewState::messages`，关闭快照阶段多余的 `listMessageSummaries(50)`。
+            fetch_initial_messages: false,
             ..options
         };
         let handle = ConnectionHandle::spawn(endpoint, options)?;
@@ -982,9 +1017,16 @@ impl Bridge {
             )
             .await
             .map_err(|error| UiError::from_client("listMessageSummaries", error))?;
+        let messages: Vec<UiSummary> = result.messages.into_iter().map(UiSummary::from).collect();
+        let has_more = result.has_more
+            || (result.next_cursor.is_none()
+                && offset.saturating_add(messages.len() as u64) < result.total.max(0) as u64);
         Ok(UiPage {
-            messages: result.messages.into_iter().map(UiSummary::from).collect(),
+            messages,
             total: result.total,
+            next_cursor: result.next_cursor.map(UiSummaryCursor::from),
+            prev_cursor: result.prev_cursor.map(UiSummaryCursor::from),
+            has_more,
         })
     }
 

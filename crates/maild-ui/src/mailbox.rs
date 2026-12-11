@@ -1,5 +1,5 @@
 //! Typed mailbox commands. Queue payloads and account credentials never reach JS.
-use crate::bridge::{UiMessage, UiPage, UiSummary};
+use crate::bridge::{UiMessage, UiPage, UiSummary, UiSummaryCursor};
 use crate::{Bridge, UiError};
 use maild_client::{MessageResult, MessageSummariesResult, ProfilesResult};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ pub struct MailboxQuery {
     #[serde(default)]
     pub search: bool,
     pub account: Option<String>,
+    #[serde(default)]
+    pub accounts: Option<Vec<String>>,
     pub folder: Option<String>,
     pub role: Option<String>,
     pub seen: Option<bool>,
@@ -24,6 +26,12 @@ pub struct MailboxQuery {
     pub since: Option<u64>,
     pub until: Option<u64>,
     pub has_attachments: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub before: Option<UiSummaryCursor>,
+    #[serde(default)]
+    pub after: Option<UiSummaryCursor>,
 }
 #[derive(Serialize)]
 pub struct UiProfile {
@@ -108,7 +116,33 @@ impl Bridge {
             .collect())
     }
     pub async fn mailbox_query(&self, q: MailboxQuery, offset: u64) -> Result<UiPage, UiError> {
-        let mut params = json!({"limit":50,"offset":offset});
+        let limit = q.limit.unwrap_or(50).clamp(1, 200);
+        if q.before.is_some() && q.after.is_some() {
+            return Err(UiError::invalid("invalid_params", "不能同时指定前后游标。"));
+        }
+        let mut params = if q.before.is_some() || q.after.is_some() {
+            json!({ "limit": limit })
+        } else {
+            json!({ "limit": limit, "offset": offset })
+        };
+        if let Some(before) = q.before {
+            params["before"] = json!(before);
+        }
+        if let Some(after) = q.after {
+            params["after"] = json!(after);
+        }
+        if let Some(accounts) = q.accounts {
+            if accounts.is_empty() {
+                return Ok(UiPage {
+                    messages: Vec::new(),
+                    total: 0,
+                    next_cursor: None,
+                    prev_cursor: None,
+                    has_more: false,
+                });
+            }
+            params["accounts"] = json!(accounts);
+        }
         for (key, value) in [("account", q.account), ("folder", q.folder)] {
             if let Some(v) = value {
                 params[key] = json!(v);
@@ -165,9 +199,16 @@ impl Bridge {
             "listMessageSummaries"
         };
         let r: MessageSummariesResult = self.compose_call(method, params).await?;
+        let messages: Vec<UiSummary> = r.messages.into_iter().map(UiSummary::from).collect();
+        let has_more = r.has_more
+            || (r.next_cursor.is_none()
+                && offset.saturating_add(messages.len() as u64) < r.total.max(0) as u64);
         Ok(UiPage {
-            messages: r.messages.into_iter().map(UiSummary::from).collect(),
+            messages,
             total: r.total,
+            next_cursor: r.next_cursor.map(UiSummaryCursor::from),
+            prev_cursor: r.prev_cursor.map(UiSummaryCursor::from),
+            has_more,
         })
     }
     pub async fn mailbox_thread(

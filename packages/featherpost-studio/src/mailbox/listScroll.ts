@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  DEFAULT_GROUP_HEIGHT,
+  DEFAULT_ROW_HEIGHT,
+  DEFAULT_VIEWPORT_HEIGHT,
+  type VirtualRowGeometry,
+} from "./virtualList";
 
 export interface RevealScrollInput {
   scrollTop: number;
@@ -348,6 +354,213 @@ export function createListScroller(deps: ScrollerDeps = {}): ListScroller {
   };
 
   return { scrollTo, cancel };
+}
+
+export interface VirtualListMetrics {
+  readonly viewportHeight: number;
+  readonly rowHeight: number;
+  readonly groupHeight: number;
+  readonly topInset: number;
+  readonly bottomInset: number;
+}
+
+/**
+ * 通过 `ResizeObserver` 缓存视口高度、行高、分组头高度及 scroll-padding inset，
+ * 彻底消除每次 `j`/`k`/方向键按下时的 `measureStickyInsets` DOM 强制回流。
+ */
+export function useVirtualListMetrics<C extends HTMLElement>(
+  containerRef: React.RefObject<C | null>,
+  sampleKey: string,
+): VirtualListMetrics {
+  const [metrics, setMetrics] = useState<VirtualListMetrics>({
+    viewportHeight: DEFAULT_VIEWPORT_HEIGHT,
+    rowHeight: DEFAULT_ROW_HEIGHT,
+    groupHeight: DEFAULT_GROUP_HEIGHT,
+    topInset: 0,
+    bottomInset: 0,
+  });
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const measure = () => {
+      const nextViewport =
+        container.clientHeight > 0 ? container.clientHeight : DEFAULT_VIEWPORT_HEIGHT;
+      const rowEl = container.querySelector<HTMLElement>(".message-row");
+      const groupEl = container.querySelector<HTMLElement>(".date-group");
+      const measuredRow = rowEl ? rowEl.offsetHeight : 0;
+      const measuredGroup = groupEl ? groupEl.offsetHeight : 0;
+      let topInset = 0;
+      let bottomInset = 0;
+      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const style = window.getComputedStyle(container);
+        topInset = parsePx(style.scrollPaddingTop);
+        bottomInset = parsePx(style.scrollPaddingBottom);
+      }
+      setMetrics((prev) => {
+        const rowHeight = measuredRow > 0 ? measuredRow : prev.rowHeight;
+        const groupHeight = measuredGroup > 0 ? measuredGroup : prev.groupHeight;
+        if (
+          prev.viewportHeight === nextViewport &&
+          prev.rowHeight === rowHeight &&
+          prev.groupHeight === groupHeight &&
+          prev.topInset === topInset &&
+          prev.bottomInset === bottomInset
+        ) {
+          return prev;
+        }
+        return {
+          viewportHeight: nextViewport,
+          rowHeight,
+          groupHeight,
+          topInset,
+          bottomInset,
+        };
+      });
+    };
+
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [containerRef, sampleKey]);
+
+  return metrics;
+}
+
+/**
+ * 面向虚拟列表的索引驱动滚动 hook：
+ * - 本地行完全按数据索引 + 缓存行高计算目标 `scrollTop`，即使目标行当前未挂载在 DOM 中也能准确滚动到位；
+ * - 不再在每次按键时调用 `measureStickyInsets` 触发同步 DOM 回流；
+ * - 远端搜索结果行仍兼容按 DOM ref 定位。
+ */
+export function useVirtualSelectedRowScroll<
+  C extends HTMLElement,
+  R extends HTMLElement,
+>(opts: {
+  selectedKey: string | null;
+  selectedLocalIndex: number;
+  scope: unknown;
+  getRowGeometry: (localIndex: number) => VirtualRowGeometry | null;
+  totalHeight: number;
+  viewportHeight: number;
+  topInset: number;
+  bottomInset: number;
+  onSyncScrollTop?: (scrollTop: number) => void;
+}) {
+  const {
+    selectedKey,
+    selectedLocalIndex,
+    scope,
+    getRowGeometry,
+    totalHeight,
+    viewportHeight,
+    topInset,
+    bottomInset,
+    onSyncScrollTop,
+  } = opts;
+
+  const listRef = useRef<C>(null);
+  const remoteRowRef = useRef<R | null>(null);
+  const scrollerRef = useRef<ListScroller | null>(null);
+  const pendingIntentRef = useRef<RevealIntent | null>(null);
+  const lastScrolledKeyRef = useRef<string | null>(null);
+
+  const setRemoteSelectedRowRef = useCallback((el: R | null) => {
+    remoteRowRef.current = el;
+  }, []);
+
+  const cancelScroll = useCallback(() => {
+    scrollerRef.current?.cancel();
+  }, []);
+
+  const setPendingIntent = useCallback((intent: RevealIntent | null) => {
+    pendingIntentRef.current = intent;
+  }, []);
+
+  const revealIndex = useCallback(
+    (localIndex: number, intent: RevealIntent = {}) => {
+      const container = listRef.current;
+      if (!container) return false;
+      const geometry = getRowGeometry(localIndex);
+      if (!geometry) return false;
+      const effectiveViewport =
+        container.clientHeight > 0 ? container.clientHeight : viewportHeight;
+      const effectiveScrollHeight = Math.max(container.scrollHeight, totalHeight);
+      const targetTop = computeRevealScrollTop({
+        scrollTop: container.scrollTop,
+        viewportHeight: effectiveViewport,
+        scrollHeight: effectiveScrollHeight,
+        itemTop: geometry.itemTop,
+        itemBottom: geometry.itemBottom,
+        topInset,
+        bottomInset,
+        groupHeaderTop: geometry.groupHeaderTop,
+        revealGroupHeader: intent.revealGroupHeader,
+      });
+      const scroller = (scrollerRef.current ??= createListScroller());
+      if (targetTop === null) {
+        scroller.cancel();
+      } else {
+        scroller.scrollTo(container, targetTop, { repeat: intent.repeat });
+        onSyncScrollTop?.(container.scrollTop);
+      }
+      return true;
+    },
+    [bottomInset, getRowGeometry, onSyncScrollTop, topInset, totalHeight, viewportHeight],
+  );
+
+  const revealSelected = useCallback(
+    (intent: RevealIntent = {}) => {
+      if (selectedLocalIndex >= 0) {
+        return revealIndex(selectedLocalIndex, intent);
+      }
+      const container = listRef.current;
+      const item = remoteRowRef.current;
+      if (!container || !item) return false;
+      const scroller = (scrollerRef.current ??= createListScroller());
+      const targetTop = measureRevealScrollTop(container, item, {
+        revealGroupHeader: intent.revealGroupHeader,
+      });
+      if (targetTop === null) scroller.cancel();
+      else scroller.scrollTo(container, targetTop, { repeat: intent.repeat });
+      return true;
+    },
+    [revealIndex, selectedLocalIndex],
+  );
+
+  useEffect(() => () => scrollerRef.current?.cancel(), []);
+
+  useEffect(() => {
+    scrollerRef.current?.cancel();
+    lastScrolledKeyRef.current = null;
+  }, [scope]);
+
+  useEffect(() => {
+    if (!selectedKey) {
+      scrollerRef.current?.cancel();
+      lastScrolledKeyRef.current = null;
+      pendingIntentRef.current = null;
+      return;
+    }
+    if (selectedKey === lastScrolledKeyRef.current) return;
+    const intent = pendingIntentRef.current;
+    if (revealSelected(intent ?? undefined)) {
+      lastScrolledKeyRef.current = selectedKey;
+      pendingIntentRef.current = null;
+    }
+  }, [selectedKey, selectedLocalIndex, revealSelected]);
+
+  return {
+    listRef,
+    setRemoteSelectedRowRef,
+    setPendingIntent,
+    revealIndex,
+    revealSelected,
+    cancelScroll,
+  };
 }
 
 /**

@@ -544,6 +544,49 @@ pub struct DraftStateEvent {
     pub sent_archive: Option<bool>,
 }
 
+/// 列表 keyset 分页游标（对应 `ORDER BY m.sort_at DESC, m.id DESC`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryCursor {
+    pub sort_at: u64,
+    pub id: i64,
+}
+
+/// 带 keyset 游标的一页邮件摘要，供前端有界双向窗口分页与无 `OFFSET` 刷新使用。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SummaryPage {
+    pub messages: Vec<MessageSummary>,
+    pub total: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<SummaryCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<SummaryCursor>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// `mailbox/changed` 推送载荷：提交后的轻量失效提示（P1-12）。
+///
+/// 绝不携带邮件正文或在前端重算智能视图成员；前端收到后仅对当前可见窗口做合并刷新，
+/// 保留 durable-receipt 自愈语义。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxChangedEvent {
+    /// 失效范围：`"folder"` | `"account"` | `"all"`。
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// 单调递增的本地信箱变更序号。
+    pub rev: u64,
+}
+
+/// `mailbox/changed`：邮件入库/标记/移动/删除/裁决提交后广播的轻量失效提示。
+pub struct MailboxChanged;
+
+impl EmitEvent for MailboxChanged {
+    type Args = MailboxChangedEvent;
+}
+
 /// `draft/state`：草稿后台投递状态发生变迁（`sending` → `sent` / `failed` / `unknown`）时广播。
 /// API 层按 `drafts_read` capability 过滤后推送至控制道。
 pub struct DraftStateChanged;

@@ -246,13 +246,16 @@ async fn control_lane_delivers_agent_stopping_and_latest_account_state_under_200
     ));
 
     // 现在开始消费流：等待所有已排队的通知到达。
+    // Phase 3'B（P1-12）：Frontend 连接不再走 32 槽 `message/received` 数据道，而是把
+    // 200 条 MailFiltered 合并成轻量 `{scope, account, folder, rev}` 的 `mailbox/changed` 控制帧。
     let mut saw_stopping = false;
     let mut last_account_state: Option<String> = None;
-    let mut lagged_dropped: u64 = 0;
+    let mut mailbox_changed_count: u64 = 0;
+    let mut message_received_count: u64 = 0;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
-        if saw_stopping && last_account_state.as_deref() == Some("online") && lagged_dropped > 0 {
+        if saw_stopping && last_account_state.as_deref() == Some("online") && mailbox_changed_count > 0 {
             break;
         }
         match tokio::time::timeout(Duration::from_millis(300), lines.next_line()).await {
@@ -260,6 +263,98 @@ async fn control_lane_delivers_agent_stopping_and_latest_account_state_under_200
                 let frame: Value = serde_json::from_str(&line).unwrap();
                 match frame.get("method").and_then(Value::as_str) {
                     Some("agent/stopping") => saw_stopping = true,
+                    Some("account/state") => {
+                        if frame["params"]["account"] == "burst-acc" {
+                            last_account_state = frame["params"]["state"]
+                                .as_str()
+                                .map(str::to_string);
+                        }
+                    }
+                    Some("mailbox/changed") => {
+                        if frame["params"]["account"] == "burst-acc" {
+                            mailbox_changed_count += 1;
+                        }
+                    }
+                    Some("message/received") => {
+                        message_received_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            _ => break,
+        }
+    }
+
+    assert!(saw_stopping, "200 条邮件洪峰下 agent/stopping 必须 100% 到达");
+    assert_eq!(
+        last_account_state.as_deref(),
+        Some("online"),
+        "200 条邮件洪峰下最新 account/state 必须 100% 到达"
+    );
+    assert!(
+        (1..=4).contains(&mailbox_changed_count),
+        "200 条同账户邮件洪峰对前端应合并为极少量 mailbox/changed，实际收到 {mailbox_changed_count}"
+    );
+    assert_eq!(
+        message_received_count, 0,
+        "前端连接不应再收到 64 KiB message/received 推送洪峰"
+    );
+
+    drop(lines);
+    drop(c_write);
+    let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+}
+
+/// Phase 0' 数据道背压回归守护（配合 Phase 3'B）：非前端（User/CLI/外部插件）连接仍走
+/// 32 槽 `message/received` 数据推送道，慢读者满溢时必须通过 `stream/lagged` 显式上报，
+/// 且最新 `account/state` 仍由控制道 100% 送达。
+#[tokio::test(flavor = "current_thread")]
+async fn data_lane_reports_stream_lagged_under_200_mail_burst_for_user_connection() {
+    let ctx = Context::new();
+    let (client, server) = tokio::io::duplex(256);
+    let (s_read, s_write) = tokio::io::split(server);
+    let (c_read, c_write) = tokio::io::split(client);
+    let task = tokio::spawn(serve_with_shutdown(
+        ctx.clone(),
+        RequestOrigin::UnixSocket,
+        BufReader::new(s_read),
+        s_write,
+        std::future::pending::<()>(),
+    ));
+    tokio::task::yield_now().await;
+
+    for i in 0..200_u32 {
+        ctx.emit::<MailFiltered>(MailMessage {
+            account: "burst-acc".into(),
+            uid: i.to_string(),
+            sender: "sender@example.test".into(),
+            subject: format!("Burst message #{i}"),
+            body: "x".repeat(512),
+            ..Default::default()
+        });
+    }
+    ctx.emit::<AccountState>(AccountStateInfo::plain(
+        "burst-acc",
+        crate::events::AccountStateKind::Connecting,
+    ));
+    ctx.emit::<AccountState>(AccountStateInfo::plain(
+        "burst-acc",
+        crate::events::AccountStateKind::Online,
+    ));
+
+    let mut lines = BufReader::new(c_read).lines();
+    let mut last_account_state: Option<String> = None;
+    let mut lagged_dropped: u64 = 0;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if last_account_state.as_deref() == Some("online") && lagged_dropped > 0 {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(300), lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                match frame.get("method").and_then(Value::as_str) {
                     Some("account/state") => {
                         if frame["params"]["account"] == "burst-acc" {
                             last_account_state = frame["params"]["state"]
@@ -277,7 +372,6 @@ async fn control_lane_delivers_agent_stopping_and_latest_account_state_under_200
         }
     }
 
-    assert!(saw_stopping, "200 条邮件洪峰下 agent/stopping 必须 100% 到达");
     assert_eq!(
         last_account_state.as_deref(),
         Some("online"),

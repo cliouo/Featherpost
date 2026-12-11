@@ -846,8 +846,18 @@ kbd {
   overflow-x: hidden;
   overscroll-behavior: contain;
 }
+.message-scroll:focus {
+  outline: none;
+}
+.message-scroll:focus-visible {
+  outline: 2px solid var(--studio-mark);
+  outline-offset: -2px;
+}
 .message-list-body {
   animation: fp-fade-in var(--motion-fast) var(--ease-standard);
+}
+.message-virtual-list {
+  box-sizing: border-box;
 }
 .date-group {
   height: 22px;

@@ -1,16 +1,30 @@
 import { m } from "@featherpost/i18n/messages";
-import { Fragment, memo, useEffect, useMemo } from "react";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { Host } from "./host/host";
 import { useStore } from "./host/hooks";
 import { useUiLocale } from "./i18n";
 import { Icon } from "./app/Icon";
 import {
+  PAGE_SIZE,
   messageKey,
   type MailboxController,
 } from "./mailbox/controller";
 import type { MailboxQuery } from "./mailbox/types";
 import { createMessageListActions } from "./mailbox/listActions";
-import { useSelectedRowScroll } from "./mailbox/listScroll";
+import {
+  useVirtualListMetrics,
+  useVirtualSelectedRowScroll,
+} from "./mailbox/listScroll";
+import { computeVirtualLayout } from "./mailbox/virtualList";
 import { displayName, pluralRules, shortDate } from "./mailbox/format";
 import { Actions } from "./mailbox/Actions";
 import type { DocumentController } from "./mailbox/document";
@@ -109,23 +123,250 @@ export const Workspace = memo(function Workspace({
     [controller],
   );
   const selectedKey = s.selected ? messageKey(s.selected) : null;
+  const selectedLocalIndex = useMemo(
+    () =>
+      selectedKey === null
+        ? -1
+        : s.rows.findIndex((row) => messageKey(row) === selectedKey),
+    [s.rows, selectedKey],
+  );
+  const selectedGlobalIndex =
+    selectedLocalIndex >= 0 ? s.windowStart + selectedLocalIndex : -1;
+
+  const [scrollTop, setScrollTop] = useState(0);
+  const [focusedGlobalIndex, setFocusedGlobalIndex] = useState<number | null>(null);
+  const focusedGlobalIndexRef = useRef<number | null>(null);
+  const focusedControlRef = useRef<"open" | "check">("open");
+  const listHasFocusRef = useRef(false);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  const todayDateString = new Date().toDateString();
+  const day = useCallback(
+    (at: number) =>
+      new Date(at * 1000).toDateString() === todayDateString
+        ? m.studio_list_day_today()
+        : m.studio_list_day_earlier(),
+    [todayDateString],
+  );
+
+  const metrics = useVirtualListMetrics(
+    scrollContainerRef,
+    `${scopeKey}:${s.rows.length > 0 ? 1 : 0}`,
+  );
+
+  const layout = useMemo(
+    () =>
+      computeVirtualLayout({
+        rows: s.rows,
+        windowStart: s.windowStart,
+        total: s.total,
+        scrollTop,
+        viewportHeight: metrics.viewportHeight,
+        rowHeight: metrics.rowHeight,
+        groupHeight: metrics.groupHeight,
+        dayOf: day,
+      }),
+    [
+      s.rows,
+      s.windowStart,
+      s.total,
+      scrollTop,
+      metrics.viewportHeight,
+      metrics.rowHeight,
+      metrics.groupHeight,
+      day,
+    ],
+  );
+
   const {
     listRef,
-    setSelectedRowRef,
+    setRemoteSelectedRowRef,
     setPendingIntent,
     revealSelected,
     cancelScroll,
-  } = useSelectedRowScroll<HTMLDivElement, HTMLElement>(
+  } = useVirtualSelectedRowScroll<HTMLDivElement, HTMLElement>({
     selectedKey,
-    scopeKey,
-    s.rows,
-    s.remote.rows,
+    selectedLocalIndex,
+    scope: scopeKey,
+    getRowGeometry: layout.getRowGeometry,
+    totalHeight: layout.totalHeight,
+    viewportHeight: metrics.viewportHeight,
+    topInset: metrics.topInset,
+    bottomInset: metrics.bottomInset,
+    onSyncScrollTop: (nextTop) => setScrollTop(nextTop),
+  });
+
+  // 共享同一个 DOM ref 给 ResizeObserver、焦点保活与虚拟滚动控制器。
+  const setScrollEl = useCallback(
+    (el: HTMLDivElement | null) => {
+      scrollContainerRef.current = el;
+      (listRef as { current: HTMLDivElement | null }).current = el;
+    },
+    [listRef],
   );
+
+  // 切换作用域时复位滚动位置与焦点索引。
+  useEffect(() => {
+    setScrollTop(0);
+    focusedGlobalIndexRef.current = null;
+    setFocusedGlobalIndex(null);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
+  }, [scopeKey]);
+
+  // 上报当前视口可见区间给控制器，供 `{scope, rev}` 失效刷新精准刷新可见窗口。
+  useEffect(() => {
+    controller.setVisibleRange(layout.visibleGlobalStart, layout.visibleGlobalEnd);
+  }, [controller, layout.visibleGlobalStart, layout.visibleGlobalEnd]);
+
+  // 焦点保活：若焦点原本在列表内，且因虚拟卸载或窗口刷新意外掉回 document.body，
+  // 立即将焦点交还给当前挂载的目标行按钮或滚动容器（绝不掉到 document.body）。
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container || typeof document === "undefined") return;
+    const active = document.activeElement;
+    const targetIdx =
+      focusedGlobalIndexRef.current ??
+      (selectedGlobalIndex >= 0 ? selectedGlobalIndex : null);
+
+    if (active === container && targetIdx !== null) {
+      const selector =
+        focusedControlRef.current === "check"
+          ? `[data-index="${targetIdx}"] .row-check`
+          : `[data-index="${targetIdx}"] .message-open`;
+      const targetBtn = container.querySelector<HTMLElement>(selector);
+      if (targetBtn) {
+        targetBtn.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    if (
+      listHasFocusRef.current &&
+      (active === null || active === document.body || active === document.documentElement)
+    ) {
+      const fallbackIdx =
+        targetIdx !== null &&
+        targetIdx >= layout.mountGlobalStart &&
+        targetIdx < layout.mountGlobalEnd
+          ? targetIdx
+          : null;
+      if (fallbackIdx !== null) {
+        const selector =
+          focusedControlRef.current === "check"
+            ? `[data-index="${fallbackIdx}"] .row-check`
+            : `[data-index="${fallbackIdx}"] .message-open`;
+        const targetBtn = container.querySelector<HTMLElement>(selector);
+        if (targetBtn) {
+          targetBtn.focus({ preventScroll: true });
+          return;
+        }
+      }
+      container.focus({ preventScroll: true });
+    }
+  }, [layout.mountGlobalStart, layout.mountGlobalEnd, selectedGlobalIndex]);
+
+  const handleListScroll = useCallback(
+    (e: React.UIEvent<HTMLDivElement>) => {
+      const el = e.currentTarget;
+      const nextTop = el.scrollTop;
+      const nextLayout = computeVirtualLayout({
+        rows: s.rows,
+        windowStart: s.windowStart,
+        total: s.total,
+        scrollTop: nextTop,
+        viewportHeight: el.clientHeight > 0 ? el.clientHeight : metrics.viewportHeight,
+        rowHeight: metrics.rowHeight,
+        groupHeight: metrics.groupHeight,
+        dayOf: day,
+      });
+
+      // 关键 P1-13 焦点保护：若当前获得焦点的行即将在本次渲染中因滚出视口被卸载，
+      // 必须先将焦点同步移交至滚动容器（tabIndex=-1），避免 React 卸载节点后浏览器把焦点丢给 document.body。
+      const focusedIdx = focusedGlobalIndexRef.current;
+      if (
+        focusedIdx !== null &&
+        typeof document !== "undefined" &&
+        document.activeElement &&
+        document.activeElement !== el &&
+        el.contains(document.activeElement) &&
+        (focusedIdx < nextLayout.mountGlobalStart ||
+          focusedIdx >= nextLayout.mountGlobalEnd)
+      ) {
+        listHasFocusRef.current = true;
+        el.focus({ preventScroll: true });
+      }
+
+      setScrollTop(nextTop);
+      controller.setVisibleRange(
+        nextLayout.visibleGlobalStart,
+        nextLayout.visibleGlobalEnd,
+      );
+
+      const loadedEnd = s.windowStart + s.rows.length;
+      if (
+        nextLayout.visibleGlobalStart > loadedEnd + PAGE_SIZE ||
+        nextLayout.visibleGlobalEnd < s.windowStart - PAGE_SIZE
+      ) {
+        void controller.jumpToIndex(nextLayout.visibleGlobalStart);
+      } else if (
+        nextLayout.visibleGlobalEnd >= loadedEnd - 10 &&
+        controller.canLoadMore
+      ) {
+        void controller.loadMore();
+      } else if (
+        nextLayout.visibleGlobalStart <= s.windowStart + 10 &&
+        controller.canLoadPrevious
+      ) {
+        void controller.loadPrevious();
+      }
+    },
+    [
+      controller,
+      day,
+      metrics.groupHeight,
+      metrics.rowHeight,
+      metrics.viewportHeight,
+      s.rows,
+      s.total,
+      s.windowStart,
+    ],
+  );
+
   useEffect(() => {
     const stepList = (delta: 1 | -1, repeat: boolean) => {
       const intent = { repeat, revealGroupHeader: delta < 0 };
       setPendingIntent(intent);
       const result = listActions.step(delta);
+      if (result.row) {
+        const snap = controller.store.getSnapshot();
+        const nextLocalIdx = snap.rows.findIndex(
+          (row) => messageKey(row) === messageKey(result.row!),
+        );
+        if (nextLocalIdx >= 0) {
+          const nextGlobal = snap.windowStart + nextLocalIdx;
+          focusedGlobalIndexRef.current = nextGlobal;
+          setFocusedGlobalIndex(nextGlobal);
+          const container = scrollContainerRef.current;
+          if (
+            container &&
+            typeof document !== "undefined" &&
+            document.activeElement &&
+            container.contains(document.activeElement)
+          ) {
+            listHasFocusRef.current = true;
+            const targetBtn = container.querySelector<HTMLElement>(
+              `[data-index="${nextGlobal}"] .message-open`,
+            );
+            if (targetBtn) {
+              targetBtn.focus({ preventScroll: true });
+            } else {
+              container.focus({ preventScroll: true });
+            }
+          }
+        }
+      }
       if (result.atBoundary) {
         setPendingIntent(null);
         revealSelected(intent);
@@ -172,11 +413,28 @@ export const Workspace = memo(function Workspace({
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [actions, controller, host, listActions, revealSelected, setPendingIntent, translation]);
-  const todayDateString = new Date().toDateString();
-  const day = (at: number) =>
-    new Date(at * 1000).toDateString() === todayDateString
-      ? m.studio_list_day_today()
-      : m.studio_list_day_earlier();
+  const tabbableGlobalIndex = useMemo(() => {
+    if (
+      focusedGlobalIndex !== null &&
+      focusedGlobalIndex >= layout.mountGlobalStart &&
+      focusedGlobalIndex < layout.mountGlobalEnd
+    ) {
+      return focusedGlobalIndex;
+    }
+    if (
+      selectedGlobalIndex >= layout.mountGlobalStart &&
+      selectedGlobalIndex < layout.mountGlobalEnd
+    ) {
+      return selectedGlobalIndex;
+    }
+    return layout.items[0]?.globalIndex ?? 0;
+  }, [
+    focusedGlobalIndex,
+    layout.items,
+    layout.mountGlobalEnd,
+    layout.mountGlobalStart,
+    selectedGlobalIndex,
+  ]);
   const total = (count: number) =>
     pluralRules().select(count) === "one"
       ? m.studio_list_total_one({ count })
@@ -313,11 +571,33 @@ export const Workspace = memo(function Workspace({
               </div>
             )}
           </header>
+          {/*
+            P1-13 虚拟化与页内查找取舍说明：
+            为在 10 万封邮件下将挂载 DOM 严格限制在 ≤40 个 `.message-row` 并保持 JS 堆有界，
+            视口外的邮件行不会挂载到 DOM，因此 WKWebView 原生页内查找（Cmd+F）仅覆盖当前视口附近已挂载行；
+            全库检索请使用 Featherpost 内置搜索（`/` 或 `⌘⇧F`，直连 daemon SQLite FTS5 + `instr` 精准语义）。
+          */}
           <div
-            ref={listRef}
+            ref={setScrollEl}
             className="message-scroll"
+            tabIndex={-1}
             aria-busy={s.loadingRows}
             onWheel={cancelScroll}
+            onScroll={handleListScroll}
+            onFocus={() => {
+              listHasFocusRef.current = true;
+            }}
+            onBlur={(e) => {
+              if (
+                e.relatedTarget instanceof Node &&
+                e.currentTarget.contains(e.relatedTarget)
+              ) {
+                return;
+              }
+              if (e.relatedTarget !== null) {
+                listHasFocusRef.current = false;
+              }
+            }}
           >
             <div className="message-list-body" key={scopeKey}>
             {s.rowsError && (
@@ -366,76 +646,108 @@ export const Workspace = memo(function Workspace({
                 )}
               </div>
             )}
-            {s.rows.map((row, index) => {
-              const key = messageKey(row);
-              const selected = selectedKey === key;
-              const checked = s.checkedKeys.has(key);
-              return (
-                <Fragment key={key}>
-                  {(index === 0 ||
-                    day(row.sort_at) !== day(s.rows[index - 1]!.sort_at)) && (
-                    <div className="date-group">{day(row.sort_at)}</div>
-                  )}
-                  <article
-                    ref={selected ? setSelectedRowRef : undefined}
-                    className={`message-row ${selected ? "selected" : ""} ${!row.seen ? "unread" : ""} ${checked ? "checked" : ""}`}
-                    onContextMenu={(e) =>
-                      menu.offer(e, () => messageMenu(row, menuDeps))
-                    }
-                  >
-                    <span className="row-marker" aria-hidden="true" />
-                    <Checkbox
-                      className="row-check"
-                      aria-label={
-                        row.subject
-                          ? m.studio_list_select({ subject: row.subject })
-                          : m.studio_list_select_untitled()
-                      }
-                      checked={checked}
-                      disabled={s.busy}
-                      onCheckedChange={(next, details) =>
-                        listActions.setCheckedByKey(key, next, {
-                          range: details.shiftKey,
-                        })
-                      }
-                    />
-                    <button
-                      className="message-open"
-                      aria-current={selected ? "true" : undefined}
-                      onClick={() => listActions.openByKey(key)}
-                    >
-                      <span className="row-top">
-                        <strong>{displayName(row.sender) || row.sender}</strong>
-                        {!context.account && (
-                          <span
-                            className="row-account"
-                            title={controller.label(row.account)}
-                          >
-                            {controller.label(row.account)}
+            {layout.items.length > 0 && (
+              <div
+                className="message-virtual-list"
+                role="list"
+                aria-label={title}
+                style={{
+                  paddingTop: `${layout.topSpacerPx}px`,
+                  paddingBottom: `${layout.bottomSpacerPx}px`,
+                }}
+              >
+                {layout.items.map((item) => {
+                  const { row, globalIndex, groupLabel } = item;
+                  const key = messageKey(row);
+                  const selected = selectedKey === key;
+                  const checked = s.checkedKeys.has(key);
+                  const isTabbable = globalIndex === tabbableGlobalIndex;
+                  return (
+                    <Fragment key={key}>
+                      {groupLabel !== null && (
+                        <div className="date-group" role="presentation">
+                          {groupLabel}
+                        </div>
+                      )}
+                      <article
+                        role="listitem"
+                        aria-setsize={Math.max(s.total, s.windowStart + s.rows.length)}
+                        aria-posinset={globalIndex + 1}
+                        data-index={globalIndex}
+                        className={`message-row ${selected ? "selected" : ""} ${!row.seen ? "unread" : ""} ${checked ? "checked" : ""}`}
+                        onContextMenu={(e) =>
+                          menu.offer(e, () => messageMenu(row, menuDeps))
+                        }
+                      >
+                        <span className="row-marker" aria-hidden="true" />
+                        <Checkbox
+                          className="row-check"
+                          tabIndex={isTabbable ? 0 : -1}
+                          aria-label={
+                            row.subject
+                              ? m.studio_list_select({ subject: row.subject })
+                              : m.studio_list_select_untitled()
+                          }
+                          checked={checked}
+                          disabled={s.busy}
+                          onFocus={() => {
+                            listHasFocusRef.current = true;
+                            focusedControlRef.current = "check";
+                            focusedGlobalIndexRef.current = globalIndex;
+                            setFocusedGlobalIndex(globalIndex);
+                          }}
+                          onCheckedChange={(next, details) =>
+                            listActions.setCheckedByKey(key, next, {
+                              range: details.shiftKey,
+                            })
+                          }
+                        />
+                        <button
+                          className="message-open"
+                          tabIndex={isTabbable ? 0 : -1}
+                          aria-current={selected ? "true" : undefined}
+                          onFocus={() => {
+                            listHasFocusRef.current = true;
+                            focusedControlRef.current = "open";
+                            focusedGlobalIndexRef.current = globalIndex;
+                            setFocusedGlobalIndex(globalIndex);
+                          }}
+                          onClick={() => listActions.openByKey(key)}
+                        >
+                          <span className="row-top">
+                            <strong>{displayName(row.sender) || row.sender}</strong>
+                            {!context.account && (
+                              <span
+                                className="row-account"
+                                title={controller.label(row.account)}
+                              >
+                                {controller.label(row.account)}
+                              </span>
+                            )}
+                            <time>{shortDate(row.sort_at)}</time>
                           </span>
-                        )}
-                        <time>{shortDate(row.sort_at)}</time>
-                      </span>
-                      <span className="row-bottom">
-                        <span className="row-subject">
-                          {row.subject || m.studio_message_no_subject()}
-                        </span>
-                        <span className="row-snippet">{row.snippet}</span>
-                        <span className="row-extras">
-                          {row.has_attachments && <Icon name="paperclip" />}
-                          {row.flagged && <Icon name="star" />}
-                          {row.answered && <Icon name="reply" />}
-                        </span>
-                      </span>
-                    </button>
-                  </article>
-                </Fragment>
-              );
-            })}
+                          <span className="row-bottom">
+                            <span className="row-subject">
+                              {row.subject || m.studio_message_no_subject()}
+                            </span>
+                            <span className="row-snippet">{row.snippet}</span>
+                            <span className="row-extras">
+                              {row.has_attachments && <Icon name="paperclip" />}
+                              {row.flagged && <Icon name="star" />}
+                              {row.answered && <Icon name="reply" />}
+                            </span>
+                          </span>
+                        </button>
+                      </article>
+                    </Fragment>
+                  );
+                })}
+              </div>
+            )}
             {controller.canLoadMore && (
               <button
                 className="load-more"
-                disabled={s.loadingRows}
+                disabled={s.loadingRows || s.loadingMore}
                 onClick={() => void controller.loadMore()}
               >
                 {m.studio_list_load_more()}
@@ -463,7 +775,7 @@ export const Workspace = memo(function Workspace({
                   const selected = selectedKey === key;
                   return (
                     <button
-                      ref={selected ? setSelectedRowRef : undefined}
+                      ref={selected ? setRemoteSelectedRowRef : undefined}
                       className={`remote-row ${selected ? "selected" : ""}`}
                       aria-current={selected ? "true" : undefined}
                       key={key}

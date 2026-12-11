@@ -33,6 +33,22 @@ export function groupedBridge(bridge: MailBridge): MailBridge {
       current = null;
       return bridge.mailbox.query(nativeQuery, offset);
     }
+    const dedupAccounts = [...new Set(accounts)];
+    if (dedupAccounts.length === 0) {
+      current = null;
+      return { messages: [], total: 0 };
+    }
+    if (bridge.mailbox.supportsMultiAccountQuery) {
+      current = null;
+      const page = await bridge.mailbox.query(
+        { ...nativeQuery, accounts: dedupAccounts },
+        offset,
+      );
+      if (page.messages.some((row) => !dedupAccounts.includes(row.account))) {
+        throw new Error("group account mismatch");
+      }
+      return page;
+    }
     const key = JSON.stringify(q);
     if (
       !current ||

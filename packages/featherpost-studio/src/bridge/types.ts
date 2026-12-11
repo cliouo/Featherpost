@@ -207,9 +207,25 @@ export interface UiReadingPolicyPatch {
   untrust?: string[];
 }
 
+export interface UiSummaryCursor {
+  sort_at: number;
+  id: number;
+}
+
+export interface UiMailboxInvalidation {
+  scope: string;
+  account?: string | null;
+  folder?: string | null;
+  rev: number;
+  lagged: boolean;
+}
+
 export interface UiPage {
   messages: UiSummary[];
   total: number;
+  next_cursor?: UiSummaryCursor | null;
+  prev_cursor?: UiSummaryCursor | null;
+  has_more?: boolean;
 }
 
 export interface UiContactSuggestion {

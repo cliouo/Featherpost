@@ -369,7 +369,7 @@ describe("ui/Checkbox", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it("gates Workspace single-key shortcuts without blocking Shell global Cmd shortcuts, supports row multi-select & Shift-range, keeps aria-pressed filters, and never adds role=listitem", async () => {
+  it("gates Workspace single-key shortcuts without blocking Shell global Cmd shortcuts, supports row multi-select & Shift-range, keeps aria-pressed filters, and exposes accessible virtual list semantics", async () => {
     const bridge = new FakeBridge();
     const host = new Host(bridge);
     const controller = new MailboxController(bridge);
@@ -407,11 +407,16 @@ describe("ui/Checkbox", () => {
       await Promise.resolve();
     });
 
-    // Critical invariants: no role="listitem" on <article>, filter buttons remain aria-pressed
+    // Phase 3'B (P1-13) invariants: role="list" container + role="listitem" rows with exact
+    // aria-setsize / aria-posinset, while filter buttons remain aria-pressed (not role="tablist").
+    const listContainer = container.querySelector('[role="list"]');
+    expect(listContainer).not.toBeNull();
     const articles = Array.from(container.querySelectorAll("article.message-row"));
     expect(articles).toHaveLength(3);
-    for (const article of articles) {
-      expect(article.getAttribute("role")).toBeNull();
+    for (const [index, article] of articles.entries()) {
+      expect(article.getAttribute("role")).toBe("listitem");
+      expect(article.getAttribute("aria-setsize")).toBe("3");
+      expect(article.getAttribute("aria-posinset")).toBe(String(index + 1));
     }
     const filterButtons = Array.from(
       container.querySelectorAll<HTMLButtonElement>(".filter-tabs button"),

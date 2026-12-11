@@ -224,6 +224,20 @@ export function studioMailbox(
     );
   };
   const stopState = host.state.subscribe(sync);
+  let invalidationDisposed = false;
+  let stopInvalidation: (() => void) | null = null;
+  if (host.bridge.mailbox.onInvalidated) {
+    void host.bridge.mailbox
+      .onInvalidated((event) => {
+        if (!invalidationDisposed) controller.acceptInvalidation(event);
+      })
+      .then((unsub) => {
+        if (invalidationDisposed) unsub();
+        else stopInvalidation = unsub;
+      })
+      .catch(() => {});
+  }
+  controller.enableReconcileFallback();
   const stopIntent = host.onIntent((intent) => {
     if (intent.route === "background") host.openView(ACTIVITY);
     if (intent.route === "inbox" || intent.route === "message")
@@ -723,6 +737,9 @@ export function studioMailbox(
       },
     ],
     dispose: () => {
+      invalidationDisposed = true;
+      stopInvalidation?.();
+      stopInvalidation = null;
       stopContext();
       stopState();
       stopIntent();

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf,
     WriteHalf,
@@ -236,6 +236,26 @@ impl Notification {
                         ))
                     })
             }
+            MAILBOX_CHANGED_NOTIFICATION => {
+                serde_json::from_value::<MailboxChangedEvent>(self.params)
+                    .map(ServerNotification::MailboxChanged)
+                    .map_err(|error| {
+                        ClientError::rpc(format!(
+                            "{MAILBOX_CHANGED_NOTIFICATION} 通知参数无效: {error}"
+                        ))
+                    })
+            }
+            STREAM_LAGGED_NOTIFICATION => {
+                serde_json::from_value::<StreamLaggedParams>(self.params)
+                    .map(|params| ServerNotification::StreamLagged {
+                        dropped: params.dropped,
+                    })
+                    .map_err(|error| {
+                        ClientError::rpc(format!(
+                            "{STREAM_LAGGED_NOTIFICATION} 通知参数无效: {error}"
+                        ))
+                    })
+            }
             _ => Ok(ServerNotification::Unknown(self)),
         }
     }
@@ -294,6 +314,38 @@ pub const PROXY_PREFERENCE_NOTIFICATION: &str = "preferences/proxy";
 
 /// ADR-0050：外部翻译 provider 状态/注册变化通知的 method 名（受 `plugins_manage` 过滤）。
 pub const TRANSLATION_PROVIDERS_NOTIFICATION: &str = "translation/providers";
+
+/// Phase 3'B（P1-12）：提交后的轻量信箱失效提示通知 method 名。
+pub const MAILBOX_CHANGED_NOTIFICATION: &str = "mailbox/changed";
+
+/// Phase 0'/3'B：数据推送通道发生背压丢弃后的控制道滞后提醒 method 名。
+pub const STREAM_LAGGED_NOTIFICATION: &str = "stream/lagged";
+
+/// 列表 keyset 分页游标（对应 `ORDER BY sort_at DESC, id DESC`）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct SummaryCursor {
+    pub sort_at: u64,
+    pub id: i64,
+}
+
+/// `mailbox/changed` 的参数：轻量失效提示 `{scope, account, folder, rev}`（不含正文）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct MailboxChangedEvent {
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub rev: u64,
+}
+
+#[derive(Deserialize)]
+struct StreamLaggedParams {
+    #[serde(default)]
+    dropped: u64,
+}
 
 /// `preferences/locale` 的参数：新的解析后有序语言列表（永不为空）。未知字段忽略，便于 additive 扩展。
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -592,6 +644,12 @@ pub enum ServerNotification {
     ProxyPreference(Box<ProxyPreferenceChanged>),
     /// ADR-0050：已安装/已注册的外部翻译 provider 清单变化（受 `plugins_manage` 权限过滤）。
     TranslationProviders(Box<TranslationProvidersResult>),
+    /// Phase 3'B（P1-12）：提交后的轻量信箱失效提示 `{scope, account, folder, rev}`。
+    MailboxChanged(MailboxChangedEvent),
+    /// 流式数据推送发生背压丢弃，前端需对可见窗口做兜底对账。
+    StreamLagged {
+        dropped: u64,
+    },
     Unknown(Notification),
 }
 
@@ -988,11 +1046,17 @@ pub struct MessagesResult {
     pub total: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 pub struct MessageSummariesResult {
     #[serde(default)]
     pub messages: Vec<MessageSummary>,
     pub total: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<SummaryCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<SummaryCursor>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -1014,6 +1078,12 @@ pub struct SearchResult {
     /// 仅服务器检索：命中数触到上限，还有更多没返回。
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<SummaryCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<SummaryCursor>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// 一条会话的全部消息，时间正序（ADR-0029 决策 7）。
@@ -2405,6 +2475,22 @@ pub enum Incoming {
     },
 }
 
+/// Phase 3'B：`RawValue` 透传入站帧。RPC `result` 保持原始 JSON 字节切片，
+/// 避免先构造整棵 `serde_json::Value` 树再 `from_value` 二次反序列化。
+#[derive(Debug)]
+pub enum IncomingRaw {
+    Response {
+        id: Value,
+        result: Result<Box<RawValue>, JsonRpcError>,
+    },
+    Notification(Notification),
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DiscoveryOptions {
     pub config_path: Option<PathBuf>,
@@ -3560,6 +3646,33 @@ impl RpcClient {
     }
 }
 
+fn encode_request_frame(method: &str, params: &Value, id: u64) -> Result<Vec<u8>, ClientError> {
+    if method.is_empty() {
+        return Err(ClientError::rpc("JSON-RPC method 不能为空"));
+    }
+    #[derive(Serialize)]
+    struct OutgoingRequest<'a> {
+        jsonrpc: &'static str,
+        method: &'a str,
+        params: &'a Value,
+        id: u64,
+    }
+    let mut encoded = serde_json::to_vec(&OutgoingRequest {
+        jsonrpc: "2.0",
+        method,
+        params,
+        id,
+    })
+    .map_err(|error| ClientError::rpc(format!("序列化 JSON-RPC 请求失败: {error}")))?;
+    if encoded.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err(ClientError::rpc(format!(
+            "JSON-RPC 请求超过 {MAX_FRAME_BYTES} bytes"
+        )));
+    }
+    encoded.push(b'\n');
+    Ok(encoded)
+}
+
 fn request(method: &str, params: Value, id: u64) -> Result<Value, ClientError> {
     if method.is_empty() {
         return Err(ClientError::rpc("JSON-RPC method 不能为空"));
@@ -3906,6 +4019,40 @@ impl StreamReader {
         self.next_incoming_raw().await
     }
 
+    /// Phase 3'B：以 `RawValue` 透传方式读取下一帧（RPC `result` 不构造中间 `serde_json::Value`）。
+    pub async fn next_incoming_raw_value(&mut self) -> Result<IncomingRaw, ClientError> {
+        if let Some(deferred) = self.deferred.pop_front() {
+            return Ok(match deferred {
+                Incoming::Response { id, result } => IncomingRaw::Response {
+                    id,
+                    result: match result {
+                        Ok(value) => Ok(serde_json::value::to_raw_value(&value).map_err(|error| {
+                            ClientError::rpc(format!("JSON-RPC 响应编码失败: {error}"))
+                        })?),
+                        Err(err) => Err(err),
+                    },
+                },
+                Incoming::Notification(notification) => IncomingRaw::Notification(notification),
+                Incoming::Request { id, method, params } => {
+                    IncomingRaw::Request { id, method, params }
+                }
+            });
+        }
+        let mut empty_frames = 0_usize;
+        loop {
+            let frame = read_stream_frame(&mut self.reader, &mut self.partial_frame).await?;
+            if !frame.iter().all(u8::is_ascii_whitespace) {
+                return decode_incoming_raw(&frame);
+            }
+            empty_frames = empty_frames.saturating_add(1);
+            if empty_frames > MAX_CONSECUTIVE_EMPTY_FRAMES {
+                return Err(ClientError::rpc(format!(
+                    "连续空白 JSON-RPC 帧超过 {MAX_CONSECUTIVE_EMPTY_FRAMES} 条"
+                )));
+            }
+        }
+    }
+
     /// 绕过暂存队列直读下一帧：外出调用的等待循环用它，把到达的反向请求
     /// 压入暂存而不被自己刚压入的帧卡死。
     async fn next_incoming_raw(&mut self) -> Result<Incoming, ClientError> {
@@ -3932,8 +4079,8 @@ impl StreamWriter {
         params: Value,
     ) -> Result<Value, ClientError> {
         let id = self.allocate_id();
-        let request = request(method, params, id)?;
-        tokio::time::timeout(REQUEST_TIMEOUT, self.write_request(&request))
+        let encoded = encode_request_frame(method, &params, id)?;
+        tokio::time::timeout(REQUEST_TIMEOUT, self.write_encoded_frame(&encoded))
             .await
             .map_err(|_| ClientError::connection("写入 JSON-RPC 请求超时"))??;
         Ok(json!(id))
@@ -3943,6 +4090,17 @@ impl StreamWriter {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         id
+    }
+
+    async fn write_encoded_frame(&mut self, encoded: &[u8]) -> Result<(), ClientError> {
+        self.writer
+            .write_all(encoded)
+            .await
+            .map_err(|error| ClientError::connection(format!("写入 JSON-RPC 请求失败: {error}")))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|error| ClientError::connection(format!("刷新 JSON-RPC 请求失败: {error}")))
     }
 
     /// 以给定 id 应答一条反向请求（ADR-0021）。不分配新 id——id 必须与
@@ -4116,65 +4274,113 @@ where
     }
 }
 
-fn decode_incoming(bytes: &[u8]) -> Result<Incoming, ClientError> {
-    let value: Value = serde_json::from_slice(bytes)
+#[derive(Default)]
+enum RawField {
+    #[default]
+    Missing,
+    Present(Box<RawValue>),
+}
+
+impl<'de> serde::Deserialize<'de> for RawField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Box::<RawValue>::deserialize(deserializer).map(RawField::Present)
+    }
+}
+
+#[derive(Deserialize)]
+struct WireEnvelope {
+    #[serde(default)]
+    jsonrpc: Option<Value>,
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    method: Option<Value>,
+    #[serde(default)]
+    params: RawField,
+    #[serde(default)]
+    result: RawField,
+    #[serde(default)]
+    error: RawField,
+}
+
+fn decode_incoming_raw(bytes: &[u8]) -> Result<IncomingRaw, ClientError> {
+    let envelope: WireEnvelope = serde_json::from_slice(bytes)
         .map_err(|error| ClientError::rpc(format!("解析 JSON-RPC 响应失败: {error}")))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| ClientError::rpc("JSON-RPC 消息必须是对象"))?;
-    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    if envelope.jsonrpc.as_ref().and_then(Value::as_str) != Some("2.0") {
         return Err(ClientError::rpc("JSON-RPC 消息缺少有效 jsonrpc=2.0"));
     }
 
-    if let Some(method) = object.get("method") {
-        if object.contains_key("result") || object.contains_key("error") {
+    if let Some(method) = envelope.method {
+        if matches!(envelope.result, RawField::Present(_))
+            || matches!(envelope.error, RawField::Present(_))
+        {
             return Err(ClientError::rpc("JSON-RPC 请求/通知结构无效"));
         }
         let method = method
             .as_str()
             .filter(|method| !method.is_empty())
             .ok_or_else(|| ClientError::rpc("JSON-RPC 请求 method 无效"))?;
-        let params = object.get("params").cloned().unwrap_or(Value::Null);
-        // id 缺省或 null 是通知；非空 id 是守护进程发起的反向请求（ADR-0021）。
-        let id = object.get("id").filter(|id| !id.is_null()).cloned();
+        let params = match envelope.params {
+            RawField::Missing => Value::Null,
+            RawField::Present(raw) => serde_json::from_str(raw.get())
+                .map_err(|error| ClientError::rpc(format!("解析 JSON-RPC params 失败: {error}")))?,
+        };
+        let id = envelope.id.filter(|id| !id.is_null());
         return match id {
-            Some(id) => Ok(Incoming::Request {
+            Some(id) => Ok(IncomingRaw::Request {
                 id,
                 method: method.to_owned(),
                 params,
             }),
-            None => Ok(Incoming::Notification(Notification {
+            None => Ok(IncomingRaw::Notification(Notification {
                 method: method.to_owned(),
                 params,
             })),
         };
     }
 
-    let id = object
-        .get("id")
+    let id = envelope
+        .id
         .filter(|id| !id.is_null())
-        .cloned()
         .ok_or_else(|| ClientError::rpc("JSON-RPC 响应缺少有效 id"))?;
-    let has_result = object.contains_key("result");
-    let has_error = object.contains_key("error");
-    if has_result == has_error {
-        return Err(ClientError::rpc(
+    match (envelope.result, envelope.error) {
+        (RawField::Present(raw), RawField::Missing) => Ok(IncomingRaw::Response {
+            id,
+            result: Ok(raw),
+        }),
+        (RawField::Missing, RawField::Present(raw)) => {
+            let error: JsonRpcError = serde_json::from_str(raw.get())
+                .map_err(|error| ClientError::rpc(format!("JSON-RPC error 对象无效: {error}")))?;
+            Ok(IncomingRaw::Response {
+                id,
+                result: Err(error),
+            })
+        }
+        _ => Err(ClientError::rpc(
             "JSON-RPC 响应必须且只能包含 result 或 error",
-        ));
+        )),
     }
-    let result = if has_result {
-        Ok(object.get("result").cloned().unwrap_or(Value::Null))
-    } else {
-        let error = serde_json::from_value(
-            object
-                .get("error")
-                .cloned()
-                .expect("has_error guarantees the field"),
-        )
-        .map_err(|error| ClientError::rpc(format!("JSON-RPC error 对象无效: {error}")))?;
-        Err(error)
-    };
-    Ok(Incoming::Response { id, result })
+}
+
+fn decode_incoming(bytes: &[u8]) -> Result<Incoming, ClientError> {
+    match decode_incoming_raw(bytes)? {
+        IncomingRaw::Response { id, result } => {
+            let result = match result {
+                Ok(raw) => Ok(serde_json::from_str(raw.get()).map_err(|error| {
+                    ClientError::rpc(format!("解析 JSON-RPC result 失败: {error}"))
+                })?),
+                Err(error) => Err(error),
+            };
+            Ok(Incoming::Response { id, result })
+        }
+        IncomingRaw::Notification(notification) => Ok(Incoming::Notification(notification)),
+        IncomingRaw::Request { id, method, params } => {
+            Ok(Incoming::Request { id, method, params })
+        }
+    }
 }
 
 fn finish_response(incoming: Incoming, expected_id: &Value) -> Result<Value, ClientError> {
