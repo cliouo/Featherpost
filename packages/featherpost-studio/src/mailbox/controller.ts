@@ -6,9 +6,12 @@ import type {
   MailBridge,
   MessageIdentity,
   UiFolder,
+  UiMailboxInvalidation,
   UiMessage,
+  UiPage,
   UiSnapshot,
   UiSummary,
+  UiSummaryCursor,
 } from "../bridge/types";
 import { compatBlocksWrites } from "../bridge/types";
 import { errorCode } from "../bridge/errors";
@@ -30,8 +33,18 @@ import type {
   SmartFolder,
   WriteRequest,
 } from "./types";
-const PAGE_SIZE = 50,
-  MAX_ROWS = 1000;
+export const PAGE_SIZE = 50;
+/**
+ * Phase 3'B（P1-13）：前端内存滑动窗口硬上限。
+ * 虚拟 DOM 只挂载 ≤40 个 `.message-row`，同时数据层通过双向 keyset 分页与远端页淘汰
+ * 将常驻内存中的 `rows` 严格封顶在 `MAX_WINDOW_ROWS` 内，确保 10 万封邮件下 JS 堆有界。
+ */
+export const MAX_WINDOW_ROWS = 1000;
+const MAX_ROWS = MAX_WINDOW_ROWS;
+/** 单次可见窗口刷新最多拉取的页数（彻底消除 20 页串行 `OFFSET` 补齐风暴）。 */
+const MAX_REFRESH_PAGES = 2;
+const INVALIDATION_DEBOUNCE_MS = 120;
+const RECONCILE_FALLBACK_MS = 60_000;
 const MARK_READ_DWELL_MS = 1500;
 const BACKGROUND_SYNC_POLL_MS = 1000;
 const BACKGROUND_SYNC_WAIT_MS = 5 * 60 * 1000;
@@ -77,6 +90,12 @@ export interface MailboxState {
   folder: UiFolder | null;
   profiles: Profile[];
   rows: UiSummary[];
+  /** 当前有界窗口第一行在完整匹配列表中的 0-based 全局索引。 */
+  windowStart: number;
+  hasOlder: boolean;
+  hasNewer: boolean;
+  loadingPrevious: boolean;
+  loadingMore: boolean;
   total: number;
   nextOffset: number;
   selected: MessageIdentity | null;
@@ -108,10 +127,32 @@ export interface MailboxState {
   syncNotice: string | null;
   remote: RemoteSearch;
 }
+interface LoadedPage {
+  rows: UiSummary[];
+  prevCursor: UiSummaryCursor | null;
+  nextCursor: UiSummaryCursor | null;
+}
 interface Cached {
+  pages: LoadedPage[];
+  windowStart: number;
   rows: UiSummary[];
   total: number;
   nextOffset: number;
+  hasOlder: boolean;
+}
+function isInvalidationRelevant(event: UiMailboxInvalidation, scope: Scope): boolean {
+  if (event.lagged || event.scope === "all" || !event.account) return true;
+  if (scope.kind === "unread") return isInvalidationRelevant(event, scope.base);
+  if (scope.kind === "folder") {
+    return (
+      event.account === scope.account &&
+      (!event.folder || event.folder === scope.folder)
+    );
+  }
+  const q = queryOf(scope);
+  if (q.account) return event.account === q.account;
+  if (q.accounts) return q.accounts.includes(event.account);
+  return true;
 }
 const describe = (error: unknown, fallback: string) =>
   errorCode(error) === "offline"
@@ -234,6 +275,7 @@ export class MailboxController {
   private remoteRequests = new RequestGeneration();
   private folders = new Map<string, UiFolder[]>();
   private rows = new Map<string, Cached>();
+  private loadedPages: LoadedPage[] = [];
   private unreadPin: string | null = null;
   private details = new Map<string, UiMessage>();
   private openingReads = new Map<string, Promise<void>>();
@@ -243,6 +285,15 @@ export class MailboxController {
   private context = 0;
   private stopped = false;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private invalidationTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconcileFallbackEnabled = false;
+  private lastInvalidationRev = 0;
+  private pendingInvalidation: {
+    allFolders: boolean;
+    accounts: Set<string>;
+  } | null = null;
+  private visibleRange = { start: 0, end: PAGE_SIZE };
   private readDwellTimer: ReturnType<typeof setTimeout> | null = null;
   private previousSearch: { scope: Scope; selection: UiSummary | null } | null =
     null;
@@ -274,6 +325,11 @@ export class MailboxController {
       folder: null,
       profiles: [],
       rows: [],
+      windowStart: 0,
+      hasOlder: false,
+      hasNewer: false,
+      loadingPrevious: false,
+      loadingMore: false,
       total: 0,
       nextOffset: 0,
       selected: null,
@@ -320,16 +376,44 @@ export class MailboxController {
   get canLoadMore() {
     return (
       this.state.nextOffset < this.state.total - this.unreadPinCount &&
-      this.state.rows.length - this.unreadPinCount < MAX_ROWS &&
       !this.state.loadingRows &&
+      !this.state.loadingMore &&
+      this.state.snapshot.phase === "online"
+    );
+  }
+  get canLoadPrevious() {
+    return (
+      this.state.windowStart > 0 &&
+      !this.state.loadingRows &&
+      !this.state.loadingPrevious &&
       this.state.snapshot.phase === "online"
     );
   }
   get capped() {
-    return (
-      this.state.rows.length - this.unreadPinCount >= MAX_ROWS &&
-      this.state.nextOffset < this.state.total - this.unreadPinCount
-    );
+    return false;
+  }
+  /** 虚拟列表上报当前视口覆盖的全局数据索引区间，供 `{scope, rev}` 失效刷新精准锁定可见窗口。 */
+  setVisibleRange(start: number, end: number) {
+    const safeStart = Math.max(0, Math.floor(start));
+    const safeEnd = Math.max(safeStart, Math.ceil(end));
+    this.visibleRange = { start: safeStart, end: safeEnd };
+  }
+  /** 启用低频兜底对账轮询（60s），仅在生产装配开启，防止极端漏推或跨进程变更长时间不对齐。 */
+  enableReconcileFallback() {
+    this.reconcileFallbackEnabled = true;
+    this.scheduleReconcileFallback();
+  }
+  private scheduleReconcileFallback() {
+    if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
+    this.reconcileTimer = null;
+    if (!this.reconcileFallbackEnabled || this.stopped || this.state.snapshot.phase !== "online") {
+      return;
+    }
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = null;
+      if (this.stopped || this.state.snapshot.phase !== "online") return;
+      void this.refreshVisibleWindow(true);
+    }, RECONCILE_FALLBACK_MS);
   }
   label(account: string) {
     const p = this.state.profiles.find((p) => p.id === account);
@@ -350,6 +434,11 @@ export class MailboxController {
     this.cancelBackgroundSyncs();
     this.invalidate();
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    if (this.invalidationTimer) clearTimeout(this.invalidationTimer);
+    if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
+    this.refreshTimer = null;
+    this.invalidationTimer = null;
+    this.reconcileTimer = null;
   }
   private invalidate() {
     this.cancelReadDwell();
@@ -363,6 +452,8 @@ export class MailboxController {
     this.context++;
     this.patch({
       loadingRows: false,
+      loadingMore: false,
+      loadingPrevious: false,
       loadingDetail: false,
       loadingFolders: false,
       threadLoading: false,
@@ -381,19 +472,74 @@ export class MailboxController {
     const reconnect =
       snapshot.connection_epoch !== before.connection_epoch ||
       before.phase !== "online";
-    if (snapshot.connection_epoch !== before.connection_epoch)
+    if (snapshot.connection_epoch !== before.connection_epoch) {
       this.cancelBackgroundSyncs();
+      this.lastInvalidationRev = 0;
+    }
     if (snapshot.phase !== "online" || reconnect) this.invalidate();
     this.patch({ snapshot });
     if (snapshot.phase === "online") {
+      this.scheduleReconcileFallback();
       if (reconnect) void this.refresh();
       else {
         if (this.refreshTimer) clearTimeout(this.refreshTimer);
         this.refreshTimer = setTimeout(() => {
           this.refreshTimer = null;
-          void this.refresh(false);
+          void this.refreshVisibleWindow(true);
         }, 250);
       }
+    } else if (this.reconcileTimer) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+  }
+  /**
+   * Phase 3'B（P1-12）：接收 daemon 提交后的 `{scope, account, folder, rev}` 失效提示或 `stream/lagged`。
+   * 绝不在 JS 重算智能视图（未读/星标/搜索/多账户）成员关系，而是合并去抖后仅刷新当前可见窗口。
+   */
+  acceptInvalidation(event: UiMailboxInvalidation) {
+    if (this.stopped || this.state.snapshot.phase !== "online") return;
+    if (!event.lagged && event.rev > 0 && event.rev <= this.lastInvalidationRev) return;
+    if (event.rev > this.lastInvalidationRev) {
+      this.lastInvalidationRev = event.rev;
+    }
+    // 使缓存中受影响的视图失效，但绝不盲目清空详情缓存。
+    this.invalidateCachedScopes(event);
+    const affectsActiveScope = isInvalidationRelevant(event, this.state.scope);
+    const pending = (this.pendingInvalidation ??= {
+      allFolders: false,
+      accounts: new Set<string>(),
+    });
+    if (event.lagged || event.scope === "all" || !event.account) {
+      pending.allFolders = true;
+    } else {
+      pending.accounts.add(event.account);
+    }
+    if (!affectsActiveScope && !event.lagged) {
+      // 非当前视图：仅后台更新受影响账户的文件夹未读计数，不重查当前消息列表。
+      if (event.account) void this.ensureFolders(event.account, true);
+      return;
+    }
+    if (this.invalidationTimer) clearTimeout(this.invalidationTimer);
+    this.invalidationTimer = setTimeout(() => {
+      this.invalidationTimer = null;
+      const batch = this.pendingInvalidation;
+      this.pendingInvalidation = null;
+      if (this.stopped || this.state.snapshot.phase !== "online") return;
+      void this.refreshVisibleWindow(
+        Boolean(batch?.allFolders),
+        batch && !batch.allFolders ? [...batch.accounts] : undefined,
+      );
+    }, INVALIDATION_DEBOUNCE_MS);
+  }
+  private invalidateCachedScopes(event: UiMailboxInvalidation) {
+    if (event.lagged || event.scope === "all" || !event.account) {
+      this.rows.clear();
+      return;
+    }
+    const activeKey = scopeKey(this.state.scope);
+    for (const cachedKey of [...this.rows.keys()]) {
+      if (cachedKey !== activeKey) this.rows.delete(cachedKey);
     }
   }
   foldersOf(account: string) {
@@ -522,6 +668,13 @@ export class MailboxController {
     const source = scope.kind === "unread" ? scope.base : scope;
     const account = source.kind === "folder" ? source.account : "";
     const folders = this.foldersOf(account);
+    this.loadedPages = cached ? cached.pages.map((p) => ({ ...p })) : [];
+    this.visibleRange = {
+      start: cached?.windowStart ?? 0,
+      end: (cached?.windowStart ?? 0) + PAGE_SIZE,
+    };
+    this.anchor = null;
+    this.anchorGlobalIndex = null;
     this.patch({
       scope,
       account,
@@ -531,6 +684,11 @@ export class MailboxController {
           ? (folders.find((f) => f.name === source.folder) ?? null)
           : null,
       rows: cached?.rows ?? [],
+      windowStart: cached?.windowStart ?? 0,
+      hasOlder: cached?.hasOlder ?? false,
+      hasNewer: (cached?.windowStart ?? 0) > 0,
+      loadingPrevious: false,
+      loadingMore: false,
       total: cached?.total ?? 0,
       nextOffset: cached?.nextOffset ?? 0,
       checked: [],
@@ -542,7 +700,7 @@ export class MailboxController {
       indexError: null,
       remote: idleRemote(),
     });
-    if (this.state.snapshot.phase === "online") void this.refreshRows(false);
+    if (this.state.snapshot.phase === "online") void this.refreshRows("refresh");
   }
   search(query: MailboxQuery, meta?: SearchFilterMeta) {
     if (this.state.scope.kind !== "search")
@@ -656,7 +814,11 @@ export class MailboxController {
     const update = <T extends UiSummary>(row: T): T =>
       messageKey(row) === key && row.seen !== seen ? { ...row, seen } : row;
     const { rows, threadRows, remote, detail, selectedRow } = this.state;
-    for (const cached of this.rows.values()) cached.rows = cached.rows.map(update);
+    for (const cached of this.rows.values()) {
+      cached.rows = cached.rows.map(update);
+      cached.pages = cached.pages.map((p) => ({ ...p, rows: p.rows.map(update) }));
+    }
+    this.loadedPages = this.loadedPages.map((p) => ({ ...p, rows: p.rows.map(update) }));
     const cached = this.details.get(key);
     if (cached) this.details.set(key, update(cached));
     this.patch({
@@ -803,11 +965,12 @@ export class MailboxController {
       this.openRow(row, { preserveThread: true });
     }
   }
-  refresh = async (refreshDetail=true) => {
+  refresh = async (refreshDetail = true) => {
     if (this.state.snapshot.phase !== "online" || this.stopped) return;
+    this.scheduleReconcileFallback();
     const selected = this.state.selected;
     const epoch = this.state.snapshot.connection_epoch;
-    await Promise.all([this.metadata(), this.refreshRows(false)]);
+    await Promise.all([this.metadata(), this.refreshRows("refresh")]);
     if (
       refreshDetail &&
       selected &&
@@ -819,19 +982,77 @@ export class MailboxController {
     )
       this.reloadSelected();
   };
-  loadMore = async () => {
-    if (this.canLoadMore) await this.refreshRows(true);
+  /** 仅刷新当前可见窗口（及可选文件夹元数据），不触发详情重载、不跑 20 页串行 OFFSET 风暴。 */
+  refreshVisibleWindow = async (allFolders = false, accounts?: string[]) => {
+    if (this.state.snapshot.phase !== "online" || this.stopped) return;
+    this.scheduleReconcileFallback();
+    const tasks: Promise<unknown>[] = [this.refreshRows("refresh")];
+    if (allFolders) {
+      tasks.push(this.metadata());
+    } else if (accounts && accounts.length > 0) {
+      for (const account of accounts) {
+        tasks.push(this.ensureFolders(account, true));
+      }
+    }
+    await Promise.all(tasks);
   };
-  private async refreshRows(append: boolean) {
+  loadMore = async () => {
+    if (this.canLoadMore) await this.refreshRows("append");
+  };
+  loadPrevious = async () => {
+    if (this.canLoadPrevious) await this.refreshRows("prepend");
+  };
+  /** 拖动滚动条跳到有界数据窗口外的全局索引：精准加载目标窗口，随后恢复纯 keyset 双向翻页。 */
+  jumpToIndex = async (targetIndex: number) => {
+    if (this.state.snapshot.phase !== "online" || this.stopped || this.state.loadingRows) return;
+    const clamped = Math.max(0, Math.min(Math.floor(targetIndex), Math.max(0, this.state.total - 1)));
+    const aligned = Math.floor(clamped / PAGE_SIZE) * PAGE_SIZE;
+    if (
+      aligned >= this.state.windowStart &&
+      aligned < this.state.windowStart + this.state.rows.length
+    ) {
+      return;
+    }
+    await this.refreshRows("jump", aligned);
+  };
+  private readPage(
+    scope: Scope,
+    q: MailboxQuery,
+    opts: { offset: number; before?: UiSummaryCursor; after?: UiSummaryCursor },
+  ): Promise<UiPage> {
+    if (opts.before || opts.after) {
+      return this.bridge.mailbox.query(
+        {
+          ...q,
+          limit: PAGE_SIZE,
+          ...(opts.before ? { before: opts.before } : {}),
+          ...(opts.after ? { after: opts.after } : {}),
+        },
+        0,
+      );
+    }
+    return scope.kind === "folder"
+      ? this.bridge.messages(
+          { account: scope.account, folder: scope.folder },
+          opts.offset,
+          PAGE_SIZE,
+        )
+      : this.bridge.mailbox.query(q, opts.offset);
+  }
+  private async refreshRows(
+    mode: "refresh" | "append" | "prepend" | "jump",
+    jumpOffset = 0,
+  ) {
     if (this.state.snapshot.phase !== "online" || this.stopped) return;
     const scope = this.state.scope;
     const key = scopeKey(scope);
-    const previous = append
-      ? this.state.rows.filter((r) => messageKey(r) !== this.unreadPin)
-      : [];
-    const offset = append ? this.state.nextOffset : 0;
     const current = this.rowRequests.begin();
-    this.patch({ loadingRows: true, rowsError: null });
+    this.patch({
+      loadingRows: mode === "refresh" || mode === "jump",
+      loadingMore: mode === "append",
+      loadingPrevious: mode === "prepend",
+      rowsError: null,
+    });
     if (scope.kind === "search")
       void this.bridge.mailbox
         .index()
@@ -844,40 +1065,161 @@ export class MailboxController {
         });
     try {
       const q = queryOf(scope);
-      const read = (at: number) =>
-        scope.kind === "folder"
-          ? this.bridge.messages(
-              { account: scope.account, folder: scope.folder },
-              at,
-              PAGE_SIZE,
-            )
-          : this.bridge.mailbox.query(q, at);
-      const page = await read(offset);
-      if (!append) {
-        const goal = Math.max(PAGE_SIZE, this.state.rows.length - this.unreadPinCount);
-        while (current() && page.messages.length < Math.min(goal, page.total)) {
-          const next = await read(page.messages.length);
-          if (!next.messages.length) throw new Error("empty incomplete page");
-          page.messages.push(...next.messages);
-          page.total = next.total;
+      let nextPages: LoadedPage[];
+      let windowStart = this.state.windowStart;
+      let total = this.state.total;
+      let hasOlder = this.state.hasOlder;
+
+      const toLoadedPage = (page: UiPage): LoadedPage => ({
+        rows: page.messages.map((r) => this.withOpeningRead(r)),
+        prevCursor: page.prev_cursor ?? null,
+        nextCursor: page.next_cursor ?? null,
+      });
+
+      const pageHasOlder = (page: UiPage, endOffset: number) =>
+        page.has_more !== undefined ? page.has_more : endOffset < page.total;
+
+      if (mode === "append") {
+        const lastPage = this.loadedPages.at(-1);
+        const before = lastPage?.nextCursor ?? undefined;
+        const offset = this.state.nextOffset;
+        const page = await this.readPage(scope, q, before ? { offset: 0, before } : { offset });
+        if (!current() || this.stopped) return;
+        if (page.messages.some((r) => !matchesMailbox(r, q)))
+          throw new Error("scope mismatch");
+        if (page.messages.length === 0 && offset < page.total)
+          throw new Error("empty incomplete page");
+        nextPages = [...this.loadedPages, toLoadedPage(page)];
+        total = page.total;
+        // 有界滑动窗口：超过 `MAX_WINDOW_ROWS` 时从顶部淘汰最远页，保持 JS 堆严格有界。
+        let loadedTotal = nextPages.reduce((sum, p) => sum + p.rows.length, 0);
+        while (nextPages.length > 1 && loadedTotal > MAX_ROWS) {
+          const evicted = nextPages.shift()!;
+          windowStart += evicted.rows.length;
+          loadedTotal -= evicted.rows.length;
+        }
+        hasOlder = pageHasOlder(page, windowStart + loadedTotal);
+      } else if (mode === "prepend") {
+        const firstPage = this.loadedPages[0];
+        const after = firstPage?.prevCursor ?? undefined;
+        const targetOffset = Math.max(0, windowStart - PAGE_SIZE);
+        const page = await this.readPage(
+          scope,
+          q,
+          after ? { offset: 0, after } : { offset: targetOffset },
+        );
+        if (!current() || this.stopped) return;
+        if (page.messages.some((r) => !matchesMailbox(r, q)))
+          throw new Error("scope mismatch");
+        nextPages = [toLoadedPage(page), ...this.loadedPages];
+        windowStart = Math.max(0, windowStart - page.messages.length);
+        total = page.total;
+        let loadedTotal = nextPages.reduce((sum, p) => sum + p.rows.length, 0);
+        let evictedBottom = false;
+        while (nextPages.length > 1 && loadedTotal > MAX_ROWS) {
+          const evicted = nextPages.pop()!;
+          loadedTotal -= evicted.rows.length;
+          evictedBottom = true;
+        }
+        hasOlder = evictedBottom || windowStart + loadedTotal < total;
+      } else if (mode === "jump") {
+        const page = await this.readPage(scope, q, { offset: jumpOffset });
+        if (!current() || this.stopped) return;
+        if (page.messages.some((r) => !matchesMailbox(r, q)))
+          throw new Error("scope mismatch");
+        nextPages = [toLoadedPage(page)];
+        windowStart = jumpOffset;
+        total = page.total;
+        hasOlder = pageHasOlder(page, windowStart + page.messages.length);
+      } else {
+        // 可见窗口刷新：严禁跑 20 页串行 `OFFSET` 补齐风暴！
+        // 顶部视图最多拉取 `MAX_REFRESH_PAGES`（2 页 = 100 行）；深滚视图只刷新当前视口所在页。
+        const currentLoaded = this.state.rows.length - this.unreadPinCount;
+        const anchorStart =
+          this.state.windowStart > 0
+            ? Math.floor(
+                Math.max(this.state.windowStart, this.visibleRange.start) / PAGE_SIZE,
+              ) * PAGE_SIZE
+            : 0;
+        const first = await this.readPage(scope, q, { offset: anchorStart });
+        if (!current() || this.stopped) return;
+        if (first.messages.some((r) => !matchesMailbox(r, q)))
+          throw new Error("scope mismatch");
+        if (first.messages.length === 0 && anchorStart > 0 && first.total > 0) {
+          // 列表缩短导致原锚点越界时，平滑回退到末页。
+          const fallbackOffset =
+            Math.floor(Math.max(0, first.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+          const fallback = await this.readPage(scope, q, { offset: fallbackOffset });
+          if (!current() || this.stopped) return;
+          if (fallback.messages.some((r) => !matchesMailbox(r, q)))
+            throw new Error("scope mismatch");
+          nextPages = [toLoadedPage(fallback)];
+          windowStart = fallbackOffset;
+          total = fallback.total;
+          hasOlder = pageHasOlder(fallback, windowStart + fallback.messages.length);
+        } else {
+          if (first.messages.length === 0 && anchorStart < first.total)
+            throw new Error("empty incomplete page");
+          nextPages = [toLoadedPage(first)];
+          windowStart = anchorStart;
+          total = first.total;
+          let lastPage = first;
+          let loadedSoFar = first.messages.length;
+          const maxRefreshGoal = Math.min(
+            MAX_REFRESH_PAGES * PAGE_SIZE,
+            Math.max(PAGE_SIZE, anchorStart === 0 ? currentLoaded : PAGE_SIZE),
+          );
+          while (
+            current() &&
+            nextPages.length < MAX_REFRESH_PAGES &&
+            loadedSoFar < Math.min(maxRefreshGoal, Math.max(0, total - windowStart))
+          ) {
+            const next = await this.readPage(
+              scope,
+              q,
+              lastPage.next_cursor
+                ? { offset: 0, before: lastPage.next_cursor }
+                : { offset: windowStart + loadedSoFar },
+            );
+            if (!current() || this.stopped) return;
+            if (next.messages.some((r) => !matchesMailbox(r, q)))
+              throw new Error("scope mismatch");
+            if (!next.messages.length) throw new Error("empty incomplete page");
+            nextPages.push(toLoadedPage(next));
+            loadedSoFar += next.messages.length;
+            total = next.total;
+            lastPage = next;
+          }
+          hasOlder = pageHasOlder(lastPage, windowStart + loadedSoFar);
         }
       }
+
       if (!current() || this.stopped) return;
-      if (page.messages.some((r) => !matchesMailbox(r, q)))
-        throw new Error("scope mismatch");
-      const rows = [
+      const flat = [
         ...new Map(
-          [...previous, ...page.messages].map((r) => [messageKey(r), this.withOpeningRead(r)]),
+          nextPages.flatMap((p) => p.rows).map((r) => [messageKey(r), r]),
         ).values(),
       ].slice(0, MAX_ROWS);
-      const nextOffset = offset + page.messages.length;
-      if (page.messages.length === 0 && nextOffset < page.total)
-        throw new Error("empty incomplete page");
-      boundedSet(this.rows, key, { rows, total: page.total, nextOffset }, 32);
+      const nextOffset = windowStart + flat.length;
+      this.loadedPages = nextPages;
+      boundedSet(
+        this.rows,
+        key,
+        {
+          pages: nextPages.map((p) => ({ ...p })),
+          windowStart,
+          rows: flat,
+          total,
+          nextOffset,
+          hasOlder,
+        },
+        32,
+      );
       const selected = this.state.selectedRow;
       const selectedKey = selected && messageKey(selected);
-      const inPage = selectedKey && rows.find((r) => messageKey(r) === selectedKey);
+      const inPage = selectedKey && flat.find((r) => messageKey(r) === selectedKey);
       const pinIndex =
+        windowStart === 0 &&
         q.seen === false &&
         !q.search &&
         selected?.seen &&
@@ -887,26 +1229,35 @@ export class MailboxController {
         (!q.role || this.foldersOf(selected.account).some(
           (folder) => folder.name === selected.folder && folder.role === q.role,
         ))
-          ? unreadPinIndex(selected, rows, this.state.rows, q.accounts !== undefined)
+          ? unreadPinIndex(selected, flat, this.state.rows, q.accounts !== undefined)
           : -1;
-      const visibleRows = pinIndex < 0 ? rows : [...rows];
+      const visibleRows = pinIndex < 0 ? flat : [...flat];
       // The open read message keeps its place without taking up a daemon page slot.
       this.unreadPin = pinIndex >= 0 ? selectedKey : null;
       if (selected && pinIndex >= 0) visibleRows.splice(pinIndex, 0, selected);
+      const visibleKeys = new Set(visibleRows.map(messageKey));
       this.patch({
         rows: visibleRows,
-        total: page.total + this.unreadPinCount,
+        windowStart,
+        hasOlder,
+        hasNewer: windowStart > 0,
+        total: total + this.unreadPinCount,
         nextOffset,
         loadingRows: false,
-        checked: this.state.checked.filter((i) =>
-          visibleRows.some((r) => messageKey(i) === messageKey(r)),
-        ),
+        loadingMore: false,
+        loadingPrevious: false,
+        checked:
+          mode === "refresh" && windowStart === 0
+            ? this.state.checked.filter((i) => visibleKeys.has(messageKey(i)))
+            : this.state.checked,
         ...(inPage ? { selectedRow: inPage } : {}),
       });
     } catch (e) {
       if (current() && !this.stopped)
         this.patch({
           loadingRows: false,
+          loadingMore: false,
+          loadingPrevious: false,
           rowsError: describe(e, m.mailbox_error_rows()),
         });
     }
@@ -1174,7 +1525,7 @@ export class MailboxController {
           });
       });
   }
-  /** j / k：在当前列表（或服务器历史结果）里前后移动并打开。 */
+  /** j / k：按数据索引在当前列表（或服务器历史结果）里前后移动并打开，支持跨未挂载虚拟行与边缘预加载。 */
   step(delta: 1 | -1): UiSummary | null {
     const s = this.state;
     const selected = s.selected ? messageKey(s.selected) : null;
@@ -1189,6 +1540,13 @@ export class MailboxController {
           : list.length - 1
         : Math.max(0, Math.min(list.length - 1, index + delta));
     const row = list[next]!;
+    if (!remote) {
+      if (delta > 0 && next >= list.length - 5 && this.canLoadMore) {
+        void this.loadMore();
+      } else if (delta < 0 && next <= 5 && this.canLoadPrevious) {
+        void this.loadPrevious();
+      }
+    }
     if (index === next) return row;
     if (remote) this.openRemote(row);
     else this.openRow(row, { markRead: true });
@@ -1203,18 +1561,24 @@ export class MailboxController {
     return this.perform({ action: "mark", flag, value: !row[flag] }, [row]);
   }
   private anchor: string | null = null;
+  private anchorGlobalIndex: number | null = null;
   toggle(row: UiSummary, range = false) {
     if (this.state.busy) return;
     const key = messageKey(row),
       checked = new Map(this.state.checked.map((i) => [messageKey(i), i]));
-    const a = this.state.rows.findIndex((r) => messageKey(r) === this.anchor),
-      b = this.state.rows.findIndex((r) => messageKey(r) === key);
+    let a = this.state.rows.findIndex((r) => messageKey(r) === this.anchor);
+    const b = this.state.rows.findIndex((r) => messageKey(r) === key);
+    // 若锚点因滑动窗口淘汰移出当前页，按其记录的全局数据索引钳制到当前窗口边界。
+    if (range && a < 0 && b >= 0 && this.anchorGlobalIndex !== null) {
+      a = this.anchorGlobalIndex < this.state.windowStart ? 0 : this.state.rows.length - 1;
+    }
     if (range && a >= 0 && b >= 0) {
       for (const r of this.state.rows.slice(Math.min(a, b), Math.max(a, b) + 1))
         checked.set(messageKey(r), r);
     } else if (checked.has(key)) checked.delete(key);
     else checked.set(key, row);
     this.anchor = key;
+    this.anchorGlobalIndex = b >= 0 ? this.state.windowStart + b : null;
     this.patch({ checked: [...checked.values()], report: null });
   }
   selectLoaded(value: boolean) {
@@ -1363,8 +1727,14 @@ export class MailboxController {
     } finally {
       if (writesSeen)
         for (const row of frozen) this.manualSeen.delete(messageKey(row));
-      this.rows.clear();
-      this.details.clear();
+      // 仅失效受写入影响的缓存条目与非当前作用域，避免盲目清空无关邮件详情。
+      const activeKey = scopeKey(this.state.scope);
+      for (const cachedKey of [...this.rows.keys()]) {
+        if (cachedKey !== activeKey) this.rows.delete(cachedKey);
+      }
+      for (const row of frozen) {
+        this.details.delete(messageKey(row));
+      }
       const selected = this.state.selectedRow;
       if (selected && accepted.has(messageKey(selected))) {
         if (action.action === "mark")

@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maild_client::{
-    ClientError, ErrorKind, Incoming, JsonRpcError, RpcClient, ServerNotification,
+    ClientError, ErrorKind, IncomingRaw, JsonRpcError, RpcClient, ServerNotification,
     StreamConnection, StreamWriter,
 };
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
@@ -44,6 +44,12 @@ pub(crate) enum Command {
         deadline: Instant,
         reply: oneshot::Sender<Result<Value, ClientError>>,
     },
+    RequestRaw {
+        method: String,
+        params: Value,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<Box<RawValue>, ClientError>>,
+    },
     Refresh {
         deadline: Instant,
         reply: RefreshWaiter,
@@ -75,6 +81,7 @@ enum SessionExit {
 
 enum PendingKind {
     User(oneshot::Sender<Result<Value, ClientError>>),
+    UserRaw(oneshot::Sender<Result<Box<RawValue>, ClientError>>),
     Snapshot(SnapshotPart),
 }
 
@@ -92,6 +99,7 @@ enum SnapshotPart {
 }
 
 struct SnapshotTracker {
+    include_messages: bool,
     status: Option<Result<Value, ClientError>>,
     accounts: Option<Result<Value, ClientError>>,
     messages: Option<Result<Value, ClientError>>,
@@ -111,8 +119,14 @@ struct SnapshotOutcome {
 }
 
 impl SnapshotTracker {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_messages(true)
+    }
+
+    fn with_messages(include_messages: bool) -> Self {
         Self {
+            include_messages,
             status: None,
             accounts: None,
             messages: None,
@@ -137,7 +151,7 @@ impl SnapshotTracker {
     fn is_complete(&self) -> bool {
         self.status.is_some()
             && self.accounts.is_some()
-            && self.messages.is_some()
+            && (!self.include_messages || self.messages.is_some())
             && self.locale.is_some()
     }
 
@@ -354,7 +368,7 @@ impl Actor {
                     fail_pending(&mut pending, &mut snapshot, &error);
                     return SessionExit::Stop;
                 }
-                incoming = reader.next_incoming() => {
+                incoming = reader.next_incoming_raw_value() => {
                     let incoming = match incoming {
                         Ok(incoming) => incoming,
                         Err(error) => {
@@ -443,6 +457,52 @@ impl Actor {
                                 }
                             }
                         }
+                        Some(Command::RequestRaw { method, params, deadline, reply }) => {
+                            if reply.is_closed() || deadline <= Instant::now() {
+                                let _ = reply.send(Err(ClientError::connection("JSON-RPC 请求超时")));
+                                continue;
+                            }
+                            if pending.len() >= MAX_PENDING_REQUESTS {
+                                let _ = reply.send(Err(ClientError::connection("pending 请求已达上限")));
+                                continue;
+                            }
+                            let mut shutdown = self.shutdown.clone();
+                            let send = await_or_shutdown(
+                                &mut shutdown,
+                                tokio::time::timeout_at(deadline, writer.send_request(&method, params)),
+                            ).await;
+                            let Some(send) = send else {
+                                let error = ClientError::connection("连接 actor 正在关闭");
+                                let _ = reply.send(Err(error.clone()));
+                                fail_pending(&mut pending, &mut snapshot, &error);
+                                return SessionExit::Stop;
+                            };
+                            let send = send
+                                .map_err(|_| ClientError::connection("JSON-RPC 请求超时"))
+                                .and_then(|result| result);
+                            match send {
+                                Ok(id) => {
+                                    let Some(id) = id.as_u64() else {
+                                        let error = ClientError::rpc("客户端生成了无效请求 id");
+                                        let _ = reply.send(Err(error.clone()));
+                                        fail_pending(&mut pending, &mut snapshot, &error);
+                                        return SessionExit::Disconnected { error, synchronized };
+                                    };
+                                    pending.insert(id, PendingRequest {
+                                        deadline,
+                                        kind: PendingKind::UserRaw(reply),
+                                    });
+                                }
+                                Err(error) if error.kind == ErrorKind::Rpc => {
+                                    let _ = reply.send(Err(error));
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(Err(error.clone()));
+                                    fail_pending(&mut pending, &mut snapshot, &error);
+                                    return SessionExit::Disconnected { error, synchronized };
+                                }
+                            }
+                        }
                         Some(Command::Refresh { deadline, reply }) => {
                             if reply.is_closed() || deadline <= Instant::now() {
                                 let _ = reply.send(Err(ClientError::connection("刷新请求超时")));
@@ -485,6 +545,7 @@ impl Actor {
                             let error = ClientError::connection("JSON-RPC 请求超时");
                             match request.kind {
                                 PendingKind::User(reply) => { let _ = reply.send(Err(error)); }
+                                PendingKind::UserRaw(reply) => { let _ = reply.send(Err(error)); }
                                 PendingKind::Snapshot(part) => {
                                     if let Some(snapshot) = snapshot.as_mut() {
                                         snapshot.record(part, Err(error));
@@ -558,7 +619,13 @@ impl Actor {
             }
             return Err(error);
         }
-        if pending.len().saturating_add(SNAPSHOT_REQUESTS) > MAX_PENDING_REQUESTS {
+        let include_messages = self.options.fetch_initial_messages;
+        let required_slots = if include_messages {
+            SNAPSHOT_REQUESTS
+        } else {
+            SNAPSHOT_REQUESTS - 1
+        };
+        if pending.len().saturating_add(required_slots) > MAX_PENDING_REQUESTS {
             let error = ClientError::connection("pending 请求不足以容纳刷新快照");
             if !waiters.is_empty() {
                 fail_refresh_waiters(&mut waiters, &error);
@@ -567,21 +634,22 @@ impl Actor {
             return Err(error);
         }
         self.set_phase(ConnectionPhase::Synchronizing);
-        let mut tracker = SnapshotTracker::new();
+        let mut tracker = SnapshotTracker::with_messages(include_messages);
         tracker.waiters = waiters;
         *snapshot = Some(tracker);
-        let requests = [
-            (SnapshotPart::Status, "status", json!({})),
-            (SnapshotPart::Accounts, "listAccounts", json!({})),
-            (
+        let mut requests = Vec::with_capacity(required_slots);
+        requests.push((SnapshotPart::Status, "status", json!({})));
+        requests.push((SnapshotPart::Accounts, "listAccounts", json!({})));
+        if include_messages {
+            requests.push((
                 SnapshotPart::Messages,
                 "listMessageSummaries",
                 json!({ "limit": self.options.initial_page_size, "offset": 0 }),
-            ),
-            // ADR-0048：每次（重）连接与刷新都重读偏好——推送是尽力而为，`system` 模式下系统语言
-            // 变化也只在重读时体现。
-            (SnapshotPart::Locale, "getLocalePreference", json!({})),
-        ];
+            ));
+        }
+        // ADR-0048：每次（重）连接与刷新都重读偏好——推送是尽力而为，`system` 模式下系统语言
+        // 变化也只在重读时体现。
+        requests.push((SnapshotPart::Locale, "getLocalePreference", json!({})));
         for (part, method, params) in requests {
             let mut shutdown = self.shutdown.clone();
             let id = await_or_shutdown(
@@ -607,7 +675,7 @@ impl Actor {
 
     fn handle_incoming(
         &mut self,
-        incoming: Incoming,
+        incoming: IncomingRaw,
         pending: &mut BTreeMap<u64, PendingRequest>,
         snapshot: &mut Option<SnapshotTracker>,
         synchronized: &mut bool,
@@ -616,10 +684,10 @@ impl Actor {
         match incoming {
             // ADR-0021 反向请求只面向注册了 provider 的插件连接；
             // 桌面连接不是 provider，正常流里不会出现。出现即按协议错误处理。
-            Incoming::Request { id, .. } => Err(ClientError::rpc(format!(
+            IncomingRaw::Request { id, .. } => Err(ClientError::rpc(format!(
                 "收到意外的反向请求 id={id}（本连接不是 transport provider）"
             ))),
-            Incoming::Notification(notification) => {
+            IncomingRaw::Notification(notification) => {
                 let notification = notification.into_server_notification()?;
                 validate_notification(&notification)?;
                 if matches!(notification, ServerNotification::Unknown(_)) {
@@ -678,6 +746,14 @@ impl Actor {
                     ));
                     return Ok(None);
                 }
+                // Phase 3'B（P1-12）：轻量信箱失效提示与数据滞后事件直通事件总线，不触发 `UiSnapshot` 重投影。
+                if matches!(
+                    notification,
+                    ServerNotification::MailboxChanged(_) | ServerNotification::StreamLagged { .. }
+                ) {
+                    let _ = self.events.send(AppEvent::Notification(notification));
+                    return Ok(None);
+                }
                 let synchronizing = snapshot.is_some();
                 if let Some(snapshot) = snapshot.as_mut() {
                     snapshot.buffer(notification.clone());
@@ -695,7 +771,7 @@ impl Actor {
                 }
                 Ok(None)
             }
-            Incoming::Response { id, result } => {
+            IncomingRaw::Response { id, result } => {
                 let id = id
                     .as_u64()
                     .ok_or_else(|| ClientError::rpc("服务端响应 id 必须是无符号整数"))?;
@@ -704,12 +780,25 @@ impl Actor {
                 };
                 let result = result.map_err(rpc_error);
                 match request.kind {
-                    PendingKind::User(reply) => {
+                    PendingKind::UserRaw(reply) => {
                         let _ = reply.send(result);
                     }
+                    PendingKind::User(reply) => {
+                        let decoded = result.and_then(|raw| {
+                            serde_json::from_str::<Value>(raw.get()).map_err(|error| {
+                                ClientError::rpc(format!("解析 JSON-RPC result 失败: {error}"))
+                            })
+                        });
+                        let _ = reply.send(decoded);
+                    }
                     PendingKind::Snapshot(part) => {
+                        let decoded = result.and_then(|raw| {
+                            serde_json::from_str::<Value>(raw.get()).map_err(|error| {
+                                ClientError::rpc(format!("解析 JSON-RPC result 失败: {error}"))
+                            })
+                        });
                         if let Some(snapshot) = snapshot.as_mut() {
-                            snapshot.record(part, result);
+                            snapshot.record(part, decoded);
                         }
                         if snapshot.as_ref().is_some_and(SnapshotTracker::is_complete) {
                             let outcome =
@@ -787,14 +876,20 @@ impl Actor {
                 status.accounts.clone()
             }
         };
-        let messages = match snapshot
-            .messages
-            .take()
-            .expect("complete snapshot has messages")
-        {
-            Ok(value) => match decode::<MessageSummariesResult>("listMessageSummaries", value) {
-                Ok(result) => match validate_messages(&result, self.options.initial_page_size) {
-                    Ok(()) => Some(result),
+        let messages = if snapshot.include_messages {
+            match snapshot
+                .messages
+                .take()
+                .expect("complete snapshot has messages")
+            {
+                Ok(value) => match decode::<MessageSummariesResult>("listMessageSummaries", value) {
+                    Ok(result) => match validate_messages(&result, self.options.initial_page_size) {
+                        Ok(()) => Some(result),
+                        Err(error) => {
+                            partial_errors.push(error.to_string());
+                            None
+                        }
+                    },
                     Err(error) => {
                         partial_errors.push(error.to_string());
                         None
@@ -804,11 +899,9 @@ impl Actor {
                     partial_errors.push(error.to_string());
                     None
                 }
-            },
-            Err(error) => {
-                partial_errors.push(error.to_string());
-                None
             }
+        } else {
+            None
         };
 
         self.state.version = Some(status.version);
@@ -817,15 +910,20 @@ impl Actor {
             self.state.messages = messages.messages;
             self.state.total_messages = messages.total;
         } else {
+            if !snapshot.include_messages {
+                self.state.messages.clear();
+            }
             self.state.total_messages = status.message_count;
         }
         let mut dropped_unknown_account = false;
         let mut missing_buffered_message = false;
         for notification in snapshot.buffered {
-            if let ServerNotification::MessageReceived(message) = &notification {
-                missing_buffered_message |= !self.state.messages.iter().any(|candidate| {
-                    candidate.account == message.account && candidate.uid == message.uid
-                });
+            if snapshot.include_messages {
+                if let ServerNotification::MessageReceived(message) = &notification {
+                    missing_buffered_message |= !self.state.messages.iter().any(|candidate| {
+                        candidate.account == message.account && candidate.uid == message.uid
+                    });
+                }
             }
             if !apply_notification(
                 &mut self.state,
@@ -940,6 +1038,32 @@ impl Actor {
                                 };
                                 let disconnected = result.as_ref().is_err_and(|error| error.kind == ErrorKind::Connection);
                                 let _ = reply.send(result.clone());
+                                if disconnected {
+                                    self.set_error(&result.expect_err("checked error"));
+                                    attempt = attempt.saturating_add(1);
+                                    break;
+                                }
+                            }
+                            Some(Command::RequestRaw { method, params, deadline, reply }) => {
+                                if reply.is_closed() || deadline <= Instant::now() {
+                                    let _ = reply.send(Err(ClientError::connection("JSON-RPC 请求超时")));
+                                    continue;
+                                }
+                                let mut shutdown = self.shutdown.clone();
+                                let Some(result) = await_or_shutdown(
+                                    &mut shutdown,
+                                    self.http_request_at(&method, params, deadline),
+                                ).await else {
+                                    let _ = reply.send(Err(ClientError::connection("连接 actor 正在关闭")));
+                                    return;
+                                };
+                                let disconnected = result.as_ref().is_err_and(|error| error.kind == ErrorKind::Connection);
+                                let raw_result = result.clone().and_then(|value| {
+                                    serde_json::value::to_raw_value(&value).map_err(|error| {
+                                        ClientError::rpc(format!("JSON-RPC 响应编码失败: {error}"))
+                                    })
+                                });
+                                let _ = reply.send(raw_result);
                                 if disconnected {
                                     self.set_error(&result.expect_err("checked error"));
                                     attempt = attempt.saturating_add(1);
@@ -1108,6 +1232,10 @@ impl Actor {
                 let _ = reply.send(Err(error));
                 LoopControl::Continue
             }
+            Some(Command::RequestRaw { reply, .. }) => {
+                let _ = reply.send(Err(error));
+                LoopControl::Continue
+            }
             Some(Command::Refresh { reply, .. }) => {
                 let _ = reply.send(Err(error));
                 LoopControl::Continue
@@ -1171,8 +1299,14 @@ fn fail_pending(
     error: &ClientError,
 ) {
     for (_, request) in std::mem::take(pending) {
-        if let PendingKind::User(reply) = request.kind {
-            let _ = reply.send(Err(error.clone()));
+        match request.kind {
+            PendingKind::User(reply) => {
+                let _ = reply.send(Err(error.clone()));
+            }
+            PendingKind::UserRaw(reply) => {
+                let _ = reply.send(Err(error.clone()));
+            }
+            PendingKind::Snapshot(_) => {}
         }
     }
     if let Some(snapshot) = snapshot.as_mut() {
@@ -1249,6 +1383,11 @@ fn notification_bytes(notification: &ServerNotification) -> usize {
             }
             total
         }
+        ServerNotification::MailboxChanged(event) => OVERHEAD
+            .saturating_add(event.scope.len())
+            .saturating_add(event.account.as_deref().map_or(0, str::len))
+            .saturating_add(event.folder.as_deref().map_or(0, str::len)),
+        ServerNotification::StreamLagged { .. } => OVERHEAD,
         ServerNotification::Unknown(value) => OVERHEAD
             .saturating_add(value.method.len())
             .saturating_add(value.params.to_string().len()),
@@ -1377,7 +1516,19 @@ fn validate_notification(notification: &ServerNotification) -> Result<(), Client
         ServerNotification::LocalePreference { effective } => validate_locale(effective),
         ServerNotification::ProxyPreference(event) => validate_proxy_preference(event),
         ServerNotification::TranslationProviders(event) => validate_translation_providers(event),
-        ServerNotification::AgentStopping | ServerNotification::Unknown(_) => Ok(()),
+        ServerNotification::MailboxChanged(event) => {
+            validate_text("mailbox/changed scope", &event.scope, MAX_NOTIFICATION_TEXT_BYTES)?;
+            if let Some(account) = &event.account {
+                validate_text("mailbox/changed account", account, MAX_NOTIFICATION_TEXT_BYTES)?;
+            }
+            if let Some(folder) = &event.folder {
+                validate_text("mailbox/changed folder", folder, MAX_NOTIFICATION_TEXT_BYTES)?;
+            }
+            Ok(())
+        }
+        ServerNotification::StreamLagged { .. }
+        | ServerNotification::AgentStopping
+        | ServerNotification::Unknown(_) => Ok(()),
     }
 }
 
@@ -1685,6 +1836,8 @@ fn apply_notification(
         | ServerNotification::LocalePreference { .. }
         | ServerNotification::ProxyPreference(_)
         | ServerNotification::TranslationProviders(_)
+        | ServerNotification::MailboxChanged(_)
+        | ServerNotification::StreamLagged { .. }
         | ServerNotification::Unknown(_) => false,
     }
 }
@@ -1699,6 +1852,7 @@ mod tests {
     fn test_options() -> ActorOptions {
         ActorOptions {
             initial_page_size: 10,
+            fetch_initial_messages: true,
             request_timeout: Duration::from_millis(100),
             http_poll_interval: Duration::from_secs(1),
             reconnect: ReconnectPolicy {
@@ -2184,7 +2338,7 @@ mod tests {
     fn locale_push_applies_immediately_and_wins_over_the_snapshot_reply() {
         let (mut actor, _commands, state, mut events, _shutdown) = test_actor();
         let push = |effective: &[&str]| {
-            Incoming::Notification(maild_client::Notification {
+            IncomingRaw::Notification(maild_client::Notification {
                 method: maild_client::LOCALE_PREFERENCE_NOTIFICATION.into(),
                 params: json!({ "effective": effective }),
             })
@@ -2245,7 +2399,7 @@ mod tests {
     fn agent_stopping_requests_shutdown_once_without_entering_the_snapshot_buffer() {
         let (mut actor, _commands, state, mut events, _shutdown) = test_actor();
         let stopping = || {
-            Incoming::Notification(maild_client::Notification {
+            IncomingRaw::Notification(maild_client::Notification {
                 method: "agent/stopping".into(),
                 params: json!({}),
             })
@@ -2394,6 +2548,7 @@ mod tests {
                 })
                 .collect(),
             total: 3,
+            ..Default::default()
         };
         assert!(validate_messages(&oversized_page, 2).is_err());
 
@@ -3066,7 +3221,7 @@ mod tests {
 
         let follow_up = actor
             .handle_incoming(
-                Incoming::Notification(notification),
+                IncomingRaw::Notification(notification),
                 &mut pending,
                 &mut snapshot,
                 &mut synchronized,
@@ -3146,7 +3301,7 @@ mod tests {
 
         let follow_up = actor
             .handle_incoming(
-                Incoming::Notification(notification),
+                IncomingRaw::Notification(notification),
                 &mut pending,
                 &mut snapshot,
                 &mut synchronized,
@@ -3303,6 +3458,127 @@ mod tests {
             1,
             "pending 清空后再次空闲必须保持 0 次额外定时唤醒"
         );
+
+        let _ = shutdown_tx.send(true);
+        let _ = session_task.await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn desktop_options_skip_initial_summaries_use_raw_passthrough_and_forward_invalidation_without_bumping_snapshot() {
+        let (mut actor, cmd_tx, mut state_rx, mut event_rx, shutdown_tx) = test_actor();
+        actor.options.fetch_initial_messages = false;
+
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let saw_initial_summaries = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_initial_summaries);
+        let server_task = tokio::spawn(async move {
+            let (srv_read, mut srv_write) = tokio::io::split(server_stream);
+            let mut lines = BufReader::new(srv_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "status" => json!({"version": "0.5.0", "accounts": [], "message_count": 42}),
+                    "listAccounts" => json!({"accounts": []}),
+                    "listMessageSummaries" => {
+                        saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        json!({"messages": [], "total": 0})
+                    }
+                    "getLocalePreference" => json!({"effective": ["en-US"]}),
+                    "customRawProbe" => json!({"ok": true, "count": 99}),
+                    _ => continue,
+                };
+                let resp = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                srv_write.write_all(resp.as_bytes()).await.unwrap();
+                srv_write.write_all(b"\n").await.unwrap();
+                srv_write.flush().await.unwrap();
+                if method == "customRawProbe" {
+                    // 推送一条 mailbox/changed 和一条 stream/lagged。
+                    for push in [
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "mailbox/changed",
+                            "params": { "scope": "folder", "account": "demo", "folder": "INBOX", "rev": 7 }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "stream/lagged",
+                            "params": { "dropped": 3 }
+                        }),
+                    ] {
+                        let line = push.to_string();
+                        srv_write.write_all(line.as_bytes()).await.unwrap();
+                        srv_write.write_all(b"\n").await.unwrap();
+                    }
+                    srv_write.flush().await.unwrap();
+                }
+            }
+        });
+
+        let session_task = tokio::spawn(async move {
+            actor
+                .run_ipc_session(StreamConnection::from_stream(client_stream))
+                .await
+        });
+
+        wait_until(&mut state_rx, |s| s.phase == ConnectionPhase::Online).await;
+        assert!(
+            !saw_initial_summaries.load(std::sync::atomic::Ordering::SeqCst),
+            "fetch_initial_messages=false 不得在快照阶段发无用的 listMessageSummaries(50)"
+        );
+        let rev_before = state_rx.borrow().revision;
+
+        // 通过 RequestRaw 路径零中间 Value 透传解码。
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(Command::RequestRaw {
+                method: "customRawProbe".into(),
+                params: json!({}),
+                deadline: Instant::now() + Duration::from_secs(2),
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        let raw = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Probe {
+            ok: bool,
+            count: u32,
+        }
+        let parsed: Probe = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(parsed, Probe { ok: true, count: 99 });
+
+        // 两条推送均直通 AppEvent，且绝不触发 ViewState::revision 递增（零多余 UiSnapshot 广播）。
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev1,
+            AppEvent::Notification(ServerNotification::MailboxChanged(
+                maild_client::MailboxChangedEvent {
+                    scope: "folder".into(),
+                    account: Some("demo".into()),
+                    folder: Some("INBOX".into()),
+                    rev: 7,
+                }
+            ))
+        );
+        assert_eq!(
+            ev2,
+            AppEvent::Notification(ServerNotification::StreamLagged { dropped: 3 })
+        );
+        assert_eq!(state_rx.borrow().revision, rev_before);
 
         let _ = shutdown_tx.send(true);
         let _ = session_task.await;

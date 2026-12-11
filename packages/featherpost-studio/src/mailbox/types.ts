@@ -1,12 +1,14 @@
 import type {
   MessageIdentity,
+  UiMailboxInvalidation,
   UiSummary,
+  UiSummaryCursor,
   UiMessage,
   UiPage,
 } from "../bridge/types";
 import type { SearchFilterMeta } from "../searchFilters";
 export interface MailboxQuery {
-  /** Client-side scope. Studio expands it into ordinary single-account queries before IPC. */
+  /** Multi-account scope; sent directly when backend supports `accounts`, otherwise expanded client-side by `groupedBridge`. */
   accounts?: string[];
   search?: boolean;
   account?: string;
@@ -21,6 +23,9 @@ export interface MailboxQuery {
   since?: number;
   until?: number;
   has_attachments?: boolean;
+  limit?: number;
+  before?: UiSummaryCursor;
+  after?: UiSummaryCursor;
 }
 export interface Profile {
   id: string;
@@ -80,8 +85,11 @@ export interface ServerSearchOptions {
   until?: number;
 }
 export interface MailboxBridge {
+  /** Whether `query()` accepts `accounts: string[]` natively in a single daemon RPC. */
+  readonly supportsMultiAccountQuery?: boolean;
   profiles(): Promise<Profile[]>;
   query(query: MailboxQuery, offset: number): Promise<UiPage>;
+  onInvalidated?(handler: (event: UiMailboxInvalidation) => void): Promise<() => void>;
   thread(identity: MessageIdentity, offset: number): Promise<ThreadPage>;
   locate(identity: MessageIdentity): Promise<UiMessage>;
   index(): Promise<IndexStatus>;

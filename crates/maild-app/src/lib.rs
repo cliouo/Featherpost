@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use maild_client::{ClientError, Endpoint};
 use serde::de::DeserializeOwned;
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
@@ -18,19 +18,20 @@ pub use maild_client::{
     AccountSource, AccountsResult, AccountState, CancelTranslationRequest, CancelTranslationResult,
     CompatVerdict, CreateAccountResult, CredentialsView, CustomProxyConfig, CustomProxyUpdate,
     ExternalPluginInfo, ExternalPluginsResult, FrontendInfo, FrontendsResult, IncomingInput,
-    IncomingView, InvokeTranslationRequest, InvokeTranslationResult, MailMessage, MessageResult,
-    MessageSummariesResult, MessageSummary, MessagesResult, Notification,
-    NotificationAuthorization, NotificationAvailability, NotificationStatus,
+    IncomingView, InvokeTranslationRequest, InvokeTranslationResult, MailMessage,
+    MailboxChangedEvent, MessageResult, MessageSummariesResult, MessageSummary, MessagesResult,
+    Notification, NotificationAuthorization, NotificationAvailability, NotificationStatus,
     OpenExternalPluginUiResult, OpenFrontendResult, OpenIntent, OpenIntentResult, OutgoingInput,
     OutgoingView, ProbeOutcomeView, ProbeReportView, ProfilesResult, ProxyConfig,
     ProxyConfigResult, ProxyConfigUpdate, ProxyEndpointInfo, ProxyPreferenceChanged, QuietHours,
     RemoveAccountResult, RulesPatch, RulesSettings, RuntimeView, SendRequest, ServerNotification,
-    SettingsResult, StatusResult, SystemProxySnapshot, TestProxyRequest, TestProxyResult,
-    TestTranslationProviderRequest, TestTranslationProviderResult, TranslatedBatchItem,
-    TranslationBatchItem, TranslationProviderInfo, TranslationProviderRegisterRequest,
-    TranslationProviderRegisterResult, TranslationProvidersResult, UpdatePatchInput,
-    DEFAULT_FRONTEND, PROVIDER_BUSY_CODE, PROVIDER_CANCELLED_CODE, PROVIDER_ERROR_CODE,
-    PROVIDER_TIMEOUT_CODE, PROVIDER_UNAVAILABLE_CODE, TRANSLATION_PROVIDERS_NOTIFICATION,
+    SettingsResult, StatusResult, SummaryCursor, SystemProxySnapshot, TestProxyRequest,
+    TestProxyResult, TestTranslationProviderRequest, TestTranslationProviderResult,
+    TranslatedBatchItem, TranslationBatchItem, TranslationProviderInfo,
+    TranslationProviderRegisterRequest, TranslationProviderRegisterResult,
+    TranslationProvidersResult, UpdatePatchInput, DEFAULT_FRONTEND, MAILBOX_CHANGED_NOTIFICATION,
+    PROVIDER_BUSY_CODE, PROVIDER_CANCELLED_CODE, PROVIDER_ERROR_CODE, PROVIDER_TIMEOUT_CODE,
+    PROVIDER_UNAVAILABLE_CODE, STREAM_LAGGED_NOTIFICATION, TRANSLATION_PROVIDERS_NOTIFICATION,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -241,6 +242,10 @@ impl ReconnectPolicy {
 #[derive(Clone, Debug)]
 pub struct ActorOptions {
     pub initial_page_size: u64,
+    /// Phase 3'B：是否在每次连接/刷新快照时拉取 `listMessageSummaries(initial_page_size)`。
+    /// 桌面前端（`maild-ui`）自行按作用域分页查询列表，不消费 `ViewState::messages`，设为 `false`
+    /// 可消除连接与刷新时的无用 50 条摘要 RPC 载荷。
+    pub fetch_initial_messages: bool,
     pub request_timeout: Duration,
     pub http_poll_interval: Duration,
     pub reconnect: ReconnectPolicy,
@@ -252,6 +257,7 @@ impl Default for ActorOptions {
     fn default() -> Self {
         Self {
             initial_page_size: 50,
+            fetch_initial_messages: true,
             request_timeout: Duration::from_secs(30),
             http_poll_interval: Duration::from_secs(30),
             reconnect: ReconnectPolicy::default(),
@@ -393,6 +399,36 @@ impl ConnectionHandle {
             .map_err(|_| ClientError::connection("连接 actor 未返回请求结果"))?
     }
 
+    pub async fn request_raw_with_timeout(
+        &self,
+        method: impl Into<String>,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Box<RawValue>, ClientError> {
+        if self.state.borrow().phase != ConnectionPhase::Online {
+            return Err(ClientError::connection("连接尚未就绪"));
+        }
+        let timeout = timeout.clamp(MIN_TIMER_DURATION, MAX_REQUEST_TIMEOUT);
+        let deadline = Instant::now() + timeout;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tokio::time::timeout_at(
+            deadline,
+            self.commands.send(actor::Command::RequestRaw {
+                method: method.into(),
+                params,
+                deadline,
+                reply: reply_tx,
+            }),
+        )
+        .await
+        .map_err(|_| ClientError::connection("JSON-RPC 请求排队超时"))?
+        .map_err(|_| ClientError::connection("连接 actor 已停止"))?;
+        tokio::time::timeout_at(deadline, reply_rx)
+            .await
+            .map_err(|_| ClientError::connection("JSON-RPC 请求超时"))?
+            .map_err(|_| ClientError::connection("连接 actor 未返回请求结果"))?
+    }
+
     pub async fn request_typed<T>(
         &self,
         method: impl Into<String>,
@@ -415,10 +451,10 @@ impl ConnectionHandle {
         T: DeserializeOwned,
     {
         let method = method.into();
-        let value = self
-            .request_with_timeout(method.clone(), params, timeout)
+        let raw = self
+            .request_raw_with_timeout(method.clone(), params, timeout)
             .await?;
-        serde_json::from_value(value)
+        serde_json::from_str(raw.get())
             .map_err(|error| ClientError::rpc(format!("{method} 响应结构无效: {error}")))
     }
 

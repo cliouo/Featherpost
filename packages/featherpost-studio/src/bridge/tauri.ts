@@ -31,6 +31,7 @@ import type {
   UiLink,
   UiLocale,
   UiLocalePreference,
+  UiMailboxInvalidation,
   UiSnapshot,
 } from './types';
 import { isUiError } from './types';
@@ -41,6 +42,7 @@ const INTENT_EVENT = 'maild://intent';
 const LINK_EVENT = 'maild://link';
 const LOCALE_EVENT = 'maild://locale';
 const PROXY_EVENT = 'maild://proxy';
+const MAILBOX_CHANGED_EVENT = 'maild://mailbox-changed';
 
 // 每次调用时成文，跟随当前界面语言。
 const notInTauri = (): UiError => ({
@@ -146,7 +148,12 @@ export const tauriBridge: MailBridge = {
     translation: tauriTranslation,
   },
   mailbox: {
+    supportsMultiAccountQuery: true,
     profiles:()=>call('ui_mailbox_profiles'), query:(query,offset)=>call('ui_mailbox_query',{query,offset}),
+    onInvalidated: async (handler) => {
+      if (!isTauri()) return () => {};
+      return listen<UiMailboxInvalidation>(MAILBOX_CHANGED_EVENT, (event) => handler(event.payload));
+    },
     thread:(identity,offset)=>call('ui_mailbox_thread',{...identity,offset}),locate:identity=>call('ui_mailbox_locate',{...identity}),
     index:()=>call('ui_mailbox_index'),write:request=>call('ui_mailbox_write',{request}),
     activity:(account,before)=>call('ui_mailbox_activity',{account:account??null,before_id:before??null}),

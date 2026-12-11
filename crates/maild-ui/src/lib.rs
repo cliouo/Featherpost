@@ -41,8 +41,9 @@ use tauri::{Emitter as _, Manager as _, Url, WindowEvent};
 
 use bridge::UiLink;
 pub use bridge::{
-    Bridge, UiContactSuggestion, UiError, UiErrorCode, UiLocale, UiSnapshot, FRONTEND_ID,
-    INTENT_EVENT, LINK_EVENT, LOCALE_EVENT, PROXY_EVENT, STATE_EVENT,
+    Bridge, UiContactSuggestion, UiError, UiErrorCode, UiLocale, UiMailboxInvalidation,
+    UiSnapshot, UiSummaryCursor, FRONTEND_ID, INTENT_EVENT, LINK_EVENT, LOCALE_EVENT,
+    MAILBOX_CHANGED_EVENT, PROXY_EVENT, STATE_EVENT,
 };
 use documents::{
     document_response_for_query, navigation_verdict, not_found, part_response,
@@ -978,8 +979,67 @@ fn spawn_proxy_pump(
                         }
                     }
                 }
+                Ok(maild_app::AppEvent::Notification(
+                    maild_client::ServerNotification::MailboxChanged(event),
+                )) => {
+                    let payload = UiMailboxInvalidation {
+                        scope: if event.scope.is_empty() {
+                            "all".into()
+                        } else {
+                            event.scope
+                        },
+                        account: event.account,
+                        folder: event.folder,
+                        rev: event.rev,
+                        lagged: false,
+                    };
+                    if let Err(error) = app.emit(MAILBOX_CHANGED_EVENT, &payload) {
+                        eprintln!("[maild-ui] 推送信箱失效提示失败: {error}");
+                    }
+                }
+                Ok(maild_app::AppEvent::Notification(
+                    maild_client::ServerNotification::StreamLagged { .. },
+                )) => {
+                    let payload = UiMailboxInvalidation {
+                        scope: "all".into(),
+                        account: None,
+                        folder: None,
+                        rev: 0,
+                        lagged: true,
+                    };
+                    if let Err(error) = app.emit(MAILBOX_CHANGED_EVENT, &payload) {
+                        eprintln!("[maild-ui] 推送流式滞后事件失败: {error}");
+                    }
+                }
+                Ok(maild_app::AppEvent::Notification(
+                    maild_client::ServerNotification::MessageReceived(msg),
+                )) => {
+                    // 兼容旧版 daemon 仍推 `message/received`：投影为轻量失效提示（不传正文）。
+                    let payload = UiMailboxInvalidation {
+                        scope: if msg.folder.is_empty() {
+                            "account".into()
+                        } else {
+                            "folder".into()
+                        },
+                        account: (!msg.account.is_empty()).then_some(msg.account),
+                        folder: (!msg.folder.is_empty()).then_some(msg.folder),
+                        rev: 0,
+                        lagged: false,
+                    };
+                    if let Err(error) = app.emit(MAILBOX_CHANGED_EVENT, &payload) {
+                        eprintln!("[maild-ui] 推送兼容信箱失效提示失败: {error}");
+                    }
+                }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let payload = UiMailboxInvalidation {
+                        scope: "all".into(),
+                        account: None,
+                        folder: None,
+                        rev: 0,
+                        lagged: true,
+                    };
+                    let _ = app.emit(MAILBOX_CHANGED_EVENT, &payload);
                     if let Some(result) =
                         sync_proxy_config_once(&bridge, &remote_images, &translation, 0).await
                     {

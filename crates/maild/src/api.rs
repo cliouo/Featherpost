@@ -38,7 +38,8 @@ use crate::accounts::Accounts;
 use crate::events::{
     AccountDetailCode, AccountState, AccountStateInfo, AgentLifecycleEvents, DraftStateChanged,
     DraftStateEvent, FrontendIntentQueued, LocalePreferenceChanged, MailFiltered, MailMessage,
-    ProxyPreferenceChanged, ProxyPreferenceEvent, TranslationProvidersChanged,
+    MailboxChanged, MailboxChangedEvent, ProxyPreferenceChanged, ProxyPreferenceEvent,
+    SummaryCursor, TranslationProvidersChanged,
 };
 use crate::frontend::is_builtin_frontend;
 use crate::loader::plugin_config;
@@ -59,8 +60,35 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// 落在 `MAX_RESPONSE_BYTES` 内；单测钉住最大块的整帧长度。
 pub const MAX_ATTACHMENT_CHUNK_BYTES: usize = 512 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 4 * 1024;
-const MAX_PUSH_BODY_BYTES: usize = 64 * 1024;
+/// Phase 3'B：收紧 `message/received` 推送正文上限（64 KiB → 2 KiB），
+/// 保留外部/CLI 订阅者的短文本与验证码摘要兼容，同时切断大正文广播开销；
+/// 前端 UI 改走无正文的合并失效提示 `mailbox/changed`。
+const MAX_PUSH_BODY_BYTES: usize = 2 * 1024;
 const MAX_PUSH_TEXT_BYTES: usize = 8 * 1024;
+/// 控制道单会话合并的 `mailbox/changed` 范围条目上限；超过即折叠为 `scope = "all"`，内存 O(1)。
+const MAX_COALESCED_MAILBOX_SCOPES: usize = 16;
+const MAX_QUERY_ACCOUNTS: usize = 256;
+
+static MAILBOX_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_mailbox_rev() -> u64 {
+    MAILBOX_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn emit_mailbox_changed(
+    ctx: &Context,
+    scope: &str,
+    account: Option<String>,
+    folder: Option<String>,
+) {
+    let rev = next_mailbox_rev();
+    ctx.emit::<MailboxChanged>(MailboxChangedEvent {
+        scope: scope.to_string(),
+        account,
+        folder,
+        rev,
+    });
+}
 /// 单条流式连接允许并发在途的白名单慢网络 RPC 上限。
 const MAX_INFLIGHT_LONG_TASKS: usize = 32;
 const OUTPUT_QUEUE_CAPACITY: usize = 32;
@@ -1199,12 +1227,19 @@ async fn fetch_server_message(ctx: &Context, params: &Value) -> HandlerResult {
                     data: None,
                 })?;
             // 落库后的那份才带 thread_id/folder 规范名等派生字段；读不回来就用拉回的原件。
-            lookup()
+            let stored = lookup()
                 .await
                 .ok()
                 .and_then(Result::ok)
                 .flatten()
-                .unwrap_or(fetched)
+                .unwrap_or(fetched);
+            emit_mailbox_changed(
+                ctx,
+                "folder",
+                Some(stored.account.clone()),
+                (!stored.folder.is_empty()).then(|| stored.folder.clone()),
+            );
+            stored
         }
     };
     let remote_content = ctx
@@ -1473,7 +1508,79 @@ async fn list_messages(ctx: &Context, params: &Value) -> HandlerResult {
     Ok(json!({ "messages": messages, "total": total }))
 }
 
-/// `listMessageSummaries`：按账户可选过滤的轻量分页列表，不返回正文。
+fn optional_accounts_list(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, JsonRpcError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            if items.len() > MAX_QUERY_ACCOUNTS {
+                return Err(invalid_params(&format!(
+                    "`{key}` 最多只能包含 {MAX_QUERY_ACCOUNTS} 个账户"
+                )));
+            }
+            let mut accounts = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(value) = item.as_str().filter(|s| !s.is_empty()) else {
+                    return Err(invalid_params(&format!("`{key}` 元素必须是非空字符串")));
+                };
+                accounts.push(value.to_owned());
+            }
+            Ok(Some(accounts))
+        }
+        Some(_) => Err(invalid_params(&format!("`{key}` 必须是字符串数组或 null"))),
+    }
+}
+
+fn optional_summary_cursor(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<SummaryCursor>, JsonRpcError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => {
+            if map.keys().any(|k| k != "sort_at" && k != "id") {
+                return Err(invalid_params(&format!(
+                    "`{key}` 游标只能包含 `sort_at` 和 `id`"
+                )));
+            }
+            let sort_at = map
+                .get("sort_at")
+                .and_then(Value::as_u64)
+                .filter(|v| *v <= i64::MAX as u64)
+                .ok_or_else(|| {
+                    invalid_params(&format!("`{key}.sort_at` 必须是非负整数"))
+                })?;
+            let id = map
+                .get("id")
+                .and_then(Value::as_i64)
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| invalid_params(&format!("`{key}.id` 必须是非负整数")))?;
+            Ok(Some(SummaryCursor { sort_at, id }))
+        }
+        Some(_) => Err(invalid_params(&format!("`{key}` 必须是游标对象或 null"))),
+    }
+}
+
+fn summary_page_response(page: crate::events::SummaryPage, scope: Option<&str>) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("messages".into(), json!(page.messages));
+    map.insert("total".into(), json!(page.total));
+    if let Some(scope) = scope {
+        map.insert("scope".into(), json!(scope));
+    }
+    if let Some(cursor) = page.next_cursor {
+        map.insert("next_cursor".into(), json!(cursor));
+    }
+    if let Some(cursor) = page.prev_cursor {
+        map.insert("prev_cursor".into(), json!(cursor));
+    }
+    map.insert("has_more".into(), json!(page.has_more));
+    Value::Object(map)
+}
+
+/// `listMessageSummaries`：按账户/多账户可选过滤的轻量分页列表，支持 keyset 游标与兼容 offset，不返回正文。
 async fn list_message_summaries(ctx: &Context, params: &Value) -> HandlerResult {
     let object = match params {
         Value::Null => None,
@@ -1483,7 +1590,8 @@ async fn list_message_summaries(ctx: &Context, params: &Value) -> HandlerResult 
     if object.is_some_and(|object| {
         object.keys().any(|key| {
             ![
-                "limit", "offset", "account", "folder", "role", "seen", "flagged",
+                "limit", "offset", "account", "accounts", "folder", "role", "seen", "flagged",
+                "before", "after",
             ]
             .contains(&key.as_str())
         })
@@ -1512,6 +1620,27 @@ async fn list_message_summaries(ctx: &Context, params: &Value) -> HandlerResult 
         Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
         Some(_) => return Err(invalid_params("`account` 必须是非空字符串或 null")),
     };
+    let accounts = match object {
+        Some(object) => optional_accounts_list(object, "accounts")?,
+        None => None,
+    };
+    if account.is_some() && accounts.is_some() {
+        return Err(invalid_params("`account` 与 `accounts` 不能同时指定"));
+    }
+    let before = match object {
+        Some(object) => optional_summary_cursor(object, "before")?,
+        None => None,
+    };
+    let after = match object {
+        Some(object) => optional_summary_cursor(object, "after")?,
+        None => None,
+    };
+    if before.is_some() && after.is_some() {
+        return Err(invalid_params("`before` 与 `after` 不能同时指定"));
+    }
+    if (before.is_some() || after.is_some()) && offset > 0 {
+        return Err(invalid_params("keyset 游标与非零 `offset` 不能同时指定"));
+    }
     // ADR-0026：省略 `folder` = 不按文件夹过滤，旧客户端行为逐字节不变。
     let folder = match object.and_then(|object| object.get("folder")) {
         None | Some(Value::Null) => None,
@@ -1536,18 +1665,20 @@ async fn list_message_summaries(ctx: &Context, params: &Value) -> HandlerResult 
     };
     let query = crate::store::SummaryFilter {
         account,
+        accounts,
         folder,
         role,
         seen: boolean("seen")?,
         flagged: boolean("flagged")?,
     };
     let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
-    let (messages, total) =
-        tokio::task::spawn_blocking(move || store.summary_page(&query, limit, offset))
-            .await
-            .map_err(|error| internal(format!("查询任务失败: {error}")))?
-            .map_err(|error| internal(format!("查询失败: {error}")))?;
-    Ok(json!({ "messages": messages, "total": total }))
+    let page = tokio::task::spawn_blocking(move || {
+        store.summary_page_with_cursors(&query, limit, offset, before, after)
+    })
+    .await
+    .map_err(|error| internal(format!("查询任务失败: {error}")))?
+    .map_err(|error| internal(format!("查询失败: {error}")))?;
+    Ok(summary_page_response(page, None))
 }
 
 /// IMAP mailbox 名的协议上限。RFC 3501 没有硬性规定，这里取一个宽松但有界的值。
@@ -1556,6 +1687,7 @@ const MAX_FOLDER_NAME_BYTES: usize = 512;
 const SEARCH_KEYS: &[&str] = &[
     "query",
     "account",
+    "accounts",
     "folder",
     "from",
     "to",
@@ -1567,6 +1699,8 @@ const SEARCH_KEYS: &[&str] = &[
     "flagged",
     "limit",
     "offset",
+    "before",
+    "after",
     "scope",
 ];
 
@@ -1664,6 +1798,15 @@ async fn search_messages(ctx: &Context, params: &Value) -> HandlerResult {
         Some(_) => return Err(invalid_params("`query` 必须是字符串或 null")),
     };
     let account = optional_account(object, "account")?;
+    let accounts = optional_accounts_list(object, "accounts")?;
+    if account.is_some() && accounts.is_some() {
+        return Err(invalid_params("`account` 与 `accounts` 不能同时指定"));
+    }
+    let before = optional_summary_cursor(object, "before")?;
+    let after = optional_summary_cursor(object, "after")?;
+    if before.is_some() && after.is_some() {
+        return Err(invalid_params("`before` 与 `after` 不能同时指定"));
+    }
     let folder = match object.get("folder") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) if !value.is_empty() && value.len() <= MAX_FOLDER_NAME_BYTES => {
@@ -1699,6 +1842,9 @@ async fn search_messages(ctx: &Context, params: &Value) -> HandlerResult {
             .filter(|value| *value <= i64::MAX as usize)
             .ok_or_else(|| invalid_params("`offset` 必须是非负整数"))?,
     };
+    if (before.is_some() || after.is_some()) && offset > 0 {
+        return Err(invalid_params("keyset 游标与非零 `offset` 不能同时指定"));
+    }
     let scope = match object.get("scope") {
         None | Some(Value::Null) => "local",
         Some(Value::String(value)) if value == "local" || value == "server" => value.as_str(),
@@ -1706,6 +1852,11 @@ async fn search_messages(ctx: &Context, params: &Value) -> HandlerResult {
     };
 
     if scope == "server" {
+        if accounts.is_some() || before.is_some() || after.is_some() {
+            return Err(invalid_params(
+                "`scope=server` 不支持 `accounts` 或 keyset 游标",
+            ));
+        }
         if recipient.is_some() || subject.is_some() || seen.is_some() || flagged.is_some() {
             return Err(invalid_params(
                 "`scope=server` 不支持 `to`、`subject`、`seen` 或 `flagged` 筛选",
@@ -1756,11 +1907,13 @@ async fn search_messages(ctx: &Context, params: &Value) -> HandlerResult {
         offset,
     };
     let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
-    let (messages, total) = tokio::task::spawn_blocking(move || store.search_messages(&query))
-        .await
-        .map_err(|error| internal(format!("查询任务失败: {error}")))?
-        .map_err(|error| internal(format!("查询失败: {error}")))?;
-    Ok(json!({ "messages": messages, "total": total, "scope": "local" }))
+    let page = tokio::task::spawn_blocking(move || {
+        store.search_messages_page(&query, accounts.as_deref(), before, after)
+    })
+    .await
+    .map_err(|error| internal(format!("查询任务失败: {error}")))?
+    .map_err(|error| internal(format!("查询失败: {error}")))?;
+    Ok(summary_page_response(page, Some("local")))
 }
 
 /// `searchContacts`：按发件账户检索近期与历史联系人建议（只读，`messages_read`）。
@@ -2893,7 +3046,16 @@ async fn mark_messages(ctx: &Context, params: &Value) -> HandlerResult {
     .map_err(|error| internal(format!("入队失败: {error}")))?;
 
     let account = params["account"].as_str().unwrap_or_default().to_owned();
+    let folder = params["folder"].as_str().unwrap_or_default().to_owned();
     wake_account_writes(ctx, &account);
+    if !queued.queued_uids.is_empty() {
+        emit_mailbox_changed(
+            ctx,
+            "folder",
+            Some(account),
+            (!folder.is_empty()).then_some(folder),
+        );
+    }
     Ok(
         json!({ "ok": true, "queued": queued.queued_uids.len(), "queued_uids":queued.queued_uids, "unchanged_uids":queued.unchanged_uids, "missing_uids":queued.missing_uids }),
     )
@@ -2955,6 +3117,7 @@ async fn delete_messages(ctx: &Context, params: &Value) -> HandlerResult {
             let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
             let now = unix_now();
             let wake_for = account.clone();
+            let invalid_folder = folder.clone();
             let queued = tokio::task::spawn_blocking(move || {
                 store.queue_flag_receipt(&account, &folder, &uids, MessageFlag::Deleted, true, now)
             })
@@ -2962,6 +3125,14 @@ async fn delete_messages(ctx: &Context, params: &Value) -> HandlerResult {
             .map_err(|error| internal(format!("入队任务失败: {error}")))?
             .map_err(|error| internal(format!("入队失败: {error}")))?;
             wake_account_writes(ctx, &wake_for);
+            if !queued.queued_uids.is_empty() {
+                emit_mailbox_changed(
+                    ctx,
+                    "folder",
+                    Some(wake_for),
+                    (!invalid_folder.is_empty()).then_some(invalid_folder),
+                );
+            }
             Ok(
                 json!({ "ok": true, "queued": queued.queued_uids.len(), "queued_uids":queued.queued_uids, "unchanged_uids":queued.unchanged_uids, "missing_uids":queued.missing_uids, "mode": "flag" }),
             )
@@ -2986,6 +3157,9 @@ async fn queue_move(
     .map_err(|error| internal(format!("入队任务失败: {error}")))?
     .map_err(|error| internal(format!("入队失败: {error}")))?;
     wake_account_writes(ctx, &wake_for);
+    if !queued.queued_uids.is_empty() {
+        emit_mailbox_changed(ctx, "account", Some(wake_for), None);
+    }
     Ok(
         json!({ "ok": true, "queued": queued.queued_uids.len(), "queued_uids":queued.queued_uids, "unchanged_uids":queued.unchanged_uids, "missing_uids":queued.missing_uids, "mode": "move" }),
     )
@@ -3186,6 +3360,7 @@ async fn resolve_pending_op(ctx: &Context, params: &Value) -> HandlerResult {
     if retry {
         wake_account_writes(ctx, &op.account);
     }
+    emit_mailbox_changed(ctx, "account", Some(op.account.clone()), None);
     Ok(
         json!({ "op": if summary {pending_op_summary_json(&op,subject.as_deref())} else {pending_op_json(&op)} }),
     )
@@ -5514,6 +5689,8 @@ struct ControlState {
     locale: Option<String>,
     proxy: Option<String>,
     translation_providers: Option<String>,
+    /// Phase 3'B（P1-12）：按 `(account, folder)` 合并的提交后轻量失效提示（上限 16 槽，超限折叠为 `"all"`）。
+    mailbox_changes: std::collections::BTreeMap<(Option<String>, Option<String>), MailboxChangedEvent>,
     lagged_dropped: u64,
     closed: bool,
 }
@@ -5577,6 +5754,63 @@ impl ControlLane {
         self.inner.1.notify_one();
     }
 
+    fn push_mailbox_changed(&self, mut event: MailboxChangedEvent) {
+        if let Some(account) = event.account.as_mut() {
+            truncate_utf8(account, MAX_PUSH_TEXT_BYTES);
+        }
+        if let Some(folder) = event.folder.as_mut() {
+            truncate_utf8(folder, MAX_PUSH_TEXT_BYTES);
+        }
+        let mut state = self.inner.0.lock().unwrap();
+        let all_key = (None, None);
+        if event.scope == "all" || state.mailbox_changes.contains_key(&all_key) {
+            let max_rev = state
+                .mailbox_changes
+                .values()
+                .map(|existing| existing.rev)
+                .max()
+                .unwrap_or(0)
+                .max(event.rev);
+            state.mailbox_changes.clear();
+            state.mailbox_changes.insert(
+                all_key,
+                MailboxChangedEvent {
+                    scope: "all".into(),
+                    account: None,
+                    folder: None,
+                    rev: max_rev,
+                },
+            );
+        } else {
+            let key = (event.account.clone(), event.folder.clone());
+            if let Some(existing) = state.mailbox_changes.get_mut(&key) {
+                existing.rev = existing.rev.max(event.rev);
+            } else if state.mailbox_changes.len() >= MAX_COALESCED_MAILBOX_SCOPES {
+                let max_rev = state
+                    .mailbox_changes
+                    .values()
+                    .map(|existing| existing.rev)
+                    .max()
+                    .unwrap_or(0)
+                    .max(event.rev);
+                state.mailbox_changes.clear();
+                state.mailbox_changes.insert(
+                    all_key,
+                    MailboxChangedEvent {
+                        scope: "all".into(),
+                        account: None,
+                        folder: None,
+                        rev: max_rev,
+                    },
+                );
+            } else {
+                state.mailbox_changes.insert(key, event);
+            }
+        }
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
     fn record_data_drop(&self) {
         let mut state = self.inner.0.lock().unwrap();
         state.lagged_dropped = state.lagged_dropped.saturating_add(1);
@@ -5613,6 +5847,11 @@ impl ControlLane {
         }
         if let Some(line) = state.translation_providers.take() {
             return Some(line);
+        }
+        if let Some(first_key) = state.mailbox_changes.keys().next().cloned() {
+            if let Some(event) = state.mailbox_changes.remove(&first_key) {
+                return Some(mailbox_changed_notification(event));
+            }
         }
         if state.lagged_dropped > 0 {
             let dropped = std::mem::take(&mut state.lagged_dropped);
@@ -5678,6 +5917,13 @@ fn draft_state_notification(event: DraftStateEvent) -> String {
     notification(
         "draft/state",
         serde_json::to_value(event).expect("DraftStateEvent is serializable"),
+    )
+}
+
+fn mailbox_changed_notification(event: MailboxChangedEvent) -> String {
+    notification(
+        "mailbox/changed",
+        serde_json::to_value(event).expect("MailboxChangedEvent is serializable"),
     )
 }
 
@@ -5853,7 +6099,24 @@ async fn serve_with_shutdown<R, W, F>(
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
         ListenerGuard::new(ctx.on_emit::<MailFiltered>(move |msg| {
-            if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
+            let current_principal = principal.get();
+            if !principal_has_capability(&filter_ctx, &current_principal, EVENT_CAPABILITY) {
+                return;
+            }
+            // Phase 3'B（P1-12）：桌面前端连接只收合并后的无正文 `{scope, account, folder, rev}`
+            // 失效提示，不再推送 64 KiB 完整邮件体，既省带宽又走无损控制道不丢包。
+            // 用户 CLI / 外部插件连接继续保留裁剪正文后的 `message/received` 以保持向后兼容。
+            if matches!(current_principal, Principal::Frontend(_)) {
+                control.push_mailbox_changed(MailboxChangedEvent {
+                    scope: if msg.folder.is_empty() {
+                        "account".into()
+                    } else {
+                        "folder".into()
+                    },
+                    account: (!msg.account.is_empty()).then_some(msg.account),
+                    folder: (!msg.folder.is_empty()).then_some(msg.folder),
+                    rev: next_mailbox_rev(),
+                });
                 return;
             }
             let line = mail_notification(msg);
@@ -5861,6 +6124,17 @@ async fn serve_with_shutdown<R, W, F>(
                 crate::diag_log::health().record_data_push_dropped();
                 control.record_data_drop();
             }
+        }))
+    };
+    let mailbox_changed_listener = {
+        let control = control.clone();
+        let filter_ctx = ctx.clone();
+        let principal = session.shared_principal();
+        ListenerGuard::new(ctx.on_emit::<MailboxChanged>(move |event| {
+            if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
+                return;
+            }
+            control.push_mailbox_changed(event);
         }))
     };
     let account_listener = {
@@ -6175,6 +6449,7 @@ async fn serve_with_shutdown<R, W, F>(
     }
 
     drop(message_listener);
+    drop(mailbox_changed_listener);
     drop(account_listener);
     drop(intent_listener);
     drop(stopping_listener);
