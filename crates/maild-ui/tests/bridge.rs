@@ -693,6 +693,53 @@ async fn the_shell_binds_as_its_frontend_and_projects_the_mailbox() {
         })
     );
 
+    // P0-PR2：连续排入多条 `OpenIntent::Message`，`frontend/intent` 唤醒绝不消费队列；
+    // 只有前端通过 `ui_claim_intent`（底层即 `bridge.claim_intent()`）才能按入队顺序排空。
+    let epoch_before_messages = bridge.subscribe().borrow().intent_epoch;
+    user.call(
+        "openFrontend",
+        serde_json::json!({
+            "frontend": FRONTEND_ID,
+            "intent": {"route": "message", "account": "demo", "folder": "INBOX", "uid": "41"}
+        }),
+    )
+    .await
+    .unwrap();
+    user.call(
+        "openFrontend",
+        serde_json::json!({
+            "frontend": FRONTEND_ID,
+            "intent": {"route": "message", "account": "demo", "folder": "Sent", "uid": "42"}
+        }),
+    )
+    .await
+    .unwrap();
+    let mut epochs = bridge.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while epochs.borrow_and_update().intent_epoch < epoch_before_messages + 2 {
+            epochs.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("两条入队应在 5s 内推进 intent_epoch");
+    assert_eq!(
+        bridge.claim_intent().await.unwrap(),
+        Some(OpenIntent::Message {
+            account: "demo".into(),
+            uid: "41".into(),
+            folder: Some("INBOX".into()),
+        })
+    );
+    assert_eq!(
+        bridge.claim_intent().await.unwrap(),
+        Some(OpenIntent::Message {
+            account: "demo".into(),
+            uid: "42".into(),
+            folder: Some("Sent".into()),
+        })
+    );
+    assert_eq!(bridge.claim_intent().await.unwrap(), None);
+
     // daemon 退出：桥转离线，读操作得到 offline 而不是含路径的原文。
     let _ = shutdown.send(());
     task.await.unwrap().unwrap();

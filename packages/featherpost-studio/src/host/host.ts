@@ -35,6 +35,7 @@ const VALID_SEND_STATES = new Set<NonNullable<HostComposeContext['sendState']>>(
   'unknown',
   'sent',
 ]);
+const MAX_INTENTS_PER_DRAIN = 16;
 
 function sanitizeIdentity(value: MessageIdentity | null | undefined): Readonly<MessageIdentity> | null {
   if (!value || typeof value.account !== 'string' || typeof value.folder !== 'string' || typeof value.uid !== 'string') {
@@ -171,6 +172,9 @@ export class Host {
   private navigationGuards = new Set<(id:string, next:()=>void,cancel:()=>void)=>boolean>();
   private unsubscribe: Array<() => void> = [];
   private intentHandlers = new Set<(intent: OpenIntent) => void>();
+  private intentDrain: Promise<void> | null = null;
+  private intentDrainLifecycle = 0;
+  private intentDrainRerun = false;
   private contextProviders = new Map<keyof HostContextProviders, () => unknown>();
 
   constructor(readonly bridge: MailBridge) {}
@@ -498,7 +502,7 @@ export class Host {
       });
       const stopIntent = await this.bridge.onIntent((intent) => {
         if (lifecycle !== this.lifecycle) return;
-        for (const handler of this.intentHandlers) handler(intent);
+        this.deliverIntent(intent);
       });
       if (lifecycle !== this.lifecycle) {
         stopState();
@@ -508,9 +512,12 @@ export class Host {
       this.unsubscribe.push(stopState, stopIntent);
       // 先订阅再读：若等待期间状态泵已推过帧，迟到的首读快照直接丢弃，避免覆盖同 revision 的握手补推。
       const initial = await this.bridge.snapshot();
-      if (lifecycle === this.lifecycle && !pushed) {
+      if (lifecycle !== this.lifecycle) return;
+      if (!pushed) {
         this.acceptSnapshot(initial);
       }
+      // 冷启动兜底：在注册完意图监听并接纳首帧快照后，主动排空 WKWebView 启动前已排队的意图。
+      await this.drainIntents(lifecycle);
     } catch {
       this.diagnose(m.extensions_host_subscribe_failed());
     }
@@ -518,8 +525,55 @@ export class Host {
 
   stop() {
     this.lifecycle++;
+    this.intentDrainRerun = false;
     for (const stop of this.unsubscribe) stop();
     this.unsubscribe = [];
+  }
+
+  private deliverIntent(intent: OpenIntent) {
+    for (const handler of this.intentHandlers) handler(intent);
+  }
+
+  private drainIntents(lifecycle: number): Promise<void> {
+    const claim = this.bridge.claimIntent;
+    if (!claim || lifecycle !== this.lifecycle) return Promise.resolve();
+    if (this.intentDrain && this.intentDrainLifecycle === lifecycle) {
+      this.intentDrainRerun = true;
+      return this.intentDrain;
+    }
+    this.intentDrainLifecycle = lifecycle;
+    const run = async () => {
+      try {
+        let delivered = 0;
+        do {
+          this.intentDrainRerun = false;
+          while (delivered < MAX_INTENTS_PER_DRAIN) {
+            if (lifecycle !== this.lifecycle) return;
+            let intent: OpenIntent | null;
+            try {
+              intent = await claim.call(this.bridge);
+            } catch {
+              return;
+            }
+            if (lifecycle !== this.lifecycle) return;
+            if (!intent) break;
+            delivered++;
+            this.deliverIntent(intent);
+          }
+        } while (
+          this.intentDrainRerun &&
+          delivered < MAX_INTENTS_PER_DRAIN &&
+          lifecycle === this.lifecycle
+        );
+      } finally {
+        if (this.intentDrain === current) {
+          this.intentDrain = null;
+        }
+      }
+    };
+    const current = run();
+    this.intentDrain = current;
+    return current;
   }
 
   private acceptSnapshot(snapshot: UiSnapshot) {

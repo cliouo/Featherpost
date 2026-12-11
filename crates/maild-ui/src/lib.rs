@@ -42,7 +42,7 @@ use tauri::{Emitter as _, Manager as _, Url, WindowEvent};
 use bridge::UiLink;
 pub use bridge::{
     Bridge, UiContactSuggestion, UiError, UiErrorCode, UiLocale, UiMailboxInvalidation,
-    UiSnapshot, UiSummaryCursor, FRONTEND_ID, INTENT_EVENT, LINK_EVENT, LOCALE_EVENT,
+    UiSnapshot, UiSummaryCursor, FRONTEND_ID, INTENT_AVAILABLE_EVENT, LINK_EVENT, LOCALE_EVENT,
     MAILBOX_CHANGED_EVENT, PROXY_EVENT, STATE_EVENT,
 };
 use documents::{
@@ -321,9 +321,10 @@ pub fn run_with_launch_options(
                     .collect();
                 let _ = window.emit("maild://files-picked", selected);
             }
-            // 通知点击、Dock 再次打开都落到同一个主窗口（UX-SPEC §11）：聚焦即去 claim。
+            // 通知点击、Dock 再次打开都落到同一个主窗口（UX-SPEC §11）：聚焦只发无载荷唤醒信号，
+            // 由前端通过 `ui_claim_intent` 自主领取，Rust 绝不代为消费一次性意图。
             if matches!(event, WindowEvent::Focused(true)) && window.label() == "main" {
-                spawn_intent_claim(window.app_handle().clone(), for_focus.clone());
+                emit_intent_available(window.app_handle(), &for_focus);
             }
         })
         .build(tauri::generate_context!())?;
@@ -341,12 +342,13 @@ pub fn run_with_launch_options(
             }
         }
         // ADR-0044：Dock 点击、通知点击或菜单栏「写邮件 / 设置」经 NSWorkspace 重新打开已在运行的
-        // 主 app bundle 时，窗口可能早已在前台，`Focused(true)` 不会再触发；Reopen 统一带回窗口并领意图。
+        // 主 app bundle 时，窗口可能早已在前台，`Focused(true)` 不会再触发；Reopen 统一带回窗口并
+        // 发送无载荷唤醒信号，由前端通过 `ui_claim_intent` 自主领取。
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = &event {
             show_and_activate_main_window(handle);
             let bridge = handle.state::<AppState>().bridge.clone();
-            spawn_intent_claim(handle.clone(), bridge);
+            emit_intent_available(handle, &bridge);
         }
         if let tauri::RunEvent::Exit = event {
             // ADR-0046 最后一道防线：无论经哪条路走到这里，进程死前都已是 `Accessory`，
@@ -869,8 +871,9 @@ async fn sync_proxy_config_once(
     }
 }
 
-/// 连接快照单向推送：每次 `ViewState` 变化投影一次发给 webview；上线那一刻顺带 claim intent、
-/// 同步远程图片与翻译代理配置，并全量同步外部翻译插件清单。
+/// 连接快照单向推送：每次 `ViewState` 变化投影一次发给 webview；上线或收到 `frontend/intent`
+/// 推送时仅发无载荷唤醒信号 `maild://intent-available`（绝不在 Rust 侧消费一次性意图），并同步
+/// 远程图片与翻译代理配置及外部翻译插件清单。
 fn spawn_state_pump(
     app: tauri::AppHandle,
     bridge: Arc<Bridge>,
@@ -912,11 +915,13 @@ fn spawn_state_pump(
             if shutdown_began(&mut shutdown_seen, shutdown_requested) {
                 request_close_and_exit(&app, CloseTrigger::AgentStopping);
             }
-            if intent_woke(&mut seen_intent_epoch, intent_epoch) {
+            let wakeup =
+                decide_intent_wakeup(&mut seen_intent_epoch, intent_epoch, online, was_online);
+            if wakeup.show_window {
                 show_and_activate_main_window(&app);
-                spawn_intent_claim(app.clone(), bridge.clone());
-            } else if online && !was_online {
-                spawn_intent_claim(app.clone(), bridge.clone());
+            }
+            if wakeup.emit_available {
+                emit_intent_available_if_online(&app, true);
             }
             if online && !was_online {
                 let bridge = bridge.clone();
@@ -1090,70 +1095,138 @@ fn spawn_compat_check(bridge: Arc<Bridge>) {
     });
 }
 
-/// 单轮最多领取的意图数：连续点击菜单或通知时排空队列，又不会因异常的服务端死循环。
-const MAX_INTENTS_PER_CLAIM: usize = 16;
-
-/// 排空待领意图并按序推给 webview（ADR-0044）。聚焦、上线与 Reopen 可能同时触发，串行化保证
-/// 意图按入队顺序到达——最后一个点击决定最终页面。
-fn spawn_intent_claim(app: tauri::AppHandle, bridge: Arc<Bridge>) {
-    static CLAIMING: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    tauri::async_runtime::spawn(async move {
-        let _serial = CLAIMING
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await;
-        if bridge.snapshot().phase != "online" {
-            return;
-        }
-        drain_intents(
-            || bridge.claim_intent(),
-            |intent| {
-                if let Err(error) = app.emit(INTENT_EVENT, &intent) {
-                    eprintln!("[maild-ui] 推送导航意图失败: {error}");
-                }
-            },
-        )
-        .await;
-    });
+/// 状态泵针对意图相关信号的纯裁决结果（不消费一次性意图）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IntentWakeupDecision {
+    pub show_window: bool,
+    pub emit_available: bool,
 }
 
-/// 循环 claim 直到队列为空、出错（离线/被拒都不值得打断用户；原因已在桥里进 stderr）或达到
-/// 单轮上限。返回本轮推送的条数。
-pub async fn drain_intents<T, E, F, Fut>(mut claim: F, mut emit: impl FnMut(T)) -> usize
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Option<T>, E>>,
-{
-    let mut delivered = 0;
-    while delivered < MAX_INTENTS_PER_CLAIM {
-        match claim().await {
-            Ok(Some(intent)) => {
-                emit(intent);
-                delivered += 1;
-            }
-            Ok(None) | Err(_) => break,
+/// 根据快照状态决定是否拉回主窗口及是否向 webview 发送 `maild://intent-available` 唤醒信号。
+/// 关键不变量：本路径绝不调用 `claim_intent()`，所有一次性意图仅由前端经 `ui_claim_intent` 消费。
+pub(crate) fn decide_intent_wakeup(
+    seen_intent_epoch: &mut u64,
+    intent_epoch: u64,
+    online: bool,
+    was_online: bool,
+) -> IntentWakeupDecision {
+    if intent_woke(seen_intent_epoch, intent_epoch) {
+        IntentWakeupDecision {
+            show_window: true,
+            emit_available: online,
+        }
+    } else if online && !was_online {
+        IntentWakeupDecision {
+            show_window: false,
+            emit_available: true,
+        }
+    } else {
+        IntentWakeupDecision {
+            show_window: false,
+            emit_available: false,
         }
     }
-    delivered
+}
+
+/// 在线时发送无载荷唤醒信号 `maild://intent-available`；离线时跳过（上线沿与前端启动首拉会兜底）。
+/// 绝不消费 `FrontendBroker` 的一次性意图。
+pub(crate) fn notify_intent_available(
+    online: bool,
+    mut emit_wakeup: impl FnMut(&'static str),
+) -> bool {
+    if !online {
+        return false;
+    }
+    emit_wakeup(INTENT_AVAILABLE_EVENT);
+    true
+}
+
+fn emit_intent_available(app: &tauri::AppHandle, bridge: &Bridge) {
+    emit_intent_available_if_online(app, bridge.snapshot().phase == "online");
+}
+
+fn emit_intent_available_if_online(app: &tauri::AppHandle, online: bool) {
+    notify_intent_available(online, |event| {
+        if let Err(error) = app.emit(event, ()) {
+            eprintln!("[maild-ui] 推送意图唤醒信号失败: {error}");
+        }
+    });
 }
 
 #[cfg(test)]
 mod intent_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn draining_delivers_every_queued_intent_in_order() {
-        let queue = std::sync::Mutex::new(std::collections::VecDeque::from([1, 2, 3]));
-        let mut seen = Vec::new();
-        let delivered = drain_intents(
-            || {
-                let next = queue.lock().unwrap().pop_front();
-                async move { Ok::<_, ()>(next) }
-            },
-            |intent| seen.push(intent),
-        )
-        .await;
-        assert_eq!((delivered, seen), (3, vec![1, 2, 3]));
+    #[test]
+    fn wakeup_signals_never_consume_queued_intents_until_frontend_claims() {
+        let queue = std::sync::Mutex::new(std::collections::VecDeque::from([
+            "intent-1", "intent-2",
+        ]));
+        let mut emitted_events = Vec::new();
+        let mut seen_epoch = 0;
+
+        // Offline startup snapshot does not emit wakeup or consume intents.
+        assert_eq!(
+            decide_intent_wakeup(&mut seen_epoch, 0, false, false),
+            IntentWakeupDecision {
+                show_window: false,
+                emit_available: false,
+            }
+        );
+        assert!(!notify_intent_available(false, |event| emitted_events.push(event)));
+        assert_eq!(queue.lock().unwrap().len(), 2);
+
+        // Online transition emits payload-less wakeup without touching the queue.
+        let on_online = decide_intent_wakeup(&mut seen_epoch, 0, true, false);
+        assert_eq!(
+            on_online,
+            IntentWakeupDecision {
+                show_window: false,
+                emit_available: true,
+            }
+        );
+        assert!(notify_intent_available(on_online.emit_available, |event| {
+            emitted_events.push(event)
+        }));
+
+        // Steady online tick does not spuriously re-emit.
+        assert_eq!(
+            decide_intent_wakeup(&mut seen_epoch, 0, true, true),
+            IntentWakeupDecision {
+                show_window: false,
+                emit_available: false,
+            }
+        );
+
+        // New daemon intent push wakes window + emits wakeup without consuming.
+        let on_push = decide_intent_wakeup(&mut seen_epoch, 1, true, true);
+        assert_eq!(
+            on_push,
+            IntentWakeupDecision {
+                show_window: true,
+                emit_available: true,
+            }
+        );
+        assert!(notify_intent_available(on_push.emit_available, |event| {
+            emitted_events.push(event)
+        }));
+
+        // Window focus / macOS reopen emit wakeups without consuming.
+        assert!(notify_intent_available(true, |event| emitted_events.push(event)));
+
+        assert_eq!(
+            emitted_events,
+            vec![
+                INTENT_AVAILABLE_EVENT,
+                INTENT_AVAILABLE_EVENT,
+                INTENT_AVAILABLE_EVENT,
+            ]
+        );
+        // Every queued intent remains intact for the JS frontend (`ui_claim_intent`) to drain.
+        assert_eq!(
+            queue.lock().unwrap().iter().copied().collect::<Vec<_>>(),
+            vec!["intent-1", "intent-2"]
+        );
     }
 
     #[test]
@@ -1200,20 +1273,23 @@ mod intent_tests {
         assert!(seen);
     }
 
-    #[tokio::test]
-    async fn draining_is_bounded_and_stops_on_errors() {
-        let delivered = drain_intents(|| async { Ok::<_, ()>(Some(0)) }, |_| {}).await;
-        assert_eq!(delivered, MAX_INTENTS_PER_CLAIM);
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        let delivered = drain_intents(
-            || {
-                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                async { Err::<Option<u8>, _>("offline") }
-            },
-            |_| panic!("nothing to deliver"),
-        )
-        .await;
-        assert_eq!((delivered, calls.into_inner()), (0, 1));
+    #[test]
+    fn wakeup_emits_again_after_offline_reconnect() {
+        let mut seen_epoch = 1;
+        assert_eq!(
+            decide_intent_wakeup(&mut seen_epoch, 1, false, true),
+            IntentWakeupDecision {
+                show_window: false,
+                emit_available: false,
+            }
+        );
+        assert_eq!(
+            decide_intent_wakeup(&mut seen_epoch, 1, true, false),
+            IntentWakeupDecision {
+                show_window: false,
+                emit_available: true,
+            }
+        );
     }
 
     #[test]

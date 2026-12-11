@@ -295,6 +295,7 @@ export class MailboxController {
   } | null = null;
   private visibleRange = { start: 0, end: PAGE_SIZE };
   private readDwellTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingLocate: { account: string; uid: string; folder?: string } | null = null;
   private previousSearch: { scope: Scope; selection: UiSummary | null } | null =
     null;
   constructor(
@@ -364,6 +365,7 @@ export class MailboxController {
   }
   navigationGuard(){return this.navigationRequests.begin();}
   invalidateNavigation() {
+    this.pendingLocate = null;
     this.navigationRequests.invalidate();
     this.cancelReadDwell();
   }
@@ -431,6 +433,7 @@ export class MailboxController {
   }
   stop() {
     this.stopped = true;
+    this.pendingLocate = null;
     this.cancelBackgroundSyncs();
     this.invalidate();
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
@@ -440,10 +443,10 @@ export class MailboxController {
     this.invalidationTimer = null;
     this.reconcileTimer = null;
   }
-  private invalidate() {
+  private invalidate(invalidateNavigation = true) {
     this.cancelReadDwell();
     this.folderLoads.clear();
-    this.navigationRequests.invalidate();
+    if (invalidateNavigation) this.navigationRequests.invalidate();
     this.rowRequests.invalidate();
     this.detailRequests.invalidate();
     this.threadRequests.invalidate();
@@ -476,7 +479,9 @@ export class MailboxController {
       this.cancelBackgroundSyncs();
       this.lastInvalidationRev = 0;
     }
-    if (snapshot.phase !== "online" || reconnect) this.invalidate();
+    if (snapshot.phase !== "online" || reconnect) {
+      this.invalidate(snapshot.phase !== "online" || before.phase === "online");
+    }
     this.patch({ snapshot });
     if (snapshot.phase === "online") {
       this.scheduleReconcileFallback();
@@ -487,6 +492,11 @@ export class MailboxController {
           this.refreshTimer = null;
           void this.refreshVisibleWindow(true);
         }, 250);
+      }
+      if (!this.stopped && this.pendingLocate) {
+        const pending = this.pendingLocate;
+        this.pendingLocate = null;
+        void this.locate(pending.account, pending.uid, pending.folder);
       }
     } else if (this.reconcileTimer) {
       clearTimeout(this.reconcileTimer);
@@ -614,6 +624,7 @@ export class MailboxController {
     if (current() && !this.stopped) this.patch({ loadingFolders: false });
   }
   selectAccount(account: string) {
+    this.pendingLocate = null;
     if (!this.state.snapshot.accounts.some((a) => a.account === account))
       return;
     const choose = () => {
@@ -660,6 +671,7 @@ export class MailboxController {
     });
   }
   private changeScope(scope: Scope) {
+    this.pendingLocate = null;
     this.context++;
     this.rowRequests.invalidate();
     this.remoteRequests.invalidate();
@@ -732,6 +744,7 @@ export class MailboxController {
     row: UiSummary,
     { preserveThread = false, markRead = false } = {},
   ) {
+    this.pendingLocate = null;
     const key = messageKey(row);
     if (markRead || !this.state.selected || key !== messageKey(this.state.selected))
       this.cancelReadDwell();
@@ -877,6 +890,12 @@ export class MailboxController {
     this.updateSeen(key, true);
   }
   async locate(account: string, uid: string, folder?: string) {
+    if (this.stopped) return;
+    if (this.state.snapshot.phase !== "online") {
+      this.pendingLocate = { account, uid, folder };
+      return;
+    }
+    this.pendingLocate = null;
     if (!folder) {
       this.selectAccount(account);
       this.patch({
@@ -1462,6 +1481,7 @@ export class MailboxController {
   }
   /** 打开一封服务器历史邮件：先拉回本地库，再原位渲染（HTML 走同一条隔离文档通道）。 */
   openRemote(row: UiSummary) {
+    this.pendingLocate = null;
     const key = messageKey(row);
     if (this.state.remote.fetched.includes(key)) {
       this.openRow(row, { markRead: true });

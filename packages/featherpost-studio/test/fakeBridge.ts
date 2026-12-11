@@ -89,6 +89,8 @@ export class FakeBridge implements MailBridge {
   policyPatches: UiReadingPolicyPatch[] = [];
   /** ADR-0048：缺省不提供，与没有语言偏好通道的壳一致；需要的用例挂一个 `FakeLocale`。 */
   locale?: LocaleBridge;
+  /** P0-PR2：可选主动领取导航意图，供冷启动排空测试挂接。 */
+  claimIntent?: () => Promise<OpenIntent | null>;
 
   async snapshot() {
     return online;
