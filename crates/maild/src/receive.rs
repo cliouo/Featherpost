@@ -37,8 +37,8 @@ use crate::account_catalog::AuthMethod;
 use crate::config::Merge;
 use crate::credential::SecretBuffer;
 use crate::events::{
-    AccountDetailCode, AccountState, AccountStateInfo, AccountStateKind, FilterDecision,
-    MailFiltered, MailMessage, MailReceived, MessageSummary,
+    emit_mailbox_changed, AccountDetailCode, AccountState, AccountStateInfo, AccountStateKind,
+    FilterDecision, MailFiltered, MailMessage, MailReceived, MessageSummary,
 };
 use crate::folders::{self, FolderRole};
 use crate::mime;
@@ -2301,6 +2301,15 @@ async fn run_server_search(
     Ok(out)
 }
 
+fn emit_folder_mailbox_changed(ctx: &Context, account: &str, folder: &str) {
+    emit_mailbox_changed(
+        ctx,
+        "folder",
+        (!account.is_empty()).then(|| account.to_string()),
+        (!folder.is_empty()).then(|| folder.to_string()),
+    );
+}
+
 /// 与服务器对账标记位，并发现已被其他客户端 `EXPUNGE` 的消息。
 ///
 /// - 非 CONDSTORE 或首次对账（无 `stored_modseq`）：`UID FETCH 1:* (UID FLAGS)` 全量对账标记与存在性；
@@ -2381,6 +2390,7 @@ async fn reconcile_folder_flags(
                             "[maild/receive] 账户 {account}: 文件夹 {} QRESYNC 对账 更新 {} / 移除 {} / 保护 {}",
                             target.display_name, flag_outcome.updated, removed, protected
                         );
+                        emit_folder_mailbox_changed(ctx, account, &target.name);
                     }
                     return Ok(());
                 }
@@ -2444,8 +2454,10 @@ async fn reconcile_folder_flags(
     let mut outcome = store
         .reconcile_flags(folder_id, &observed, full, protect_after)
         .map_err(store_stage("对账写回失败"))?;
+    let flags_mutated = outcome.updated > 0 || outcome.removed > 0;
+    let mut expunge_emitted = false;
     if !full {
-        let expunge_outcome = reconcile_condstore_expunged(
+        match reconcile_condstore_expunged(
             session,
             target,
             folder_id,
@@ -2455,9 +2467,20 @@ async fn reconcile_folder_flags(
             activity,
             receive,
         )
-        .await?;
-        outcome.removed += expunge_outcome.removed;
-        outcome.protected += expunge_outcome.protected;
+        .await
+        {
+            Ok(expunge_outcome) => {
+                expunge_emitted = expunge_outcome.removed > 0;
+                outcome.removed += expunge_outcome.removed;
+                outcome.protected += expunge_outcome.protected;
+            }
+            Err(error) => {
+                if flags_mutated {
+                    emit_folder_mailbox_changed(ctx, account, &target.name);
+                }
+                return Err(error);
+            }
+        }
     }
     store
         .set_folder_modseq(folder_id, server_modseq)
@@ -2467,6 +2490,9 @@ async fn reconcile_folder_flags(
             "[maild/receive] 账户 {account}: 文件夹 {} 对账 更新 {} / 移除 {} / 保护 {}",
             target.display_name, outcome.updated, outcome.removed, outcome.protected
         );
+        if !expunge_emitted {
+            emit_folder_mailbox_changed(ctx, account, &target.name);
+        }
     }
     Ok(())
 }
@@ -2476,9 +2502,9 @@ async fn reconcile_folder_flags(
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_condstore_expunged(
     session: &mut async_imap::Session<Conn>,
-    _target: &SyncTarget,
+    target: &SyncTarget,
     folder_id: i64,
-    _account: &str,
+    account: &str,
     ctx: &Context,
     protect_after: u64,
     activity: &IoActivity,
@@ -2499,9 +2525,13 @@ async fn reconcile_condstore_expunged(
         let returned = fetch_uid_list(session, chunk, activity, receive).await?;
         present_uids.extend(returned);
     }
-    store
+    let outcome = store
         .reconcile_expunged_uids(folder_id, &local_uids, &present_uids, protect_after)
-        .map_err(store_stage("清理远端 EXPUNGE 失败"))
+        .map_err(store_stage("清理远端 EXPUNGE 失败"))?;
+    if outcome.removed > 0 {
+        emit_folder_mailbox_changed(ctx, account, &target.name);
+    }
+    Ok(outcome)
 }
 
 /// QRESYNC `UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE <modseq> VANISHED)`。
@@ -5562,10 +5592,14 @@ async fn fetch_oversized_and_deliver(
                     }
                 }
             } else if let Some(store) = store_of(ctx) {
-                if let Err(error) = store.insert_message(&message) {
-                    crate::diag_log::emit_line(&format!(
-                        "[maild/receive] 账户 {account}: 次级文件夹选择性落库失败: {error}"
-                    ));
+                match store.insert_message(&message) {
+                    Ok(true) => emit_folder_mailbox_changed(ctx, account, &target.name),
+                    Ok(false) => {}
+                    Err(error) => {
+                        crate::diag_log::emit_line(&format!(
+                            "[maild/receive] 账户 {account}: 次级文件夹选择性落库失败: {error}"
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -5589,6 +5623,35 @@ async fn fetch_oversized_and_deliver(
         }
         SelectiveAttempt::Fatal(error) => Err(error),
     }
+}
+
+fn flush_silent_batch(
+    ctx: &Context,
+    account: &str,
+    folder: &str,
+    batch: &mut Vec<MailMessage>,
+) -> usize {
+    if batch.is_empty() {
+        return 0;
+    }
+    let mut inserted = 0;
+    if let Some(store) = store_of(ctx) {
+        match store.insert_messages_batch(batch) {
+            Ok(count) => {
+                inserted = count;
+                if inserted > 0 {
+                    emit_folder_mailbox_changed(ctx, account, folder);
+                }
+            }
+            Err(error) => {
+                crate::diag_log::emit_line(&format!(
+                    "[maild/receive] 账户 {account}: 静默批量落库失败: {error}"
+                ));
+            }
+        }
+    }
+    batch.clear();
+    inserted
 }
 
 /// 抓一组 UID 的完整报文并逐封投递。报文以流的形式逐封解析，同一时刻只有一封驻留内存。
@@ -5623,30 +5686,17 @@ async fn fetch_and_deliver(
     let guard = parse_guard_of(ctx);
     let now = now_unix();
     let mut silent_batch: Vec<MailMessage> = Vec::new();
-    let flush_silent_batch = |batch: &mut Vec<MailMessage>| {
-        if batch.is_empty() {
-            return;
-        }
-        if let Some(store) = store_of(ctx) {
-            if let Err(error) = store.insert_messages_batch(batch) {
-                crate::diag_log::emit_line(&format!(
-                    "[maild/receive] 账户 {account}: 静默批量落库失败: {error}"
-                ));
-            }
-        }
-        batch.clear();
-    };
     while let Some(fetch) = match with_inactivity_timeout(activity, receive, data_timeout, fetches.next()).await {
         Ok(item) => item,
         Err(abort) => {
-            flush_silent_batch(&mut silent_batch);
+            flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
             return Err(fixed(AccountDetailCode::SyncFailed, "FETCH 流超时")(abort));
         }
     } {
         let fetch = match fetch {
             Ok(fetch) => fetch,
             Err(error) => {
-                flush_silent_batch(&mut silent_batch);
+                flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
                 return Err(sync_stage("FETCH 流出错")(error));
             }
         };
@@ -5680,7 +5730,7 @@ async fn fetch_and_deliver(
         apply_flags(&mut message, &fetch);
 
         if target.is_primary && uid >= notify_from {
-            flush_silent_batch(&mut silent_batch);
+            flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
             // `mail/received` waterfall 过滤链：绝不跨 `.await` 持有 SQLite 写事务（P1-10）。
             let decision = ctx
                 .waterfall::<MailReceived, _>(message.clone(), |_m| {
@@ -5721,11 +5771,11 @@ async fn fetch_and_deliver(
             }
             silent_batch.push(message);
             if silent_batch.len() >= SILENT_INSERT_BATCH_SIZE {
-                flush_silent_batch(&mut silent_batch);
+                flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
             }
         }
     }
-    flush_silent_batch(&mut silent_batch);
+    flush_silent_batch(ctx, account, &target.name, &mut silent_batch);
     Ok(())
 }
 
@@ -7361,5 +7411,508 @@ mod tests {
             );
             server_task.abort();
         }
+    }
+
+    async fn mock_imap_session<F, Fut>(
+        responder: F,
+    ) -> (
+        async_imap::Session<Conn>,
+        Arc<IoActivity>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(responder(server_io));
+        let activity = IoActivity::new();
+        let conn: Conn = Box::new(ActivityIo {
+            inner: Box::new(client_io),
+            activity: Arc::clone(&activity),
+        });
+        let client = Client::new(conn);
+        let session = client
+            .login("u", "p")
+            .await
+            .map_err(|(e, _)| e)
+            .expect("mock login succeeds");
+        (session, activity, server_task)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reconcile_folder_flags_emits_mailbox_changed_only_on_actual_mutations() {
+        use crate::events::{MailboxChanged, MailboxChangedEvent};
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        ctx.provide::<Store>(Arc::clone(&store));
+        let folder_id = store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        for uid in ["1", "2"] {
+            store
+                .insert_message(&MailMessage {
+                    account: "acc".into(),
+                    folder: "INBOX".into(),
+                    uid: uid.into(),
+                    seen: false,
+                    ..MailMessage::default()
+                })
+                .unwrap();
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<MailboxChangedEvent>::new()));
+        let events_clone = Arc::clone(&events);
+        let _listener = ctx.on_emit::<MailboxChanged>(move |event| {
+            events_clone.lock().unwrap().push(event);
+        });
+
+        let pass = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_pass = Arc::clone(&pass);
+        let (mut session, activity, server_task) = mock_imap_session(move |stream| async move {
+            let (r, mut w) = tokio::io::split(stream);
+            let mut lines = tokio::io::BufReader::new(r).lines();
+            w.write_all(b"* OK ready\r\n").await.unwrap();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                let (Some(tag), Some(cmd)) = (parts.first(), parts.get(1)) else {
+                    continue;
+                };
+                match cmd.to_ascii_uppercase().as_str() {
+                    "LOGIN" => {
+                        w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "UID" => {
+                        let step = server_pass.fetch_add(1, Ordering::SeqCst);
+                        match step {
+                            // Pass 0: identical flags -> no-op.
+                            0 => {
+                                w.write_all(
+                                    format!(
+                                        "* 1 FETCH (UID 1 FLAGS ())\r\n\
+                                         * 2 FETCH (UID 2 FLAGS ())\r\n\
+                                         {tag} OK FETCH\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            // Pass 1: UID 1 becomes \Seen -> updated == 1.
+                            1 => {
+                                w.write_all(
+                                    format!(
+                                        "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n\
+                                         * 2 FETCH (UID 2 FLAGS ())\r\n\
+                                         {tag} OK FETCH\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            // Pass 2: identical flags again -> no-op.
+                            2 => {
+                                w.write_all(
+                                    format!(
+                                        "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n\
+                                         * 2 FETCH (UID 2 FLAGS ())\r\n\
+                                         {tag} OK FETCH\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            // Pass 3: UID 2 missing from server -> removed == 1.
+                            3 => {
+                                w.write_all(
+                                    format!(
+                                        "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n\
+                                         {tag} OK FETCH\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            // Pass 4: QRESYNC CHANGEDSINCE VANISHED with no changes -> no-op.
+                            4 => {
+                                w.write_all(format!("{tag} OK FETCH\r\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                            // Pass 5: QRESYNC VANISHED 3 -> removed == 1.
+                            5 => {
+                                w.write_all(
+                                    format!("* VANISHED 3\r\n{tag} OK FETCH\r\n").as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            _ => {
+                                w.write_all(format!("{tag} OK\r\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    _ => {
+                        w.write_all(format!("{tag} OK\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        })
+        .await;
+
+        let target = SyncTarget {
+            name: "INBOX".into(),
+            display_name: "INBOX".into(),
+            role: Some(FolderRole::Inbox),
+            folder_id: Some(folder_id),
+            is_primary: true,
+        };
+        let receive = Receive::new("acc");
+        let selected: Selected = Some(SelectedMailbox {
+            name: "INBOX".into(),
+            uid_validity: 1,
+            highest_modseq: None,
+            exists: 2,
+            uid_next: Some(3),
+        });
+        let plain_caps = ServerCapabilities::default();
+
+        // Pass 0: no-op full reconcile -> 0 events.
+        reconcile_folder_flags(
+            &mut session,
+            &target,
+            folder_id,
+            "acc",
+            &ctx,
+            &selected,
+            plain_caps,
+            &activity,
+            &receive,
+        )
+        .await
+        .unwrap();
+        assert!(events.lock().unwrap().is_empty());
+
+        // Pass 1: flag mutated -> 1 folder event.
+        reconcile_folder_flags(
+            &mut session,
+            &target,
+            folder_id,
+            "acc",
+            &ctx,
+            &selected,
+            plain_caps,
+            &activity,
+            &receive,
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].scope, "folder");
+            assert_eq!(recorded[0].account.as_deref(), Some("acc"));
+            assert_eq!(recorded[0].folder.as_deref(), Some("INBOX"));
+        }
+
+        // Pass 2: identical repeat -> still 1 event.
+        reconcile_folder_flags(
+            &mut session,
+            &target,
+            folder_id,
+            "acc",
+            &ctx,
+            &selected,
+            plain_caps,
+            &activity,
+            &receive,
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.lock().unwrap().len(), 1);
+
+        // Pass 3: full reconcile removes UID 2 -> 2 events.
+        reconcile_folder_flags(
+            &mut session,
+            &target,
+            folder_id,
+            "acc",
+            &ctx,
+            &selected,
+            plain_caps,
+            &activity,
+            &receive,
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[1].scope, "folder");
+            assert_eq!(recorded[1].account.as_deref(), Some("acc"));
+            assert_eq!(recorded[1].folder.as_deref(), Some("INBOX"));
+        }
+
+        // Seed UID 3 for QRESYNC tests.
+        store
+            .insert_message(&MailMessage {
+                account: "acc".into(),
+                folder: "INBOX".into(),
+                uid: "3".into(),
+                seen: false,
+                ..MailMessage::default()
+            })
+            .unwrap();
+        store.set_folder_modseq(folder_id, Some(10)).unwrap();
+        let qresync_caps = ServerCapabilities {
+            condstore: true,
+            qresync: true,
+            ..ServerCapabilities::default()
+        };
+        let qresync_selected_11: Selected = Some(SelectedMailbox {
+            name: "INBOX".into(),
+            uid_validity: 1,
+            highest_modseq: Some(11),
+            exists: 2,
+            uid_next: Some(4),
+        });
+
+        // Pass 4: QRESYNC no-op -> still 2 events.
+        reconcile_folder_flags(
+            &mut session,
+            &target,
+            folder_id,
+            "acc",
+            &ctx,
+            &qresync_selected_11,
+            qresync_caps,
+            &activity,
+            &receive,
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.lock().unwrap().len(), 2);
+
+        // Pass 5: QRESYNC VANISHED 3 -> 3 events.
+        let qresync_selected_12: Selected = Some(SelectedMailbox {
+            name: "INBOX".into(),
+            uid_validity: 1,
+            highest_modseq: Some(12),
+            exists: 1,
+            uid_next: Some(4),
+        });
+        reconcile_folder_flags(
+            &mut session,
+            &target,
+            folder_id,
+            "acc",
+            &ctx,
+            &qresync_selected_12,
+            qresync_caps,
+            &activity,
+            &receive,
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            assert_eq!(recorded[2].scope, "folder");
+            assert_eq!(recorded[2].account.as_deref(), Some("acc"));
+            assert_eq!(recorded[2].folder.as_deref(), Some("INBOX"));
+        }
+
+        drop(session);
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reconcile_condstore_expunged_emits_mailbox_changed_only_when_rows_removed() {
+        use crate::events::{MailboxChanged, MailboxChangedEvent};
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        ctx.provide::<Store>(Arc::clone(&store));
+        let folder_id = store
+            .upsert_folder("acc", "Archive", "Archive", Some(FolderRole::Archive))
+            .unwrap();
+        for uid in ["10", "20"] {
+            store
+                .insert_message(&MailMessage {
+                    account: "acc".into(),
+                    folder: "Archive".into(),
+                    uid: uid.into(),
+                    ..MailMessage::default()
+                })
+                .unwrap();
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<MailboxChangedEvent>::new()));
+        let events_clone = Arc::clone(&events);
+        let _listener = ctx.on_emit::<MailboxChanged>(move |event| {
+            events_clone.lock().unwrap().push(event);
+        });
+
+        let pass = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_pass = Arc::clone(&pass);
+        let (mut session, activity, server_task) = mock_imap_session(move |stream| async move {
+            let (r, mut w) = tokio::io::split(stream);
+            let mut lines = tokio::io::BufReader::new(r).lines();
+            w.write_all(b"* OK ready\r\n").await.unwrap();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                let (Some(tag), Some(cmd)) = (parts.first(), parts.get(1)) else {
+                    continue;
+                };
+                match cmd.to_ascii_uppercase().as_str() {
+                    "LOGIN" => {
+                        w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "UID" => {
+                        let step = server_pass.fetch_add(1, Ordering::SeqCst);
+                        if step == 0 {
+                            // Both UIDs still present -> removed == 0.
+                            w.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 10)\r\n\
+                                     * 2 FETCH (UID 20)\r\n\
+                                     {tag} OK FETCH\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            // UID 20 expunged -> removed == 1.
+                            w.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 10)\r\n\
+                                     {tag} OK FETCH\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    _ => {
+                        w.write_all(format!("{tag} OK\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        })
+        .await;
+
+        let target = SyncTarget {
+            name: "Archive".into(),
+            display_name: "Archive".into(),
+            role: Some(FolderRole::Archive),
+            folder_id: Some(folder_id),
+            is_primary: false,
+        };
+        let receive = Receive::new("acc");
+        let protect_after = now_unix().saturating_sub(RECONCILE_SKIP_SECS);
+
+        // Pass 0: removed == 0 -> emits nothing.
+        let outcome = reconcile_condstore_expunged(
+            &mut session,
+            &target,
+            folder_id,
+            "acc",
+            &ctx,
+            protect_after,
+            &activity,
+            &receive,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.removed, 0);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Pass 1: removed == 1 -> emits 1 folder event.
+        let outcome = reconcile_condstore_expunged(
+            &mut session,
+            &target,
+            folder_id,
+            "acc",
+            &ctx,
+            protect_after,
+            &activity,
+            &receive,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.removed, 1);
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].scope, "folder");
+            assert_eq!(recorded[0].account.as_deref(), Some("acc"));
+            assert_eq!(recorded[0].folder.as_deref(), Some("Archive"));
+        }
+
+        drop(session);
+        server_task.abort();
+    }
+
+    #[test]
+    fn flush_silent_batch_emits_mailbox_changed_only_when_rows_inserted() {
+        use crate::events::{MailboxChanged, MailboxChangedEvent};
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        let events = Arc::new(Mutex::new(Vec::<MailboxChangedEvent>::new()));
+        let events_clone = Arc::clone(&events);
+        let _listener = ctx.on_emit::<MailboxChanged>(move |event| {
+            events_clone.lock().unwrap().push(event);
+        });
+
+        // 1. Empty batch -> 0 inserted, 0 events.
+        let mut batch = Vec::new();
+        assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", &mut batch), 0);
+        assert!(events.lock().unwrap().is_empty());
+
+        // 2. Fresh messages -> inserted == 2, emits 1 folder event and clears batch.
+        let mk = |uid: &str| MailMessage {
+            account: "acc".into(),
+            folder: "Sent".into(),
+            uid: uid.into(),
+            subject: format!("msg {uid}"),
+            ..MailMessage::default()
+        };
+        batch.push(mk("101"));
+        batch.push(mk("102"));
+        assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", &mut batch), 2);
+        assert!(batch.is_empty());
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].scope, "folder");
+            assert_eq!(recorded[0].account.as_deref(), Some("acc"));
+            assert_eq!(recorded[0].folder.as_deref(), Some("Sent"));
+        }
+
+        // 3. All duplicates -> inserted == 0, emits nothing and clears batch.
+        batch.push(mk("101"));
+        batch.push(mk("102"));
+        assert_eq!(flush_silent_batch(&ctx, "acc", "Sent", &mut batch), 0);
+        assert!(batch.is_empty());
+        assert_eq!(events.lock().unwrap().len(), 1);
     }
 }

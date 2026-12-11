@@ -42,7 +42,7 @@ use crate::probe::{
     probe_incoming_with_proxy, probe_outgoing_with_proxy, IncomingProbe, OutgoingProbe,
     ProbeOutcome, ProbeStage,
 };
-use crate::events::AccountDetailCode;
+use crate::events::{emit_mailbox_changed, AccountDetailCode};
 use crate::receive::{
     spawn_managed_receive_async, AsyncSecretFetcher, Receive, ReceiveConfig, ReceiveError,
     ReceivePlugin,
@@ -2300,8 +2300,9 @@ impl AccountManager {
             return Err(error);
         }
 
-        // 5. 全部提交成功后永久消费 grant 句柄。
+        // 5. 全部提交成功后永久消费 grant 句柄并广播全局信箱失效。
         claimed.consume();
+        emit_mailbox_changed(&self.ctx, "all", None, None);
         let active = profile.enabled;
         Ok((profile, active))
     }
@@ -2734,6 +2735,7 @@ impl AccountManager {
             self.delete_credentials_best_effort(&staged).await;
             return Err(error);
         }
+        emit_mailbox_changed(&self.ctx, "all", None, None);
         let active = profile.enabled;
         Ok((profile, active))
     }
@@ -3148,6 +3150,8 @@ impl AccountManager {
             self.accounts.remove(id);
         }
 
+        emit_mailbox_changed(&self.ctx, "all", None, None);
+
         Ok(self
             .profiles_view_async(true)
             .await
@@ -3375,14 +3379,20 @@ impl AccountManager {
         // 目录发布后清理，避免发布失败时先丢地址。Store 未装配意味着本进程
         // 不存在地址层数据（精简测试上下文兼容）。
         if let Some(store) = self.ctx.get::<crate::store::Store>() {
-            let removed = store
-                .delete_addresses_for_account(id)
-                .map_err(|error| ManagerError::Internal(format!("账户地址清理失败: {error}")))?;
+            let removed = match store.delete_addresses_for_account(id) {
+                Ok(removed) => removed,
+                Err(error) => {
+                    emit_mailbox_changed(&self.ctx, "all", None, None);
+                    return Err(ManagerError::Internal(format!("账户地址清理失败: {error}")));
+                }
+            };
             eprintln!(
                 "[maild/accounts] 账户地址清理 account={} removed={removed}",
                 id
             );
         }
+
+        emit_mailbox_changed(&self.ctx, "all", None, None);
 
         Ok(RemoveOutcome {
             archived: true,
@@ -4500,5 +4510,170 @@ mod tests {
             }
             ctx.dispose().await;
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_lifecycle_mutations_emit_mailbox_changed_only_on_state_change() {
+        use crate::events::{MailboxChanged, MailboxChangedEvent};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let catalog_path = config_dir.join("accounts.toml");
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::new(Store::open("").unwrap()));
+
+        // Register a mock delegated transport provider so create_account probe & runtime mount succeed hermetically.
+        let registry = crate::provider::ProviderRegistry::new();
+        let (output, mut frames) = tokio::sync::mpsc::channel(16);
+        let endpoint = Arc::new(crate::provider::ProviderEndpoint::new(
+            "org.example.lifecycle".into(),
+            output,
+            crate::provider::SessionCallState::new(),
+        ));
+        registry.register(Arc::clone(&endpoint));
+        ctx.provide::<crate::provider::ProviderRegistry>(registry);
+
+        let responder = tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                let value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                let id = value["id"].to_string();
+                let method = value["method"].as_str().unwrap_or_default();
+                let payload = match method {
+                    "transport/probe" => serde_json::json!({
+                        "stage": "provider",
+                        "ok": true,
+                        "detail": ""
+                    }),
+                    "transport/receive" => serde_json::json!({ "messages": [] }),
+                    _ => serde_json::json!({}),
+                };
+                let _ = endpoint.calls().route(
+                    id.trim_matches('"'),
+                    crate::provider::ProviderReply::Ok(payload),
+                );
+            }
+        });
+
+        let accounts = Arc::new(Accounts::with_entries(Vec::new()));
+        let cred_store: Arc<dyn CredentialStore> =
+            Arc::new(crate::credential::MemoryCredentialStore::default());
+        let manager = AccountManager::start_with_store_and_oauth(
+            &ctx,
+            ManagedAccountsOptions { catalog_path },
+            AccountCatalog::empty(),
+            accounts.clone(),
+            Vec::new(),
+            cred_store,
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+        )
+        .expect("AccountManager starts");
+
+        let events = Arc::new(Mutex::new(Vec::<MailboxChangedEvent>::new()));
+        let events_clone = Arc::clone(&events);
+        let _listener = ctx.on_emit::<MailboxChanged>(move |event| {
+            events_clone.lock().unwrap().push(event);
+        });
+
+        // 1. create_account emits scope = "all".
+        let (profile, active) = manager
+            .create_account(
+                AccountDraft {
+                    display_name: "Lifecycle".into(),
+                    address: "lifecycle@example.test".into(),
+                    incoming: IncomingSettings::Plugin {
+                        provider: "org.example.lifecycle".into(),
+                        poll_secs: 60,
+                    },
+                    outgoing: None,
+                },
+                AccountCredentials::default(),
+            )
+            .await
+            .expect("create_account succeeds");
+        assert!(active);
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].scope, "all");
+            assert_eq!(recorded[0].account, None);
+            assert_eq!(recorded[0].folder, None);
+        }
+
+        // 2. No-op set_account_enabled(true) emits nothing.
+        let view = manager
+            .set_account_enabled(&profile.id, profile.revision, true)
+            .await
+            .expect("no-op enable succeeds");
+        assert_eq!(view.revision, profile.revision);
+        assert_eq!(events.lock().unwrap().len(), 1);
+
+        // 3. Toggling enabled -> disabled emits scope = "all".
+        let disabled = manager
+            .set_account_enabled(&profile.id, view.revision, false)
+            .await
+            .expect("disable succeeds");
+        assert!(!disabled.enabled);
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[1].scope, "all");
+            assert_eq!(recorded[1].account, None);
+            assert_eq!(recorded[1].folder, None);
+            assert!(recorded[1].rev > recorded[0].rev);
+        }
+
+        // 4. No-op set_account_enabled(false) emits nothing.
+        let still_disabled = manager
+            .set_account_enabled(&profile.id, disabled.revision, false)
+            .await
+            .expect("no-op disable succeeds");
+        assert_eq!(still_disabled.revision, disabled.revision);
+        assert_eq!(events.lock().unwrap().len(), 2);
+
+        // 5. Toggling disabled -> enabled emits scope = "all".
+        let reenabled = manager
+            .set_account_enabled(&profile.id, still_disabled.revision, true)
+            .await
+            .expect("re-enable succeeds");
+        assert!(reenabled.enabled);
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            assert_eq!(recorded[2].scope, "all");
+            assert_eq!(recorded[2].account, None);
+            assert_eq!(recorded[2].folder, None);
+        }
+
+        // 6. remove_account emits scope = "all".
+        let outcome = manager
+            .remove_account(&profile.id, reenabled.revision)
+            .await
+            .expect("remove succeeds");
+        assert!(outcome.archived);
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 4);
+            assert_eq!(recorded[3].scope, "all");
+            assert_eq!(recorded[3].account, None);
+            assert_eq!(recorded[3].folder, None);
+        }
+
+        // 7. Removing an already-removed account returns NotFound and emits nothing.
+        let err = manager
+            .remove_account(&profile.id, reenabled.revision)
+            .await
+            .expect_err("second remove returns NotFound");
+        assert!(matches!(err, ManagerError::NotFound));
+        assert_eq!(events.lock().unwrap().len(), 4);
+
+        ctx.dispose().await;
+        responder.abort();
     }
 }

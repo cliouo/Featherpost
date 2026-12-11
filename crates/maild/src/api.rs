@@ -36,10 +36,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::accounts::Accounts;
 use crate::events::{
-    AccountDetailCode, AccountState, AccountStateInfo, AgentLifecycleEvents, DraftStateChanged,
-    DraftStateEvent, FrontendIntentQueued, LocalePreferenceChanged, MailFiltered, MailMessage,
-    MailboxChanged, MailboxChangedEvent, ProxyPreferenceChanged, ProxyPreferenceEvent,
-    SummaryCursor, TranslationProvidersChanged,
+    emit_mailbox_changed, next_mailbox_rev, AccountDetailCode, AccountState, AccountStateInfo,
+    AgentLifecycleEvents, DraftStateChanged, DraftStateEvent, FrontendIntentQueued,
+    LocalePreferenceChanged, MailFiltered, MailMessage, MailboxChanged, MailboxChangedEvent,
+    ProxyPreferenceChanged, ProxyPreferenceEvent, RulesSettingsChanged, SummaryCursor,
+    TranslationProvidersChanged,
 };
 use crate::frontend::is_builtin_frontend;
 use crate::loader::plugin_config;
@@ -68,27 +69,6 @@ const MAX_PUSH_TEXT_BYTES: usize = 8 * 1024;
 /// 控制道单会话合并的 `mailbox/changed` 范围条目上限；超过即折叠为 `scope = "all"`，内存 O(1)。
 const MAX_COALESCED_MAILBOX_SCOPES: usize = 16;
 const MAX_QUERY_ACCOUNTS: usize = 256;
-
-static MAILBOX_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_mailbox_rev() -> u64 {
-    MAILBOX_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-fn emit_mailbox_changed(
-    ctx: &Context,
-    scope: &str,
-    account: Option<String>,
-    folder: Option<String>,
-) {
-    let rev = next_mailbox_rev();
-    ctx.emit::<MailboxChanged>(MailboxChangedEvent {
-        scope: scope.to_string(),
-        account,
-        folder,
-        rev,
-    });
-}
 /// 单条流式连接允许并发在途的白名单慢网络 RPC 上限。
 const MAX_INFLIGHT_LONG_TASKS: usize = 32;
 const OUTPUT_QUEUE_CAPACITY: usize = 32;
@@ -5562,6 +5542,7 @@ async fn set_settings(ctx: &Context, params: &Value) -> HandlerResult {
     };
     let patch: RulesPatch = serde_json::from_value(rules.clone())
         .map_err(|error| invalid_params(&format!("rules 设置无效: {error}")))?;
+    let before = settings.snapshot();
     if persist && !settings.is_persisted() {
         let path = ctx
             .get::<crate::rules::RulesStatePath>()
@@ -5576,6 +5557,11 @@ async fn set_settings(ctx: &Context, params: &Value) -> HandlerResult {
             .map_err(rules_patch_error)?;
     }
     let next = settings.try_patch(&patch).map_err(rules_patch_error)?;
+    if before.show_sensitive != next.show_sensitive
+        || before.muted_accounts != next.muted_accounts
+    {
+        ctx.emit::<RulesSettingsChanged>(());
+    }
     Ok(json!({ "rules": next, "persisted": settings.is_persisted() }))
 }
 
@@ -7871,6 +7857,141 @@ mod tests {
             })
             .expect("runtime rule should decide");
         assert_eq!(route.channel, "silent", "patch immediately affects routing");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn set_settings_emits_rules_settings_changed_only_on_sensitive_or_muted_changes() {
+        let ctx = Context::new();
+        mount_rules(&ctx);
+
+        let rules_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rules_events_clone = Arc::clone(&rules_events);
+        let _rules_listener = ctx.on_emit::<RulesSettingsChanged>(move |()| {
+            rules_events_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let mailbox_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mailbox_events_clone = Arc::clone(&mailbox_events);
+        let _mailbox_listener = ctx.on_emit::<MailboxChanged>(move |_| {
+            mailbox_events_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        // 1. Unrelated fields must not emit either event.
+        let response = dispatch(
+            &ctx,
+            &request(
+                "setSettings",
+                json!({
+                    "rules": {
+                        "silent_keywords": ["promo"],
+                        "notify_new_mail": false
+                    }
+                }),
+                json!(1),
+            ),
+        )
+        .await;
+        assert!(response.result.is_some());
+        assert_eq!(rules_events.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mailbox_events.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Patching show_sensitive to its already-effective default (true) is a no-op.
+        let response = dispatch(
+            &ctx,
+            &request(
+                "setSettings",
+                json!({ "rules": { "show_sensitive": true } }),
+                json!(2),
+            ),
+        )
+        .await;
+        assert!(response.result.is_some());
+        assert_eq!(rules_events.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mailbox_events.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. Changing show_sensitive emits RulesSettingsChanged, never MailboxChanged.
+        let response = dispatch(
+            &ctx,
+            &request(
+                "setSettings",
+                json!({ "rules": { "show_sensitive": false } }),
+                json!(3),
+            ),
+        )
+        .await;
+        assert!(response.result.is_some());
+        assert_eq!(rules_events.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(mailbox_events.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 4. Re-applying identical show_sensitive emits nothing.
+        let response = dispatch(
+            &ctx,
+            &request(
+                "setSettings",
+                json!({ "rules": { "show_sensitive": false } }),
+                json!(4),
+            ),
+        )
+        .await;
+        assert!(response.result.is_some());
+        assert_eq!(rules_events.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(mailbox_events.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 5. Changing muted_accounts emits RulesSettingsChanged, never MailboxChanged.
+        let response = dispatch(
+            &ctx,
+            &request(
+                "setSettings",
+                json!({ "rules": { "muted_accounts": ["acc1"] } }),
+                json!(5),
+            ),
+        )
+        .await;
+        assert!(response.result.is_some());
+        assert_eq!(rules_events.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(mailbox_events.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 6. Re-applying identical muted_accounts emits nothing.
+        let response = dispatch(
+            &ctx,
+            &request(
+                "setSettings",
+                json!({ "rules": { "muted_accounts": ["acc1"] } }),
+                json!(6),
+            ),
+        )
+        .await;
+        assert!(response.result.is_some());
+        assert_eq!(rules_events.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(mailbox_events.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 7. Clearing muted_accounts emits RulesSettingsChanged again.
+        let response = dispatch(
+            &ctx,
+            &request(
+                "setSettings",
+                json!({ "rules": { "muted_accounts": [] } }),
+                json!(7),
+            ),
+        )
+        .await;
+        assert!(response.result.is_some());
+        assert_eq!(rules_events.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(mailbox_events.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 8. Invalid patch must not emit anything.
+        let response = dispatch(
+            &ctx,
+            &request(
+                "setSettings",
+                json!({ "rules": { "muted_accounts": [""] } }),
+                json!(8),
+            ),
+        )
+        .await;
+        assert!(response.error.is_some());
+        assert_eq!(rules_events.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(mailbox_events.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
