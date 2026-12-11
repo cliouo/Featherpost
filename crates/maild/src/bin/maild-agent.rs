@@ -182,11 +182,14 @@ fn main() {
     }
 
     clear_interactive_overrides();
+    let _ = maild::diag_log::init_process_log(&app_paths.log_dir, "agent.log");
     let lifecycle =
         match AgentLifecycleLock::acquire(lifecycle_root(&app_paths), &app_paths.runtime_dir) {
             Ok(lock) => lock,
             Err(_) => {
-                eprintln!("[maild-agent] 配置停止: 另一个 Agent 正在运行或生命周期锁不安全");
+                maild::diag_log::emit_line(
+                    "[maild-agent] 配置停止: 另一个 Agent 正在运行或生命周期锁不安全",
+                );
                 return;
             }
         };
@@ -196,7 +199,7 @@ fn main() {
             .with_managed_socket_recovery()
             .with_managed_agent_control(),
         Err(_) => {
-            eprintln!("[maild-agent] 配置停止: 平台路径不是有效的绝对路径");
+            maild::diag_log::emit_line("[maild-agent] 配置停止: 平台路径不是有效的绝对路径");
             return;
         }
     };
@@ -230,14 +233,14 @@ fn run_agent(options: DaemonOptions) -> i32 {
             {
                 Ok(runtime) => runtime.block_on(daemon_exit_code(options)),
                 Err(_) => {
-                    eprintln!("[maild-agent] 意外故障: 无法创建后台运行环境");
+                    maild::diag_log::emit_line("[maild-agent] 意外故障: 无法创建后台运行环境");
                     1
                 }
             }
         }) {
         Ok(worker) => worker,
         Err(_) => {
-            eprintln!("[maild-agent] 意外故障: 无法启动后台线程");
+            maild::diag_log::emit_line("[maild-agent] 意外故障: 无法启动后台线程");
             return 1;
         }
     };
@@ -283,12 +286,12 @@ async fn daemon_exit_code(options: DaemonOptions) -> i32 {
         // Runner errors may embed TOML parser context. Do not copy those details to a background
         // process log because the source line can contain credentials or bearer tokens.
         if error.is_configuration_stop() {
-            eprintln!(
+            maild::diag_log::emit_line(&format!(
                 "[maild-agent] 配置停止: 无法从平台配置启动 {}",
                 maild_brand::CLI_DAEMON
-            );
+            ));
         } else {
-            eprintln!("[maild-agent] 意外故障: 无法安装后台运行环境");
+            maild::diag_log::emit_line("[maild-agent] 意外故障: 无法安装后台运行环境");
             return 1;
         }
     }

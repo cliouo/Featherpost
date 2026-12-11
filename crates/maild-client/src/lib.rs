@@ -18,6 +18,7 @@ use tokio::io::{
     WriteHalf,
 };
 
+pub mod diag_log;
 mod plugin_package;
 
 pub use plugin_package::{

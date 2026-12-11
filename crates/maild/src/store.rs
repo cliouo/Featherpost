@@ -163,6 +163,47 @@ const MESSAGE_ORDER: &str = "ORDER BY m.sort_at DESC, m.id DESC";
 /// 乐观移动/删除期间的行对列表与计数不可见（ADR-0027 决策 5）。
 const VISIBLE: &str = "m.pending_removal = 0";
 
+/// 单条 `GROUP BY` 聚合指定账户全部文件夹的可见总数与未读数，消除 `listFolders` N+1。
+const SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT: &str =
+    "SELECT folder_id, COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
+     FROM messages
+     WHERE account = ?1 AND pending_removal = 0
+     GROUP BY folder_id";
+
+/// 单条 `GROUP BY` 聚合全库全部文件夹的可见总数与未读数，消除 `listFolders` N+1。
+const SQL_FOLDER_COUNTS_GROUP_BY_ALL: &str =
+    "SELECT folder_id, COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
+     FROM messages
+     WHERE pending_removal = 0
+     GROUP BY folder_id";
+
+/// 按 `(account, folder_id, uid)` 点删附件，命中 `idx_attachments_folder_part`。
+const SQL_DELETE_ATTACHMENTS_BY_UID: &str =
+    "DELETE FROM attachments WHERE account = ?1 AND folder_id = ?2 AND uid = ?3";
+
+/// 按 `(account, folder_id, uid)` 点删消息，命中 `idx_messages_account_folder_uid`。
+const SQL_DELETE_MESSAGE_BY_UID: &str =
+    "DELETE FROM messages WHERE account = ?1 AND folder_id = ?2 AND uid = ?3";
+
+/// 按 `(account, folder_id, uid)` 恢复乐观移除，命中 `idx_messages_account_folder_uid`。
+const SQL_CLEAR_PENDING_REMOVAL_BY_UID: &str =
+    "UPDATE messages SET pending_removal = 0 WHERE account = ?1 AND folder_id = ?2 AND uid = ?3";
+
+/// 对账按 `(account, folder_id, uid)` 点更新标记位，命中 `idx_messages_account_folder_uid`。
+const SQL_RECONCILE_UPDATE_FLAGS_BY_UID: &str =
+    "UPDATE messages
+     SET seen = ?4, flagged = ?5, answered = ?6, deleted = ?7
+     WHERE account = ?1 AND folder_id = ?2 AND uid = ?3
+       AND (flags_local_at IS NULL OR flags_local_at <= ?8)
+       AND (seen != ?4 OR flagged != ?5 OR answered != ?6 OR deleted != ?7)";
+
+fn sql_restore_flag_by_uid(column: &str) -> String {
+    format!(
+        "UPDATE messages SET {column} = ?4, flags_local_at = NULL
+         WHERE account = ?1 AND folder_id = ?2 AND uid = ?3"
+    )
+}
+
 fn decode_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessage> {
     Ok(MailMessage {
         uid: row.get(0)?,
@@ -1644,12 +1685,72 @@ impl Store {
         .optional()
     }
 
-    /// 文件夹内的消息总数与未读数。
+    /// 列出文件夹及其可见消息总数/未读数（单次 `GROUP BY` 聚合，消除 N+1 查询，并与列表
+    /// `pending_removal = 0` 可见性口径对齐）。
+    pub fn list_folders_with_counts(
+        &self,
+        account: Option<&str>,
+    ) -> Result<Vec<(FolderRecord, i64, i64)>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let records = match account {
+            Some(account) => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {FOLDER_COLUMNS} FROM folders WHERE account = ?1
+                     ORDER BY account, display_name, id"
+                ))?;
+                let rows = stmt.query_map(params![account], decode_folder_row)?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {FOLDER_COLUMNS} FROM folders ORDER BY account, display_name, id"
+                ))?;
+                let rows = stmt.query_map([], decode_folder_row)?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut counts: std::collections::HashMap<i64, (i64, i64)> =
+            std::collections::HashMap::with_capacity(records.len());
+        match account {
+            Some(account) => {
+                let mut stmt = conn.prepare(SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT)?;
+                let rows = stmt.query_map(params![account], |row| {
+                    Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
+                })?;
+                for row in rows {
+                    let (folder_id, pair) = row?;
+                    counts.insert(folder_id, pair);
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare(SQL_FOLDER_COUNTS_GROUP_BY_ALL)?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
+                })?;
+                for row in rows {
+                    let (folder_id, pair) = row?;
+                    counts.insert(folder_id, pair);
+                }
+            }
+        }
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let (total, unseen) = counts.get(&record.id).copied().unwrap_or((0, 0));
+                (record, total, unseen)
+            })
+            .collect())
+    }
+
+    /// 文件夹内的可见消息总数与未读数（排除 `pending_removal = 1`，与列表 `VISIBLE` 口径对齐）。
     pub fn folder_counts(&self, folder_id: i64) -> Result<(i64, i64), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
-             FROM messages WHERE folder_id = ?1",
+             FROM messages WHERE folder_id = ?1 AND pending_removal = 0",
             params![folder_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1934,43 +2035,48 @@ impl Store {
         match (op.kind, settled) {
             (OpKind::Move, OpState::Done) => {
                 // 目标文件夹会分配一个全新的 UID，源行到此为止。
+                // 带上 `account = ?1` 精准命中 `idx_attachments_folder_part` 与
+                // `idx_messages_account_folder_uid`（O(log N) 点查，避免按文件夹全扫）。
                 tx.execute(
-                    "DELETE FROM attachments WHERE (account, folder_id, uid) IN
-                       (SELECT account, folder_id, uid FROM messages
-                        WHERE folder_id = ?1 AND uid = ?2)",
-                    params![op.folder_id, op.uid],
+                    SQL_DELETE_ATTACHMENTS_BY_UID,
+                    params![op.account, op.folder_id, op.uid],
                 )?;
                 tx.execute(
-                    "DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2",
-                    params![op.folder_id, op.uid],
+                    SQL_DELETE_MESSAGE_BY_UID,
+                    params![op.account, op.folder_id, op.uid],
                 )?;
             }
             (OpKind::Move, OpState::Failed) => {
                 // 移动没成：消息回到源文件夹。
                 tx.execute(
-                    "UPDATE messages SET pending_removal = 0 WHERE folder_id = ?1 AND uid = ?2",
-                    params![op.folder_id, op.uid],
+                    SQL_CLEAR_PENDING_REMOVAL_BY_UID,
+                    params![op.account, op.folder_id, op.uid],
                 )?;
             }
             (OpKind::Flag, OpState::Failed) => {
                 // 还原成用户点击之前的样子，并交出保护——让对账以服务器为准。
                 if let Some(payload) = op.flag_payload() {
                     tx.execute(
-                        &format!(
-                            "UPDATE messages SET {} = ?3, flags_local_at = NULL
-                             WHERE folder_id = ?1 AND uid = ?2",
-                            payload.flag.column()
-                        ),
-                        params![op.folder_id, op.uid, payload.previous],
+                        &sql_restore_flag_by_uid(payload.flag.column()),
+                        params![op.account, op.folder_id, op.uid, payload.previous],
                     )?;
                 }
             }
             _ => {}
         }
-        tx.execute(
-            "UPDATE pending_ops SET state = ?2, detail = ?3, updated_at = ?4 WHERE id = ?1",
-            params![op.id, settled.as_str(), detail, now as i64],
-        )?;
+        // `Append` 的 payload 是整封原始 MIME 报文：仅在 `Done` 终态释放；
+        // `Failed`/`Unknown` 绝不清空，保证 `resolve_op(retry=true)` 重发完整原信。
+        if op.kind == OpKind::Append && settled == OpState::Done {
+            tx.execute(
+                "UPDATE pending_ops SET state = ?2, detail = ?3, payload = '', updated_at = ?4 WHERE id = ?1",
+                params![op.id, settled.as_str(), detail, now as i64],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE pending_ops SET state = ?2, detail = ?3, updated_at = ?4 WHERE id = ?1",
+                params![op.id, settled.as_str(), detail, now as i64],
+            )?;
+        }
         tx.commit()?;
         Ok(settled)
     }
@@ -2039,21 +2145,35 @@ impl Store {
             return Ok(Some(op));
         }
         if retry {
+            // 已被用户显式放弃并清空原信的 Append 不得再重发空信。
+            if op.kind == OpKind::Append && op.payload.is_empty() {
+                tx.commit()?;
+                return Ok(Some(op));
+            }
             tx.execute(
                 "UPDATE pending_ops SET state = 'pending', attempts = 0, detail = '',
                    updated_at = ?2 WHERE id = ?1",
                 params![id, now as i64],
             )?;
         } else {
-            tx.execute(
-                "UPDATE pending_ops SET state = 'failed', detail = '用户放弃', updated_at = ?2
-                 WHERE id = ?1",
-                params![id, now as i64],
-            )?;
+            // 显式用户放弃：`Append` 已进入不可重试终态，释放可能数 MB 的原信 payload。
+            if op.kind == OpKind::Append {
+                tx.execute(
+                    "UPDATE pending_ops SET state = 'failed', detail = '用户放弃', payload = '', updated_at = ?2
+                     WHERE id = ?1",
+                    params![id, now as i64],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE pending_ops SET state = 'failed', detail = '用户放弃', updated_at = ?2
+                     WHERE id = ?1",
+                    params![id, now as i64],
+                )?;
+            }
             if op.kind == OpKind::Move {
                 tx.execute(
-                    "UPDATE messages SET pending_removal = 0 WHERE folder_id = ?1 AND uid = ?2",
-                    params![op.folder_id, op.uid],
+                    SQL_CLEAR_PENDING_REMOVAL_BY_UID,
+                    params![op.account, op.folder_id, op.uid],
                 )?;
             }
         }
@@ -2080,32 +2200,40 @@ impl Store {
     ) -> Result<ReconcileOutcome, rusqlite::Error> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(account): Option<String> = tx
+            .query_row(
+                "SELECT account FROM folders WHERE id = ?1",
+                params![folder_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            tx.commit()?;
+            return Ok(ReconcileOutcome::default());
+        };
         let mut protected_uids: std::collections::HashSet<String> = std::collections::HashSet::new();
         {
             let mut stmt = tx.prepare(
                 "SELECT uid FROM pending_ops
-                 WHERE folder_id = ?1 AND state IN ('pending', 'in_flight', 'unknown')",
+                 WHERE account = ?1 AND folder_id = ?2 AND state IN ('pending', 'in_flight', 'unknown')",
             )?;
-            let rows = stmt.query_map(params![folder_id], |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![account, folder_id], |row| row.get::<_, String>(0))?;
             for uid in rows {
                 protected_uids.insert(uid?);
             }
         }
 
         let mut outcome = ReconcileOutcome::default();
-        for (uid, flags) in observed {
-            let uid = uid.to_string();
-            if protected_uids.contains(&uid) {
-                outcome.protected += 1;
-                continue;
-            }
-            let updated = tx.execute(
-                "UPDATE messages
-                 SET seen = ?3, flagged = ?4, answered = ?5, deleted = ?6
-                 WHERE folder_id = ?1 AND uid = ?2
-                   AND (flags_local_at IS NULL OR flags_local_at <= ?7)
-                   AND (seen != ?3 OR flagged != ?4 OR answered != ?5 OR deleted != ?6)",
-                params![
+        {
+            let mut update_stmt = tx.prepare(SQL_RECONCILE_UPDATE_FLAGS_BY_UID)?;
+            for (uid, flags) in observed {
+                let uid = uid.to_string();
+                if protected_uids.contains(&uid) {
+                    outcome.protected += 1;
+                    continue;
+                }
+                let updated = update_stmt.execute(params![
+                    account,
                     folder_id,
                     uid,
                     flags.seen,
@@ -2113,9 +2241,9 @@ impl Store {
                     flags.answered,
                     flags.deleted,
                     protect_after as i64,
-                ],
-            )?;
-            outcome.updated += updated;
+                ])?;
+                outcome.updated += updated;
+            }
         }
 
         if full {
@@ -2123,18 +2251,21 @@ impl Store {
             {
                 let mut stmt = tx.prepare(
                     "SELECT uid FROM messages
-                     WHERE folder_id = ?1
-                       AND (flags_local_at IS NULL OR flags_local_at <= ?2)",
+                     WHERE account = ?1 AND folder_id = ?2
+                       AND (flags_local_at IS NULL OR flags_local_at <= ?3)",
                 )?;
-                let rows = stmt.query_map(params![folder_id, protect_after as i64], |row| {
-                    row.get::<_, String>(0)
-                })?;
+                let rows =
+                    stmt.query_map(params![account, folder_id, protect_after as i64], |row| {
+                        row.get::<_, String>(0)
+                    })?;
                 for uid in rows {
                     existing.push(uid?);
                 }
             }
             let seen_uids: std::collections::HashSet<String> =
                 observed.iter().map(|(uid, _)| uid.to_string()).collect();
+            let mut del_att_stmt = tx.prepare(SQL_DELETE_ATTACHMENTS_BY_UID)?;
+            let mut del_msg_stmt = tx.prepare(SQL_DELETE_MESSAGE_BY_UID)?;
             for uid in existing {
                 if seen_uids.contains(&uid) {
                     continue;
@@ -2144,16 +2275,8 @@ impl Store {
                     continue;
                 }
                 // 服务器上已经没有它了：其他客户端 EXPUNGE 过。
-                tx.execute(
-                    "DELETE FROM attachments WHERE (account, folder_id, uid) IN
-                       (SELECT account, folder_id, uid FROM messages
-                        WHERE folder_id = ?1 AND uid = ?2)",
-                    params![folder_id, uid],
-                )?;
-                outcome.removed += tx.execute(
-                    "DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2",
-                    params![folder_id, uid],
-                )?;
+                del_att_stmt.execute(params![account, folder_id, uid])?;
+                outcome.removed += del_msg_stmt.execute(params![account, folder_id, uid])?;
             }
         }
         tx.commit()?;
@@ -2775,6 +2898,212 @@ mod tests {
         assert!(
             !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
             "近期样本查询不得引入临时 B-Tree 排序: {joined}"
+        );
+    }
+
+    #[test]
+    fn phase0_sqlite_queries_hit_expected_indexes_without_schema_bump() {
+        let store = Store::open("").unwrap();
+        let inbox = store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        let sent = store
+            .upsert_folder("acc", "Sent", "Sent", Some(FolderRole::Sent))
+            .unwrap();
+        for uid in 1..=5 {
+            store
+                .insert_message(&MailMessage {
+                    account: "acc".into(),
+                    uid: uid.to_string(),
+                    folder: "INBOX".into(),
+                    folder_role: "inbox".into(),
+                    sender: "a@example.test".into(),
+                    subject: format!("msg {uid}"),
+                    body: "body".into(),
+                    received_at: 1_700_000_000 + uid,
+                    sort_at: 1_700_000_000 + uid,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let _ = (inbox, sent);
+
+        let conn = store.conn.lock().unwrap();
+        let user_version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 10, "Phase 0' 严禁提升 SQLite schema user_version");
+
+        let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map(params, |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n")
+        };
+
+        // finish_op / resolve_op / reconcile_flags 全部精准命中 idx_messages_account_folder_uid
+        let del_msg = explain(SQL_DELETE_MESSAGE_BY_UID, params!["acc", inbox, "1"]);
+        assert!(
+            del_msg.contains("idx_messages_account_folder_uid"),
+            "DELETE message 必须命中 idx_messages_account_folder_uid: {del_msg}"
+        );
+        let del_att = explain(SQL_DELETE_ATTACHMENTS_BY_UID, params!["acc", inbox, "1"]);
+        assert!(
+            del_att.contains("SEARCH attachments USING INDEX")
+                && del_att.contains("(account=? AND folder_id=? AND uid=?)"),
+            "DELETE attachments 必须按 (account, folder_id, uid) 索引点查: {del_att}"
+        );
+        let clear_pr = explain(SQL_CLEAR_PENDING_REMOVAL_BY_UID, params!["acc", inbox, "1"]);
+        assert!(
+            clear_pr.contains("idx_messages_account_folder_uid"),
+            "clear pending_removal 必须命中 idx_messages_account_folder_uid: {clear_pr}"
+        );
+        let restore_flag = explain(
+            &sql_restore_flag_by_uid("seen"),
+            params!["acc", inbox, "1", true],
+        );
+        assert!(
+            restore_flag.contains("idx_messages_account_folder_uid"),
+            "restore flag 必须命中 idx_messages_account_folder_uid: {restore_flag}"
+        );
+        let reconcile_upd = explain(
+            SQL_RECONCILE_UPDATE_FLAGS_BY_UID,
+            params!["acc", inbox, "1", true, false, false, false, 100_i64],
+        );
+        assert!(
+            reconcile_upd.contains("idx_messages_account_folder_uid"),
+            "reconcile_flags UPDATE 必须命中 idx_messages_account_folder_uid: {reconcile_upd}"
+        );
+
+        // listFolders 单条 GROUP BY 查询不产生 TEMP B-TREE
+        let group_acc = explain(SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT, params!["acc"]);
+        assert!(
+            group_acc.contains("idx_messages_account_folder_uid"),
+            "listFolders(account) 应走 idx_messages_account_folder_uid: {group_acc}"
+        );
+        assert!(
+            !group_acc.contains("TEMP B-TREE"),
+            "listFolders(account) 不得使用 TEMP B-TREE: {group_acc}"
+        );
+        let group_all = explain(SQL_FOLDER_COUNTS_GROUP_BY_ALL, &[]);
+        assert!(
+            group_all.contains("idx_messages_folder_sort"),
+            "listFolders(all) 应走 idx_messages_folder_sort: {group_all}"
+        );
+        assert!(
+            !group_all.contains("TEMP B-TREE"),
+            "listFolders(all) 不得使用 TEMP B-TREE: {group_all}"
+        );
+    }
+
+    #[test]
+    fn folder_counts_and_list_folders_with_counts_exclude_pending_removal_rows() {
+        let store = Store::open("").unwrap();
+        let inbox = store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        let archive = store
+            .upsert_folder("acc", "Archive", "Archive", Some(FolderRole::Archive))
+            .unwrap();
+        for (uid, seen) in [("1", false), ("2", false), ("3", true)] {
+            store
+                .insert_message(&MailMessage {
+                    account: "acc".into(),
+                    uid: uid.into(),
+                    folder: "INBOX".into(),
+                    folder_role: "inbox".into(),
+                    sender: "s@example.test".into(),
+                    subject: format!("s{uid}"),
+                    body: "b".into(),
+                    received_at: 100,
+                    sort_at: 100,
+                    seen,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(store.folder_counts(inbox).unwrap(), (3, 2));
+
+        // 乐观移动 UID 1（未读）后，pending_removal = 1 的行不得计入总数或未读数。
+        store
+            .queue_move_ops("acc", "INBOX", &["1".into()], "Archive", 200)
+            .unwrap();
+        assert_eq!(store.folder_counts(inbox).unwrap(), (2, 1));
+        assert_eq!(store.folder_counts(archive).unwrap(), (0, 0));
+
+        let listed = store.list_folders_with_counts(Some("acc")).unwrap();
+        let inbox_entry = listed.iter().find(|(f, _, _)| f.id == inbox).unwrap();
+        let archive_entry = listed.iter().find(|(f, _, _)| f.id == archive).unwrap();
+        assert_eq!((inbox_entry.1, inbox_entry.2), (2, 1));
+        assert_eq!((archive_entry.1, archive_entry.2), (0, 0));
+
+        let listed_all = store.list_folders_with_counts(None).unwrap();
+        let inbox_all = listed_all.iter().find(|(f, _, _)| f.id == inbox).unwrap();
+        assert_eq!((inbox_all.1, inbox_all.2), (2, 1));
+    }
+
+    #[test]
+    fn append_payload_survives_failed_and_unknown_for_retry_and_clears_only_on_done_or_abandon() {
+        let store = Store::open("").unwrap();
+        store
+            .upsert_folder("acc", "Sent", "Sent", Some(FolderRole::Sent))
+            .unwrap();
+        let raw_mime = "From: a@example.test\r\nTo: b@example.test\r\nSubject: Hi\r\n\r\nFull body";
+
+        // 场景 1：Failed → resolve_op(retry=true) → 完整原信重试 → Done 后清空 payload。
+        assert!(store.queue_append_op("acc", "Sent", raw_mime, 100).unwrap());
+        let op1 = store.claim_next_op("acc", 101).unwrap().unwrap();
+        assert_eq!(op1.payload, raw_mime);
+        assert_eq!(
+            store.finish_op(&op1, OpState::Failed, "APPEND 失败: quota", 102).unwrap(),
+            OpState::Failed
+        );
+        // Failed 后 payload 必须完整保留！
+        let retried = store.resolve_op(op1.id, true, 103).unwrap().unwrap();
+        assert_eq!(retried.state, OpState::Pending);
+        assert_eq!(retried.payload, raw_mime);
+
+        let reclaimed = store.claim_next_op("acc", 104).unwrap().unwrap();
+        assert_eq!(reclaimed.payload, raw_mime);
+        // Unknown 后 payload 也必须完整保留！
+        assert_eq!(
+            store.finish_op(&reclaimed, OpState::Unknown, "连接断开", 105).unwrap(),
+            OpState::Unknown
+        );
+        let retried2 = store.resolve_op(op1.id, true, 106).unwrap().unwrap();
+        assert_eq!(retried2.payload, raw_mime);
+
+        let reclaimed2 = store.claim_next_op("acc", 107).unwrap().unwrap();
+        assert_eq!(reclaimed2.payload, raw_mime);
+        assert_eq!(
+            store.finish_op(&reclaimed2, OpState::Done, "", 108).unwrap(),
+            OpState::Done
+        );
+        let all_ops = store.list_pending_ops(Some("acc"), false, 10).unwrap();
+        let finished = all_ops.iter().find(|o| o.id == op1.id).unwrap();
+        assert_eq!(finished.state, OpState::Done);
+        assert!(finished.payload.is_empty(), "Done 后必须释放 Append payload");
+
+        // 场景 2：显式用户放弃（resolve_op retry=false）→ 清空 payload，且不可再空信重试。
+        assert!(store.queue_append_op("acc", "Sent", raw_mime, 200).unwrap());
+        let op2 = store.claim_next_op("acc", 201).unwrap().unwrap();
+        store
+            .finish_op(&op2, OpState::Unknown, "连接断开", 202)
+            .unwrap();
+        let abandoned = store.resolve_op(op2.id, false, 203).unwrap().unwrap();
+        assert_eq!(abandoned.state, OpState::Failed);
+        assert_eq!(abandoned.detail, "用户放弃");
+        assert!(
+            abandoned.payload.is_empty(),
+            "用户放弃后必须释放 Append payload"
+        );
+        let refuse_retry = store.resolve_op(op2.id, true, 204).unwrap().unwrap();
+        assert_eq!(
+            refuse_retry.state,
+            OpState::Failed,
+            "已清空 payload 的 Append 不得重新入队发送空信"
         );
     }
 }

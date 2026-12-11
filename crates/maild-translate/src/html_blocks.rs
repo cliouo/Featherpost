@@ -1,4 +1,6 @@
 //! Implicit-close-safe two-pass HTML block extractor and rewriter built on `lol_html` 2.9.0.
+
+#![deny(clippy::string_slice, clippy::indexing_slicing)]
 //!
 //! ## Safety & Correctness Invariants
 //! 1. **HTML5 Implicit-Closure Safety**: `lol_html` 2.9.0 does NOT invoke `Element::on_end_tag`
@@ -550,14 +552,17 @@ fn build_segment_plan(
         _ => false,
     })?;
 
+    let meaningful_tokens = tokens.get(first_meaningful_idx..=last_meaningful_idx)?;
+    let trailing_tokens = tokens
+        .get(last_meaningful_idx.saturating_add(1)..)
+        .unwrap_or_default();
+
     // Check if there is at least one alphabetic character so decorative punctuation/separators
     // like "|", "•", or "—" are left untouched.
-    let has_translatable_chars = tokens[first_meaningful_idx..=last_meaningful_idx]
-        .iter()
-        .any(|t| match t {
-            RawToken::Text { decoded, .. } => decoded.chars().any(char::is_alphabetic),
-            _ => false,
-        });
+    let has_translatable_chars = meaningful_tokens.iter().any(|t| match t {
+        RawToken::Text { decoded, .. } => decoded.chars().any(char::is_alphabetic),
+        _ => false,
+    });
     if !has_translatable_chars {
         return None;
     }
@@ -567,7 +572,7 @@ fn build_segment_plan(
     let mut br_elem_ids = Vec::new();
     let mut link_ids_in_text: Vec<Option<ActiveLinkRef>> = Vec::new();
 
-    for token in &tokens[first_meaningful_idx..=last_meaningful_idx] {
+    for token in meaningful_tokens {
         match token {
             RawToken::Text {
                 tid, active_link, ..
@@ -591,7 +596,7 @@ fn build_segment_plan(
     // translation inside <b> or <a>. Otherwise insert right AFTER the last text node —
     // completely independent of whether the enclosing <p>/<li>/<td> ever has an explicit end tag!
     let mut bilingual_anchor = BilingualAnchor::AfterTextNode(last_tid);
-    for token in &tokens[last_meaningful_idx + 1..] {
+    for token in trailing_tokens {
         match token {
             RawToken::LinkClose { elem_id } if explicit_end_tags.contains(elem_id) => {
                 bilingual_anchor = BilingualAnchor::AfterEndTag(*elem_id);
@@ -610,11 +615,11 @@ fn build_segment_plan(
 
     // Case 1: Pure text segment (no <a> links at all).
     if !any_link_present {
-        let plain = assemble_plain_segment_text(&tokens[first_meaningful_idx..=last_meaningful_idx]);
+        let plain = assemble_plain_segment_text(meaningful_tokens);
         if plain.is_empty() {
             return None;
         }
-        let remove_tids = text_tids[1..].to_vec();
+        let remove_tids = text_tids.get(1..).unwrap_or_default().to_vec();
         return Some((
             TextBlock {
                 id: block_id,
@@ -641,22 +646,22 @@ fn build_segment_plan(
             .all(|l| l.as_ref().map(|r| r.elem_id) == first_link.map(|r| r.elem_id));
 
     if all_in_same_link {
-        let plain = assemble_plain_segment_text(&tokens[first_meaningful_idx..=last_meaningful_idx]);
+        let plain = assemble_plain_segment_text(meaningful_tokens);
         if plain.is_empty() {
             return None;
         }
-        let link_ref = first_link.unwrap();
+        let link_ref = first_link?;
         // If this <a> opened before the segment (e.g., <a><img/> Caption</a>), keep bilingual
         // anchor after the text node or after </a> if explicitly closed.
         if link_ref.opened_in_segment == seg_gen && explicit_end_tags.contains(&link_ref.elem_id) {
-            if let Some(RawToken::LinkClose { elem_id }) = tokens[last_meaningful_idx + 1..]
+            if let Some(RawToken::LinkClose { elem_id }) = trailing_tokens
                 .iter()
                 .find(|t| matches!(t, RawToken::LinkClose { elem_id } if *elem_id == link_ref.elem_id))
             {
                 bilingual_anchor = BilingualAnchor::AfterEndTag(*elem_id);
             }
         }
-        let remove_tids = text_tids[1..].to_vec();
+        let remove_tids = text_tids.get(1..).unwrap_or_default().to_vec();
         return Some((
             TextBlock {
                 id: block_id,
@@ -727,7 +732,7 @@ fn build_segment_plan(
     if !provably_safe {
         // Case 4: Unprovable attribution — preserve original HTML completely intact and attach
         // escaped translation in a safe fallback container.
-        let plain = assemble_plain_segment_text(&tokens[first_meaningful_idx..=last_meaningful_idx]);
+        let plain = assemble_plain_segment_text(meaningful_tokens);
         if plain.is_empty() {
             return None;
         }
@@ -760,7 +765,7 @@ fn build_segment_plan(
 
     // Assign slot IDs only to links that actually have non-empty text within the meaningful span.
     let mut links_with_text: HashSet<usize> = HashSet::new();
-    for token in &tokens[first_meaningful_idx..=last_meaningful_idx] {
+    for token in meaningful_tokens {
         if let RawToken::Text {
             decoded,
             active_link: Some(link_ref),
@@ -800,7 +805,7 @@ fn build_segment_plan(
     let mut annotated = String::new();
     let mut open_slot: Option<u32> = None;
 
-    for token in &tokens[first_meaningful_idx..=last_meaningful_idx] {
+    for token in meaningful_tokens {
         match token {
             RawToken::Text {
                 decoded,
@@ -861,7 +866,7 @@ fn build_segment_plan(
     } else {
         (
             TranslatedInsertPoint::ReplaceTextNode(first_tid),
-            text_tids[1..].to_vec(),
+            text_tids.get(1..).unwrap_or_default().to_vec(),
         )
     };
 
@@ -1263,80 +1268,79 @@ enum MarkerKind {
     Close(u32),
 }
 
-fn parse_marker_at(s: &str) -> Option<(MarkerKind, usize)> {
-    let rest = s.strip_prefix("[[")?;
-    let (is_close, digits_part) = match rest.strip_prefix('/') {
+fn parse_marker_after_open(after_open: &str) -> Option<(MarkerKind, &str, &str)> {
+    let (is_close, digits_part) = match after_open.strip_prefix('/') {
         Some(after_slash) => (true, after_slash),
-        None => (false, rest),
+        None => (false, after_open),
     };
-    let close_idx = digits_part.find("]]")?;
-    let num_str = &digits_part[..close_idx];
+    let (num_str, remainder) = digits_part.split_once("]]")?;
     if num_str.is_empty() || num_str.len() > 10 || !num_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let id = num_str.parse::<u32>().ok()?;
-    let total_len = 2 + usize::from(is_close) + close_idx + 2;
+    let raw_marker_len = 2 + usize::from(is_close) + num_str.len() + 2;
+    let _ = raw_marker_len;
     let kind = if is_close {
         MarkerKind::Close(id)
     } else {
         MarkerKind::Open(id)
     };
-    Some((kind, total_len))
+    Some((kind, num_str, remainder))
 }
 
 fn try_reconstruct_strict(text: &str, link_map: &HashMap<u32, &str>) -> Option<String> {
     let mut out = String::with_capacity(text.len() + link_map.len() * 48);
     let mut active_slot: Option<u32> = None;
     let mut seen_slots: HashSet<u32> = HashSet::with_capacity(link_map.len());
-    let mut i = 0;
+    let mut rest = text;
 
-    while i < text.len() {
-        if let Some(rel) = text[i..].find("[[") {
-            let chunk = &text[i..i + rel];
-            out.push_str(&escape_html_text_with_br(chunk));
-            i += rel;
+    while let Some((before, after_open)) = rest.split_once("[[") {
+        out.push_str(&escape_html_text_with_br(before));
 
-            if let Some((kind, len)) = parse_marker_at(&text[i..]) {
-                match kind {
-                    MarkerKind::Open(id) if link_map.contains_key(&id) => {
+        if let Some((kind, num_str, remainder)) = parse_marker_after_open(after_open) {
+            match kind {
+                MarkerKind::Open(id) => {
+                    if let Some(&href) = link_map.get(&id) {
                         // Reject nested or duplicate registered slot opens.
                         if active_slot.is_some() || !seen_slots.insert(id) {
                             return None;
                         }
-                        let href = link_map[&id];
                         out.push_str("<a href=\"");
                         out.push_str(&escape_html_attr(href));
                         out.push_str("\">");
                         active_slot = Some(id);
-                        i += len;
-                        continue;
+                    } else {
+                        // Unregistered literal marker (e.g. literal `[[1]]` in email prose):
+                        // emit as plain escaped text, NEVER as a link!
+                        out.push_str("[[");
+                        out.push_str(num_str);
+                        out.push_str("]]");
                     }
-                    MarkerKind::Close(id) if link_map.contains_key(&id) => {
+                    rest = remainder;
+                    continue;
+                }
+                MarkerKind::Close(id) => {
+                    if link_map.contains_key(&id) {
                         if active_slot != Some(id) {
                             return None;
                         }
                         out.push_str("</a>");
                         active_slot = None;
-                        i += len;
-                        continue;
+                    } else {
+                        out.push_str("[[/");
+                        out.push_str(num_str);
+                        out.push_str("]]");
                     }
-                    _ => {
-                        // Unregistered literal marker (e.g. literal `[[1]]` in email prose):
-                        // emit as plain escaped text, NEVER as a link!
-                        out.push_str(&escape_html_text_with_br(&text[i..i + len]));
-                        i += len;
-                        continue;
-                    }
+                    rest = remainder;
+                    continue;
                 }
-            } else {
-                out.push_str("[[");
-                i += 2;
             }
         } else {
-            out.push_str(&escape_html_text_with_br(&text[i..]));
-            break;
+            out.push_str("[[");
+            rest = after_open;
         }
     }
+    out.push_str(&escape_html_text_with_br(rest));
 
     // Must close all opened links and include every registered slot exactly once.
     if active_slot.is_some() || seen_slots.len() != link_map.len() {
@@ -1348,27 +1352,22 @@ fn try_reconstruct_strict(text: &str, link_map: &HashMap<u32, &str>) -> Option<S
 
 fn strip_registered_markers_from_text(text: &str, link_map: &HashMap<u32, &str>) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        if let Some(rel) = text[i..].find("[[") {
-            out.push_str(&text[i..i + rel]);
-            i += rel;
-            if let Some((kind, len)) = parse_marker_at(&text[i..]) {
-                let id = match kind {
-                    MarkerKind::Open(n) | MarkerKind::Close(n) => n,
-                };
-                if link_map.contains_key(&id) {
-                    i += len;
-                    continue;
-                }
+    let mut rest = text;
+    while let Some((before, after_open)) = rest.split_once("[[") {
+        out.push_str(before);
+        if let Some((kind, _, remainder)) = parse_marker_after_open(after_open) {
+            let id = match kind {
+                MarkerKind::Open(n) | MarkerKind::Close(n) => n,
+            };
+            if link_map.contains_key(&id) {
+                rest = remainder;
+                continue;
             }
-            out.push_str("[[");
-            i += 2;
-        } else {
-            out.push_str(&text[i..]);
-            break;
         }
+        out.push_str("[[");
+        rest = after_open;
     }
+    out.push_str(rest);
     out
 }
 
@@ -1381,21 +1380,16 @@ fn strip_registered_placeholders(text: &str, anchors: &[AnchorSlot]) -> String {
 }
 
 fn collect_literal_marker_numbers(text: &str, out: &mut HashSet<u32>) {
-    let mut i = 0;
-    while i < text.len() {
-        if let Some(rel) = text[i..].find("[[") {
-            i += rel;
-            if let Some((kind, len)) = parse_marker_at(&text[i..]) {
-                let id = match kind {
-                    MarkerKind::Open(n) | MarkerKind::Close(n) => n,
-                };
-                out.insert(id);
-                i += len;
-            } else {
-                i += 2;
-            }
+    let mut rest = text;
+    while let Some((_, after_open)) = rest.split_once("[[") {
+        if let Some((kind, _, remainder)) = parse_marker_after_open(after_open) {
+            let id = match kind {
+                MarkerKind::Open(n) | MarkerKind::Close(n) => n,
+            };
+            out.insert(id);
+            rest = remainder;
         } else {
-            break;
+            rest = after_open;
         }
     }
 }
@@ -1671,15 +1665,25 @@ pub fn decode_html_entities(value: &str) -> String {
     }
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some(pos) = rest.find('&') {
-        out.push_str(&rest[..pos]);
-        let tail = &rest[pos..];
-        let Some(end) = tail[..tail.len().min(14)].find(';') else {
+    while let Some((before, after_amp)) = rest.split_once('&') {
+        out.push_str(before);
+        // Search up to 13 bytes after '&' (14 bytes including '&') at the ASCII byte level
+        // so multi-byte UTF-8 characters crossing byte 14 can never trigger a slice panic.
+        let has_semi = after_amp
+            .as_bytes()
+            .iter()
+            .take(13)
+            .any(|&byte| byte == b';');
+        if !has_semi {
             out.push('&');
-            rest = &tail[1..];
+            rest = after_amp;
+            continue;
+        }
+        let Some((entity, remaining)) = after_amp.split_once(';') else {
+            out.push('&');
+            rest = after_amp;
             continue;
         };
-        let entity = &tail[1..end];
         let decoded = match entity {
             "amp" => Some('&'),
             "lt" => Some('<'),
@@ -1700,25 +1704,23 @@ pub fn decode_html_entities(value: &str) -> String {
             "bull" => Some('\u{2022}'),
             "middot" => Some('\u{00B7}'),
             "euro" => Some('\u{20AC}'),
-            numeric if numeric.starts_with('#') => {
-                let digits = &numeric[1..];
+            numeric => numeric.strip_prefix('#').and_then(|digits| {
                 let code = match digits.strip_prefix(['x', 'X']) {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
                     None => digits.parse::<u32>().ok(),
                 };
                 code.and_then(char::from_u32)
                     .filter(|ch| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
-            }
-            _ => None,
+            }),
         };
         match decoded {
             Some(ch) => {
                 out.push(ch);
-                rest = &tail[end + 1..];
+                rest = remaining;
             }
             None => {
                 out.push('&');
-                rest = &tail[1..];
+                rest = after_amp;
             }
         }
     }
@@ -1727,6 +1729,7 @@ pub fn decode_html_entities(value: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::string_slice)]
 mod tests {
     use super::*;
 
@@ -1967,5 +1970,34 @@ mod tests {
         let extracted = extract_html_blocks(html, None, PREFIX).unwrap();
         let texts: Vec<&str> = extracted.blocks.iter().map(|b| b.text.as_str()).collect();
         assert_eq!(texts, vec!["small visible text"]);
+    }
+
+    #[test]
+    fn decode_html_entities_never_panics_on_multibyte_utf8_crossing_byte_14() {
+        // 枚举 0..=16 字节填充 + 3 字节 CJK / 4 字节 emoji 跨过原 `min(14)` 切片点。
+        let payloads = [
+            "你好世界欢迎来到未来",
+            "一二三四五六七八",
+            "🚀🎉🔥💡🧠✨",
+            "abc一二三四五;tail",
+            "ab🚀🎉🔥💡;tail",
+            "测试&mdash;正文&nbsp;😀&#x20AC;完",
+        ];
+        for pad in 0..=16 {
+            let filler = "y".repeat(pad);
+            for payload in payloads {
+                let input = format!("{filler}&{payload}");
+                let decoded = decode_html_entities(&input);
+                if payload.contains("&mdash;") {
+                    assert_eq!(decoded, format!("{filler}&测试—正文\u{00A0}😀€完"));
+                } else {
+                    assert_eq!(decoded, input);
+                }
+            }
+        }
+        assert_eq!(
+            decode_html_entities("&hellip;中文&copy;🚀&unknown;"),
+            "…中文©🚀&unknown;"
+        );
     }
 }

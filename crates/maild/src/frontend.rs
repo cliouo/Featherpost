@@ -1376,21 +1376,29 @@ impl Plugin for FrontendPlugin {
                 {
                     match source.preinstall(&root.0) {
                         Ok(crate::recovery::PreinstallOutcome::Installed) => {
-                            eprintln!("[maild/frontend] 已预装内置前端");
+                            crate::diag_log::emit_line("[maild/frontend] 已预装内置前端");
                         }
                         Ok(_) => {}
-                        Err(_) => eprintln!("[maild/frontend] 内置前端预装未完成，可从原生修复入口恢复"),
+                        Err(_) => crate::diag_log::emit_line(
+                            "[maild/frontend] 内置前端预装未完成，可从原生修复入口恢复",
+                        ),
                     }
                     // App upgrades carry a newer bundled UI; older installed copies follow it.
                     match source.refresh(&root.0) {
                         Ok(crate::recovery::RefreshOutcome::Upgraded { from, to }) => {
-                            eprintln!("[maild/frontend] 内置前端已从 {from} 升级到 {to}，旧包已备份");
+                            crate::diag_log::emit_line(&format!(
+                                "[maild/frontend] 内置前端已从 {from} 升级到 {to}，旧包已备份"
+                            ));
                         }
                         Ok(crate::recovery::RefreshOutcome::Resynced { version }) => {
-                            eprintln!("[maild/frontend] 内置前端 {version} 已同步为随包构建，旧包已备份");
+                            crate::diag_log::emit_line(&format!(
+                                "[maild/frontend] 内置前端 {version} 已同步为随包构建，旧包已备份"
+                            ));
                         }
                         Ok(_) => {}
-                        Err(_) => eprintln!("[maild/frontend] 内置前端升级未完成，继续使用已安装版本"),
+                        Err(_) => crate::diag_log::emit_line(
+                            "[maild/frontend] 内置前端升级未完成，继续使用已安装版本",
+                        ),
                     }
                 }
                 (lease, FrontendBroker::with_install_root(

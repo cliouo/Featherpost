@@ -14,11 +14,33 @@ pub fn open_external(url: &str) -> Result<(), String> {
     if url.chars().any(|ch| ch.is_control()) {
         return Err("链接含控制字符".into());
     }
-    let mut command = launcher(url.trim());
-    command
-        .spawn()
+    let command = launcher(url.trim());
+    spawn_and_reap(command)
         .map(|_| ())
         .map_err(|error| format!("无法启动系统浏览器: {error}"))
+}
+
+/// 启动外部子进程并由轻量后台线程回收（`child.wait()`），避免在 Unix 上累积 `<defunct>` 僵尸进程；
+/// 若创建回收线程失败，则同步等待回收，确保绝不泄漏僵尸进程。
+fn spawn_and_reap(mut command: Command) -> std::io::Result<u32> {
+    let child = command.spawn()?;
+    let pid = child.id();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let reaper_child = std::sync::Arc::clone(&shared);
+    if std::thread::Builder::new()
+        .name("maild-ui-reaper".into())
+        .spawn(move || {
+            if let Some(mut c) = reaper_child.lock().ok().and_then(|mut g| g.take()) {
+                let _ = c.wait();
+            }
+        })
+        .is_err()
+    {
+        if let Some(mut c) = shared.lock().ok().and_then(|mut g| g.take()) {
+            let _ = c.wait();
+        }
+    }
+    Ok(pid)
 }
 
 /// 固定帮助页（服务商官方设置说明等）交系统浏览器：只收 `https`、必须有主机名、不带
@@ -319,5 +341,41 @@ mod tests {
         let missing = dir.path().join("nope").join("out.bin");
         assert!(write_atomically(&missing, b"x").is_err());
         assert!(!dir.path().join("nope").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_and_reap_leaves_zero_zombie_children() {
+        let mut pids = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let pid = spawn_and_reap(Command::new("true")).unwrap();
+            pids.push(pid);
+        }
+        // 给短暂子进程与回收线程一点时间完成 wait()。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let remaining_zombies: Vec<u32> = pids
+                .iter()
+                .copied()
+                .filter(|&pid| {
+                    let output = Command::new("ps")
+                        .args(["-o", "stat=", "-p", &pid.to_string()])
+                        .output();
+                    matches!(
+                        output,
+                        Ok(out) if out.status.success()
+                            && String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+                    )
+                })
+                .collect();
+            if remaining_zombies.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawn_and_reap left zombie processes: {remaining_zombies:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

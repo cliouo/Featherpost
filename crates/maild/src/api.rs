@@ -62,6 +62,8 @@ const MAX_REQUEST_ID_BYTES: usize = 4 * 1024;
 const MAX_PUSH_BODY_BYTES: usize = 64 * 1024;
 const MAX_PUSH_TEXT_BYTES: usize = 8 * 1024;
 const OUTPUT_QUEUE_CAPACITY: usize = 32;
+/// 写端单帧写出超时：防止永久挂起的慢连接无限占用 writer_task。
+const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STREAM_SESSIONS: usize = 64;
 const DEFAULT_HTTP_LISTEN: &str = "127.0.0.1:7394";
 const MIN_BEARER_TOKEN_BYTES: usize = 32;
@@ -1973,10 +1975,9 @@ async fn list_folders(ctx: &Context, params: &Value) -> HandlerResult {
         })
         .unwrap_or_default();
     let folders = tokio::task::spawn_blocking(move || {
-        let records = store.list_folders(account.as_deref())?;
+        let records = store.list_folders_with_counts(account.as_deref())?;
         let mut out = Vec::with_capacity(records.len());
-        for record in records {
-            let (total, unseen) = store.folder_counts(record.id)?;
+        for (record, total, unseen) in records {
             let mut folder = json!({
                 "account": record.account,
                 "name": record.name,
@@ -5413,15 +5414,142 @@ fn agent_stopping_notification(principal: &Principal) -> Option<String> {
     matches!(principal, Principal::Frontend(_)).then(|| notification("agent/stopping", json!({})))
 }
 
-/// 长连接会话对 [`crate::events::AgentStoppingEvent`] 的订阅：按会话当前主体过滤后入写队列。
+/// 长连接控制事件通道（Phase 0'）：与高流量 `MailFiltered` 数据通道物理隔离，
+/// 保证 `agent/stopping`、`account/state` 等关键控制事件在 32 槽数据队列打满时**绝不静默丢弃**；
+/// 同时按事件语义做有界合并（单条最新值 / 每账户最新状态），常驻内存严格有界。
+#[derive(Default)]
+struct ControlState {
+    agent_stopping: Option<String>,
+    account_states: std::collections::BTreeMap<String, String>,
+    frontend_intent: Option<String>,
+    locale: Option<String>,
+    proxy: Option<String>,
+    translation_providers: Option<String>,
+    lagged_dropped: u64,
+    closed: bool,
+}
+
+#[derive(Clone, Default)]
+struct ControlLane {
+    inner: Arc<(std::sync::Mutex<ControlState>, tokio::sync::Notify)>,
+}
+
+impl ControlLane {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push_agent_stopping(&self, line: String) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.agent_stopping = Some(line);
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn push_account_state(&self, account: String, line: String) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.account_states.insert(account, line);
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn push_frontend_intent(&self, line: String) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.frontend_intent = Some(line);
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn push_locale(&self, line: String) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.locale = Some(line);
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn push_proxy(&self, line: String) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.proxy = Some(line);
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn push_translation_providers(&self, line: String) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.translation_providers = Some(line);
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn record_data_drop(&self) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.lagged_dropped = state.lagged_dropped.saturating_add(1);
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.closed = true;
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn pop_next(&self) -> Option<String> {
+        let mut state = self.inner.0.lock().unwrap();
+        if let Some(line) = state.agent_stopping.take() {
+            return Some(line);
+        }
+        if let Some(first_key) = state.account_states.keys().next().cloned() {
+            return state.account_states.remove(&first_key);
+        }
+        if let Some(line) = state.frontend_intent.take() {
+            return Some(line);
+        }
+        if let Some(line) = state.locale.take() {
+            return Some(line);
+        }
+        if let Some(line) = state.proxy.take() {
+            return Some(line);
+        }
+        if let Some(line) = state.translation_providers.take() {
+            return Some(line);
+        }
+        if state.lagged_dropped > 0 {
+            let dropped = std::mem::take(&mut state.lagged_dropped);
+            return Some(notification("stream/lagged", json!({ "dropped": dropped })));
+        }
+        None
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.0.lock().unwrap().closed
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.1.notified()
+    }
+}
+
+async fn write_frame_bounded<W: AsyncWrite + Unpin>(w: &mut W, line: &str) -> bool {
+    tokio::time::timeout(WRITER_WRITE_TIMEOUT, async {
+        w.write_all(line.as_bytes()).await?;
+        w.write_all(b"\n").await?;
+        w.flush().await
+    })
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
+/// 长连接会话对 [`crate::events::AgentStoppingEvent`] 的订阅：按会话当前主体过滤后进入无损控制通道。
 fn agent_stopping_listener(
     ctx: &Context,
-    tx: mpsc::Sender<String>,
+    control: ControlLane,
     principal: SharedPrincipal,
 ) -> ListenerGuard {
     ListenerGuard::new(ctx.on_agent_stopping(move |_| {
         if let Some(line) = agent_stopping_notification(&principal.get()) {
-            let _ = tx.try_send(line);
+            control.push_agent_stopping(line);
         }
     }))
 }
@@ -5539,8 +5667,12 @@ impl Drop for WriterTaskGuard {
 
 /// JSON-RPC over 行分隔流：读请求 → 分发 → 写响应；事件 → 写通知。
 ///
-/// 输出（响应 + 推送）统一经 mpsc 汇入单一写端任务，避免响应与推送交错。
-/// 推送监听器是同步的（emit 同步）无法 await 写，故 `try_send` 满则丢弃（背压）。
+/// 输出由单一写端任务独占，并拆分为三道（Phase 0'）：
+/// - `control`：无损、有界合并的控制事件道（`agent/stopping`、`account/state`、`frontend/intent`、
+///   偏好与 provider 变更、`stream/lagged`），`biased` 优先写出，绝不因邮件洪峰丢包；
+/// - `tx/rx`：RPC 响应与反向 provider 请求道（异步 await，绝不丢包）；
+/// - `data_tx/data_rx`：`MailFiltered`（`message/received`）数据推送道（32 槽背压，满时记录
+///   健康计数并经控制道合并通知 `stream/lagged`）。
 async fn serve_with_shutdown<R, W, F>(
     ctx: Context,
     origin: RequestOrigin,
@@ -5553,15 +5685,18 @@ async fn serve_with_shutdown<R, W, F>(
     F: Future<Output = ()> + Send + 'static,
 {
     let (tx, mut rx) = mpsc::channel::<String>(OUTPUT_QUEUE_CAPACITY);
+    let (data_tx, mut data_rx) = mpsc::channel::<String>(OUTPUT_QUEUE_CAPACITY);
+    let control = ControlLane::new();
 
     // 会话状态先行：推送监听器需要共享主体句柄做投递前过滤（ADR-0018）。
     let mut session = SessionAuth::new(origin);
-    // 反向请求帧与响应/通知共用同一写任务（ADR-0021）。
+    // 反向请求帧与响应共用 RPC 写队列（ADR-0021）。
     session.attach_output(tx.clone());
 
     // 订阅事件 → 服务端推送（scope=ROOT：见所有账户）；按主体 capability 过滤。
     let message_listener = {
-        let tx = tx.clone();
+        let data_tx = data_tx.clone();
+        let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
         ListenerGuard::new(ctx.on_emit::<MailFiltered>(move |msg| {
@@ -5569,69 +5704,103 @@ async fn serve_with_shutdown<R, W, F>(
                 return;
             }
             let line = mail_notification(msg);
-            let _ = tx.try_send(line);
+            if data_tx.try_send(line).is_err() {
+                crate::diag_log::health().record_data_push_dropped();
+                control.record_data_drop();
+            }
         }))
     };
     let account_listener = {
-        let tx = tx.clone();
+        let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
         ListenerGuard::new(ctx.on_emit::<AccountState>(move |info| {
             if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
                 return;
             }
+            let account = info.account.clone();
             let line = account_notification(info);
-            let _ = tx.try_send(line);
+            control.push_account_state(account, line);
         }))
     };
     // ADR-0045：意图入队 → 唤醒目标前端自己的长连接（隐藏在菜单栏的窗口收不到 Reopen）。
     let intent_listener = {
-        let tx = tx.clone();
+        let control = control.clone();
         let principal = session.shared_principal();
         ListenerGuard::new(ctx.on_emit::<FrontendIntentQueued>(move |frontend| {
             if let Some(line) = frontend_intent_notification(&principal.get(), &frontend) {
-                let _ = tx.try_send(line);
+                control.push_frontend_intent(line);
             }
         }))
     };
     // ADR-0048：语言偏好变化 → 所有流式连接（不按主体过滤，偏好本身对任何主体开放）。
     let locale_listener = {
-        let tx = tx.clone();
+        let control = control.clone();
         ListenerGuard::new(ctx.on_emit::<LocalePreferenceChanged>(move |effective| {
-            let _ = tx.try_send(locale_notification(effective));
+            control.push_locale(locale_notification(effective));
         }))
     };
     // 全局代理偏好/系统代理变化 → 所有流式连接（非秘密摘要 + generation）。
     let proxy_listener = {
-        let tx = tx.clone();
+        let control = control.clone();
         ListenerGuard::new(ctx.on_emit::<ProxyPreferenceChanged>(move |event| {
-            let _ = tx.try_send(proxy_notification(event));
+            control.push_proxy(proxy_notification(event));
         }))
     };
     // ADR-0050：外部翻译 provider 注册/状态变化 → 按 `plugins_manage` 权限过滤推送。
     let translation_providers_listener = {
-        let tx = tx.clone();
+        let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
         ListenerGuard::new(ctx.on_emit::<TranslationProvidersChanged>(move |event| {
             if !principal_has_capability(&filter_ctx, &principal.get(), "plugins_manage") {
                 return;
             }
-            let _ = tx.try_send(translation_providers_notification(event));
+            control.push_translation_providers(translation_providers_notification(event));
         }))
     };
     // 用户请求整体停机 → 已认证前端在排空窗口内刷盘草稿、撤下 Dock 图标后自行退出。
-    let stopping_listener = agent_stopping_listener(&ctx, tx.clone(), session.shared_principal());
+    let stopping_listener =
+        agent_stopping_listener(&ctx, control.clone(), session.shared_principal());
 
-    // 写端任务：独占 writer，逐行输出。
+    // 写端任务：独占 writer，`biased` 优先排空控制道，再处理 RPC 响应与数据推送，单帧写带超时。
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel();
+    let writer_control = control.clone();
     let writer_task = WriterTaskGuard::new(tokio::spawn(async move {
         let mut w = writer;
-        while let Some(line) = rx.recv().await {
-            if w.write_all(line.as_bytes()).await.is_err()
-                || w.write_all(b"\n").await.is_err()
-                || w.flush().await.is_err()
-            {
+        let mut rpc_closed = false;
+        let mut data_closed = false;
+        loop {
+            if let Some(line) = writer_control.pop_next() {
+                if !write_frame_bounded(&mut w, &line).await {
+                    break;
+                }
+                continue;
+            }
+            if rpc_closed && data_closed && writer_control.is_closed() {
+                break;
+            }
+            let frame = tokio::select! {
+                biased;
+                _ = writer_control.notified() => {
+                    continue;
+                }
+                maybe_rpc = rx.recv(), if !rpc_closed => match maybe_rpc {
+                    Some(line) => line,
+                    None => {
+                        rpc_closed = true;
+                        continue;
+                    }
+                },
+                maybe_data = data_rx.recv(), if !data_closed => match maybe_data {
+                    Some(line) => line,
+                    None => {
+                        data_closed = true;
+                        continue;
+                    }
+                },
+            };
+            if !write_frame_bounded(&mut w, &frame).await {
                 break;
             }
         }
@@ -5816,7 +5985,10 @@ async fn serve_with_shutdown<R, W, F>(
         }
     }
     session.provider_calls().fail_all("provider 连接已关闭");
+    drop(session);
     drop(tx);
+    drop(data_tx);
+    control.close();
     writer_task.join().await;
 }
 

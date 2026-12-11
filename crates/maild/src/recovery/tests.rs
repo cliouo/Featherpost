@@ -969,3 +969,91 @@ fn agent_bootstrap_migrates_retired_legacy_ui_install_to_bundled_studio() {
     );
     assert_eq!(fs::read(root.path().join(STATE)).unwrap(), legacy_state);
 }
+
+#[test]
+fn upgrade_backup_pruning_skips_on_checkpoint_faults_preserves_candidates_and_caps_after_10_upgrades() {
+    let bundle = tempfile::tempdir().unwrap();
+    let source = source_fixture(bundle.path()); // bundled 0.4.0
+    let root = tempfile::tempdir().unwrap();
+    source.preinstall(root.path()).unwrap();
+
+    // 1. 预置 5 份已完成历史 upgrade-*、1 份含 candidate 文件的失败目录、1 份 repair-* 目录。
+    let backups = root.path().join(BACKUPS);
+    fs::create_dir_all(&backups).unwrap();
+    for i in 0..5 {
+        let dir = backups.join(format!("upgrade-hist-{i}"));
+        fs::create_dir_all(dir.join(BUNDLED_FRONTEND_ID)).unwrap();
+        fs::write(dir.join(BUNDLED_FRONTEND_ID).join("marker"), format!("h{i}")).unwrap();
+    }
+    let candidate_dir = backups.join("upgrade-failed-with-candidate");
+    fs::create_dir_all(candidate_dir.join(BUNDLED_FRONTEND_ID)).unwrap();
+    fs::write(candidate_dir.join("candidate"), b"uncertain").unwrap();
+    fs::write(candidate_dir.join("candidate-default.json"), b"{}").unwrap();
+
+    let repair_dir = backups.join("repair-manual-01");
+    fs::create_dir_all(repair_dir.join(BUNDLED_FRONTEND_ID)).unwrap();
+
+    // 2. 在 refresh_up_to_with 每个发布/落盘检查点注入失败：回滚必须完整且绝不触发清理。
+    for point in ["backed_up", "package_published", "synced"] {
+        set_installed_version(root.path(), "0.3.4");
+        let err = source
+            .refresh_up_to_with(root.path(), crate::frontend::API_PROTOCOL_VERSION, |at| {
+                if at == point {
+                    Err(format!("injected failure at {point}"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(err.contains("已保留原包"), "{point}: {err}");
+        let installed =
+            crate::frontend::inspect_staged_frontend(&root.path().join(BUNDLED_FRONTEND_ID))
+                .unwrap();
+        assert_eq!(installed.version, "0.3.4", "{point} 回滚后原版本必须完好");
+        // 5 份历史目录一个都不能被清理。
+        for i in 0..5 {
+            assert!(
+                backups.join(format!("upgrade-hist-{i}")).exists(),
+                "失败检查点 {point} 不得清理历史备份 upgrade-hist-{i}"
+            );
+        }
+        assert!(candidate_dir.exists());
+        assert!(repair_dir.exists());
+    }
+
+    // 3. 连续 10 次成功升级：已完成 upgrade-* 目录数严格封顶 <= 2，candidate* 与 repair-* 永不删除。
+    for step in 0..10 {
+        set_installed_version(root.path(), "0.3.4");
+        let outcome = source.refresh(root.path()).unwrap();
+        assert_eq!(
+            outcome,
+            RefreshOutcome::Upgraded {
+                from: "0.3.4".into(),
+                to: "0.4.0".into(),
+            },
+            "step {step}"
+        );
+        let completed_upgrades: Vec<PathBuf> = fs::read_dir(&backups)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("upgrade-"))
+                    && is_completed_upgrade_backup(p, BUNDLED_FRONTEND_ID)
+            })
+            .collect();
+        assert!(
+            completed_upgrades.len() <= MAX_RETAINED_UPGRADE_BACKUPS,
+            "step {step}: completed upgrade backups exceeded cap: {completed_upgrades:?}"
+        );
+        assert!(
+            candidate_dir.exists() && candidate_dir.join("candidate").exists(),
+            "step {step}: candidate* 目录绝不可被删除"
+        );
+        assert!(
+            repair_dir.exists(),
+            "step {step}: repair-* 目录绝不可被删除"
+        );
+    }
+}
