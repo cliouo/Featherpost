@@ -40,6 +40,9 @@
   --list-width: 344px;
   --row-height: 90px;
   --bar-height: 64px;
+  --batch-pill-height: 40px;
+  --batch-pill-offset: 10px;
+  --batch-pill-clearance: 64px;
   --scrollbar-size: 10px;
   --scrollbar-thumb-inset: 3px;
   --scrollbar-thumb-inset-hover: 2px;
@@ -49,6 +52,7 @@
   --scrollbar-thumb-hover: oklch(26% 0.018 155 / 0.38);
   --scrollbar-thumb-active: oklch(26% 0.018 155 / 0.52);
   /* Shared overlay stacking tokens (Safari 16 fallback when top-layer is unavailable). */
+  --z-floating-bar: 20;
   --z-dialog-backdrop: 60;
   --z-dialog: 65;
   --z-skip-link: 100;
@@ -177,6 +181,16 @@
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+@keyframes fp-pill-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
   }
 }
 @keyframes fp-pulse {

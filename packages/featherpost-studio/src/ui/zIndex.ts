@@ -7,6 +7,7 @@ import { useEffect, useRef, type RefObject } from "react";
  * uses the native Popover API top layer and requires no inline z-index.
  */
 export const Z_INDEX_TOKENS = {
+  floatingBar: 20,
   dialogBackdrop: 60,
   dialog: 65,
   skipLink: 100,
