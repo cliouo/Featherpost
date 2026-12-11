@@ -69,6 +69,11 @@ impl Locale {
             Locale::En => &EN,
         }
     }
+
+    /// 格式化相对时间（零外部时间依赖：`<60s` 刚刚 / `<3600s` N分钟前 / `<86400s` N小时前 / `>=86400s` N天前）。
+    pub fn relative_time(self, elapsed_secs: u64) -> String {
+        (self.messages().menu.relative_time)(elapsed_secs)
+    }
 }
 
 /// 用有序偏好列表协商内核界面语言（ADR-0048 决策 6、8 的协商规则）。
@@ -203,7 +208,7 @@ impl AttributionDate {
     }
 }
 
-/// 菜单栏 companion（`maild-menu`）。状态栏按钮的提示与菜单标题就是产品名，不在此列。
+/// 菜单栏 companion（`maild-menu`）。
 #[derive(Clone, Copy, Debug)]
 pub struct Menu {
     pub open_inbox: &'static str,
@@ -214,6 +219,34 @@ pub struct Menu {
     pub repair_and_background: &'static str,
     /// 「退出 {product}」：停掉整个受管 Agent。
     pub quit: fn(product: &str) -> String,
+
+    // —— v0.6 P2：轻量分诊与状态栏文案 ——
+    /// 顶部最近验证码快捷项（显示敏感内容时）。
+    pub copy_recent_otp: fn(source: &str, age: &str) -> String,
+    /// 顶部最近验证码快捷项（脱敏模式：`show_sensitive == false`，不含发件人或明文）。
+    pub copy_recent_otp_masked: fn(account: Option<&str>) -> String,
+    /// 最近未读区块标题。
+    pub unread_section_header: &'static str,
+    /// 无未读邮件时的占位提示。
+    pub no_unread: &'static str,
+    /// 脱敏模式下单条未读邮件项文案（不含发件人、主题或正文）。
+    pub masked_unread_item: fn(account: Option<&str>, age: &str) -> String,
+    /// 邮件没有主题时的占位文案。
+    pub no_subject: &'static str,
+    /// 子菜单动作：在主窗口打开。
+    pub action_open_in_window: &'static str,
+    /// 子菜单动作：标记已读。
+    pub action_mark_read: &'static str,
+    /// 子菜单动作：归档。
+    pub action_archive: &'static str,
+    /// 子菜单动作：复制验证码。
+    pub action_copy_otp: &'static str,
+    /// 后台断开/重连时的状态提示。
+    pub status_reconnecting: &'static str,
+    /// 状态栏图标悬停提示（含未读数；`unread_count == 0` 走零未读变体）。
+    pub badge_tooltip: fn(product: &str, unread_count: u64) -> String,
+    /// 相对时间格式化（`<60s` 刚刚 / `<3600s` N分钟前 / `<86400s` N小时前 / `>=86400s` N天前）。
+    pub relative_time: fn(elapsed_secs: u64) -> String,
 }
 
 /// 原生启动器与修复对话框（`maild-launcher`）。
