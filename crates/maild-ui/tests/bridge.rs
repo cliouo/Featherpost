@@ -959,10 +959,23 @@ async fn authenticated_compose_upload_and_send_reach_real_smtp_and_survive_resta
         .await
         .unwrap_err();
     assert_eq!(error.code, UiErrorCode::Conflict);
-    let sent = bridge
+    let claimed = bridge
         .deliver_draft(&draft.id, draft.version)
         .await
         .unwrap();
+    assert_eq!(claimed.send_state, "sending");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let sent = loop {
+        let current = bridge.draft(&draft.id).await.unwrap();
+        if current.send_state != "sending" && current.sent_archive.is_some() {
+            break current;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background draft delivery did not settle within 10s: {current:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     assert_eq!(sent.send_state, "sent");
     assert_eq!(sent.sent_archive, Some(true));
     assert_eq!(

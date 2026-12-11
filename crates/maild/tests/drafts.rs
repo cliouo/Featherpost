@@ -873,8 +873,9 @@ async fn send_draft_requires_all_three_authorities_and_definite_failure_keeps_co
             -32016
         );
     }
-    // This fixture account has no SMTP profile: rejection precedes any transport delivery.
-    let sent = call_on(
+    // This fixture account has no SMTP profile: sendDraft claims `sending` immediately
+    // and the detached delivery worker settles to `failed` without blocking the UDS loop.
+    let claimed = call_on(
         &mut composer,
         "sendDraft",
         json!({"id":d["id"],"base_version":1}),
@@ -882,6 +883,22 @@ async fn send_draft_requires_all_three_authorities_and_definite_failure_keeps_co
     .await
     .unwrap()["draft"]
         .clone();
+    assert_eq!(claimed["send_state"], "sending");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let sent = loop {
+        let cur = call_on(&mut composer, "getDraft", json!({"id":d["id"]}))
+            .await
+            .unwrap()["draft"]
+            .clone();
+        if cur["send_state"] != "sending" {
+            break cur;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "draft send did not settle from sending within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(sent["send_state"], "failed");
     assert_eq!(sent["body"], "must survive");
     assert_eq!(

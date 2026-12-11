@@ -27,7 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use bytes::Bytes;
-use http::header::{ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
+use http::header::{
+    ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER, TRANSFER_ENCODING,
+};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
@@ -59,6 +61,8 @@ pub const MAX_OAUTH_HTTP_HEADERS: usize = 64;
 pub const DEFAULT_OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 提前刷新窗口：距离 access_token 过期不足 120 秒即触发刷新。
 pub const EARLY_REFRESH_WINDOW: Duration = Duration::from_secs(120);
+/// HTTP 429 `Retry-After` 最大退避上限（1 小时），防异常或恶意头锁死账户。
+const MAX_RETRY_AFTER_SECS: u64 = 3600;
 /// 内存 access_token 缓存条目上限（与最大未归档账户数匹配并留余量）。
 pub const MAX_CACHED_ACCESS_TOKENS: usize = 128;
 /// JWKS 缓存每 provider 最大公钥数量。
@@ -205,6 +209,8 @@ pub struct OAuthError {
     pub kind: OAuthErrorKind,
     pub http_status: Option<u16>,
     pub os_status: Option<i32>,
+    /// HTTP 429 `Retry-After` 解析后的等待秒数（已封顶 [`MAX_RETRY_AFTER_SECS`]）。
+    pub retry_after_secs: Option<u64>,
 }
 
 impl OAuthError {
@@ -214,6 +220,7 @@ impl OAuthError {
             kind,
             http_status: None,
             os_status: None,
+            retry_after_secs: None,
         }
     }
 
@@ -223,6 +230,22 @@ impl OAuthError {
             kind,
             http_status: Some(status),
             os_status: None,
+            retry_after_secs: None,
+        }
+    }
+
+    pub const fn with_retry_after(
+        stage: OAuthStage,
+        kind: OAuthErrorKind,
+        status: u16,
+        retry_after_secs: Option<u64>,
+    ) -> Self {
+        Self {
+            stage,
+            kind,
+            http_status: Some(status),
+            os_status: None,
+            retry_after_secs,
         }
     }
 
@@ -236,6 +259,7 @@ impl OAuthError {
             kind,
             http_status: None,
             os_status,
+            retry_after_secs: None,
         }
     }
 
@@ -975,6 +999,22 @@ async fn establish_oauth_http1_connection(
 pub struct BoundedHttpsResponse {
     pub status: StatusCode,
     pub body: Zeroizing<Vec<u8>>,
+    pub retry_after_secs: Option<u64>,
+}
+
+/// 解析 HTTP `Retry-After` 头（RFC 9110 §10.2.3）：支持非负整数秒或 IMF-fixdate HTTP-date，
+/// 结果封顶 [`MAX_RETRY_AFTER_SECS`]。
+fn parse_retry_after_header(value: &http::HeaderValue) -> Option<u64> {
+    let text = value.to_str().ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = text.parse::<u64>() {
+        return Some(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    let target_unix = crate::mime::parse_date_header(text)?;
+    let now = unix_now_secs();
+    Some(target_unix.saturating_sub(now).min(MAX_RETRY_AFTER_SECS))
 }
 
 /// 使用 `hyper 1.11`（HTTP/1.1）+ `ProxyConnector` + 严格 `tokio-native-tls` 发起单次有界 HTTPS 请求。
@@ -1131,6 +1171,15 @@ pub async fn bounded_https_request(
             }
         }
 
+        let retry_after_secs = if status == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(parse_retry_after_header)
+        } else {
+            None
+        };
+
         let mut incoming = response.into_body();
         let mut collected = Zeroizing::new(Vec::new());
         while let Some(frame_result) = incoming.frame().await {
@@ -1162,6 +1211,7 @@ pub async fn bounded_https_request(
         Ok(BoundedHttpsResponse {
             status,
             body: collected,
+            retry_after_secs,
         })
     };
 
@@ -1243,10 +1293,11 @@ fn parse_token_endpoint_response(
 ) -> Result<TokenGrantResponse, OAuthError> {
     let status = response.status.as_u16();
     if status == 429 {
-        return Err(OAuthError::with_http_status(
+        return Err(OAuthError::with_retry_after(
             stage,
             OAuthErrorKind::RateLimited,
             status,
+            response.retry_after_secs,
         ));
     }
     if (500..=599).contains(&status) {
@@ -1708,11 +1759,16 @@ pub type ReauthRequiredHook = Arc<dyn Fn(&str, AccountDetailCode) + Send + Sync>
 
 /// 每账户共享的 OAuth2 令牌管理服务：
 /// - JWKS 有界缓存与 ID Token 校验；
-/// - 账户级异步互斥锁（刷新 / 重授权 / 删除共用）；
+/// - 账户级异步互斥锁（刷新 / 重授权 / 删除共用），刷新通过 `lock_owned()` 将锁移入 detached
+///   后台任务，确保调用方取消不会提前释放锁导致并发 `invalid_grant` 或删号后孤儿凭据（P0-3）；
 /// - 内存有界 `access_token` 缓存（120s 提前刷新，双检锁）；
 /// - 同代号 Keychain 原位 RT 轮换（不删旧再写，写失败保留原项、不发布缓存）；
-/// - 撤权代号锁死与停止重试。
+/// - 撤权代号锁死与停止重试；HTTP 429 遵循 `Retry-After` 退避窗口。
 pub struct OAuthTokenService {
+    inner: Arc<OAuthTokenServiceInner>,
+}
+
+struct OAuthTokenServiceInner {
     registry: Arc<OAuth2ProviderRegistry>,
     store: Arc<dyn CredentialStore>,
     proxy: Option<Arc<ProxyService>>,
@@ -1721,6 +1777,8 @@ pub struct OAuthTokenService {
     account_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     access_cache: Mutex<HashMap<String, CachedAccessToken>>,
     revoked_generations: Mutex<HashMap<String, RevokedEntry>>,
+    rate_limited_until: Mutex<HashMap<String, Instant>>,
+    in_flight_refreshes: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     active_checker: Mutex<Option<ActiveGenerationChecker>>,
     reauth_hook: Mutex<Option<ReauthRequiredHook>>,
 }
@@ -1732,55 +1790,79 @@ impl OAuthTokenService {
         proxy: Option<Arc<ProxyService>>,
     ) -> Self {
         Self {
-            registry,
-            store,
-            proxy,
-            http_timeout: DEFAULT_OAUTH_HTTP_TIMEOUT,
-            jwks_cache: Mutex::new(HashMap::new()),
-            account_locks: Mutex::new(HashMap::new()),
-            access_cache: Mutex::new(HashMap::new()),
-            revoked_generations: Mutex::new(HashMap::new()),
-            active_checker: Mutex::new(None),
-            reauth_hook: Mutex::new(None),
+            inner: Arc::new(OAuthTokenServiceInner {
+                registry,
+                store,
+                proxy,
+                http_timeout: DEFAULT_OAUTH_HTTP_TIMEOUT,
+                jwks_cache: Mutex::new(HashMap::new()),
+                account_locks: Mutex::new(HashMap::new()),
+                access_cache: Mutex::new(HashMap::new()),
+                revoked_generations: Mutex::new(HashMap::new()),
+                rate_limited_until: Mutex::new(HashMap::new()),
+                in_flight_refreshes: Mutex::new(Vec::new()),
+                active_checker: Mutex::new(None),
+                reauth_hook: Mutex::new(None),
+            }),
         }
     }
 
     pub fn with_http_timeout(mut self, timeout: Duration) -> Self {
-        self.http_timeout = timeout;
+        Arc::get_mut(&mut self.inner)
+            .expect("with_http_timeout is called before sharing")
+            .http_timeout = timeout;
         self
     }
 
     pub fn registry(&self) -> &Arc<OAuth2ProviderRegistry> {
-        &self.registry
+        &self.inner.registry
     }
 
     pub fn store(&self) -> &Arc<dyn CredentialStore> {
-        &self.store
+        &self.inner.store
     }
 
     pub fn proxy(&self) -> Option<&Arc<ProxyService>> {
-        self.proxy.as_ref()
+        self.inner.proxy.as_ref()
     }
 
     pub fn http_timeout(&self) -> Duration {
-        self.http_timeout
+        self.inner.http_timeout
     }
 
     pub fn set_active_generation_checker(&self, checker: ActiveGenerationChecker) {
-        *self.active_checker.lock().unwrap() = Some(checker);
+        *self.inner.active_checker.lock().unwrap() = Some(checker);
     }
 
     pub fn set_reauth_required_hook(&self, hook: ReauthRequiredHook) {
-        *self.reauth_hook.lock().unwrap() = Some(hook);
+        *self.inner.reauth_hook.lock().unwrap() = Some(hook);
     }
 
     /// 账户级共享异步互斥锁：刷新、重授权与删除均须获取该锁，避免并发竞态。
     pub fn account_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.account_locks.lock().unwrap();
+        let mut locks = self.inner.account_locks.lock().unwrap();
         locks
             .entry(account_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    /// 守护进程停机时以有界超时等待所有在途 detached OAuth 刷新完成（避免中断 Keychain 落盘）。
+    pub async fn wait_for_inflight_refreshes(&self, timeout: Duration) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut list = self.inner.in_flight_refreshes.lock().unwrap();
+            list.retain(|h| !h.is_finished());
+            std::mem::take(&mut *list)
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, async move {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
     }
 
     /// 判断某账户的指定凭据代号是否已因撤权进入 `NeedsCredentials`。
@@ -1795,7 +1877,8 @@ impl OAuthTokenService {
         account_id: &str,
         credential_generation: u32,
     ) -> Option<AccountDetailCode> {
-        self.revoked_generations
+        self.inner
+            .revoked_generations
             .lock()
             .unwrap()
             .get(account_id)
@@ -1810,27 +1893,8 @@ impl OAuthTokenService {
         credential_generation: u32,
         detail_code: AccountDetailCode,
     ) {
-        let should_notify = {
-            let mut revoked = self.revoked_generations.lock().unwrap();
-            let already = revoked
-                .get(account_id)
-                .is_some_and(|entry| entry.credential_generation == credential_generation);
-            revoked.insert(
-                account_id.to_string(),
-                RevokedEntry {
-                    credential_generation,
-                    detail_code,
-                },
-            );
-            !already
-        };
-        self.access_cache.lock().unwrap().remove(account_id);
-        if should_notify {
-            let hook = self.reauth_hook.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook(account_id, detail_code);
-            }
-        }
+        self.inner
+            .mark_reauth_required(account_id, credential_generation, detail_code);
     }
 
     /// 重授权或删除账户时在账户锁下清空旧缓存与撤权状态。
@@ -1840,10 +1904,19 @@ impl OAuthTokenService {
         self.clear_account_cache_locked(account_id);
     }
 
-    /// 调用方已持有 `account_lock(account_id)` 时直接清空缓存与撤权状态。
+    /// 调用方已持有 `account_lock(account_id)` 时直接清空缓存、撤权与限流状态。
     pub fn clear_account_cache_locked(&self, account_id: &str) {
-        self.access_cache.lock().unwrap().remove(account_id);
-        self.revoked_generations.lock().unwrap().remove(account_id);
+        self.inner.access_cache.lock().unwrap().remove(account_id);
+        self.inner
+            .revoked_generations
+            .lock()
+            .unwrap()
+            .remove(account_id);
+        self.inner
+            .rate_limited_until
+            .lock()
+            .unwrap()
+            .remove(account_id);
     }
 
     /// 调用方已持有 `account_lock(account_id)` 且完成凭据持久化与目录发布后，
@@ -1860,7 +1933,7 @@ impl OAuthTokenService {
         if now + EARLY_REFRESH_WINDOW >= expires_at {
             return;
         }
-        let mut cache = self.access_cache.lock().unwrap();
+        let mut cache = self.inner.access_cache.lock().unwrap();
         if cache.len() >= MAX_CACHED_ACCESS_TOKENS && !cache.contains_key(account_id) {
             if let Some(oldest) = cache
                 .iter()
@@ -1894,6 +1967,7 @@ impl OAuthTokenService {
         account_id: Option<&str>,
     ) -> Result<VerifiedIdToken, OAuthError> {
         let spec = self
+            .inner
             .registry
             .get(provider_id)
             .ok_or_else(|| OAuthError::new(OAuthStage::Config, OAuthErrorKind::UnknownProvider))?;
@@ -1983,7 +2057,7 @@ impl OAuthTokenService {
     ) -> Result<CachedJwk, OAuthError> {
         let now = Instant::now();
         let (cached_hit, allow_force_refresh) = {
-            let cache = self.jwks_cache.lock().unwrap();
+            let cache = self.inner.jwks_cache.lock().unwrap();
             match cache.get(&spec.id) {
                 Some(entry) if now.duration_since(entry.fetched_at) < JWKS_CACHE_TTL => {
                     let hit = entry.keys.iter().find(|k| k.kid == kid).cloned();
@@ -2008,19 +2082,20 @@ impl OAuthTokenService {
             &spec.jwks_endpoint,
             Method::GET,
             None,
-            self.proxy.as_deref(),
+            self.inner.proxy.as_deref(),
             account_id,
             spec.extra_root_ca_der.as_deref(),
-            self.http_timeout,
+            self.inner.http_timeout,
             OAuthStage::JwksFetch,
         )
         .await?;
         let status = response.status.as_u16();
         if status == 429 {
-            return Err(OAuthError::with_http_status(
+            return Err(OAuthError::with_retry_after(
                 OAuthStage::JwksFetch,
                 OAuthErrorKind::RateLimited,
                 status,
+                response.retry_after_secs,
             ));
         }
         if (500..=599).contains(&status) {
@@ -2040,7 +2115,7 @@ impl OAuthTokenService {
         let keys = parse_jwks_document(&response.body)?;
         let found = keys.iter().find(|k| k.kid == kid).cloned();
         {
-            let mut cache = self.jwks_cache.lock().unwrap();
+            let mut cache = self.inner.jwks_cache.lock().unwrap();
             if cache.len() >= 16 && !cache.contains_key(&spec.id) {
                 if let Some(oldest_key) = cache
                     .iter()
@@ -2061,15 +2136,7 @@ impl OAuthTokenService {
         found.ok_or_else(|| OAuthError::new(OAuthStage::IdTokenVerify, OAuthErrorKind::IdTokenInvalid))
     }
 
-    fn is_generation_active(&self, account_id: &str, generation: u32) -> bool {
-        let checker = self.active_checker.lock().unwrap().clone();
-        match checker {
-            Some(check) => check(account_id, generation),
-            None => true,
-        }
-    }
-
-    /// 获取可用的短期 `access_token`（单飞锁 + 120s 提前刷新 + 同代号原位 RT 轮换）。
+    /// 获取可用的短期 `access_token`（单飞锁 + detached 锁保护刷新 + 120s 提前刷新 + 同代号原位 RT 轮换）。
     pub async fn get_access_token(
         &self,
         account_id: &str,
@@ -2077,6 +2144,7 @@ impl OAuthTokenService {
         required_scope: OAuthMailScope,
     ) -> Result<Zeroizing<String>, OAuthError> {
         let spec = self
+            .inner
             .registry
             .get(&oauth_ref.provider)
             .ok_or_else(|| OAuthError::new(OAuthStage::Config, OAuthErrorKind::UnknownProvider))?;
@@ -2092,7 +2160,7 @@ impl OAuthTokenService {
         }
 
         // 快速路径 2：缓存命中且未进入提前刷新窗口。
-        if let Some(token) = self.try_cached_token(
+        if let Some(token) = self.inner.try_cached_token(
             account_id,
             oauth_ref.credential_generation,
             required_scope_str,
@@ -2100,31 +2168,157 @@ impl OAuthTokenService {
             return Ok(token);
         }
 
-        // 账户级单飞互斥锁：并发 IMAP/SMTP 刷新合并为单次上游请求；与删除/重授权串行化。
-        let lock = self.account_lock(account_id);
-        let _guard = lock.lock().await;
+        // 快速路径 3：仍处于上游 429 Retry-After 退避窗口内，不重复打上游。
+        if let Some(remaining) = self.inner.rate_limit_remaining_secs(account_id) {
+            return Err(OAuthError::with_retry_after(
+                OAuthStage::TokenRefresh,
+                OAuthErrorKind::RateLimited,
+                429,
+                Some(remaining),
+            ));
+        }
 
-        // 锁内二次检查撤权与缓存。
+        // 账户级单飞互斥锁（P0-3）：使用 `lock_owned()` 获取 `OwnedMutexGuard`，并连同锁一起
+        // move 进 detached 后台任务；即使调用方 future 在 HTTP 换票期间被取消，锁也不会提前释放，
+        // 彻底阻断并发 `invalid_grant` 误报重授权及删号后孤儿凭据写盘。
+        let lock = self.account_lock(account_id);
+        let guard = lock.lock_owned().await;
+
+        // 锁内二次检查撤权、缓存、限流与活跃代号。
         if self.is_reauth_required(account_id, oauth_ref.credential_generation) {
             return Err(OAuthError::new(
                 OAuthStage::TokenRefresh,
                 OAuthErrorKind::ReauthRequired,
             ));
         }
-        if let Some(token) = self.try_cached_token(
+        if let Some(token) = self.inner.try_cached_token(
             account_id,
             oauth_ref.credential_generation,
             required_scope_str,
         )? {
             return Ok(token);
         }
-        if !self.is_generation_active(account_id, oauth_ref.credential_generation) {
+        if !self
+            .inner
+            .is_generation_active(account_id, oauth_ref.credential_generation)
+        {
             return Err(OAuthError::new(
                 OAuthStage::TokenRefresh,
                 OAuthErrorKind::AccountInactive,
             ));
         }
+        if let Some(remaining) = self.inner.rate_limit_remaining_secs(account_id) {
+            return Err(OAuthError::with_retry_after(
+                OAuthStage::TokenRefresh,
+                OAuthErrorKind::RateLimited,
+                429,
+                Some(remaining),
+            ));
+        }
 
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let inner = Arc::clone(&self.inner);
+        let account_id_owned = account_id.to_string();
+        let oauth_ref_owned = oauth_ref.clone();
+        let spec_owned = spec.clone();
+        let required_scope_owned = required_scope_str.to_string();
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            let result = inner
+                .refresh_and_persist_locked(
+                    &account_id_owned,
+                    &oauth_ref_owned,
+                    &spec_owned,
+                    &required_scope_owned,
+                )
+                .await;
+            let _ = tx.send(result);
+        });
+        {
+            let mut in_flight = self.inner.in_flight_refreshes.lock().unwrap();
+            in_flight.retain(|h| !h.is_finished());
+            in_flight.push(handle);
+        }
+
+        rx.await.unwrap_or_else(|_| {
+            Err(OAuthError::new(
+                OAuthStage::TokenRefresh,
+                OAuthErrorKind::NetworkFailed,
+            ))
+        })
+    }
+}
+
+impl OAuthTokenServiceInner {
+    fn is_generation_active(&self, account_id: &str, generation: u32) -> bool {
+        let checker = self.active_checker.lock().unwrap().clone();
+        match checker {
+            Some(check) => check(account_id, generation),
+            None => true,
+        }
+    }
+
+    fn mark_reauth_required(
+        &self,
+        account_id: &str,
+        credential_generation: u32,
+        detail_code: AccountDetailCode,
+    ) {
+        let should_notify = {
+            let mut revoked = self.revoked_generations.lock().unwrap();
+            let already = revoked
+                .get(account_id)
+                .is_some_and(|entry| entry.credential_generation == credential_generation);
+            revoked.insert(
+                account_id.to_string(),
+                RevokedEntry {
+                    credential_generation,
+                    detail_code,
+                },
+            );
+            !already
+        };
+        self.access_cache.lock().unwrap().remove(account_id);
+        if should_notify {
+            let hook = self.reauth_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(account_id, detail_code);
+            }
+        }
+    }
+
+    fn rate_limit_remaining_secs(&self, account_id: &str) -> Option<u64> {
+        let mut limits = self.rate_limited_until.lock().unwrap();
+        let until = *limits.get(account_id)?;
+        let now = Instant::now();
+        if now >= until {
+            limits.remove(account_id);
+            return None;
+        }
+        let rem = until.duration_since(now);
+        Some(rem.as_secs().max(1))
+    }
+
+    fn record_rate_limit(&self, account_id: &str, retry_after_secs: Option<u64>) {
+        if let Some(secs) = retry_after_secs.filter(|s| *s > 0) {
+            let clamped = secs.min(MAX_RETRY_AFTER_SECS);
+            let until = Instant::now() + Duration::from_secs(clamped);
+            self.rate_limited_until
+                .lock()
+                .unwrap()
+                .insert(account_id.to_string(), until);
+        }
+    }
+
+    /// 已持有账户 `OwnedMutexGuard` 期间执行完整刷新链路：读 RT → HTTPS 换票 → 二次核对
+    /// generation → 原位写回新 RT → 发布内存缓存。
+    async fn refresh_and_persist_locked(
+        &self,
+        account_id: &str,
+        oauth_ref: &OAuthAccountRef,
+        spec: &OAuth2ProviderSpec,
+        required_scope_str: &str,
+    ) -> Result<Zeroizing<String>, OAuthError> {
         // 在阻塞线程池读取 Keychain 中的 refresh_token，避免阻塞 current_thread 运行时。
         let key = CredentialKey::new(
             account_id.to_string(),
@@ -2167,7 +2361,9 @@ impl OAuthTokenService {
         {
             Ok(granted) => granted,
             Err(error) => {
-                if error.is_reauth_required() {
+                if error.kind == OAuthErrorKind::RateLimited {
+                    self.record_rate_limit(account_id, error.retry_after_secs);
+                } else if error.is_reauth_required() {
                     self.mark_reauth_required(
                         account_id,
                         oauth_ref.credential_generation,
@@ -2210,7 +2406,8 @@ impl OAuthTokenService {
                 .map_err(|err| OAuthError::from_credential_error(&err))?;
         }
 
-        // 仅在持久化成功（或未返回新 RT）后发布到有界内存缓存。
+        // 仅在持久化成功（或未返回新 RT）后发布到有界内存缓存，并清除任何旧限流记录。
+        self.rate_limited_until.lock().unwrap().remove(account_id);
         let now = Instant::now();
         let expires_at = now + Duration::from_secs(granted.expires_in_secs);
         let token_out = granted.access_token.clone();

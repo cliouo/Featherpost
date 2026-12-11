@@ -26,7 +26,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::Router;
 use cordis::{Context, Disposer, Plugin, PluginError, Service};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,9 +36,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::accounts::Accounts;
 use crate::events::{
-    AccountDetailCode, AccountState, AccountStateInfo, AgentLifecycleEvents, FrontendIntentQueued,
-    LocalePreferenceChanged, MailFiltered, MailMessage, ProxyPreferenceChanged,
-    ProxyPreferenceEvent, TranslationProvidersChanged,
+    AccountDetailCode, AccountState, AccountStateInfo, AgentLifecycleEvents, DraftStateChanged,
+    DraftStateEvent, FrontendIntentQueued, LocalePreferenceChanged, MailFiltered, MailMessage,
+    ProxyPreferenceChanged, ProxyPreferenceEvent, TranslationProvidersChanged,
 };
 use crate::frontend::is_builtin_frontend;
 use crate::loader::plugin_config;
@@ -61,6 +61,8 @@ pub const MAX_ATTACHMENT_CHUNK_BYTES: usize = 512 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 4 * 1024;
 const MAX_PUSH_BODY_BYTES: usize = 64 * 1024;
 const MAX_PUSH_TEXT_BYTES: usize = 8 * 1024;
+/// 单条流式连接允许并发在途的白名单慢网络 RPC 上限。
+const MAX_INFLIGHT_LONG_TASKS: usize = 32;
 const OUTPUT_QUEUE_CAPACITY: usize = 32;
 /// 写端单帧写出超时：防止永久挂起的慢连接无限占用 writer_task。
 const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -4081,14 +4083,24 @@ async fn oauth_start_rpc(
     session: &SessionAuth,
     params: &Value,
 ) -> HandlerResult {
+    oauth_start_rpc_detached(ctx, origin, session.session_id(), session.principal(), params).await
+}
+
+async fn oauth_start_rpc_detached(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session_id: u64,
+    principal: Principal,
+    params: &Value,
+) -> HandlerResult {
     ensure_secret_origin(origin)?;
     let params: OAuthStartParams =
         serde_json::from_value(params.clone()).map_err(|_| invalid_params("oauthStart 参数无效"))?;
     let manager = require_manager(ctx)?;
     let outcome = manager
         .start_oauth_flow(
-            session.session_id(),
-            session.principal(),
+            session_id,
+            principal,
             &params.provider,
             params.account_id.as_deref(),
             params.expected_revision,
@@ -4199,6 +4211,16 @@ async fn probe_account_rpc(
     session: &SessionAuth,
     params: &Value,
 ) -> HandlerResult {
+    probe_account_rpc_detached(ctx, origin, session.session_id(), session.principal(), params).await
+}
+
+async fn probe_account_rpc_detached(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session_id: u64,
+    principal: Principal,
+    params: &Value,
+) -> HandlerResult {
     ensure_secret_origin(origin)?;
     let params: ProbeAccountParams =
         serde_json::from_value(params.clone()).map_err(|_| invalid_params("draft/credentials 参数无效"))?;
@@ -4214,8 +4236,8 @@ async fn probe_account_rpc(
         }
         manager
             .probe_account_with_oauth(
-                session.session_id(),
-                &session.principal(),
+                session_id,
+                &principal,
                 grant_id,
                 target,
                 &params.draft,
@@ -4408,7 +4430,9 @@ async fn send_from_account_rpc(ctx: &Context, params: &Value) -> HandlerResult {
 
 struct DraftDeliveryGuard {
     store: std::sync::Weak<Store>,
+    ctx: Context,
     id: String,
+    account: String,
     version: u64,
     settled: bool,
 }
@@ -4416,13 +4440,36 @@ impl Drop for DraftDeliveryGuard {
     fn drop(&mut self) {
         if !self.settled {
             if let Some(store) = self.store.upgrade() {
-                let _ =
-                    store.settle_draft_send(&self.id, self.version, "unknown", None, unix_now());
+                if let Ok(DraftWrite::Saved(saved)) =
+                    store.settle_draft_send(&self.id, self.version, "unknown", None, unix_now())
+                {
+                    self.ctx.emit::<DraftStateChanged>(DraftStateEvent {
+                        id: saved.id,
+                        account: saved.account,
+                        version: saved.version,
+                        send_state: saved.send_state,
+                        sent_archive: saved.sent_archive,
+                    });
+                } else {
+                    self.ctx.emit::<DraftStateChanged>(DraftStateEvent {
+                        id: self.id.clone(),
+                        account: self.account.clone(),
+                        version: self.version,
+                        send_state: "unknown".into(),
+                        sent_archive: None,
+                    });
+                }
             }
         }
     }
 }
 
+/// `sendDraft` / `resolveDraftSend`（P0-2 异步投递解耦）：
+/// - `claim_draft_send` 将草稿锁定为 `sending` 后立即返回给调用方，绝不在复用 UDS 上阻塞 SMTP 上行；
+/// - 实际投递交由独立 detached 后台任务执行（每账户发信信号量与全局 4 槽目录锁隔离），
+///   依托 `Transport` 自身的步骤/DATA 预算（大附件最长 15 分钟）与 `DraftDeliveryGuard` 安全收尾；
+/// - 投递落定（`sent` / `failed` / `unknown`）后写库并广播 `draft/state` 通知，UI 通过通知或 `getDraft`
+///   平滑流转 `sending → sent/failed/unknown`。
 async fn send_draft(ctx: &Context, params: &Value, resolve: bool) -> HandlerResult {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -4438,7 +4485,16 @@ async fn send_draft(ctx: &Context, params: &Value, resolve: bool) -> HandlerResu
             .resolve_draft_send(&input.id, input.base_version, unix_now())
             .map_err(|_| internal("草稿写入失败".into()))?
         {
-            DraftWrite::Saved(draft) => Ok(json!({"draft":draft})),
+            DraftWrite::Saved(draft) => {
+                ctx.emit::<DraftStateChanged>(DraftStateEvent {
+                    id: draft.id.clone(),
+                    account: draft.account.clone(),
+                    version: draft.version,
+                    send_state: draft.send_state.clone(),
+                    sent_archive: draft.sent_archive,
+                });
+                Ok(json!({"draft": draft}))
+            }
             other => Err(draft_write_error(other)),
         };
     }
@@ -4475,52 +4531,80 @@ async fn send_draft(ctx: &Context, params: &Value, resolve: bool) -> HandlerResu
         DraftWrite::Saved(d) => d,
         other => return Err(draft_write_error(other)),
     };
-    let mut guard = DraftDeliveryGuard {
+    let guard = DraftDeliveryGuard {
         store: Arc::downgrade(&store),
+        ctx: ctx.clone(),
         id: locked.id.clone(),
+        account: locked.account.clone(),
         version: locked.version,
         settled: false,
     };
     drop(store); // The delivery fence must not pin the database lock across network waits.
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        manager.send_message_from_account(
-            &locked.account,
-            &outgoing,
-            (!locked.from.is_empty()).then_some(locked.from.as_str()),
-        ),
-    )
-    .await;
-    use crate::accounts::ManagerError;
-    let state = match &result {
-        Ok(Ok(_)) => "sent",
-        Ok(Err(ManagerError::Delivery(e))) if !e.uncertain => "failed",
-        Ok(Err(
-            ManagerError::Invalid(_)
-            | ManagerError::NotFound
-            | ManagerError::Conflict(_)
-            | ManagerError::Credential(_)
-            | ManagerError::Unavailable(_),
-        )) => "failed",
-        _ => "unknown",
-    };
-    let store = guard.store.upgrade().ok_or_else(|| unavailable("store"))?;
-    let mut saved = match store
-        .settle_draft_send(&locked.id, locked.version, state, None, unix_now())
-        .map_err(|_| internal("保存投递结果失败，请核对已发送".into()))?
-    {
-        DraftWrite::Saved(d) => d,
-        other => return Err(draft_write_error(other)),
-    };
-    guard.settled = true;
-    if let Ok(Ok(raw)) = result {
-        let queued = queue_sent_append(ctx, &locked.account, &raw);
-        // Delivery already committed above. A failure to store this secondary fact cannot invite resending.
-        if store.record_draft_archive(&locked.id, queued).is_ok() {
-            saved.sent_archive = Some(queued);
+
+    ctx.emit::<DraftStateChanged>(DraftStateEvent {
+        id: locked.id.clone(),
+        account: locked.account.clone(),
+        version: locked.version,
+        send_state: locked.send_state.clone(),
+        sent_archive: locked.sent_archive,
+    });
+
+    let delivery_ctx = ctx.clone();
+    let delivery_manager = Arc::clone(&manager);
+    let locked_id = locked.id.clone();
+    let locked_account = locked.account.clone();
+    let locked_from = locked.from.clone();
+    let locked_version = locked.version;
+    let handle = tokio::spawn(async move {
+        let mut guard = guard;
+        let result = delivery_manager
+            .send_message_from_account(
+                &locked_account,
+                &outgoing,
+                (!locked_from.is_empty()).then_some(locked_from.as_str()),
+            )
+            .await;
+        use crate::accounts::ManagerError;
+        let state = match &result {
+            Ok(_) => "sent",
+            Err(ManagerError::Delivery(e)) if !e.uncertain => "failed",
+            Err(
+                ManagerError::Invalid(_)
+                | ManagerError::NotFound
+                | ManagerError::Conflict(_)
+                | ManagerError::Credential(_)
+                | ManagerError::Unavailable(_),
+            ) => "failed",
+            _ => "unknown",
+        };
+        let Some(store) = guard.store.upgrade() else {
+            return;
+        };
+        let saved = match store.settle_draft_send(&locked_id, locked_version, state, None, unix_now())
+        {
+            Ok(DraftWrite::Saved(d)) => d,
+            _ => return,
+        };
+        guard.settled = true;
+        let mut final_archive = saved.sent_archive;
+        if let Ok(raw) = result {
+            let queued = queue_sent_append(&delivery_ctx, &locked_account, &raw);
+            // Delivery already committed above. A failure to store this secondary fact cannot invite resending.
+            if store.record_draft_archive(&locked_id, queued).is_ok() {
+                final_archive = Some(queued);
+            }
         }
-    }
-    Ok(json!({"draft":saved}))
+        delivery_ctx.emit::<DraftStateChanged>(DraftStateEvent {
+            id: saved.id,
+            account: saved.account,
+            version: saved.version,
+            send_state: saved.send_state,
+            sent_archive: final_archive,
+        });
+    });
+    manager.track_draft_delivery(handle);
+
+    Ok(json!({ "draft": locked }))
 }
 
 /// `prepareReply`：回复 / 全部回复 / 转发的草稿在内核成型（ADR-0028 决策 7）。
@@ -5330,13 +5414,14 @@ fn notification(method: &str, params: Value) -> String {
     .unwrap_or_else(|_| "{}".into())
 }
 
-fn bounded_response(response: JsonRpcResponse) -> JsonRpcResponse {
+/// 单次序列化并校检 1 MiB 帧预算：测量与发送复用同一份字节缓冲，彻底消除二次 `to_string`（Phase 1'A）。
+fn bounded_response_bytes(response: JsonRpcResponse) -> Vec<u8> {
     let id = response.id.clone();
     // 计入行协议末尾的 `\n`，确保整帧不超过 1 MiB 预算。
-    if serde_json::to_vec(&response)
-        .is_ok_and(|line| line.len().saturating_add(1) <= MAX_RESPONSE_BYTES)
-    {
-        return response;
+    if let Ok(bytes) = serde_json::to_vec(&response) {
+        if bytes.len().saturating_add(1) <= MAX_RESPONSE_BYTES {
+            return bytes;
+        }
     }
     let fallback = JsonRpcResponse::err(
         id,
@@ -5344,22 +5429,23 @@ fn bounded_response(response: JsonRpcResponse) -> JsonRpcResponse {
             "response too large (max {MAX_RESPONSE_BYTES} bytes); reduce page size"
         )),
     );
-    if serde_json::to_vec(&fallback)
-        .is_ok_and(|line| line.len().saturating_add(1) <= MAX_RESPONSE_BYTES)
-    {
-        fallback
-    } else {
-        JsonRpcResponse::err(
-            Value::Null,
-            internal(format!(
-                "response too large (max {MAX_RESPONSE_BYTES} bytes); reduce page size"
-            )),
-        )
+    if let Ok(bytes) = serde_json::to_vec(&fallback) {
+        if bytes.len().saturating_add(1) <= MAX_RESPONSE_BYTES {
+            return bytes;
+        }
     }
+    serde_json::to_vec(&JsonRpcResponse::err(
+        Value::Null,
+        internal(format!(
+            "response too large (max {MAX_RESPONSE_BYTES} bytes); reduce page size"
+        )),
+    ))
+    .unwrap_or_else(|_| b"{}".to_vec())
 }
 
 fn response_line(response: JsonRpcResponse) -> String {
-    bounded_response(response).to_line()
+    // `serde_json::to_vec` 保证产出合法 UTF-8。
+    String::from_utf8(bounded_response_bytes(response)).unwrap_or_else(|_| "{}".into())
 }
 
 fn truncate_utf8(value: &mut String, max_bytes: usize) {
@@ -5421,6 +5507,7 @@ fn agent_stopping_notification(principal: &Principal) -> Option<String> {
 struct ControlState {
     agent_stopping: Option<String>,
     account_states: std::collections::BTreeMap<String, String>,
+    draft_states: std::collections::BTreeMap<String, String>,
     frontend_intent: Option<String>,
     locale: Option<String>,
     proxy: Option<String>,
@@ -5449,6 +5536,13 @@ impl ControlLane {
     fn push_account_state(&self, account: String, line: String) {
         let mut state = self.inner.0.lock().unwrap();
         state.account_states.insert(account, line);
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn push_draft_state(&self, draft_id: String, line: String) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.draft_states.insert(draft_id, line);
         drop(state);
         self.inner.1.notify_one();
     }
@@ -5502,6 +5596,9 @@ impl ControlLane {
         }
         if let Some(first_key) = state.account_states.keys().next().cloned() {
             return state.account_states.remove(&first_key);
+        }
+        if let Some(first_key) = state.draft_states.keys().next().cloned() {
+            return state.draft_states.remove(&first_key);
         }
         if let Some(line) = state.frontend_intent.take() {
             return Some(line);
@@ -5573,6 +5670,60 @@ fn translation_providers_notification(event: maild_client::TranslationProvidersR
         maild_client::TRANSLATION_PROVIDERS_NOTIFICATION,
         serde_json::to_value(event).expect("TranslationProvidersResult is serializable"),
     )
+}
+
+fn draft_state_notification(event: DraftStateEvent) -> String {
+    notification(
+        "draft/state",
+        serde_json::to_value(event).expect("DraftStateEvent is serializable"),
+    )
+}
+
+/// P1-9 白名单慢网络 RPC：不触碰 `&mut session`、不改变本地 Store 串行 RYOW 语义，
+/// 在读循环内先完成请求校验与 `ensure_principal_allowed` 后，派发到 `long_tasks` 并发执行。
+fn is_whitelisted_network_rpc(request: &JsonRpcRequest) -> bool {
+    match request.method.as_str() {
+        "probeAccount"
+        | "fetchServerMessage"
+        | "oauthStart"
+        | "discoverEmailProvider"
+        | "testProxy"
+        | "send"
+        | "sendFromAccount" => true,
+        "searchMessages" => {
+            request
+                .params
+                .get("scope")
+                .and_then(Value::as_str)
+                == Some("server")
+        }
+        _ => false,
+    }
+}
+
+async fn execute_whitelisted_network_rpc(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session_id: u64,
+    principal: Principal,
+    method: &str,
+    params: &Value,
+) -> HandlerResult {
+    match method {
+        "searchMessages" => search_messages(ctx, params).await,
+        "probeAccount" => probe_account_rpc_detached(ctx, origin, session_id, principal, params).await,
+        "fetchServerMessage" => fetch_server_message(ctx, params).await,
+        "oauthStart" => oauth_start_rpc_detached(ctx, origin, session_id, principal, params).await,
+        "discoverEmailProvider" => discover_email_provider(ctx, params).await,
+        "testProxy" => test_proxy(ctx, params).await,
+        "send" => send(ctx, params).await,
+        "sendFromAccount" => send_from_account_rpc(ctx, params).await,
+        _ => Err(JsonRpcError {
+            code: METHOD_NOT_FOUND,
+            message: format!("method not found: {method}"),
+            data: None,
+        }),
+    }
 }
 
 fn frontend_intent_notification(principal: &Principal, target: &str) -> Option<String> {
@@ -5762,6 +5913,19 @@ async fn serve_with_shutdown<R, W, F>(
     // 用户请求整体停机 → 已认证前端在排空窗口内刷盘草稿、撤下 Dock 图标后自行退出。
     let stopping_listener =
         agent_stopping_listener(&ctx, control.clone(), session.shared_principal());
+    // P0-2：后台草稿投递状态变迁（sending → sent/failed/unknown）按 `drafts_read` 过滤推送。
+    let draft_listener = {
+        let control = control.clone();
+        let filter_ctx = ctx.clone();
+        let principal = session.shared_principal();
+        ListenerGuard::new(ctx.on_emit::<DraftStateChanged>(move |event| {
+            if !principal_has_capability(&filter_ctx, &principal.get(), "drafts_read") {
+                return;
+            }
+            let draft_id = event.id.clone();
+            control.push_draft_state(draft_id, draft_state_notification(event));
+        }))
+    };
 
     // 写端任务：独占 writer，`biased` 优先排空控制道，再处理 RPC 响应与数据推送，单帧写带超时。
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel();
@@ -5923,6 +6087,82 @@ async fn serve_with_shutdown<R, W, F>(
             }
             continue;
         }
+        // P1-9：白名单慢网络 RPC（不碰 `&mut session`，本地 Store 读写保持严格串行 RYOW）。
+        if is_whitelisted_network_rpc(&request) {
+            if request.jsonrpc != "2.0"
+                || request.method.is_empty()
+                || !matches!(
+                    request.params,
+                    Value::Null | Value::Array(_) | Value::Object(_)
+                )
+                || !valid_request_id(&request.id)
+            {
+                let resp = JsonRpcResponse::err(
+                    Value::Null,
+                    JsonRpcError {
+                        code: INVALID_REQUEST,
+                        message: "invalid JSON-RPC 2.0 request".into(),
+                        data: None,
+                    },
+                );
+                if tx.send(response_line(resp)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            if let Err(error) = ensure_principal_allowed(&ctx, &session, &request.method) {
+                let resp = JsonRpcResponse::err(request.id.clone(), error);
+                if tx.send(response_line(resp)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            if matches!(request.method.as_str(), "send" | "sendFromAccount")
+                && request
+                    .params
+                    .get("attachments")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.iter().any(|v| v.get("upload_id").is_some()))
+                && !principal_has_capability(&ctx, &session.principal(), "drafts_read")
+            {
+                let resp = JsonRpcResponse::err(
+                    request.id.clone(),
+                    JsonRpcError {
+                        code: METHOD_NOT_PERMITTED,
+                        message: "发送草稿附件还需 drafts_read".into(),
+                        data: None,
+                    },
+                );
+                if tx.send(response_line(resp)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            while long_tasks.len() >= MAX_INFLIGHT_LONG_TASKS {
+                if long_tasks.join_next().await.is_none() {
+                    break;
+                }
+            }
+            let req_id = request.id.clone();
+            let method = request.method.clone();
+            let params = request.params.clone();
+            let tx_reply = tx.clone();
+            let task_ctx = ctx.clone();
+            let session_id = session.session_id();
+            let principal = session.principal();
+            long_tasks.spawn(async move {
+                let resp = match execute_whitelisted_network_rpc(
+                    &task_ctx, origin, session_id, principal, &method, &params,
+                )
+                .await
+                {
+                    Ok(v) => JsonRpcResponse::ok(req_id, v),
+                    Err(e) => JsonRpcResponse::err(req_id, e),
+                };
+                let _ = tx_reply.send(response_line(resp)).await;
+            });
+            continue;
+        }
         let resp = dispatch_with_session(&ctx, origin, &mut session, &request).await;
         if tx.send(response_line(resp)).await.is_err() {
             break;
@@ -5936,6 +6176,7 @@ async fn serve_with_shutdown<R, W, F>(
     drop(account_listener);
     drop(intent_listener);
     drop(stopping_listener);
+    drop(draft_listener);
     drop(locale_listener);
     drop(proxy_listener);
     drop(translation_providers_listener);
@@ -6528,11 +6769,20 @@ async fn require_bearer(
         .into_response()
 }
 
+fn bounded_http_response(response: JsonRpcResponse) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        bounded_response_bytes(response),
+    )
+        .into_response()
+}
+
 async fn http_rpc(State(state): State<HttpState>, body: Bytes) -> Response {
     let request = match parse_request(&body) {
         Ok(request) => request,
         Err(response) => {
-            return (StatusCode::OK, Json(bounded_response(*response))).into_response();
+            return bounded_http_response(*response);
         }
     };
     if request.id.is_null() {
@@ -6540,7 +6790,7 @@ async fn http_rpc(State(state): State<HttpState>, body: Bytes) -> Response {
         return StatusCode::NO_CONTENT.into_response();
     }
     let response = dispatch_with_origin(&state.ctx, RequestOrigin::Http, &request).await;
-    (StatusCode::OK, Json(bounded_response(response))).into_response()
+    bounded_http_response(response)
 }
 
 fn http_router(ctx: Context, token: String) -> Router {

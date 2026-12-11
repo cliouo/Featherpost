@@ -532,3 +532,22 @@ pub struct TranslationProvidersChanged;
 impl EmitEvent for TranslationProvidersChanged {
     type Args = maild_client::TranslationProvidersResult;
 }
+
+/// `draft/state` 推送载荷：草稿异步投递状态变更的最小非秘密摘要（不含正文与附件，P0-2）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftStateEvent {
+    pub id: String,
+    pub account: String,
+    pub version: u64,
+    pub send_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_archive: Option<bool>,
+}
+
+/// `draft/state`：草稿后台投递状态发生变迁（`sending` → `sent` / `failed` / `unknown`）时广播。
+/// API 层按 `drafts_read` capability 过滤后推送至控制道。
+pub struct DraftStateChanged;
+
+impl EmitEvent for DraftStateChanged {
+    type Args = DraftStateEvent;
+}
