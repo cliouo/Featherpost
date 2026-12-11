@@ -178,14 +178,15 @@ impl Store {
         draft_id: &str,
         upload_id: &str,
     ) -> rusqlite::Result<Option<crate::compose::OutgoingAttachment>> {
-        let conn = self.conn.lock().unwrap();
-        Ok(
-            load_file(&conn, draft_id, upload_id)?.map(|f| crate::compose::OutgoingAttachment {
-                filename: f.filename,
-                mime_type: f.mime_type,
-                content: f.content,
-            }),
-        )
+        self.with_read_conn(|conn| {
+            Ok(
+                load_file(conn, draft_id, upload_id)?.map(|f| crate::compose::OutgoingAttachment {
+                    filename: f.filename,
+                    mime_type: f.mime_type,
+                    content: f.content,
+                }),
+            )
+        })
     }
 }
 

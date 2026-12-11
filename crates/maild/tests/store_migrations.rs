@@ -311,12 +311,77 @@ fn v2_database_carrying_reserved_v3_object_is_rejected() {
     assert_eq!(columns, 0, "失败迁移新增的列必须一起回滚");
 }
 
-/// v8 = v7 + 两张草稿表（ADR-0034 决策 2）。把它们摘掉再把版本号写回 7，
-/// 得到的就是一个真的 v7 库；重开必须补上表而不动既有数据。
+/// 将 v11 库降回 v10（还原合并前的 `messages` 表与索引，移除 `message_bodies` 与 v11 触发器）。
+fn downgrade_v11_to_v10(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE messages_v10 (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           uid TEXT NOT NULL,
+           account TEXT NOT NULL,
+           sender TEXT NOT NULL,
+           subject TEXT NOT NULL,
+           body TEXT NOT NULL,
+           received_at INTEGER NOT NULL,
+           recipient TEXT NOT NULL DEFAULT '',
+           message_id TEXT NOT NULL DEFAULT '',
+           in_reply_to TEXT NOT NULL DEFAULT '',
+           reference_ids TEXT NOT NULL DEFAULT '',
+           cc TEXT NOT NULL DEFAULT '',
+           bcc TEXT NOT NULL DEFAULT '',
+           reply_to TEXT NOT NULL DEFAULT '',
+           date_at INTEGER,
+           sort_at INTEGER NOT NULL DEFAULT 0,
+           body_html TEXT NOT NULL DEFAULT '',
+           snippet TEXT NOT NULL DEFAULT '',
+           has_attachments INTEGER NOT NULL DEFAULT 0,
+           seen INTEGER NOT NULL DEFAULT 0,
+           flagged INTEGER NOT NULL DEFAULT 0,
+           answered INTEGER NOT NULL DEFAULT 0,
+           deleted INTEGER NOT NULL DEFAULT 0,
+           folder_id INTEGER NOT NULL DEFAULT 0,
+           flags_local_at INTEGER,
+           pending_removal INTEGER NOT NULL DEFAULT 0,
+           thread_id INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT INTO messages_v10
+           (id, uid, account, sender, subject, body, received_at, recipient,
+            message_id, in_reply_to, reference_ids, cc, bcc, reply_to, date_at,
+            sort_at, body_html, snippet, has_attachments, seen, flagged, answered,
+            deleted, folder_id, flags_local_at, pending_removal, thread_id)
+         SELECT
+            m.id, m.uid, m.account, m.sender, m.subject, COALESCE(b.body, ''), m.received_at,
+            m.recipient, m.message_id, m.in_reply_to, m.reference_ids, m.cc, m.bcc, m.reply_to,
+            m.date_at, m.sort_at, COALESCE(b.body_html, ''), m.snippet, m.has_attachments,
+            m.seen, m.flagged, m.answered, m.deleted, m.folder_id, m.flags_local_at,
+            m.pending_removal, m.thread_id
+         FROM messages m
+         LEFT JOIN message_bodies b ON b.message_id = m.id;
+         DROP TABLE messages;
+         DROP TABLE message_bodies;
+         ALTER TABLE messages_v10 RENAME TO messages;
+         CREATE UNIQUE INDEX idx_messages_account_folder_uid ON messages(account, folder_id, uid);
+         CREATE INDEX idx_messages_account_id ON messages(account, id DESC);
+         CREATE INDEX idx_messages_sort ON messages(sort_at DESC, id DESC);
+         CREATE INDEX idx_messages_account_sort ON messages(account, sort_at DESC, id DESC);
+         CREATE INDEX idx_messages_folder_sort ON messages(folder_id, sort_at DESC, id DESC);
+         CREATE INDEX idx_messages_thread ON messages(account, thread_id, sort_at DESC, id DESC);
+CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = OLD.id;
+  DELETE FROM thread_refs WHERE message_row_id = OLD.id;
+END;
+         PRAGMA user_version=10;",
+    )
+    .unwrap();
+}
+
+/// v8 = v7 + 两张草稿表（ADR-0034 决策 2）。把 v11 降回 v10 再摘掉草稿表写回 7，
+/// 得到的就是一个真的 v7 库；重开必须补上表并升级到当前版本而不动既有数据。
 fn downgrade_to_v7(path: &Path) {
     let conn = Connection::open(path).unwrap();
+    downgrade_v11_to_v10(&conn);
     conn.execute_batch(
-        "DROP INDEX idx_draft_attachments_slot;
+        "DROP INDEX idx_draft_attachments_upload;
+         DROP INDEX idx_draft_attachments_slot;
          DROP TABLE draft_attachments;
          DROP INDEX idx_drafts_account_updated;
          DROP TABLE drafts;",

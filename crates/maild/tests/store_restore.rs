@@ -45,7 +45,9 @@ fn assert_database(path: &Path, account: &str, uid: &str, body: &str) {
     assert_eq!(
         connection
             .query_row(
-                "SELECT body FROM messages WHERE account = ?1 AND uid = ?2",
+                "SELECT b.body FROM messages m
+                 JOIN message_bodies b ON b.message_id = m.id
+                 WHERE m.account = ?1 AND m.uid = ?2",
                 [account, uid],
                 |row| row.get::<_, String>(0),
             )
@@ -192,8 +194,8 @@ fn unix_store_tightens_existing_database_permissions_and_creates_private_sidecar
     raw.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
         .unwrap();
     raw.execute(
-        "INSERT INTO messages (uid, account, sender, subject, body, received_at)
-         VALUES ('old-wal', 'private', 's', 's', 'not checkpointed', 1)",
+        "INSERT INTO messages (uid, account, sender, subject, received_at)
+         VALUES ('old-wal', 'private', 's', 's', 1)",
         [],
     )
     .unwrap();

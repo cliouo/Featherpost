@@ -50,7 +50,7 @@ use crate::plugin_identity::{
 use crate::proxy_preference::{ProxyConfigUpdate, ProxyService, SetError as ProxySetError};
 use crate::reading_policy::{PatchError, PolicyPatch, ReadingPolicy, RemoteContentDecision};
 use crate::rules::{RulesPatch, RulesSettings};
-use crate::store::{AttachmentLookup, Store};
+use crate::store::{AttachmentChunkLookup, Store};
 use crate::transport::Transport;
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -2101,49 +2101,51 @@ async fn read_attachment(ctx: &Context, params: &Value) -> HandlerResult {
     };
     let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
     let lookup = tokio::task::spawn_blocking(move || {
-        store.read_attachment(&account, &folder, &uid, part_index)
+        store.read_attachment_chunk(&account, &folder, &uid, part_index, offset, length)
     })
     .await
     .map_err(|e| internal(format!("查询任务失败: {e}")))?
     .map_err(|e| internal(format!("查询失败: {e}")))?;
-    let mut attachment = match lookup {
-        AttachmentLookup::MessageMissing => {
+    let (attachment, chunk, total_bytes) = match lookup {
+        AttachmentChunkLookup::MessageMissing => {
             return Err(JsonRpcError {
                 code: MESSAGE_NOT_FOUND,
                 message: "message not found".into(),
                 data: None,
             })
         }
-        AttachmentLookup::PartMissing => {
+        AttachmentChunkLookup::PartMissing => {
             return Err(JsonRpcError {
                 code: ATTACHMENT_NOT_FOUND,
                 message: "attachment not found".into(),
                 data: None,
             })
         }
-        AttachmentLookup::NotStored(_) => {
+        AttachmentChunkLookup::NotStored(_) => {
             return Err(JsonRpcError {
                 code: ATTACHMENT_NOT_STORED,
                 message: "attachment not stored（超过内联上限或迁移前的历史缓存）".into(),
                 data: None,
             })
         }
-        AttachmentLookup::Stored(attachment) => attachment,
+        AttachmentChunkLookup::OffsetOutOfRange { .. } => {
+            return Err(invalid_params("`offset` 超出附件大小"));
+        }
+        AttachmentChunkLookup::Chunk {
+            attachment,
+            bytes,
+            total_bytes,
+        } => (attachment, bytes, total_bytes),
     };
-    let bytes = attachment.content.take().unwrap_or_default();
-    let size = bytes.len() as u64;
-    if offset > size {
-        return Err(invalid_params("`offset` 超出附件大小"));
-    }
-    let end = offset.saturating_add(length).min(size);
-    let chunk = &bytes[offset as usize..end as usize];
+    let returned_len = chunk.len() as u64;
+    let end = offset.saturating_add(returned_len);
     use base64::Engine as _;
     Ok(json!({
         "attachment": attachment,
         "offset": offset,
-        "length": end - offset,
-        "data": base64::engine::general_purpose::STANDARD.encode(chunk),
-        "eof": end == size,
+        "length": returned_len,
+        "data": base64::engine::general_purpose::STANDARD.encode(&chunk),
+        "eof": end >= total_bytes,
     }))
 }
 

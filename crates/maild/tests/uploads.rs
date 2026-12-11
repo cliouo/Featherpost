@@ -257,14 +257,52 @@ fn v8_migration_preserves_draft_and_rejects_reserved_index() {
     let store = Store::open(db.to_str().unwrap()).unwrap();
     draft(&store, "d");
     drop(store);
+    let downgrade_to_v8_sql = "
+        CREATE TABLE messages_v10 (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           uid TEXT NOT NULL, account TEXT NOT NULL, sender TEXT NOT NULL,
+           subject TEXT NOT NULL, body TEXT NOT NULL, received_at INTEGER NOT NULL,
+           recipient TEXT NOT NULL DEFAULT '', message_id TEXT NOT NULL DEFAULT '',
+           in_reply_to TEXT NOT NULL DEFAULT '', reference_ids TEXT NOT NULL DEFAULT '',
+           cc TEXT NOT NULL DEFAULT '', bcc TEXT NOT NULL DEFAULT '',
+           reply_to TEXT NOT NULL DEFAULT '', date_at INTEGER,
+           sort_at INTEGER NOT NULL DEFAULT 0, body_html TEXT NOT NULL DEFAULT '',
+           snippet TEXT NOT NULL DEFAULT '', has_attachments INTEGER NOT NULL DEFAULT 0,
+           seen INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0,
+           answered INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+           folder_id INTEGER NOT NULL DEFAULT 0, flags_local_at INTEGER,
+           pending_removal INTEGER NOT NULL DEFAULT 0, thread_id INTEGER NOT NULL DEFAULT 0
+         );
+         DROP TABLE messages;
+         DROP TABLE message_bodies;
+         ALTER TABLE messages_v10 RENAME TO messages;
+         CREATE UNIQUE INDEX idx_messages_account_folder_uid ON messages(account, folder_id, uid);
+         CREATE INDEX idx_messages_account_id ON messages(account, id DESC);
+         CREATE INDEX idx_messages_sort ON messages(sort_at DESC, id DESC);
+         CREATE INDEX idx_messages_account_sort ON messages(account, sort_at DESC, id DESC);
+         CREATE INDEX idx_messages_folder_sort ON messages(folder_id, sort_at DESC, id DESC);
+         CREATE INDEX idx_messages_thread ON messages(account, thread_id, sort_at DESC, id DESC);
+CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = OLD.id;
+  DELETE FROM thread_refs WHERE message_row_id = OLD.id;
+END;
+         DROP INDEX idx_draft_attachments_upload;
+         ALTER TABLE draft_attachments DROP COLUMN upload_id;
+         ALTER TABLE draft_attachments DROP COLUMN upload_owner;
+         ALTER TABLE draft_attachments DROP COLUMN content;
+         ALTER TABLE drafts DROP COLUMN send_state;
+         ALTER TABLE drafts DROP COLUMN sent_archive;
+         PRAGMA user_version=8;";
     let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute_batch("DROP INDEX idx_draft_attachments_upload; ALTER TABLE draft_attachments DROP COLUMN upload_id; ALTER TABLE draft_attachments DROP COLUMN upload_owner; ALTER TABLE draft_attachments DROP COLUMN content; ALTER TABLE drafts DROP COLUMN send_state; ALTER TABLE drafts DROP COLUMN sent_archive; PRAGMA user_version=8;").unwrap();
+    conn.execute_batch(downgrade_to_v8_sql).unwrap();
     drop(conn);
     let store = Store::open(db.to_str().unwrap()).unwrap();
     assert_eq!(store.get_draft("d").unwrap().unwrap().version, 1);
     drop(store);
     let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute_batch("DROP INDEX idx_draft_attachments_upload; ALTER TABLE draft_attachments DROP COLUMN upload_id; ALTER TABLE draft_attachments DROP COLUMN upload_owner; ALTER TABLE draft_attachments DROP COLUMN content; CREATE INDEX idx_draft_attachments_upload ON drafts(id); ALTER TABLE drafts DROP COLUMN send_state; ALTER TABLE drafts DROP COLUMN sent_archive; PRAGMA user_version=8;").unwrap();
+    conn.execute_batch(downgrade_to_v8_sql).unwrap();
+    conn.execute_batch("CREATE INDEX idx_draft_attachments_upload ON drafts(id);")
+        .unwrap();
     drop(conn);
     assert!(matches!(
         Store::open(db.to_str().unwrap()),

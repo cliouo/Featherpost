@@ -37,7 +37,9 @@ fn assert_backup_contents(path: &Path, expected_body: &str) {
     assert_eq!(
         connection
             .query_row(
-                "SELECT body FROM messages WHERE account = 'backup' AND uid = '7'",
+                "SELECT b.body FROM messages m
+                 JOIN message_bodies b ON b.message_id = m.id
+                 WHERE m.account = 'backup' AND m.uid = '7'",
                 [],
                 |row| row.get::<_, String>(0),
             )

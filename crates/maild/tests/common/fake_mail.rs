@@ -133,6 +133,8 @@ struct State {
     smtp_data_delay_ms: AtomicU64,
     /// IMAP `UID SEARCH` 处理前的模拟慢搜索延迟（毫秒）。
     search_delay_ms: AtomicU64,
+    /// 各 mailbox 的 `HIGHESTMODSEQ`（CONDSTORE 测试用）。
+    highest_modseq: Mutex<BTreeMap<String, u64>>,
 }
 
 #[allow(dead_code)] // 仅文件夹刷新测试使用异常回复。
@@ -534,6 +536,7 @@ impl FakeMail {
             unsolicited_burst_on_next_fetch: AtomicUsize::new(0),
             smtp_data_delay_ms: AtomicU64::new(0),
             search_delay_ms: AtomicU64::new(0),
+            highest_modseq: Mutex::new(BTreeMap::new()),
         });
         let acceptor = if imap_tls.is_some() || smtp_tls != SmtpTlsMode::Plain {
             Some(Arc::new(make_tls_acceptor()?))
@@ -763,6 +766,77 @@ impl FakeMail {
         self.state
             .search_delay_ms
             .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// 以显式 UID 向指定 mailbox 投递邮件（稀疏 UID / CONDSTORE EXPUNGE 测试用）。
+    #[allow(dead_code)]
+    pub fn deliver_with_uid(&self, mailbox: &str, uid: u64, flags: &str, raw: Vec<u8>) {
+        let internal_date = Some(now_imap_internal_date());
+        if State::is_inbox(mailbox) {
+            let mut msgs = self.state.messages.lock().unwrap();
+            msgs.push(RawMessage {
+                uid,
+                flags: flags.to_string(),
+                internal_date,
+                raw,
+            });
+            msgs.sort_by_key(|m| m.uid);
+            let next = uid.saturating_add(1);
+            self.state.next_uid.fetch_max(next, Ordering::Relaxed);
+            let n = msgs.len();
+            drop(msgs);
+            let _ = self.state.notify.send(n);
+            return;
+        }
+        let mut extra = self.state.extra.lock().unwrap();
+        let entry = extra
+            .entry(mailbox.to_string())
+            .or_insert_with(|| MailboxState {
+                attributes: String::new(),
+                uid_validity: 1,
+                next_uid: 1,
+                messages: Vec::new(),
+            });
+        entry.messages.push(RawMessage {
+            uid,
+            flags: flags.to_string(),
+            internal_date,
+            raw,
+        });
+        entry.messages.sort_by_key(|m| m.uid);
+        entry.next_uid = entry.next_uid.max(uid.saturating_add(1));
+    }
+
+    /// 模拟远端其他客户端直接 EXPUNGE 某封邮件。
+    #[allow(dead_code)]
+    pub fn expunge_uid(&self, mailbox: &str, uid: u64) -> bool {
+        if State::is_inbox(mailbox) {
+            let mut msgs = self.state.messages.lock().unwrap();
+            let before = msgs.len();
+            msgs.retain(|m| m.uid != uid);
+            return msgs.len() < before;
+        }
+        if let Some(entry) = self.state.extra.lock().unwrap().get_mut(mailbox) {
+            let before = entry.messages.len();
+            entry.messages.retain(|m| m.uid != uid);
+            return entry.messages.len() < before;
+        }
+        false
+    }
+
+    /// 设置指定 mailbox 的 CONDSTORE `HIGHESTMODSEQ`。
+    #[allow(dead_code)]
+    pub fn set_highest_modseq(&self, mailbox: &str, modseq: u64) {
+        let key = if State::is_inbox(mailbox) {
+            "INBOX".to_string()
+        } else {
+            mailbox.to_string()
+        };
+        self.state
+            .highest_modseq
+            .lock()
+            .unwrap()
+            .insert(key, modseq);
     }
 }
 
@@ -1205,6 +1279,22 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             )
                             .as_bytes(),
                         );
+                        let modseq_key = if State::is_inbox(&selected) {
+                            "INBOX"
+                        } else {
+                            selected.as_str()
+                        };
+                        if let Some(modseq) = state
+                            .highest_modseq
+                            .lock()
+                            .unwrap()
+                            .get(modseq_key)
+                            .copied()
+                        {
+                            out.extend_from_slice(
+                                format!("* OK [HIGHESTMODSEQ {modseq}] Highest\r\n").as_bytes(),
+                            );
+                        }
                         let access = if cmd == "EXAMINE" {
                             "READ-ONLY"
                         } else {
@@ -1302,19 +1392,55 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                         // 服务器检索取回的是头部：`BODY.PEEK[HEADER]`。
                         let header_only = upper_items.contains("[HEADER]");
                         let want_internal_date = upper_items.contains("INTERNALDATE");
-                        // `N:*` 之外还支持逗号分隔的显式 UID 集合（检索命中用）。
-                        let explicit: Option<Vec<u64>> = if range.contains(':') {
-                            None
+                        // 支持 `N:*` 以及 RFC 3501 压缩 UID 集合（如 `50,50000:50020`、`100:150,200`）。
+                        let is_open_star_range = range.ends_with(":*") && !range.contains(',');
+                        let uid_ranges: Vec<(u64, u64)> = if is_open_star_range {
+                            Vec::new()
                         } else {
-                            Some(range.split(',').filter_map(|v| v.parse().ok()).collect())
+                            range
+                                .split(',')
+                                .filter_map(|token| {
+                                    if let Some((a, b)) = token.split_once(':') {
+                                        let lo: u64 = a.parse().ok()?;
+                                        let hi: u64 =
+                                            if b == "*" { u64::MAX } else { b.parse().ok()? };
+                                        Some((lo.min(hi), lo.max(hi)))
+                                    } else {
+                                        let v: u64 = token.parse().ok()?;
+                                        Some((v, v))
+                                    }
+                                })
+                                .collect()
                         };
                         state.fetch_log.lock().unwrap().push((
                             selected.clone(),
                             range.clone(),
                             items.clone(),
                         ));
-                        // 只支持 `N:*`——客户端只发这一种。RFC 3501 的语义：N 大于最大 UID
-                        // 时仍返回最大 UID 那一条，这里如实模拟，用来钉死客户端的过滤。
+                        // 若带 `CHANGEDSINCE` 且大于等于当前 HIGHESTMODSEQ，模拟 CONDSTORE 服务端返回空增量。
+                        let changedsince_empty = upper_items
+                            .split("CHANGEDSINCE ")
+                            .nth(1)
+                            .and_then(|rest| {
+                                rest.split(|c: char| !c.is_ascii_digit())
+                                    .next()
+                                    .and_then(|n| n.parse::<u64>().ok())
+                            })
+                            .is_some_and(|since| {
+                                let key = if State::is_inbox(&selected) {
+                                    "INBOX"
+                                } else {
+                                    selected.as_str()
+                                };
+                                state
+                                    .highest_modseq
+                                    .lock()
+                                    .unwrap()
+                                    .get(key)
+                                    .copied()
+                                    .is_some_and(|cur| since >= cur)
+                            });
+                        // 只支持 `N:*` 的 RFC 3501 语义：N 大于最大 UID 时仍返回最大 UID 那一条。
                         let start: u64 = range
                             .split(':')
                             .next()
@@ -1335,64 +1461,72 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             }
                         }
                         let mut emitted = 0usize;
-                        for (i, (uid, flags, internal_date, raw)) in all.iter().enumerate() {
-                            match &explicit {
-                                Some(list) if !list.contains(uid) => continue,
-                                None if *uid < start => continue,
-                                _ => {}
-                            }
-                            let seq = i + 1;
-                            let internal_attr = match (want_internal_date, internal_date.as_deref())
-                            {
-                                (true, Some(dt)) => format!(" INTERNALDATE \"{dt}\""),
-                                _ => String::new(),
-                            };
-                            if header_only {
-                                let split = raw
-                                    .windows(4)
-                                    .position(|w| w == b"\r\n\r\n")
-                                    .map(|at| at + 4)
-                                    .unwrap_or(raw.len());
-                                let header = &raw[..split];
-                                let len = header.len();
+                        if !changedsince_empty {
+                            for (i, (uid, flags, internal_date, raw)) in all.iter().enumerate() {
+                                if is_open_star_range {
+                                    if *uid < start {
+                                        continue;
+                                    }
+                                } else if !uid_ranges
+                                    .iter()
+                                    .any(|(lo, hi)| *uid >= *lo && *uid <= *hi)
+                                {
+                                    continue;
+                                }
+                                let seq = i + 1;
+                                let internal_attr =
+                                    match (want_internal_date, internal_date.as_deref()) {
+                                        (true, Some(dt)) => format!(" INTERNALDATE \"{dt}\""),
+                                        _ => String::new(),
+                                    };
+                                if header_only {
+                                    let split = raw
+                                        .windows(4)
+                                        .position(|w| w == b"\r\n\r\n")
+                                        .map(|at| at + 4)
+                                        .unwrap_or(raw.len());
+                                    let header = &raw[..split];
+                                    let len = header.len();
+                                    out.extend_from_slice(
+                                        format!(
+                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[HEADER] {{{len}}}\r\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                    out.extend_from_slice(header);
+                                    out.extend_from_slice(b")\r\n");
+                                    emitted += 1;
+                                    continue;
+                                }
+                                if bodyless {
+                                    out.extend_from_slice(
+                                        format!("* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr})\r\n")
+                                            .as_bytes(),
+                                    );
+                                    emitted += 1;
+                                    continue;
+                                }
+                                let len = raw.len();
+                                state
+                                    .body_bytes_transferred
+                                    .fetch_add(len as u64, Ordering::Relaxed);
                                 out.extend_from_slice(
                                     format!(
-                                        "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[HEADER] {{{len}}}\r\n"
+                                        "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[] {{{len}}}\r\n"
                                     )
                                     .as_bytes(),
                                 );
-                                out.extend_from_slice(header);
+                                out.extend_from_slice(raw);
                                 out.extend_from_slice(b")\r\n");
                                 emitted += 1;
-                                continue;
                             }
-                            if bodyless {
-                                out.extend_from_slice(
-                                    format!("* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr})\r\n")
-                                        .as_bytes(),
-                                );
-                                emitted += 1;
-                                continue;
-                            }
-                            let len = raw.len();
-                            state
-                                .body_bytes_transferred
-                                .fetch_add(len as u64, Ordering::Relaxed);
-                            out.extend_from_slice(
-                                format!(
-                                    "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[] {{{len}}}\r\n"
-                                )
-                                .as_bytes(),
-                            );
-                            out.extend_from_slice(raw);
-                            out.extend_from_slice(b")\r\n");
-                            emitted += 1;
                         }
                         // RFC 3501 §6.4.8：`N:*` 在 N 大于最大 UID 时仍返回最大 UID 那一条。
                         // 对账用的全量 `1:*` 空集如实返回空；`start > 1` 无论是否带 BODY 均如实返回最大 UID。
                         if emitted == 0
+                            && !changedsince_empty
                             && !header_only
-                            && explicit.is_none()
+                            && is_open_star_range
                             && (!bodyless || start > 1)
                         {
                             if let Some(highest) = highest {
