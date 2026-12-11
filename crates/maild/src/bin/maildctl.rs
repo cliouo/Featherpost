@@ -8,10 +8,11 @@ use std::process::ExitCode;
 use clap::{ArgGroup, Parser, Subcommand};
 use maild_client::{
     discover_endpoint, generate_token, validate_draft_input, AccountDraftInput, ClientError,
-    CompatVerdict, CustomProxyUpdate, DiscoveryOptions, ErrorKind, IncomingInput,
-    LocalePreferenceResult, LocalePreferenceUpdate, OAuthStartRequest, OAuthStatusResult,
-    OutgoingInput, PluginPackageKind, ProxyConfigResult, ProxyConfigUpdate, RpcClient,
-    StreamConnection, TestProxyRequest, TestProxyResult, UpdatePatchInput, PROTOCOL_VERSION,
+    CompatVerdict, CustomProxyUpdate, DiscoveryOptions, ErrorKind, InboxRule, InboxRulesSnapshot,
+    IncomingInput, LocalePreferenceResult, LocalePreferenceUpdate, OAuthStartRequest,
+    OAuthStatusResult, OutgoingInput, PluginPackageKind, ProxyConfigResult, ProxyConfigUpdate,
+    RpcClient, RuleAction, RuleMatchKind, SetThreadMutedResult, StreamConnection, TestProxyRequest,
+    TestProxyResult, UpdatePatchInput, PROTOCOL_VERSION,
 };
 use maild_l10n::{Ctl, Locale};
 use serde_json::{json, Value};
@@ -169,6 +170,16 @@ enum Command {
     Plugin {
         #[command(subcommand)]
         command: PluginCommand,
+    },
+    /// Manage flat inbox auto-declutter rules (ADR-0052).
+    InboxRules {
+        #[command(subcommand)]
+        command: InboxRulesCommand,
+    },
+    /// Mute or unmute an email thread (ADR-0052).
+    Thread {
+        #[command(subcommand)]
+        command: ThreadCommand,
     },
 }
 
@@ -419,6 +430,73 @@ enum PluginCommand {
     Enable { id: String },
     /// Stop a supervised plugin immediately.
     Disable { id: String },
+}
+
+/// 收件箱扁平规则子命令（ADR-0052）。
+#[derive(Subcommand)]
+enum InboxRulesCommand {
+    /// List configured inbox rules and current revision.
+    List,
+    /// Append a new flat inbox rule using optimistic revision locking.
+    Add {
+        /// Optional explicit rule id (ASCII [A-Za-z0-9_-], auto-generated if omitted).
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Match dimension: sender | domain | subject
+        #[arg(
+            long = "match",
+            value_name = "KIND",
+            value_parser = ["sender", "domain", "subject"]
+        )]
+        match_kind: String,
+        /// Match pattern (address, domain, or case-insensitive subject substring).
+        #[arg(long, value_name = "VALUE")]
+        pattern: String,
+        /// Action to perform: mark-read | archive | move | mute-notify
+        #[arg(
+            long,
+            value_name = "ACTION",
+            value_parser = ["mark-read", "archive", "move", "mute-notify"]
+        )]
+        action: String,
+        /// Target folder name (required with --action move).
+        #[arg(long, value_name = "NAME", required_if_eq("action", "move"))]
+        folder: Option<String>,
+        /// Optional account id scope (required with --action move).
+        #[arg(long, value_name = "ID", required_if_eq("action", "move"))]
+        account: Option<String>,
+    },
+    /// Remove an inbox rule by id.
+    Remove {
+        /// Rule id (as shown by `inbox-rules list`).
+        id: String,
+    },
+}
+
+/// 线程静音子命令（ADR-0052）。
+#[derive(Subcommand)]
+enum ThreadCommand {
+    /// Mute an email thread and optionally archive its inbox messages.
+    Mute {
+        /// Account id.
+        account: String,
+        /// Folder name (e.g. INBOX).
+        folder: String,
+        /// Message UID within the folder.
+        uid: String,
+        /// Keep existing inbox messages in place instead of archiving them.
+        #[arg(long)]
+        no_archive: bool,
+    },
+    /// Unmute an email thread.
+    Unmute {
+        /// Account id.
+        account: String,
+        /// Folder name (e.g. INBOX).
+        folder: String,
+        /// Message UID within the folder.
+        uid: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -769,6 +847,12 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     if let Command::Draft { command } = cli.command {
         return run_draft(client, command, cli.json, m).await;
     }
+    if let Command::InboxRules { command } = cli.command {
+        return run_inbox_rules(client, command, cli.json).await;
+    }
+    if let Command::Thread { command } = cli.command {
+        return run_thread(client, command, cli.json).await;
+    }
     let (method, params) = match cli.command {
         Command::Status => ("status", json!({})),
         Command::Sync { account } => match account {
@@ -833,6 +917,8 @@ async fn run(cli: Cli) -> Result<(), AppError> {
         Command::Draft { .. } => unreachable!("draft commands handled before dispatch"),
         Command::Locale { .. } => unreachable!("locale commands handled before dispatch"),
         Command::Proxy { .. } => unreachable!("proxy commands handled before dispatch"),
+        Command::InboxRules { .. } => unreachable!("inbox-rules commands handled before dispatch"),
+        Command::Thread { .. } => unreachable!("thread commands handled before dispatch"),
     };
 
     let result = client.call(method, params).await?;
@@ -1886,6 +1972,222 @@ async fn run_reading_policy(
     }
     if !result.persisted {
         println!("{}", m.reading_policy_not_persisted);
+    }
+    Ok(())
+}
+
+fn build_inbox_rule(
+    id: Option<String>,
+    match_kind: &str,
+    pattern: String,
+    action: &str,
+    folder: Option<String>,
+    account: Option<String>,
+) -> Result<InboxRule, AppError> {
+    let match_kind = match match_kind {
+        "sender" => RuleMatchKind::Sender,
+        "domain" => RuleMatchKind::Domain,
+        "subject" => RuleMatchKind::SubjectContains,
+        other => return Err(AppError::connection(format!("未知 --match 类型: {other}"))),
+    };
+    let action = match action {
+        "mark-read" => {
+            if folder.is_some() {
+                return Err(AppError::connection(
+                    "--folder 仅适用于 --action move",
+                ));
+            }
+            RuleAction::MarkRead
+        }
+        "archive" => {
+            if folder.is_some() {
+                return Err(AppError::connection(
+                    "--folder 仅适用于 --action move",
+                ));
+            }
+            RuleAction::Archive
+        }
+        "mute-notify" => {
+            if folder.is_some() {
+                return Err(AppError::connection(
+                    "--folder 仅适用于 --action move",
+                ));
+            }
+            RuleAction::MuteNotify
+        }
+        "move" => {
+            let folder = folder
+                .filter(|f| !f.trim().is_empty())
+                .ok_or_else(|| AppError::connection("--action move 需要指定 --folder"))?;
+            if account.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                return Err(AppError::connection("--action move 需要指定 --account"));
+            }
+            RuleAction::MoveToFolder { folder }
+        }
+        other => return Err(AppError::connection(format!("未知 --action 类型: {other}"))),
+    };
+    let id = match id {
+        Some(value) => value,
+        None => format!("rule_{}", &generate_token()?[..12]),
+    };
+    Ok(InboxRule {
+        id,
+        enabled: true,
+        account,
+        match_kind,
+        pattern,
+        action,
+    })
+}
+
+fn inbox_rules_lines(snapshot: &InboxRulesSnapshot) -> Vec<String> {
+    let mut lines = vec![
+        format!("revision: {}", snapshot.revision),
+        format!("rules: {}", snapshot.rules.len()),
+    ];
+    for rule in &snapshot.rules {
+        let match_label = match rule.match_kind {
+            RuleMatchKind::Sender => "sender",
+            RuleMatchKind::Domain => "domain",
+            RuleMatchKind::SubjectContains => "subject",
+        };
+        let action_label = match &rule.action {
+            RuleAction::MarkRead => "mark-read".to_string(),
+            RuleAction::Archive => "archive".to_string(),
+            RuleAction::MuteNotify => "mute-notify".to_string(),
+            RuleAction::MoveToFolder { folder } => {
+                format!("move:{}", terminal_text(folder))
+            }
+        };
+        let scope = rule
+            .account
+            .as_deref()
+            .map(|a| format!(" account={}", terminal_text(a)))
+            .unwrap_or_default();
+        let state = if rule.enabled { "enabled" } else { "disabled" };
+        lines.push(format!(
+            "  {} [{}] {}={} -> {}{}",
+            terminal_text(&rule.id),
+            state,
+            match_label,
+            terminal_text(&rule.pattern),
+            action_label,
+            scope,
+        ));
+    }
+    if !snapshot.persisted {
+        lines.push("persisted: false (inbox_rules.toml unavailable)".into());
+    }
+    lines
+}
+
+fn thread_muted_lines(result: &SetThreadMutedResult) -> Vec<String> {
+    let mut lines = vec![format!("muted: {}", result.muted)];
+    if let Some(thread_id) = result.thread_id {
+        lines.push(format!("thread_id: {thread_id}"));
+    }
+    if let Some(refs) = result.muted_ref_count {
+        lines.push(format!("muted_refs: {refs}"));
+    }
+    if let Some(changed) = result.changed {
+        lines.push(format!("changed: {changed}"));
+    }
+    lines.push(format!("archived: {}", result.archived));
+    if result.archive_unavailable {
+        lines.push("archive_unavailable: true".into());
+    }
+    lines
+}
+
+async fn run_inbox_rules(
+    client: RpcClient,
+    command: InboxRulesCommand,
+    json_output: bool,
+) -> Result<(), AppError> {
+    let snapshot = match command {
+        InboxRulesCommand::List => client.get_inbox_rules().await?,
+        InboxRulesCommand::Add {
+            id,
+            match_kind,
+            pattern,
+            action,
+            folder,
+            account,
+        } => {
+            let new_rule = build_inbox_rule(id, &match_kind, pattern, &action, folder, account)?;
+            let current = client.get_inbox_rules().await?;
+            let mut rules = current.rules;
+            rules.push(new_rule);
+            client
+                .set_inbox_rules(&rules, Some(current.revision))
+                .await?
+        }
+        InboxRulesCommand::Remove { id } => {
+            let current = client.get_inbox_rules().await?;
+            let before_len = current.rules.len();
+            let rules: Vec<InboxRule> = current
+                .rules
+                .into_iter()
+                .filter(|rule| rule.id != id)
+                .collect();
+            if rules.len() == before_len {
+                return Err(AppError::rpc(format!("inbox rule not found: {id}")));
+            }
+            client
+                .set_inbox_rules(&rules, Some(current.revision))
+                .await?
+        }
+    };
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&snapshot)
+                .map_err(|e| AppError::rpc(format!("JSON 输出失败: {e}")))?
+        );
+    } else {
+        for line in inbox_rules_lines(&snapshot) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_thread(
+    client: RpcClient,
+    command: ThreadCommand,
+    json_output: bool,
+) -> Result<(), AppError> {
+    let result = match command {
+        ThreadCommand::Mute {
+            account,
+            folder,
+            uid,
+            no_archive,
+        } => {
+            client
+                .set_thread_muted(&account, &folder, &uid, true, Some(!no_archive))
+                .await?
+        }
+        ThreadCommand::Unmute {
+            account,
+            folder,
+            uid,
+        } => {
+            client
+                .set_thread_muted(&account, &folder, &uid, false, None)
+                .await?
+        }
+    };
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&result)
+                .map_err(|e| AppError::rpc(format!("JSON 输出失败: {e}")))?
+        );
+    } else {
+        for line in thread_muted_lines(&result) {
+            println!("{line}");
+        }
     }
     Ok(())
 }
@@ -3627,5 +3929,384 @@ mod tests {
             })
         );
         assert_eq!(error.code, 4);
+    }
+
+    #[test]
+    fn inbox_rules_and_thread_cli_parsing_and_output_shapes() {
+        let cli = Cli::try_parse_from([maild_brand::CLI_CTL, "inbox-rules", "list", "--json"])
+            .unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::InboxRules {
+                command: InboxRulesCommand::List
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            maild_brand::CLI_CTL,
+            "inbox-rules",
+            "add",
+            "--match",
+            "sender",
+            "--pattern",
+            "news@example.com",
+            "--action",
+            "mark-read",
+        ])
+        .unwrap();
+        let Command::InboxRules {
+            command:
+                InboxRulesCommand::Add {
+                    id,
+                    match_kind,
+                    pattern,
+                    action,
+                    folder,
+                    account,
+                },
+        } = cli.command
+        else {
+            panic!("expected inbox-rules add");
+        };
+        let rule = build_inbox_rule(id, &match_kind, pattern, &action, folder, account).unwrap();
+        assert!(rule.id.starts_with("rule_"));
+        assert_eq!(rule.match_kind, RuleMatchKind::Sender);
+        assert_eq!(rule.pattern, "news@example.com");
+        assert_eq!(rule.action, RuleAction::MarkRead);
+
+        let cli = Cli::try_parse_from([
+            maild_brand::CLI_CTL,
+            "inbox-rules",
+            "add",
+            "--id",
+            "move-news",
+            "--match",
+            "subject",
+            "--pattern",
+            "digest",
+            "--action",
+            "move",
+            "--folder",
+            "Newsletters",
+            "--account",
+            "acc1",
+        ])
+        .unwrap();
+        let Command::InboxRules {
+            command:
+                InboxRulesCommand::Add {
+                    id,
+                    match_kind,
+                    pattern,
+                    action,
+                    folder,
+                    account,
+                },
+        } = cli.command
+        else {
+            panic!("expected inbox-rules add move");
+        };
+        let move_rule =
+            build_inbox_rule(id, &match_kind, pattern, &action, folder, account).unwrap();
+        assert_eq!(move_rule.id, "move-news");
+        assert_eq!(move_rule.match_kind, RuleMatchKind::SubjectContains);
+        assert_eq!(
+            move_rule.action,
+            RuleAction::MoveToFolder {
+                folder: "Newsletters".into()
+            }
+        );
+        assert_eq!(move_rule.account.as_deref(), Some("acc1"));
+
+        // `--action move` requires both `--folder` and `--account`.
+        assert!(Cli::try_parse_from([
+            maild_brand::CLI_CTL,
+            "inbox-rules",
+            "add",
+            "--match",
+            "domain",
+            "--pattern",
+            "example.com",
+            "--action",
+            "move",
+        ])
+        .is_err());
+
+        // `--folder` rejected for non-move action.
+        assert!(build_inbox_rule(
+            Some("r1".into()),
+            "domain",
+            "example.com".into(),
+            "archive",
+            Some("Archive".into()),
+            None,
+        )
+        .is_err());
+
+        let cli =
+            Cli::try_parse_from([maild_brand::CLI_CTL, "inbox-rules", "remove", "r1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::InboxRules {
+                command: InboxRulesCommand::Remove { ref id }
+            } if id == "r1"
+        ));
+
+        let cli = Cli::try_parse_from([
+            maild_brand::CLI_CTL,
+            "thread",
+            "mute",
+            "acc1",
+            "INBOX",
+            "42",
+            "--no-archive",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Thread {
+                command: ThreadCommand::Mute {
+                    ref account,
+                    ref folder,
+                    ref uid,
+                    no_archive: true,
+                }
+            } if account == "acc1" && folder == "INBOX" && uid == "42"
+        ));
+
+        let cli = Cli::try_parse_from([
+            maild_brand::CLI_CTL,
+            "thread",
+            "unmute",
+            "acc1",
+            "INBOX",
+            "42",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Thread {
+                command: ThreadCommand::Unmute {
+                    ref account,
+                    ref folder,
+                    ref uid,
+                }
+            } if account == "acc1" && folder == "INBOX" && uid == "42"
+        ));
+
+        let lines = inbox_rules_lines(&InboxRulesSnapshot {
+            revision: 3,
+            rules: vec![move_rule],
+            persisted: false,
+        });
+        assert_eq!(lines[0], "revision: 3");
+        assert_eq!(lines[1], "rules: 1");
+        assert!(lines[2].contains("move-news"));
+        assert!(lines[2].contains("move:Newsletters"));
+        assert!(lines[2].contains("account=acc1"));
+        assert!(lines.last().unwrap().contains("persisted: false"));
+
+        let mute_lines = thread_muted_lines(&SetThreadMutedResult {
+            ok: true,
+            muted: true,
+            thread_id: Some(7),
+            muted_ref_count: Some(2),
+            changed: None,
+            archived: 0,
+            archive_unavailable: true,
+        });
+        assert_eq!(mute_lines[0], "muted: true");
+        assert_eq!(mute_lines[1], "thread_id: 7");
+        assert_eq!(mute_lines[2], "muted_refs: 2");
+        assert_eq!(mute_lines[3], "archived: 0");
+        assert_eq!(mute_lines[4], "archive_unavailable: true");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn inbox_rules_and_thread_commands_execute_expected_rpcs() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "maildctl-declutter-{}-{suffix}.sock",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let mut calls = Vec::new();
+            let mut stored_rules: Vec<Value> = Vec::new();
+            let mut revision: u64 = 0;
+            // Expect: add(get+set), list(get), remove(get+set), remove-missing(get), mute(set), unmute(set) = 8 RPCs
+            for _ in 0..8 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = tokio::io::split(stream);
+                let mut read = BufReader::new(read);
+                let mut line = String::new();
+                read.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                let params = req["params"].clone();
+                let result = match method.as_str() {
+                    "getInboxRules" => json!({
+                        "revision": revision,
+                        "rules": stored_rules,
+                        "persisted": true,
+                    }),
+                    "setInboxRules" => {
+                        assert_eq!(params["expectedRevision"], json!(revision));
+                        stored_rules = params["rules"].as_array().unwrap().clone();
+                        revision += 1;
+                        json!({
+                            "revision": revision,
+                            "rules": stored_rules,
+                            "persisted": true,
+                        })
+                    }
+                    "setThreadMuted" => {
+                        let muted = params["muted"].as_bool().unwrap();
+                        if muted {
+                            json!({
+                                "ok": true,
+                                "muted": true,
+                                "threadId": 5,
+                                "mutedRefCount": 1,
+                                "archived": if params["archiveExisting"] == json!(false) { 0 } else { 2 },
+                                "archiveUnavailable": false,
+                            })
+                        } else {
+                            json!({
+                                "ok": true,
+                                "muted": false,
+                                "changed": true,
+                                "archived": 0,
+                                "archiveUnavailable": false,
+                            })
+                        }
+                    }
+                    other => panic!("unexpected method: {other}"),
+                };
+                calls.push((method, params));
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "result": result,
+                    "id": req["id"],
+                });
+                write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            calls
+        });
+
+        let endpoint = maild_client::Endpoint::Unix { path: path.clone() };
+        run_inbox_rules(
+            RpcClient::new(endpoint.clone()).unwrap(),
+            InboxRulesCommand::Add {
+                id: Some("r1".into()),
+                match_kind: "domain".into(),
+                pattern: "news.example.com".into(),
+                action: "archive".into(),
+                folder: None,
+                account: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        run_inbox_rules(
+            RpcClient::new(endpoint.clone()).unwrap(),
+            InboxRulesCommand::List,
+            true,
+        )
+        .await
+        .unwrap();
+
+        run_inbox_rules(
+            RpcClient::new(endpoint.clone()).unwrap(),
+            InboxRulesCommand::Remove { id: "r1".into() },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let missing_err = run_inbox_rules(
+            RpcClient::new(endpoint.clone()).unwrap(),
+            InboxRulesCommand::Remove {
+                id: "missing".into(),
+            },
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing_err.message.contains("missing"));
+
+        run_thread(
+            RpcClient::new(endpoint.clone()).unwrap(),
+            ThreadCommand::Mute {
+                account: "acc".into(),
+                folder: "INBOX".into(),
+                uid: "99".into(),
+                no_archive: true,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        run_thread(
+            RpcClient::new(endpoint).unwrap(),
+            ThreadCommand::Unmute {
+                account: "acc".into(),
+                folder: "INBOX".into(),
+                uid: "99".into(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let calls = server.await.unwrap();
+        assert_eq!(calls[0].0, "getInboxRules");
+        assert_eq!(calls[1].0, "setInboxRules");
+        assert_eq!(calls[1].1["rules"][0]["id"], "r1");
+        assert_eq!(calls[2].0, "getInboxRules");
+        assert_eq!(calls[3].0, "getInboxRules");
+        assert_eq!(calls[4].0, "setInboxRules");
+        assert_eq!(calls[4].1["rules"], json!([]));
+        assert_eq!(calls[5].0, "getInboxRules");
+        assert_eq!(
+            calls[6],
+            (
+                "setThreadMuted".into(),
+                json!({
+                    "account": "acc",
+                    "folder": "INBOX",
+                    "uid": "99",
+                    "muted": true,
+                    "archiveExisting": false,
+                })
+            )
+        );
+        assert_eq!(
+            calls[7],
+            (
+                "setThreadMuted".into(),
+                json!({
+                    "account": "acc",
+                    "folder": "INBOX",
+                    "uid": "99",
+                    "muted": false,
+                })
+            )
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }

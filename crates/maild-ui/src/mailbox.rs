@@ -1,9 +1,12 @@
 //! Typed mailbox commands. Queue payloads and account credentials never reach JS.
 use crate::bridge::{UiMessage, UiPage, UiSummary, UiSummaryCursor};
-use crate::{Bridge, UiError};
-use maild_client::{MessageResult, MessageSummariesResult, ProfilesResult};
+use crate::{Bridge, UiError, UiErrorCode};
+use maild_client::{
+    ClientError, ErrorKind, MessageResult, MessageSummariesResult, ProfilesResult,
+    SetThreadMutedResult, UnsubscribeResult,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::future::Future;
 use tokio::time::Instant;
 
@@ -101,6 +104,183 @@ pub struct UiReceipt {
     pub queued_uids: Vec<String>,
     pub unchanged_uids: Vec<String>,
     pub missing_uids: Vec<String>,
+}
+
+/// `ui_unsubscribe_message` 请求（v0.6 P3）：绝不接受外部 URL，仅按 `(account, folder, uid)` 定位。
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UiUnsubscribeRequest {
+    pub account: String,
+    pub folder: String,
+    pub uid: String,
+    #[serde(default)]
+    pub record_manual: bool,
+}
+
+/// `ui_unsubscribe_message` 应答：保留 `ok`、`mode`、`unsubscribed_at`、`target_host` 与安全失败原因码。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiUnsubscribeResult {
+    pub ok: bool,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsubscribed_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+impl From<UnsubscribeResult> for UiUnsubscribeResult {
+    fn from(result: UnsubscribeResult) -> Self {
+        Self {
+            ok: result.ok,
+            mode: result.mode,
+            unsubscribed_at: result.unsubscribed_at,
+            target_host: result.target_host,
+            reason: result.reason,
+            http_status: result.http_status,
+        }
+    }
+}
+
+/// `ui_set_thread_muted` 请求（ADR-0052）。
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UiSetThreadMutedRequest {
+    pub account: String,
+    pub folder: String,
+    pub uid: String,
+    pub muted: bool,
+    #[serde(default)]
+    pub archive_existing: Option<bool>,
+}
+
+/// `ui_set_thread_muted` 应答（保留 `archive_unavailable` 诚实降级标记）。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiSetThreadMutedResult {
+    pub ok: bool,
+    pub muted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted_ref_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    pub archived: usize,
+    pub archive_unavailable: bool,
+}
+
+impl From<SetThreadMutedResult> for UiSetThreadMutedResult {
+    fn from(result: SetThreadMutedResult) -> Self {
+        Self {
+            ok: result.ok,
+            muted: result.muted,
+            thread_id: result.thread_id,
+            muted_ref_count: result.muted_ref_count,
+            changed: result.changed,
+            archived: result.archived,
+            archive_unavailable: result.archive_unavailable,
+        }
+    }
+}
+
+fn validate_message_identity(account: &str, folder: &str, uid: &str) -> Result<(), UiError> {
+    if account.is_empty()
+        || folder.is_empty()
+        || uid.is_empty()
+        || account.len() > 256
+        || folder.len() > 512
+        || uid.len() > 128
+        || account.chars().any(char::is_control)
+        || folder.chars().any(char::is_control)
+        || uid.chars().any(char::is_control)
+    {
+        return Err(UiError::invalid(
+            "message_identity_required",
+            "account、folder、uid 不能为空",
+        ));
+    }
+    Ok(())
+}
+
+fn is_legacy_unsupported(error: &ClientError) -> bool {
+    error.rpc_code == Some(-32601)
+        || (error.rpc_code == Some(-32016) && error.message.contains("仅限用户主体"))
+}
+
+pub(crate) fn unsubscribe_error(error: ClientError) -> UiError {
+    eprintln!("[maild-ui] unsubscribeMessage 失败: {error}");
+    if is_legacy_unsupported(&error) {
+        return UiError {
+            code: UiErrorCode::Failed,
+            reason: "declutter_unsupported",
+            message: "后台版本不支持收件箱整理功能，请更新后台后重试。".into(),
+        };
+    }
+    if error.rpc_code == Some(-32602) {
+        let data_reason = error
+            .rpc_data
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str);
+        match data_reason {
+            Some("no_unsubscribe_metadata") => {
+                return UiError::invalid(
+                    "no_unsubscribe_metadata",
+                    "这封邮件不包含有效的退订信息。",
+                );
+            }
+            Some("one_click_unsupported") => {
+                return UiError::invalid(
+                    "one_click_unsupported",
+                    "这封邮件不支持一键退订，请改用网页或邮件方式退订。",
+                );
+            }
+            _ => {}
+        }
+    }
+    let (code, reason, message) = match (error.kind, error.rpc_code) {
+        (ErrorKind::Connection, _) => (
+            UiErrorCode::Offline,
+            "offline",
+            "后台连接不可用，正在自动重试。",
+        ),
+        (_, Some(-32016)) => (
+            UiErrorCode::Denied,
+            "denied",
+            "当前前端没有执行这项操作的授权。",
+        ),
+        (_, Some(-32002)) => (
+            UiErrorCode::NotFound,
+            "message_not_cached",
+            "这封邮件已不在本地缓存中。",
+        ),
+        (_, Some(-32602)) => (UiErrorCode::Invalid, "invalid_params", "请求参数无效。"),
+        _ => (
+            UiErrorCode::Failed,
+            "unsubscribe_failed",
+            "退订操作未完成，请稍后重试。",
+        ),
+    };
+    UiError {
+        code,
+        reason,
+        message: message.into(),
+    }
+}
+
+pub(crate) fn thread_mute_error(error: ClientError) -> UiError {
+    if is_legacy_unsupported(&error) {
+        eprintln!("[maild-ui] setThreadMuted 失败（旧后台不支持）: {error}");
+        return UiError {
+            code: UiErrorCode::Failed,
+            reason: "declutter_unsupported",
+            message: "后台版本不支持收件箱整理功能，请更新后台后重试。".into(),
+        };
+    }
+    UiError::from_client("setThreadMuted", error)
 }
 
 fn build_mailbox_query_rpc(
@@ -454,6 +634,53 @@ impl Bridge {
             Err(error) => Err(error),
         }
     }
+
+    /// 执行 RFC 8058 一键退订或记录手动退订（v0.6 P3）。
+    pub async fn unsubscribe_message(
+        &self,
+        request: UiUnsubscribeRequest,
+    ) -> Result<UiUnsubscribeResult, UiError> {
+        validate_message_identity(&request.account, &request.folder, &request.uid)?;
+        self.guard("unsubscribeMessage")?;
+        let mut params = json!({
+            "account": request.account,
+            "folder": request.folder,
+            "uid": request.uid,
+        });
+        if request.record_manual {
+            params["recordManual"] = json!(true);
+        }
+        let result: UnsubscribeResult = self
+            .handle()
+            .request_typed("unsubscribeMessage", params)
+            .await
+            .map_err(unsubscribe_error)?;
+        Ok(UiUnsubscribeResult::from(result))
+    }
+
+    /// 静音或取消静音一条邮件所属的整条线程（ADR-0052）。
+    pub async fn set_thread_muted(
+        &self,
+        request: UiSetThreadMutedRequest,
+    ) -> Result<UiSetThreadMutedResult, UiError> {
+        validate_message_identity(&request.account, &request.folder, &request.uid)?;
+        self.guard("setThreadMuted")?;
+        let mut params = json!({
+            "account": request.account,
+            "folder": request.folder,
+            "uid": request.uid,
+            "muted": request.muted,
+        });
+        if let Some(archive_existing) = request.archive_existing {
+            params["archiveExisting"] = json!(archive_existing);
+        }
+        let result: SetThreadMutedResult = self
+            .handle()
+            .request_typed("setThreadMuted", params)
+            .await
+            .map_err(thread_mute_error)?;
+        Ok(UiSetThreadMutedResult::from(result))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -579,5 +806,164 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, crate::UiErrorCode::Invalid);
         assert_eq!(err.reason, "search_query_required");
+    }
+
+    #[test]
+    fn declutter_mailbox_requests_enforce_strict_fields_and_identity() {
+        let req: UiUnsubscribeRequest = serde_json::from_value(json!({
+            "account": "acc",
+            "folder": "INBOX",
+            "uid": "12"
+        }))
+        .unwrap();
+        assert!(!req.record_manual);
+        assert!(serde_json::from_value::<UiUnsubscribeRequest>(json!({
+            "account": "acc",
+            "folder": "INBOX",
+            "uid": "12",
+            "url": "https://evil.test"
+        }))
+        .is_err());
+
+        let mute: UiSetThreadMutedRequest = serde_json::from_value(json!({
+            "account": "acc",
+            "folder": "INBOX",
+            "uid": "12",
+            "muted": true,
+            "archive_existing": false
+        }))
+        .unwrap();
+        assert!(mute.muted);
+        assert_eq!(mute.archive_existing, Some(false));
+        assert!(serde_json::from_value::<UiSetThreadMutedRequest>(json!({
+            "account": "acc",
+            "folder": "INBOX",
+            "uid": "12",
+            "muted": true,
+            "extra": 1
+        }))
+        .is_err());
+
+        assert_eq!(
+            validate_message_identity("", "INBOX", "1").unwrap_err().reason,
+            "message_identity_required"
+        );
+        assert_eq!(
+            validate_message_identity("acc", "INBOX\n", "1")
+                .unwrap_err()
+                .reason,
+            "message_identity_required"
+        );
+    }
+
+    #[test]
+    fn declutter_mailbox_results_and_errors_map_all_reason_codes() {
+        let unsub_fail = UiUnsubscribeResult::from(UnsubscribeResult {
+            ok: false,
+            mode: "one_click".into(),
+            unsubscribed_at: None,
+            target_host: None,
+            reason: Some("redirect_requires_browser".into()),
+            http_status: None,
+        });
+        assert_eq!(
+            serde_json::to_value(&unsub_fail).unwrap(),
+            json!({
+                "ok": false,
+                "mode": "one_click",
+                "reason": "redirect_requires_browser"
+            })
+        );
+
+        let muted = UiSetThreadMutedResult::from(SetThreadMutedResult {
+            ok: true,
+            muted: true,
+            thread_id: Some(7),
+            muted_ref_count: Some(2),
+            changed: None,
+            archived: 0,
+            archive_unavailable: true,
+        });
+        assert_eq!(
+            serde_json::to_value(&muted).unwrap(),
+            json!({
+                "ok": true,
+                "muted": true,
+                "thread_id": 7,
+                "muted_ref_count": 2,
+                "archived": 0,
+                "archive_unavailable": true
+            })
+        );
+
+        let rpc = |code: i64, msg: &str, data: Option<Value>| ClientError {
+            kind: ErrorKind::Rpc,
+            message: msg.into(),
+            rpc_code: Some(code),
+            rpc_data: data,
+        };
+        assert_eq!(
+            unsubscribe_error(ClientError::connection("down")).reason,
+            "offline"
+        );
+        assert_eq!(
+            unsubscribe_error(rpc(-32601, "not found", None)).reason,
+            "declutter_unsupported"
+        );
+        assert_eq!(
+            unsubscribe_error(rpc(-32016, "该方法仅限用户主体", None)).reason,
+            "declutter_unsupported"
+        );
+        assert_eq!(
+            unsubscribe_error(rpc(-32016, "missing mailbox_write", None)).reason,
+            "denied"
+        );
+        assert_eq!(
+            unsubscribe_error(rpc(-32002, "missing", None)).reason,
+            "message_not_cached"
+        );
+        assert_eq!(
+            unsubscribe_error(rpc(
+                -32602,
+                "bad",
+                Some(json!({ "reason": "no_unsubscribe_metadata" }))
+            ))
+            .reason,
+            "no_unsubscribe_metadata"
+        );
+        assert_eq!(
+            unsubscribe_error(rpc(
+                -32602,
+                "bad",
+                Some(json!({ "reason": "one_click_unsupported" }))
+            ))
+            .reason,
+            "one_click_unsupported"
+        );
+        assert_eq!(
+            unsubscribe_error(rpc(-32602, "other", None)).reason,
+            "invalid_params"
+        );
+        assert_eq!(
+            unsubscribe_error(rpc(-32603, "boom", None)).reason,
+            "unsubscribe_failed"
+        );
+
+        assert_eq!(
+            thread_mute_error(rpc(-32601, "not found", None)).reason,
+            "declutter_unsupported"
+        );
+        assert_eq!(
+            thread_mute_error(rpc(-32016, "该方法仅限用户主体", None)).reason,
+            "declutter_unsupported"
+        );
+        assert_eq!(
+            thread_mute_error(rpc(-32016, "missing mailbox_write", None)).reason,
+            "denied"
+        );
+        assert_eq!(
+            thread_mute_error(rpc(-32002, "missing", None)).reason,
+            "message_not_cached"
+        );
     }
 }

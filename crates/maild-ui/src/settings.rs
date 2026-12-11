@@ -1,11 +1,12 @@
 //! Explicit management DTOs. Stored secrets and raw provider errors never enter the webview.
 use crate::{Bridge, UiError, UiErrorCode};
 use maild_client::{
-    AccountDraftInput, AccountProfileView, AddressView, CustomProxyConfig, CustomProxyUpdate,
-    NotificationStatus, OAuthCancelResult, OAuthRecommendedEndpoint, OAuthStartResult,
-    OAuthStatusResult, PackagePreview, ProbeReportView, ProfilesResult, ProxyConfig,
-    ProxyConfigResult, ProxyConfigUpdate, ProxyEndpointInfo, ProxyPreferenceChanged, QuietHours,
-    SystemProxySnapshot, TestProxyRequest, TestProxyResult,
+    AccountDraftInput, AccountProfileView, AddressView, BackfillApplyResult, BackfillPreviewResult,
+    CustomProxyConfig, CustomProxyUpdate, InboxRule, InboxRulesSnapshot, NotificationStatus,
+    OAuthCancelResult, OAuthRecommendedEndpoint, OAuthStartResult, OAuthStatusResult,
+    PackagePreview, ProbeReportView, ProfilesResult, ProxyConfig, ProxyConfigResult,
+    ProxyConfigUpdate, ProxyEndpointInfo, ProxyPreferenceChanged, QuietHours, SystemProxySnapshot,
+    TestProxyRequest, TestProxyResult,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1521,6 +1522,179 @@ impl Bridge {
             .map_err(|error| proxy_error("testProxy", error))?;
         Ok(UiTestProxyResult::from(result))
     }
+
+    pub async fn get_inbox_rules(&self) -> Result<UiInboxRulesSnapshot, UiError> {
+        self.guard("getInboxRules")?;
+        let result: InboxRulesSnapshot = self
+            .handle()
+            .request_typed("getInboxRules", json!({}))
+            .await
+            .map_err(|error| inbox_rules_error("getInboxRules", error))?;
+        Ok(UiInboxRulesSnapshot::from(result))
+    }
+
+    pub async fn set_inbox_rules(
+        &self,
+        request: UiSetInboxRulesRequest,
+    ) -> Result<UiInboxRulesSnapshot, UiError> {
+        self.guard("setInboxRules")?;
+        let mut params = json!({ "rules": request.rules });
+        if let Some(expected_revision) = request.expected_revision {
+            params["expectedRevision"] = json!(expected_revision);
+        }
+        let result: InboxRulesSnapshot = self
+            .handle()
+            .request_typed("setInboxRules", params)
+            .await
+            .map_err(|error| inbox_rules_error("setInboxRules", error))?;
+        Ok(UiInboxRulesSnapshot::from(result))
+    }
+
+    pub async fn preview_inbox_rule_backfill(
+        &self,
+        request: UiInboxRuleBackfillRequest,
+    ) -> Result<UiBackfillPreviewResult, UiError> {
+        self.guard("previewInboxRuleBackfill")?;
+        let result: BackfillPreviewResult = self
+            .handle()
+            .request_typed("previewInboxRuleBackfill", json!({ "rule": request.rule }))
+            .await
+            .map_err(|error| inbox_rules_error("previewInboxRuleBackfill", error))?;
+        Ok(UiBackfillPreviewResult::from(result))
+    }
+
+    pub async fn apply_inbox_rule_backfill(
+        &self,
+        request: UiInboxRuleBackfillRequest,
+    ) -> Result<UiBackfillApplyResult, UiError> {
+        self.guard("applyInboxRuleBackfill")?;
+        let result: BackfillApplyResult = self
+            .handle()
+            .request_typed("applyInboxRuleBackfill", json!({ "rule": request.rule }))
+            .await
+            .map_err(|error| inbox_rules_error("applyInboxRuleBackfill", error))?;
+        Ok(UiBackfillApplyResult::from(result))
+    }
+}
+
+// —— ADR-0052：扁平收件箱规则与安全回填 ——
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiInboxRulesSnapshot {
+    pub revision: u64,
+    pub rules: Vec<InboxRule>,
+    pub persisted: bool,
+}
+
+impl From<InboxRulesSnapshot> for UiInboxRulesSnapshot {
+    fn from(snapshot: InboxRulesSnapshot) -> Self {
+        Self {
+            revision: snapshot.revision,
+            rules: snapshot.rules,
+            persisted: snapshot.persisted,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UiSetInboxRulesRequest {
+    pub rules: Vec<InboxRule>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UiInboxRuleBackfillRequest {
+    pub rule: InboxRule,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiBackfillPreviewResult {
+    pub matched: usize,
+    pub cap: usize,
+    pub truncated: bool,
+}
+
+impl From<BackfillPreviewResult> for UiBackfillPreviewResult {
+    fn from(result: BackfillPreviewResult) -> Self {
+        Self {
+            matched: result.matched,
+            cap: result.cap,
+            truncated: result.truncated,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiBackfillApplyResult {
+    pub matched: usize,
+    pub queued: usize,
+    pub unchanged: usize,
+    pub remaining: usize,
+    pub truncated: bool,
+    pub archive_unavailable: bool,
+}
+
+impl From<BackfillApplyResult> for UiBackfillApplyResult {
+    fn from(result: BackfillApplyResult) -> Self {
+        Self {
+            matched: result.matched,
+            queued: result.queued,
+            unchanged: result.unchanged,
+            remaining: result.remaining,
+            truncated: result.truncated,
+            archive_unavailable: result.archive_unavailable,
+        }
+    }
+}
+
+pub(crate) fn inbox_rules_error(method: &str, error: maild_client::ClientError) -> UiError {
+    use maild_client::ErrorKind;
+    eprintln!("[maild-ui] {method} 失败: {error}");
+    let legacy_unsupported = error.rpc_code == Some(-32601)
+        || (error.rpc_code == Some(-32016) && error.message.contains("仅限用户主体"));
+    if legacy_unsupported {
+        return UiError {
+            code: UiErrorCode::Failed,
+            reason: "declutter_unsupported",
+            message: "后台版本不支持收件箱整理功能，请更新后台后重试。".into(),
+        };
+    }
+    let (code, reason, message) = match (error.kind, error.rpc_code) {
+        (ErrorKind::Connection, _) => (
+            UiErrorCode::Offline,
+            "offline",
+            "后台连接不可用，正在自动重试。",
+        ),
+        (_, Some(-32016)) => (
+            UiErrorCode::Denied,
+            "denied",
+            "当前前端没有执行这项操作的授权。",
+        ),
+        (_, Some(-32011)) => (
+            UiErrorCode::Conflict,
+            "rules_conflict",
+            "收件箱规则已在别处更新，请刷新后重试。",
+        ),
+        (_, Some(-32001)) => (
+            UiErrorCode::Failed,
+            "rules_not_persisted",
+            "收件箱规则文件停摆或不可用，未写入更改。",
+        ),
+        (_, Some(-32602)) => (
+            UiErrorCode::Invalid,
+            "invalid_rule",
+            "收件箱规则无效，请检查匹配条件与动作设置。",
+        ),
+        _ => (UiErrorCode::Failed, "failed", "操作未完成，请稍后重试。"),
+    };
+    UiError {
+        code,
+        reason,
+        message: message.into(),
+    }
 }
 pub(crate) fn check_kind(kind: &str) -> Result<(), UiError> {
     if matches!(kind, "plugin" | "frontend") {
@@ -2020,6 +2194,18 @@ mod tests {
             ("ui_oauth_start", "allow-ui-oauth-start"),
             ("ui_oauth_status", "allow-ui-oauth-status"),
             ("ui_oauth_cancel", "allow-ui-oauth-cancel"),
+            ("ui_unsubscribe_message", "allow-ui-unsubscribe-message"),
+            ("ui_set_thread_muted", "allow-ui-set-thread-muted"),
+            ("ui_get_inbox_rules", "allow-ui-get-inbox-rules"),
+            ("ui_set_inbox_rules", "allow-ui-set-inbox-rules"),
+            (
+                "ui_preview_inbox_rule_backfill",
+                "allow-ui-preview-inbox-rule-backfill",
+            ),
+            (
+                "ui_apply_inbox_rule_backfill",
+                "allow-ui-apply-inbox-rule-backfill",
+            ),
         ] {
             assert!(build_rs.contains(&format!("\"{cmd}\"")), "build.rs missing {cmd}");
             assert!(lib_rs.contains(&format!("commands::{cmd}")), "lib.rs missing {cmd}");
@@ -2028,5 +2214,109 @@ mod tests {
                 "capabilities/main.json missing {perm}"
             );
         }
+    }
+
+    #[test]
+    fn inbox_rules_dtos_and_errors_map_all_reason_codes() {
+        let req: UiSetInboxRulesRequest = serde_json::from_value(json!({
+            "rules": [{
+                "id": "r1",
+                "match_kind": "domain",
+                "pattern": "news.example.com",
+                "action": { "type": "archive" }
+            }],
+            "expected_revision": 3
+        }))
+        .unwrap();
+        assert_eq!(req.expected_revision, Some(3));
+        assert_eq!(req.rules.len(), 1);
+        assert!(req.rules[0].enabled);
+        assert!(serde_json::from_value::<UiSetInboxRulesRequest>(json!({
+            "rules": [],
+            "unknown_field": true
+        }))
+        .is_err());
+
+        let backfill_req: UiInboxRuleBackfillRequest = serde_json::from_value(json!({
+            "rule": {
+                "id": "r2",
+                "match_kind": "subject_contains",
+                "pattern": "receipt",
+                "action": { "type": "mark_read" }
+            }
+        }))
+        .unwrap();
+        assert_eq!(backfill_req.rule.id, "r2");
+        assert!(serde_json::from_value::<UiInboxRuleBackfillRequest>(json!({
+            "rule": {
+                "id": "r2",
+                "match_kind": "sender",
+                "pattern": "a@b.c",
+                "action": { "type": "mute_notify" }
+            },
+            "extra": 1
+        }))
+        .is_err());
+
+        let applied = UiBackfillApplyResult::from(BackfillApplyResult {
+            matched: 10,
+            queued: 0,
+            unchanged: 0,
+            remaining: 10,
+            truncated: false,
+            archive_unavailable: true,
+        });
+        assert_eq!(
+            serde_json::to_value(&applied).unwrap(),
+            json!({
+                "matched": 10,
+                "queued": 0,
+                "unchanged": 0,
+                "remaining": 10,
+                "truncated": false,
+                "archive_unavailable": true
+            })
+        );
+
+        let rpc = |code: i64, msg: &str| maild_client::ClientError {
+            kind: maild_client::ErrorKind::Rpc,
+            message: msg.into(),
+            rpc_code: Some(code),
+            rpc_data: None,
+        };
+        assert_eq!(
+            inbox_rules_error("getInboxRules", maild_client::ClientError::connection("down"))
+                .reason,
+            "offline"
+        );
+        assert_eq!(
+            inbox_rules_error("getInboxRules", rpc(-32601, "not found")).reason,
+            "declutter_unsupported"
+        );
+        assert_eq!(
+            inbox_rules_error("getInboxRules", rpc(-32016, "该方法仅限用户主体")).reason,
+            "declutter_unsupported"
+        );
+        assert_eq!(
+            inbox_rules_error("setInboxRules", rpc(-32016, "missing settings_write")).reason,
+            "denied"
+        );
+        let conflict = inbox_rules_error("setInboxRules", rpc(-32011, "conflict"));
+        assert_eq!(
+            (conflict.code, conflict.reason),
+            (UiErrorCode::Conflict, "rules_conflict")
+        );
+        let stalled = inbox_rules_error("setInboxRules", rpc(-32001, "unavailable"));
+        assert_eq!(
+            (stalled.code, stalled.reason),
+            (UiErrorCode::Failed, "rules_not_persisted")
+        );
+        let invalid = inbox_rules_error("setInboxRules", rpc(-32602, "bad rule"));
+        assert_eq!(
+            (invalid.code, invalid.reason),
+            (UiErrorCode::Invalid, "invalid_rule")
+        );
+        let other = inbox_rules_error("setInboxRules", rpc(-32603, "io err"));
+        assert_eq!((other.code, other.reason), (UiErrorCode::Failed, "failed"));
     }
 }

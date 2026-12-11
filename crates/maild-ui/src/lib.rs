@@ -288,6 +288,12 @@ pub fn run_with_launch_options(
             commands::ui_translation_cancel,
             commands::ui_translation_cache_stats,
             commands::ui_translation_clear_cache,
+            commands::ui_unsubscribe_message,
+            commands::ui_set_thread_muted,
+            commands::ui_get_inbox_rules,
+            commands::ui_set_inbox_rules,
+            commands::ui_preview_inbox_rule_backfill,
+            commands::ui_apply_inbox_rule_backfill,
         ])
         .setup(move |app| {
             // ADR-0045：`LSUIElement` 包以 `Accessory` 起步；窗口可见期间是 `Regular`

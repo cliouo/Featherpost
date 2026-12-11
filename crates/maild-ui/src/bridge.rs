@@ -20,6 +20,7 @@ use maild_client::{
     Endpoint, ErrorKind, FrontendsResult, LocalePreferenceResult, LocalePreferenceUpdate,
     MailAttachment, MailFolder, MailMessage, MessageResult, MessageSummariesResult, MessageSummary,
     OpenIntent, PackageL10n, ReadingPolicyPatch, ReadingPolicyResult, SearchContactsResult,
+    UnsubscribeInfo, UnsubscribeMailto,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -125,11 +126,12 @@ impl UiCompat {
 /// 同步，`discoverEmailProvider`/`listEmailPresets` 只读内置知识库（可选有界探测）。
 /// `fetchServerMessage` 会把一封信落进本地库，故意不列入——版本不一致时与其他写入一样挡下。
 fn is_read_only(method: &str) -> bool {
-    const EXPLICIT_READS: [&str; 4] = [
+    const EXPLICIT_READS: [&str; 5] = [
         "whoami",
         "syncMessages",
         "discoverEmailProvider",
         "listEmailPresets",
+        "previewInboxRuleBackfill",
     ];
     ["get", "list", "search"]
         .iter()
@@ -384,6 +386,7 @@ pub struct UiSummary {
     pub answered: bool,
     pub deleted: bool,
     pub thread_id: i64,
+    pub thread_muted: bool,
 }
 
 impl From<MessageSummary> for UiSummary {
@@ -405,6 +408,7 @@ impl From<MessageSummary> for UiSummary {
             answered: summary.answered,
             deleted: summary.deleted,
             thread_id: summary.thread_id,
+            thread_muted: summary.thread_muted,
         }
     }
 }
@@ -522,8 +526,54 @@ impl UiRemoteContent {
     }
 }
 
+/// `UiMessage.unsubscribe.mailto`：`mailto:` 退订目标（v0.6 P3）。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiUnsubscribeMailto {
+    pub to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+impl From<UnsubscribeMailto> for UiUnsubscribeMailto {
+    fn from(mailto: UnsubscribeMailto) -> Self {
+        Self {
+            to: mailto.to,
+            subject: mailto.subject,
+            body: mailto.body,
+        }
+    }
+}
+
+/// `UiMessage.unsubscribe`：规范化退订元数据（优先级 `one_click > https > mailto`，v0.6 P3）。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiUnsubscribeInfo {
+    pub kind: String,
+    pub target_host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mailto: Option<UiUnsubscribeMailto>,
+    pub unsubscribed_at: Option<u64>,
+    pub sender_unsubscribed_at: Option<u64>,
+}
+
+impl From<UnsubscribeInfo> for UiUnsubscribeInfo {
+    fn from(info: UnsubscribeInfo) -> Self {
+        Self {
+            kind: info.kind,
+            target_host: info.target_host,
+            url: info.url,
+            mailto: info.mailto.map(UiUnsubscribeMailto::from),
+            unsubscribed_at: info.unsubscribed_at,
+            sender_unsubscribed_at: info.sender_unsubscribed_at,
+        }
+    }
+}
+
 /// 详情。**没有 `body_html`**：HTML 只进 M4.5-04 的隔离文档（`ui_prepare_html`），不进宿主 webview。
-/// 这里只告诉 UI「有 HTML 版式」与体积、附件元数据与远程内容结论。
+/// 这里只告诉 UI「有 HTML 版式」与体积、附件元数据、远程内容结论与退订元数据。
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct UiMessage {
     #[serde(flatten)]
@@ -535,6 +585,8 @@ pub struct UiMessage {
     pub html_bytes: usize,
     pub attachments: Vec<UiAttachment>,
     pub remote_content: UiRemoteContent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsubscribe: Option<UiUnsubscribeInfo>,
 }
 
 /// `ui_prepare_html` 的结果（ADR-0033 决策 4/5/7）。`token`/`url` 为 `None` = 这封信没有 HTML。
@@ -692,6 +744,7 @@ impl From<MailMessage> for UiMessage {
             answered: message.answered,
             deleted: message.deleted,
             thread_id: message.thread_id,
+            thread_muted: message.thread_muted,
         };
         Self {
             summary,
@@ -706,6 +759,7 @@ impl From<MailMessage> for UiMessage {
                 .map(UiAttachment::from)
                 .collect(),
             remote_content: UiRemoteContent::fallback(),
+            unsubscribe: None,
         }
     }
 }
@@ -713,12 +767,14 @@ impl From<MailMessage> for UiMessage {
 impl From<MessageResult> for UiMessage {
     fn from(result: MessageResult) -> Self {
         let mut message = UiMessage::from(result.message);
+        message.summary.thread_muted = result.thread_muted || message.summary.thread_muted;
         if let Some(decision) = result.remote_content {
             message.remote_content = UiRemoteContent {
                 decision: decision.decision,
                 reason: decision.reason,
             };
         }
+        message.unsubscribe = result.unsubscribe.map(UiUnsubscribeInfo::from);
         message
     }
 }
@@ -1642,6 +1698,8 @@ mod tests {
                 "searchContacts",
                 "getReadingPolicy",
                 "getProxyConfig",
+                "getInboxRules",
+                "previewInboxRuleBackfill",
                 "whoami",
                 "syncMessages",
                 "discoverEmailProvider",
@@ -1656,6 +1714,10 @@ mod tests {
                 "setReadingPolicy",
                 "setProxyConfig",
                 "testProxy",
+                "unsubscribeMessage",
+                "setThreadMuted",
+                "setInboxRules",
+                "applyInboxRuleBackfill",
                 "probeAccount",
                 "commitPluginInstall",
                 "setDefaultFrontend",
@@ -1731,10 +1793,31 @@ mod tests {
                 decision: "allow".into(),
                 reason: "trusted_domain".into(),
             }),
+            unsubscribe: Some(UnsubscribeInfo {
+                kind: "one_click".into(),
+                target_host: "unsub.example.com".into(),
+                url: Some("https://unsub.example.com/1".into()),
+                mailto: Some(UnsubscribeMailto {
+                    to: "unsub@example.com".into(),
+                    subject: Some("Leave".into()),
+                    body: None,
+                }),
+                unsubscribed_at: Some(1_760_000_000),
+                sender_unsubscribed_at: Some(1_760_000_000),
+            }),
+            thread_muted: true,
         };
         let projected = UiMessage::from(result);
         assert_eq!(projected.remote_content.decision, "allow");
         assert_eq!(projected.remote_content.reason, "trusted_domain");
+        assert!(projected.summary.thread_muted);
+        let unsub = projected.unsubscribe.as_ref().expect("unsubscribe projected");
+        assert_eq!(unsub.kind, "one_click");
+        assert_eq!(unsub.target_host, "unsub.example.com");
+        assert_eq!(unsub.mailto.as_ref().unwrap().to, "unsub@example.com");
+        let serialized = serde_json::to_value(&projected).unwrap();
+        assert_eq!(serialized["thread_muted"], json!(true));
+        assert_eq!(serialized["unsubscribe"]["target_host"], "unsub.example.com");
     }
 
     #[test]
