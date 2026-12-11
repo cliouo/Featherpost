@@ -8,6 +8,8 @@
 //! 内存凭据 store。两个测试缝都只在 debug 构建生效（见 credential.rs）：
 //! `MAILD_TEST_CREDENTIAL_STORE=memory`、`MAILD_TEST_ACCEPT_INVALID_CERTS=1`。
 
+#![cfg(unix)]
+
 mod common;
 
 use std::time::Duration;

@@ -8,6 +8,8 @@
 //!    随后 `ui_prepare_document` 照常为它生成隔离 HTML 文档；
 //! 4. `status.runtime` 低占用指标与 `getSettings` 的新邮件通知字段经同一主体可读。
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use maild::{run_daemon_until, DaemonOptions};

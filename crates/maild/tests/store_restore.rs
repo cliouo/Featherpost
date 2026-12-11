@@ -702,8 +702,14 @@ fn maild_restore_cli_success_help_and_argument_contract() {
     );
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("恢复完成"));
-    assert!(stdout.contains("回滚快照"));
+    let ctl = &maild_l10n::negotiate(&maild::locale_preference::system_preferred_languages())
+        .messages()
+        .ctl;
+    let template = (ctl.restore_done)("__DB__", "__RB__");
+    let (done_prefix, rest) = template.split_once("__DB__").unwrap();
+    let (rollback_label, _) = rest.split_once("__RB__").unwrap();
+    assert!(stdout.contains(done_prefix), "stdout: {stdout}");
+    assert!(stdout.contains(rollback_label), "stdout: {stdout}");
     assert_database(&database, "new", "2", "after cli");
     assert_database(&rollback, "old", "1", "before cli");
 

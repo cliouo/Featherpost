@@ -8,6 +8,8 @@
 //! hermetic：FakeMail + `MAILD_TEST_CREDENTIAL_STORE=memory` +
 //! `MAILD_TEST_ACCEPT_INVALID_CERTS=1`（均只在 debug 构建生效）。
 
+#![cfg(unix)]
+
 mod common;
 
 use std::time::Duration;

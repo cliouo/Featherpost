@@ -6,24 +6,36 @@
 //!
 //! 与 G02 的验收同一姿态：断言的是**协议契约**。前端如何渲染、何时自动保存不在这里。
 
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use maild::drafts::MAX_DRAFT_BODY_BYTES;
+#[cfg(unix)]
 use maild::events::{MailAttachment, MailMessage};
+#[cfg(unix)]
 use maild::folders::FolderRole;
 use maild::store::{DraftWrite, Store};
+#[cfg(unix)]
 use maild::{run_daemon_until, DaemonOptions};
+#[cfg(unix)]
 use maild_client::{ClientError, Endpoint, RpcClient};
+#[cfg(unix)]
 use maild_paths::AppPaths;
+#[cfg(unix)]
 use serde_json::json;
 
+#[cfg(unix)]
 mod common;
+#[cfg(unix)]
 use common::fake_mail::FakeMail;
 
+#[cfg(unix)]
 fn use_memory_credential_store() {
     std::env::set_var("MAILD_TEST_CREDENTIAL_STORE", "memory");
 }
 
+#[cfg(unix)]
 fn test_paths(root: &std::path::Path) -> AppPaths {
     AppPaths::from_roots(
         &root.join("config"),
@@ -36,6 +48,7 @@ fn test_paths(root: &std::path::Path) -> AppPaths {
 
 /// 草稿要求 `account` 存在（ADR-0034 决策 7 的邻接约定）：配一个指向假服务器的账户，
 /// 这样「账户存在」这件事是真的，而不是测试特意绕开的。
+#[cfg(unix)]
 fn write_config(paths: &AppPaths, imap_port: u16) {
     for dir in [
         &paths.config_dir,
@@ -77,6 +90,7 @@ fn write_config(paths: &AppPaths, imap_port: u16) {
 }
 
 /// schema 2 的前端：`capabilities` 只回答路由，`permissions` 才是授权（ADR-0030 决策 2）。
+#[cfg(unix)]
 fn install_frontend(paths: &AppPaths, id: &str, routes: &str, permissions: &str) {
     let package = paths.frontend_dir.join(id);
     std::fs::create_dir_all(&package).unwrap();
@@ -103,6 +117,7 @@ fn install_frontend(paths: &AppPaths, id: &str, routes: &str, permissions: &str)
 
 /// 另一个账户的一封旧信：草稿要能引用它的附件（跨账户转发是合法的，决策 6）。
 /// 这个账户不在配置里，daemon 不会同步它，因此 `stored = false` 的那个 part 稳定存在。
+#[cfg(unix)]
 fn seed_archive(paths: &AppPaths) {
     let db = paths.data_dir.join("mail.sqlite3");
     let store = Store::open(db.to_str().unwrap()).unwrap();
@@ -145,8 +160,10 @@ fn seed_archive(paths: &AppPaths) {
         .unwrap();
 }
 
+#[cfg(unix)]
 type DaemonTask = tokio::task::JoinHandle<Result<(), maild::DaemonError>>;
 
+#[cfg(unix)]
 fn spawn_daemon(paths: &AppPaths) -> (DaemonTask, tokio::sync::oneshot::Sender<()>) {
     let options = DaemonOptions::new(paths.config_file.clone(), paths.clone()).expect("绝对路径");
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -156,6 +173,7 @@ fn spawn_daemon(paths: &AppPaths) -> (DaemonTask, tokio::sync::oneshot::Sender<(
     (task, shutdown_tx)
 }
 
+#[cfg(unix)]
 async fn wait_socket_or_fail(task: &mut DaemonTask, socket: &std::path::Path) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !socket.exists() {
@@ -167,6 +185,7 @@ async fn wait_socket_or_fail(task: &mut DaemonTask, socket: &std::path::Path) {
     }
 }
 
+#[cfg(unix)]
 async fn stop_daemon(task: DaemonTask, shutdown: tokio::sync::oneshot::Sender<()>) {
     let _ = shutdown.send(());
     tokio::time::timeout(Duration::from_secs(10), task)
@@ -176,6 +195,7 @@ async fn stop_daemon(task: DaemonTask, shutdown: tokio::sync::oneshot::Sender<()
         .expect("daemon 干净退出");
 }
 
+#[cfg(unix)]
 fn unix_client(socket: &std::path::Path) -> RpcClient {
     RpcClient::new(Endpoint::Unix {
         path: socket.to_path_buf(),
@@ -183,6 +203,7 @@ fn unix_client(socket: &std::path::Path) -> RpcClient {
     .expect("受管 socket 连接")
 }
 
+#[cfg(unix)]
 async fn frontend_connection(client: &RpcClient, id: &str) -> maild_client::StreamConnection {
     let token = client
         .reveal_plugin_token(id, Some("frontend"))
@@ -193,6 +214,7 @@ async fn frontend_connection(client: &RpcClient, id: &str) -> maild_client::Stre
     connection
 }
 
+#[cfg(unix)]
 async fn call_on(
     connection: &mut maild_client::StreamConnection,
     method: &str,
@@ -201,6 +223,7 @@ async fn call_on(
     connection.call(method, params, |_| {}).await
 }
 
+#[cfg(unix)]
 fn code_of(result: Result<serde_json::Value, ClientError>, what: &str) -> i64 {
     match result {
         Ok(value) => panic!("{what} 本应失败，却返回 {value}"),
@@ -211,6 +234,7 @@ fn code_of(result: Result<serde_json::Value, ClientError>, what: &str) -> i64 {
 }
 
 /// 一套完整的假服务器 + daemon + 一个持读写两词的前端连接。
+#[cfg(unix)]
 struct Harness {
     _server: FakeMail,
     root: tempfile::TempDir,
@@ -220,6 +244,7 @@ struct Harness {
     client: RpcClient,
 }
 
+#[cfg(unix)]
 async fn start(extra_frontends: &[(&str, &str, &str)]) -> Harness {
     use_memory_credential_store();
     let server = FakeMail::start().await.expect("假邮件服务器启动");
@@ -245,6 +270,7 @@ async fn start(extra_frontends: &[(&str, &str, &str)]) -> Harness {
     }
 }
 
+#[cfg(unix)]
 impl Harness {
     async fn composer(&self) -> maild_client::StreamConnection {
         frontend_connection(&self.client, "composer.fixture").await
@@ -264,6 +290,7 @@ impl Harness {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_draft_outlives_the_daemon_that_wrote_it() {
     let harness = start(&[]).await;
@@ -322,6 +349,7 @@ async fn a_draft_outlives_the_daemon_that_wrote_it() {
     assert_eq!(recovered.cc, vec!["bob@example.test".to_string()]);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_update_is_refused_and_writes_nothing() {
     let harness = start(&[]).await;
@@ -378,6 +406,7 @@ async fn a_stale_update_is_refused_and_writes_nothing() {
     harness.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn oversized_content_is_refused_and_the_saved_version_is_untouched() {
     let harness = start(&[]).await;
@@ -433,6 +462,7 @@ async fn oversized_content_is_refused_and_the_saved_version_is_untouched() {
     harness.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn attachments_are_references_that_must_resolve_when_written() {
     let harness = start(&[]).await;
@@ -518,6 +548,7 @@ async fn attachments_are_references_that_must_resolve_when_written() {
     harness.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_reference_whose_source_disappeared_reads_back_as_not_stored() {
     let harness = start(&[]).await;
@@ -553,6 +584,7 @@ async fn a_reference_whose_source_disappeared_reads_back_as_not_stored() {
     assert!(!draft.attachments[0].stored, "源 part 已不可读");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn reading_a_draft_and_writing_one_are_two_different_words() {
     let harness = start(&[
@@ -634,6 +666,7 @@ async fn reading_a_draft_and_writing_one_are_two_different_words() {
     harness.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn discarding_a_draft_can_be_made_conditional() {
     let harness = start(&[]).await;
@@ -759,6 +792,7 @@ fn the_per_account_limit_refuses_the_next_draft_instead_of_evicting_the_oldest()
 }
 
 /// G04: upload IDs do not bypass principal binding; send-only cannot read draft bytes.
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn attachment_upload_authorization_and_subject_ownership() {
     let harness = start(&[
@@ -837,6 +871,7 @@ async fn attachment_upload_authorization_and_subject_ownership() {
     harness.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn send_draft_requires_all_three_authorities_and_definite_failure_keeps_content() {
     let harness = start(&[

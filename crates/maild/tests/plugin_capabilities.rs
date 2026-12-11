@@ -4,6 +4,8 @@
 //! 提权防线（revealPluginToken/账户方法对插件主体拒绝）、前端 route 翻译授权、
 //! User 主体行为零变化。推送过滤的判定由 api/frontend 单测钉死。
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use maild::{run_daemon_until, DaemonOptions};

@@ -8,6 +8,8 @@
 //! 超时/上游错误码映射在独立进程文件 `plugin_transport_timeout.rs`（预算覆盖缝
 //! 是进程级 env，避免并行测试串扰）。
 
+#![cfg(unix)]
+
 use std::collections::VecDeque;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;

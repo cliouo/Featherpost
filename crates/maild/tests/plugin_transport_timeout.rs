@@ -5,6 +5,8 @@
 //! 与主 e2e 分文件隔离。覆盖：慢 provider → `-32019`；插件上报业务失败 →
 //! `-32020` 且 detail 有界脱敏。
 
+#![cfg(unix)]
+
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 

@@ -8,15 +8,21 @@
 
 use std::time::{Duration, Instant};
 
-use maild::contacts::{MAX_CONTACT_QUERY_BYTES, RECENT_CONTACT_SAMPLE_LIMIT};
+#[cfg(unix)]
+use maild::contacts::MAX_CONTACT_QUERY_BYTES;
+use maild::contacts::RECENT_CONTACT_SAMPLE_LIMIT;
 use maild::drafts::DraftPatch;
 use maild::events::MailMessage;
 use maild::folders::FolderRole;
 use maild::pending::MessageFlag;
 use maild::store::Store;
+#[cfg(unix)]
 use maild::{run_daemon_until, DaemonOptions};
+#[cfg(unix)]
 use maild_client::{Endpoint, RpcClient, SearchContactsRequest};
+#[cfg(unix)]
 use maild_paths::AppPaths;
+#[cfg(unix)]
 use serde_json::json;
 
 const BASE: u64 = 1_750_000_000;
@@ -45,6 +51,7 @@ fn msg(
     }
 }
 
+#[cfg(unix)]
 fn test_paths(root: &std::path::Path) -> AppPaths {
     AppPaths::from_roots(
         &root.join("config"),
@@ -55,6 +62,7 @@ fn test_paths(root: &std::path::Path) -> AppPaths {
     )
 }
 
+#[cfg(unix)]
 fn write_config(paths: &AppPaths) {
     for dir in [
         &paths.config_dir,
@@ -86,6 +94,7 @@ fn write_config(paths: &AppPaths) {
     .unwrap();
 }
 
+#[cfg(unix)]
 fn install_frontend(paths: &AppPaths, id: &str, routes: &str, permissions: Option<&str>) {
     let package = paths.frontend_dir.join(id);
     std::fs::create_dir_all(&package).unwrap();
@@ -112,8 +121,10 @@ fn install_frontend(paths: &AppPaths, id: &str, routes: &str, permissions: Optio
     }
 }
 
+#[cfg(unix)]
 type DaemonTask = tokio::task::JoinHandle<Result<(), maild::DaemonError>>;
 
+#[cfg(unix)]
 fn spawn_daemon(paths: &AppPaths) -> (DaemonTask, tokio::sync::oneshot::Sender<()>) {
     let options = DaemonOptions::new(paths.config_file.clone(), paths.clone()).unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -123,6 +134,7 @@ fn spawn_daemon(paths: &AppPaths) -> (DaemonTask, tokio::sync::oneshot::Sender<(
     (task, tx)
 }
 
+#[cfg(unix)]
 async fn wait_socket_or_fail(task: &mut DaemonTask, socket: &std::path::Path) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !socket.exists() {
@@ -134,6 +146,7 @@ async fn wait_socket_or_fail(task: &mut DaemonTask, socket: &std::path::Path) {
     }
 }
 
+#[cfg(unix)]
 async fn authed_frontend_connection(
     socket: &std::path::Path,
     frontend_id: &str,
@@ -441,6 +454,7 @@ fn bounded_sample_stays_fast_on_large_mailbox() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn rpc_auth_matrix_param_validation_and_client_dto_roundtrip() {
     std::env::set_var("MAILD_TEST_CREDENTIAL_STORE", "memory");
