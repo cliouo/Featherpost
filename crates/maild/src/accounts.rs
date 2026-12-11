@@ -113,6 +113,24 @@ impl Service for Accounts {
     }
 }
 
+pub(crate) fn enabled_account_ids(ctx: &Context) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(accounts) = ctx.get::<Accounts>() {
+        for (name, _, _) in accounts.snapshot() {
+            if !ids.contains(&name) {
+                ids.push(name);
+            }
+        }
+    } else if let Some(manager) = ctx.get::<AccountManager>() {
+        for (name, _, _) in manager.accounts.snapshot() {
+            if !ids.contains(&name) {
+                ids.push(name);
+            }
+        }
+    }
+    ids
+}
+
 pub(crate) fn notification_label(ctx: &Context, account: &str) -> Option<String> {
     if let Some(manager) = ctx.get::<AccountManager>() {
         let state = manager.state.lock().unwrap();
@@ -255,6 +273,7 @@ pub fn assemble_with_options(
             }
         }
     }
+    crate::menu_summary::MenuSummaryHub::mount(ctx);
     Ok(asm)
 }
 

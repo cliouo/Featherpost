@@ -294,7 +294,336 @@ fn push_keyset_cursor_clause(
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MenuInboxMessageRow {
+    pub account: String,
+    pub folder: String,
+    pub uid: String,
+    pub sender: String,
+    pub subject: String,
+    pub sort_at: u64,
+    pub archive_folder: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MenuInboxQueryResult {
+    pub unread_count: u64,
+    pub messages: Vec<MenuInboxMessageRow>,
+}
+
+fn resolve_present_inbox_folders(
+    conn: &Connection,
+    accounts: &[&str],
+) -> rusqlite::Result<Vec<(i64, String, String)>> {
+    match accounts {
+        [] => Ok(Vec::new()),
+        [single] => conn
+            .prepare_cached(
+                "SELECT id, account, name FROM folders
+                 WHERE account = ?1 AND role = 'inbox' AND present = 1
+                 ORDER BY id ASC",
+            )?
+            .query_map(params![*single], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect(),
+        list => {
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(list.len());
+            let mut placeholders = Vec::with_capacity(list.len());
+            for acc in list {
+                values.push((*acc).to_owned().into());
+                placeholders.push(format!("?{}", values.len()));
+            }
+            let sql = format!(
+                "SELECT id, account, name FROM folders
+                 WHERE account IN ({}) AND role = 'inbox' AND present = 1
+                 ORDER BY id ASC",
+                placeholders.join(", ")
+            );
+            conn.prepare(&sql)?
+                .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect()
+        }
+    }
+}
+
+fn resolve_present_archive_folders(
+    conn: &Connection,
+    accounts: &[&str],
+) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+    let rows: Vec<(String, String)> = match accounts {
+        [] => Vec::new(),
+        [single] => conn
+            .prepare_cached(
+                "SELECT account, name FROM folders
+                 WHERE account = ?1 AND role = 'archive' AND present = 1
+                 ORDER BY id ASC",
+            )?
+            .query_map(params![*single], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?,
+        list => {
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(list.len());
+            let mut placeholders = Vec::with_capacity(list.len());
+            for acc in list {
+                values.push((*acc).to_owned().into());
+                placeholders.push(format!("?{}", values.len()));
+            }
+            let sql = format!(
+                "SELECT account, name FROM folders
+                 WHERE account IN ({}) AND role = 'archive' AND present = 1
+                 ORDER BY id ASC",
+                placeholders.join(", ")
+            );
+            conn.prepare(&sql)?
+                .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        }
+    };
+    let mut by_account: HashMap<String, Vec<String>> = HashMap::new();
+    for (account, name) in rows {
+        by_account.entry(account).or_default().push(name);
+    }
+    Ok(by_account)
+}
+
+fn build_menu_inbox_count_sql(folder_ids: &[i64]) -> (String, Vec<rusqlite::types::Value>) {
+    match folder_ids {
+        [single] => (
+            "SELECT COUNT(*) FROM messages m \
+             WHERE m.pending_removal = 0 AND m.folder_id = ?1 AND m.seen = 0"
+                .to_string(),
+            vec![(*single).into()],
+        ),
+        many => {
+            let mut values = Vec::with_capacity(many.len());
+            let mut placeholders = Vec::with_capacity(many.len());
+            for id in many {
+                values.push((*id).into());
+                placeholders.push(format!("?{}", values.len()));
+            }
+            (
+                format!(
+                    "SELECT COUNT(*) FROM messages m \
+                     WHERE m.pending_removal = 0 AND m.folder_id IN ({}) AND m.seen = 0",
+                    placeholders.join(", ")
+                ),
+                values,
+            )
+        }
+    }
+}
+
 impl Store {
+    /// 菜单栏伴侣单事务只读查询：在单个 WAL 快照内同时读取指定活跃账户集合的收件箱未读总数、
+    /// 最近未读邮件（按 `(sort_at DESC, id DESC)`，至多 `limit` 条）以及各账户可用的归档文件夹。
+    ///
+    /// - 仅统计 `folders.role = 'inbox' AND folders.present = 1` 且 `m.pending_removal = 0 AND m.seen = 0`；
+    /// - 空 `accounts` 返回 0 与空列表，绝不退化为全库查询；
+    /// - `COUNT(*)` 命中 v11 部分覆盖索引 `idx_messages_folder_sort`（零回表、零 TEMP B-TREE）。
+    pub fn menu_inbox_unread_and_recent(
+        &self,
+        accounts: &[String],
+        limit: usize,
+    ) -> rusqlite::Result<MenuInboxQueryResult> {
+        let Some(norm_accounts) = normalize_accounts(None, Some(accounts)) else {
+            return Ok(MenuInboxQueryResult::default());
+        };
+        if norm_accounts.is_empty() {
+            return Ok(MenuInboxQueryResult::default());
+        }
+        self.with_read_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let inbox_folders = resolve_present_inbox_folders(&tx, &norm_accounts)?;
+            if inbox_folders.is_empty() {
+                tx.finish()?;
+                return Ok(MenuInboxQueryResult::default());
+            }
+            let mut inbox_ids = Vec::with_capacity(inbox_folders.len());
+            let mut inbox_names: HashMap<i64, String> = HashMap::with_capacity(inbox_folders.len());
+            for (id, _, name) in &inbox_folders {
+                inbox_ids.push(*id);
+                inbox_names.insert(*id, name.clone());
+            }
+
+            let (count_sql, count_values) = build_menu_inbox_count_sql(&inbox_ids);
+            let count: i64 = if inbox_ids.len() == 1 {
+                tx.prepare_cached(&count_sql)?
+                    .query_row(rusqlite::params_from_iter(count_values.iter()), |row| {
+                        row.get(0)
+                    })?
+            } else {
+                tx.query_row(
+                    &count_sql,
+                    rusqlite::params_from_iter(count_values.iter()),
+                    |row| row.get(0),
+                )?
+            };
+            let unread_count = u64::try_from(count).unwrap_or(0);
+            if unread_count == 0 || limit == 0 {
+                tx.finish()?;
+                return Ok(MenuInboxQueryResult {
+                    unread_count,
+                    messages: Vec::new(),
+                });
+            }
+
+            let archive_by_account = resolve_present_archive_folders(&tx, &norm_accounts)?;
+
+            let raw_rows: Vec<(String, i64, String, String, String, u64)> =
+                if inbox_ids.len() == 1 {
+                    tx.prepare_cached(
+                        "SELECT m.account, m.folder_id, m.uid, m.sender, m.subject, m.sort_at
+                         FROM messages m
+                         WHERE m.pending_removal = 0 AND m.folder_id = ?1 AND m.seen = 0
+                         ORDER BY m.sort_at DESC, m.id DESC
+                         LIMIT ?2",
+                    )?
+                    .query_map(params![inbox_ids[0], limit as i64], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, i64>(5)? as u64,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?
+                } else {
+                    let mut values: Vec<rusqlite::types::Value> =
+                        Vec::with_capacity(inbox_ids.len() + 1);
+                    let mut placeholders = Vec::with_capacity(inbox_ids.len());
+                    for id in &inbox_ids {
+                        values.push((*id).into());
+                        placeholders.push(format!("?{}", values.len()));
+                    }
+                    let limit_idx = values.len() + 1;
+                    values.push((limit as i64).into());
+                    let sql = format!(
+                        "SELECT m.account, m.folder_id, m.uid, m.sender, m.subject, m.sort_at
+                         FROM messages m
+                         WHERE m.pending_removal = 0 AND m.folder_id IN ({}) AND m.seen = 0
+                         ORDER BY m.sort_at DESC, m.id DESC
+                         LIMIT ?{limit_idx}",
+                        placeholders.join(", ")
+                    );
+                    tx.prepare(&sql)?
+                        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, i64>(5)? as u64,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?
+                };
+            tx.finish()?;
+
+            let messages = raw_rows
+                .into_iter()
+                .map(|(account, folder_id, uid, sender, subject, sort_at)| {
+                    let folder = inbox_names.get(&folder_id).cloned().unwrap_or_default();
+                    let archive_folder = archive_by_account.get(&account).and_then(|candidates| {
+                        candidates
+                            .iter()
+                            .find(|candidate| candidate.as_str() != folder.as_str())
+                            .cloned()
+                    });
+                    MenuInboxMessageRow {
+                        account,
+                        folder,
+                        uid,
+                        sender,
+                        subject,
+                        sort_at,
+                        archive_folder,
+                    }
+                })
+                .collect();
+
+            Ok(MenuInboxQueryResult {
+                unread_count,
+                messages,
+            })
+        })
+    }
+
+    /// 返回 `menu_inbox_unread_and_recent` 中 `COUNT(*)` 的 `EXPLAIN QUERY PLAN` 明细（测试断言覆盖索引）。
+    pub fn explain_menu_inbox_count_plan(
+        &self,
+        accounts: &[String],
+    ) -> rusqlite::Result<Vec<String>> {
+        let Some(norm_accounts) = normalize_accounts(None, Some(accounts)) else {
+            return Ok(Vec::new());
+        };
+        if norm_accounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_read_conn(|conn| {
+            let inbox_folders = resolve_present_inbox_folders(conn, &norm_accounts)?;
+            if inbox_folders.is_empty() {
+                return Ok(Vec::new());
+            }
+            let inbox_ids: Vec<i64> = inbox_folders.into_iter().map(|(id, _, _)| id).collect();
+            let (count_sql, count_values) = build_menu_inbox_count_sql(&inbox_ids);
+            let sql = format!("EXPLAIN QUERY PLAN {count_sql}");
+            conn.prepare(&sql)?
+                .query_map(rusqlite::params_from_iter(count_values.iter()), |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect()
+        })
+    }
+
+    /// 点查一条 `(account, folder, uid)` 是否仍是可见的收件箱未读邮件，并返回其 `sender`。
+    /// 供 `MenuSummaryHub` 验证不在最近 8 封列表中的 5 分钟内 OTP 指针。
+    pub fn lookup_unread_inbox_sender(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        let folder = normalized_folder(folder);
+        self.with_read_conn(|conn| {
+            let Some(folder_id) = conn
+                .prepare_cached(
+                    "SELECT id FROM folders
+                     WHERE account = ?1 AND name = ?2 AND role = 'inbox' AND present = 1",
+                )?
+                .query_row(params![account, folder], |row| row.get::<_, i64>(0))
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            conn.prepare_cached(
+                "SELECT sender FROM messages
+                 WHERE account = ?1 AND folder_id = ?2 AND uid = ?3
+                   AND pending_removal = 0 AND seen = 0",
+            )?
+            .query_row(params![account, folder_id, uid], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+        })
+    }
+
     pub fn summary_page(
         &self,
         query: &SummaryFilter,

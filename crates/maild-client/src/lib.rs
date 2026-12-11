@@ -245,6 +245,15 @@ impl Notification {
                         ))
                     })
             }
+            MENU_SNAPSHOT_NOTIFICATION => {
+                serde_json::from_value::<MenuSnapshot>(self.params)
+                    .map(ServerNotification::MenuSnapshot)
+                    .map_err(|error| {
+                        ClientError::rpc(format!(
+                            "{MENU_SNAPSHOT_NOTIFICATION} 通知参数无效: {error}"
+                        ))
+                    })
+            }
             STREAM_LAGGED_NOTIFICATION => {
                 serde_json::from_value::<StreamLaggedParams>(self.params)
                     .map(|params| ServerNotification::StreamLagged {
@@ -304,6 +313,17 @@ impl Notification {
                 })
         })
     }
+
+    /// v0.6 P2：`menu/snapshot` 的类型化解码。不是这条通知时返回 `None`。
+    pub fn menu_snapshot(&self) -> Option<Result<MenuSnapshot, ClientError>> {
+        (self.method == MENU_SNAPSHOT_NOTIFICATION).then(|| {
+            serde_json::from_value::<MenuSnapshot>(self.params.clone()).map_err(|error| {
+                ClientError::rpc(format!(
+                    "{MENU_SNAPSHOT_NOTIFICATION} 通知参数无效: {error}"
+                ))
+            })
+        })
+    }
 }
 
 /// ADR-0048：语言偏好变化通知的 method 名。
@@ -318,8 +338,81 @@ pub const TRANSLATION_PROVIDERS_NOTIFICATION: &str = "translation/providers";
 /// Phase 3'B（P1-12）：提交后的轻量信箱失效提示通知 method 名。
 pub const MAILBOX_CHANGED_NOTIFICATION: &str = "mailbox/changed";
 
+/// v0.6 P2：菜单栏伴侣增量快照推送通知 method 名（经控制道单槽覆写推送）。
+pub const MENU_SNAPSHOT_NOTIFICATION: &str = "menu/snapshot";
+
 /// Phase 0'/3'B：数据推送通道发生背压丢弃后的控制道滞后提醒 method 名。
 pub const STREAM_LAGGED_NOTIFICATION: &str = "stream/lagged";
+
+/// 菜单栏最近验证码的指针摘要（绝不含明文验证码；点击后通过 `getMenuOtpCode` 按需取回）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct MenuOtpPointerSummary {
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub sender_label: String,
+    #[serde(default)]
+    pub account_label: String,
+    #[serde(default)]
+    pub detected_at: u64,
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+/// 菜单栏最近未读邮件列表单条摘要（不含正文；`show_sensitive == false` 时由服务端脱敏 `sender_label`/`subject`）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct MenuMessageItem {
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub account_label: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub sender_label: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub sort_at: u64,
+    #[serde(default)]
+    pub has_archive_folder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_folder: Option<String>,
+    #[serde(default)]
+    pub has_otp: bool,
+}
+
+/// `menuSubscribe` 应答与 `menu/snapshot` 推送载荷（≤8 条未读摘要、总帧 ≤3 KiB、绝不含明文 OTP）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct MenuSnapshot {
+    #[serde(default)]
+    pub unread_count: u64,
+    #[serde(default)]
+    pub show_sensitive: bool,
+    #[serde(default)]
+    pub effective_locales: Vec<String>,
+    #[serde(default)]
+    pub recent_otp: Option<MenuOtpPointerSummary>,
+    #[serde(default)]
+    pub messages: Vec<MenuMessageItem>,
+    #[serde(default)]
+    pub rev: u64,
+}
+
+/// `getMenuOtpCode` 按需现算的验证码结果（daemon 内存不缓存明文）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct MenuOtpCodeResult {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
 
 /// 列表 keyset 分页游标（对应 `ORDER BY sort_at DESC, id DESC`）。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
@@ -646,6 +739,8 @@ pub enum ServerNotification {
     TranslationProviders(Box<TranslationProvidersResult>),
     /// Phase 3'B（P1-12）：提交后的轻量信箱失效提示 `{scope, account, folder, rev}`。
     MailboxChanged(MailboxChangedEvent),
+    /// v0.6 P2：菜单栏伴侣增量快照（仅向已 `menuSubscribe` 的流式连接推送）。
+    MenuSnapshot(MenuSnapshot),
     /// 流式数据推送发生背压丢弃，前端需对可见窗口做兜底对账。
     StreamLagged {
         dropped: u64,
@@ -3600,6 +3695,32 @@ impl RpcClient {
         self.call_typed("listEmailPresets", json!({})).await
     }
 
+    /// v0.6 P2：获取当前菜单栏快照（用于非流式按需查询；流式伴侣应使用 [`StreamConnection::menu_subscribe`]）。
+    pub async fn menu_subscribe(&self) -> Result<MenuSnapshot, ClientError> {
+        self.call_typed("menuSubscribe", json!({})).await
+    }
+
+    /// v0.6 P2：按需向 daemon 重算指定邮件的验证码（UserOnly，daemon 内存不缓存明文）。
+    pub async fn get_menu_otp_code(
+        &self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+    ) -> Result<MenuOtpCodeResult, ClientError> {
+        if account.is_empty() || folder.is_empty() || uid.is_empty() {
+            return Err(ClientError::rpc("account、folder、uid 均不能为空"));
+        }
+        self.call_typed(
+            "getMenuOtpCode",
+            json!({
+                "account": account,
+                "folder": folder,
+                "uid": uid,
+            }),
+        )
+        .await
+    }
+
     pub async fn settings(&self) -> Result<SettingsResult, ClientError> {
         let result: SettingsResult = self.call_typed("getSettings", json!({})).await?;
         validate_settings_result(&result, false)
@@ -3854,6 +3975,34 @@ impl StreamConnection {
         let value = self.call(method, params, |_| {}).await?;
         serde_json::from_value(value)
             .map_err(|error| ClientError::rpc(format!("{method} 响应解码失败: {error}")))
+    }
+
+    /// v0.6 P2：将本流式连接切换为 `MenuCompanion` 推送模式并立即取回首份 [`MenuSnapshot`]。
+    ///
+    /// 切换后服务端仅在本连接推送 `menu/snapshot` 与 `preferences/locale`，抑制其他高噪音通知。
+    pub async fn menu_subscribe(&mut self) -> Result<MenuSnapshot, ClientError> {
+        self.call_typed("menuSubscribe", json!({})).await
+    }
+
+    /// v0.6 P2：在本流式连接上按需重算指定邮件的验证码（UserOnly，daemon 内存不缓存明文）。
+    pub async fn get_menu_otp_code(
+        &mut self,
+        account: &str,
+        folder: &str,
+        uid: &str,
+    ) -> Result<MenuOtpCodeResult, ClientError> {
+        if account.is_empty() || folder.is_empty() || uid.is_empty() {
+            return Err(ClientError::rpc("account、folder、uid 均不能为空"));
+        }
+        self.call_typed(
+            "getMenuOtpCode",
+            json!({
+                "account": account,
+                "folder": folder,
+                "uid": uid,
+            }),
+        )
+        .await
     }
 
     /// 在同一长连接上查询账户列表。
@@ -5867,6 +6016,107 @@ mod tests {
         }
         .locale_preference_changed()
         .is_none());
+    }
+
+    #[test]
+    fn menu_snapshot_notification_and_dtos_round_trip() {
+        let frame = br#"{"jsonrpc":"2.0","method":"menu/snapshot","params":{"unread_count":3,"show_sensitive":true,"effective_locales":["zh-Hans","en"],"recent_otp":{"account":"acct-1","folder":"INBOX","uid":"42","sender_label":"GitHub","account_label":"Work","detected_at":1700000000,"expires_at":1700000300},"messages":[{"account":"acct-1","account_label":"Work","folder":"INBOX","uid":"42","sender_label":"GitHub","subject":"Your verification code","sort_at":1700000000,"has_archive_folder":true,"archive_folder":"Archive","has_otp":true}],"rev":7,"future_field":true}}"#;
+        let Incoming::Notification(notification) = decode_incoming(frame).unwrap() else {
+            panic!("menu/snapshot 应解码为通知帧");
+        };
+        let parsed = notification.menu_snapshot().unwrap().unwrap();
+        assert_eq!(parsed.unread_count, 3);
+        assert!(parsed.show_sensitive);
+        assert_eq!(parsed.effective_locales, vec!["zh-Hans", "en"]);
+        assert_eq!(parsed.rev, 7);
+        let otp = parsed.recent_otp.as_ref().expect("recent_otp");
+        assert_eq!(otp.account, "acct-1");
+        assert_eq!(otp.folder, "INBOX");
+        assert_eq!(otp.uid, "42");
+        assert_eq!(otp.expires_at, 1_700_000_300);
+        // 指针摘要序列化绝不含明文 `code` 字段。
+        let otp_json = serde_json::to_value(otp).unwrap();
+        assert!(otp_json.get("code").is_none());
+        assert_eq!(
+            notification.into_server_notification().unwrap(),
+            ServerNotification::MenuSnapshot(parsed)
+        );
+        assert!(Notification {
+            method: "account/state".into(),
+            params: json!({}),
+        }
+        .menu_snapshot()
+        .is_none());
+
+        let code_res: MenuOtpCodeResult =
+            serde_json::from_value(json!({ "code": "654321", "expires_at": 1700003600 })).unwrap();
+        assert_eq!(code_res.code.as_deref(), Some("654321"));
+        assert_eq!(code_res.expires_at, Some(1_700_003_600));
+        let empty_res: MenuOtpCodeResult = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty_res, MenuOtpCodeResult::default());
+    }
+
+    #[tokio::test]
+    async fn stream_connection_typed_menu_rpcs_work_and_validate_inputs() {
+        let (client, server) = tokio::io::duplex(8192);
+        let server_task = tokio::spawn(async move {
+            let (read_half, mut write_half) = tokio::io::split(server);
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+
+            reader.read_line(&mut line).await.unwrap();
+            let req1: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req1["method"], "menuSubscribe");
+            assert_eq!(req1["params"], json!({}));
+            let resp1 = json!({
+                "jsonrpc": "2.0",
+                "id": req1["id"],
+                "result": {
+                    "unread_count": 1,
+                    "show_sensitive": true,
+                    "effective_locales": ["en"],
+                    "recent_otp": null,
+                    "messages": [],
+                    "rev": 1
+                }
+            });
+            write_half
+                .write_all(format!("{resp1}\n").as_bytes())
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let req2: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req2["method"], "getMenuOtpCode");
+            assert_eq!(
+                req2["params"],
+                json!({ "account": "acct-1", "folder": "INBOX", "uid": "9" })
+            );
+            let resp2 = json!({
+                "jsonrpc": "2.0",
+                "id": req2["id"],
+                "result": { "code": "135790", "expires_at": 1700003600 }
+            });
+            write_half
+                .write_all(format!("{resp2}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let mut conn = StreamConnection::from_stream(client);
+        let snap = conn.menu_subscribe().await.unwrap();
+        assert_eq!(snap.unread_count, 1);
+        assert_eq!(snap.rev, 1);
+
+        assert!(conn.get_menu_otp_code("", "INBOX", "9").await.is_err());
+        assert!(conn.get_menu_otp_code("acct-1", "", "9").await.is_err());
+        assert!(conn.get_menu_otp_code("acct-1", "INBOX", "").await.is_err());
+
+        let otp = conn.get_menu_otp_code("acct-1", "INBOX", "9").await.unwrap();
+        assert_eq!(otp.code.as_deref(), Some("135790"));
+        assert_eq!(otp.expires_at, Some(1_700_003_600));
+        server_task.await.unwrap();
     }
 
     #[test]
