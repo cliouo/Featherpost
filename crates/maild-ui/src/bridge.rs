@@ -6,7 +6,9 @@
 //!
 //! 这个模块不依赖 Tauri，能在没有窗口的 hermetic e2e 里对着真 daemon 跑。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use maild_app::{
@@ -21,9 +23,13 @@ use maild_client::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
-use crate::documents::{Document, DocumentIdentity, DocumentStore, ProtocolBase};
+use crate::documents::{
+    Document, DocumentIdentity, DocumentMeta, DocumentRuntime, DocumentStore, ProtocolBase,
+    ResourceBudget, ResourceBudgetError,
+};
 use crate::html::{self, LinkKind};
 
 /// 本前端在受管目录与 manifest 里的 id（`package/frontend.toml`），来自 `brand.toml`。
@@ -701,12 +707,95 @@ pub struct UiFrontendInfo {
     pub default_frontend: String,
 }
 
+const MAX_RECENT_MESSAGES: usize = 4;
+const MAX_RECENT_MESSAGE_HTML_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct RecentMessageCache {
+    entries: VecDeque<(DocumentIdentity, MessageResult, u64)>,
+    total_html_bytes: usize,
+}
+
+impl RecentMessageCache {
+    fn insert(&mut self, identity: DocumentIdentity, result: MessageResult, fingerprint: u64) {
+        let html_len = result.message.body_html.len();
+        if html_len == 0 || html_len > MAX_RECENT_MESSAGE_HTML_BYTES {
+            self.remove(&identity);
+            return;
+        }
+        self.remove(&identity);
+        while self.entries.len() >= MAX_RECENT_MESSAGES
+            || self.total_html_bytes.saturating_add(html_len) > MAX_RECENT_MESSAGE_HTML_BYTES
+        {
+            let Some((_, evicted, _)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_html_bytes = self
+                .total_html_bytes
+                .saturating_sub(evicted.message.body_html.len());
+        }
+        self.total_html_bytes += html_len;
+        self.entries.push_back((identity, result, fingerprint));
+    }
+
+    fn get(&mut self, identity: &DocumentIdentity) -> Option<(MessageResult, u64)> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(candidate, _, _)| candidate == identity)?;
+        let entry = self.entries.remove(pos)?;
+        let cloned = (entry.1.clone(), entry.2);
+        self.entries.push_back(entry);
+        Some(cloned)
+    }
+
+    fn remove(&mut self, identity: &DocumentIdentity) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(candidate, _, _)| candidate == identity)
+        {
+            if let Some((_, removed, _)) = self.entries.remove(pos) {
+                self.total_html_bytes = self
+                    .total_html_bytes
+                    .saturating_sub(removed.message.body_html.len());
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_html_bytes = 0;
+    }
+}
+
+fn message_html_fingerprint(message: &MailMessage) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(message.body_html.as_bytes());
+    hasher.update(b"\0");
+    for att in &message.attachments {
+        hasher.update(att.part_index.to_le_bytes());
+        hasher.update([u8::from(att.stored)]);
+        hasher.update(att.content_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(att.mime_type.as_bytes());
+        hasher.update(b"\0");
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 has 32 bytes"))
+}
+
 pub struct Bridge {
     handle: ConnectionHandle,
     frontend_id: String,
     compat: std::sync::Mutex<CompatRecord>,
     /// 握手结论变化的信号。快照只由状态泵一个任务推送，保证 webview 看到的顺序单调。
     compat_changed: tokio::sync::Notify,
+    /// `get_message` → `prepare_document` 之间的有界短时交接缓存（≤4 封且总 HTML ≤4 MiB），
+    /// 消除打开 HTML 邮件时的第二次全量 `getMessage` UDS RPC，并在切换 `allow_remote` 时复用。
+    recent_messages: std::sync::Mutex<RecentMessageCache>,
+    /// 本进程发出的实际 `getMessage` daemon RPC 计数（诊断与单测用）。
+    get_message_rpc_count: AtomicU64,
 }
 
 impl Bridge {
@@ -732,7 +821,22 @@ impl Bridge {
             frontend_id: FRONTEND_ID.into(),
             compat: std::sync::Mutex::new(CompatRecord::default()),
             compat_changed: tokio::sync::Notify::new(),
+            recent_messages: std::sync::Mutex::new(RecentMessageCache::default()),
+            get_message_rpc_count: AtomicU64::new(0),
         })
+    }
+
+    /// 本 `Bridge` 实例实际发往 daemon 的 `getMessage` RPC 次数（诊断与单测用）。
+    pub fn get_message_rpc_count(&self) -> u64 {
+        self.get_message_rpc_count.load(Ordering::SeqCst)
+    }
+
+    /// 清空短时 `MessageResult` 交接缓存（例如 WebContent 崩溃恢复时）。
+    pub fn clear_recent_messages(&self) {
+        self.recent_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// 诊断与测试用；壳的命令层不用它。
@@ -893,6 +997,7 @@ impl Bridge {
         if account.is_empty() || folder.is_empty() || uid.is_empty() {
             return Err(UiError::invalid("message_identity_required", "account、folder、uid 不能为空"));
         }
+        self.get_message_rpc_count.fetch_add(1, Ordering::SeqCst);
         self.handle
             .request_typed(
                 "getMessage",
@@ -908,9 +1013,18 @@ impl Bridge {
         folder: &str,
         uid: &str,
     ) -> Result<UiMessage, UiError> {
-        Ok(UiMessage::from(
-            self.message_result(account, folder, uid).await?,
-        ))
+        let result = self.message_result(account, folder, uid).await?;
+        let identity = DocumentIdentity {
+            account: result.message.account.clone(),
+            folder: result.message.folder.clone(),
+            uid: result.message.uid.clone(),
+        };
+        let fingerprint = message_html_fingerprint(&result.message);
+        self.recent_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(identity, result.clone(), fingerprint);
+        Ok(UiMessage::from(result))
     }
 
     pub async fn search_contacts(
@@ -975,7 +1089,9 @@ impl Bridge {
         .map_err(|error| UiError::from_client("readAttachment", error))
     }
 
-    /// 准备一封信的隔离文档（ADR-0033 决策 3/4）：取 HTML → 重写 → 以令牌存进 `store`。
+    /// 准备一封信的隔离文档（ADR-0033 决策 3/4）：优先命中 `DocumentStore` 暖 LRU；
+    /// 未命中或 `allow_remote` 变化时复用 `get_message` 刚取回的 `MessageResult`（避免第二次
+    /// `getMessage` UDS RPC），并在 `spawn_blocking` 中运行 `lol_html` 重写。
     /// 没有 HTML 的信返回 `token = None`，UI 显示纯文本。
     pub async fn prepare_document(
         &self,
@@ -986,7 +1102,55 @@ impl Bridge {
         uid: &str,
         allow_remote: bool,
     ) -> Result<UiDocument, UiError> {
-        let result = self.message_result(account, folder, uid).await?;
+        if account.is_empty() || folder.is_empty() || uid.is_empty() {
+            return Err(UiError::invalid(
+                "message_identity_required",
+                "account、folder、uid 不能为空",
+            ));
+        }
+        let identity = DocumentIdentity {
+            account: account.to_string(),
+            folder: folder.to_string(),
+            uid: uid.to_string(),
+        };
+        let cached_msg = self
+            .recent_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&identity);
+        let expected_fingerprint = cached_msg.as_ref().map(|(_, fp)| *fp);
+
+        // 1. 暖 LRU 命中（同一邮件、相同 `allow_remote`、内容指纹一致）：零 RPC、零 lol_html CPU。
+        if let Some((token, doc)) =
+            store.find_by_identity_and_policy(&identity, allow_remote, expected_fingerprint)
+        {
+            return Ok(UiDocument {
+                url: Some(base.doc_url(&token)),
+                token: Some(token),
+                has_html: true,
+                truncated: doc.runtime.meta.truncated,
+                remote_refs: doc.runtime.meta.remote_refs,
+                cid_resolved: doc.runtime.meta.cid_resolved,
+                cid_missing: doc.runtime.meta.cid_missing,
+                dropped_refs: doc.runtime.meta.dropped_refs,
+                allow_remote: doc.allow_remote,
+                links: doc.links.len(),
+            });
+        }
+
+        // 2. 冷打开或策略变更：复用已取回的 `MessageResult`，仅在缺失时才发一次 `getMessage`。
+        let (result, fingerprint) = match cached_msg {
+            Some(hit) => hit,
+            None => {
+                let fetched = self.message_result(account, folder, uid).await?;
+                let fp = message_html_fingerprint(&fetched.message);
+                self.recent_messages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(identity.clone(), fetched.clone(), fp);
+                (fetched, fp)
+            }
+        };
         let message = result.message;
         if message.body_html.is_empty() {
             return Ok(UiDocument {
@@ -1015,14 +1179,29 @@ impl Bridge {
             .map(|attachment| (attachment.part_index, attachment.mime_type.clone()))
             .collect();
         let token = crate::documents::new_token();
-        let prepared = html::prepare(html::PrepareInput {
-            html: &message.body_html,
-            token: &token,
-            part_url_prefix: &base.url_prefix,
-            csp_source: &base.csp_source,
-            cid_parts: &cid_parts,
-            allow_remote,
+        let body_html = message.body_html;
+        let token_for_prepare = token.clone();
+        let url_prefix = base.url_prefix.clone();
+        let csp_source = base.csp_source.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            html::prepare(html::PrepareInput {
+                html: &body_html,
+                token: &token_for_prepare,
+                part_url_prefix: &url_prefix,
+                csp_source: &csp_source,
+                cid_parts: &cid_parts,
+                allow_remote,
+            })
         })
+        .await
+        .map_err(|error| {
+            UiError::failed(
+                "prepare_document",
+                error,
+                "html_unavailable",
+                "无法准备 HTML 版式，已显示纯文本。",
+            )
+        })?
         .map_err(|error| {
             UiError::failed(
                 "prepare_document",
@@ -1031,15 +1210,23 @@ impl Bridge {
                 "无法准备 HTML 版式，已显示纯文本。",
             )
         })?;
-        let document = UiDocument {
-            url: Some(base.doc_url(&token)),
-            token: Some(token.clone()),
-            has_html: true,
+        let meta = DocumentMeta {
             truncated: prepared.truncated,
             remote_refs: prepared.remote_refs,
             cid_resolved: prepared.cid_resolved,
             cid_missing: prepared.cid_missing,
             dropped_refs: prepared.dropped_refs,
+            fingerprint,
+        };
+        let document = UiDocument {
+            url: Some(base.doc_url(&token)),
+            token: Some(token.clone()),
+            has_html: true,
+            truncated: meta.truncated,
+            remote_refs: meta.remote_refs,
+            cid_resolved: meta.cid_resolved,
+            cid_missing: meta.cid_missing,
+            dropped_refs: meta.dropped_refs,
             allow_remote,
             links: prepared.links.len(),
         };
@@ -1058,9 +1245,10 @@ impl Bridge {
                 parts,
                 remote_urls: prepared.remote_urls,
                 allow_remote,
-                translation: std::sync::Arc::new(std::sync::RwLock::new(None)),
-                translation_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                active_job: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                translation: Arc::new(std::sync::RwLock::new(None)),
+                translation_rev: Arc::new(AtomicU64::new(0)),
+                active_job: Arc::new(std::sync::Mutex::new(None)),
+                runtime: DocumentRuntime::with_meta(meta),
             },
         );
         Ok(document)
@@ -1073,24 +1261,92 @@ impl Bridge {
         token: &str,
         part_index: u32,
     ) -> Result<(String, Vec<u8>), UiError> {
+        self.serve_part_inner(store, None, token, part_index).await
+    }
+
+    /// 受并发信号量与总在途字节预算约束的 part 通道（与 `Route::Remote` 共用 `ResourceBudget`）。
+    pub async fn serve_part_bounded(
+        &self,
+        store: &DocumentStore,
+        budget: &ResourceBudget,
+        token: &str,
+        part_index: u32,
+    ) -> Result<(String, Vec<u8>), UiError> {
+        self.serve_part_inner(store, Some(budget), token, part_index)
+            .await
+    }
+
+    async fn serve_part_inner(
+        &self,
+        store: &DocumentStore,
+        budget: Option<&ResourceBudget>,
+        token: &str,
+        part_index: u32,
+    ) -> Result<(String, Vec<u8>), UiError> {
         let document = store
             .get(token)
             .ok_or_else(|| UiError::not_found("document_released", "文档已释放或不存在。"))?;
+        if let Some((mime, bytes)) = document.get_cached_part(part_index) {
+            return Ok((mime, (*bytes).clone()));
+        }
         let mime = document
             .parts
             .get(&part_index)
             .cloned()
             .ok_or_else(|| UiError::not_found("part_not_in_document", "这个附件不属于当前文档。"))?;
+        let cancel = document.cancel_token();
+        if cancel.is_cancelled() {
+            return Err(UiError::not_found(
+                "document_released",
+                "文档已释放或不存在。",
+            ));
+        }
+        let _permit = if let Some(budget) = budget {
+            Some(budget.acquire_slot(Some(&cancel)).await.map_err(|err| {
+                match err {
+                    ResourceBudgetError::Cancelled => {
+                        UiError::not_found("document_released", "文档已释放或不存在。")
+                    }
+                    ResourceBudgetError::ByteBudgetExceeded | ResourceBudgetError::Closed => {
+                        UiError::failed(
+                            "serve_part",
+                            "resource budget unavailable",
+                            "failed",
+                            "操作未完成，请稍后重试。",
+                        )
+                    }
+                }
+            })?)
+        } else {
+            None
+        };
         let identity = &document.identity;
-        let bytes = self
-            .read_attachment(
+        let fetched = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(UiError::not_found("document_released", "文档已释放或不存在。"));
+            }
+            res = self.read_attachment(
                 &identity.account,
                 &identity.folder,
                 &identity.uid,
                 part_index,
-            )
-            .await?
-            .bytes;
+            ) => res?,
+        };
+        let _byte_guard = if let Some(budget) = budget {
+            Some(budget.reserve_bytes(fetched.bytes.len()).map_err(|_| {
+                UiError::failed(
+                    "serve_part",
+                    "in-flight byte budget exceeded",
+                    "failed",
+                    "操作未完成，请稍后重试。",
+                )
+            })?)
+        } else {
+            None
+        };
+        let bytes = fetched.bytes;
+        document.cache_part(part_index, mime.clone(), Arc::new(bytes.clone()));
         Ok((mime, bytes))
     }
 

@@ -1,8 +1,8 @@
 import { m } from "@featherpost/i18n/messages";
-import { Fragment, useEffect, useMemo } from "react";
+import { Fragment, memo, useEffect, useMemo } from "react";
 import type { Host } from "./host/host";
 import { useStore } from "./host/hooks";
-import { uiLocale, useUiLocale } from "./i18n";
+import { useUiLocale } from "./i18n";
 import { Icon } from "./app/Icon";
 import {
   messageKey,
@@ -11,7 +11,7 @@ import {
 import type { MailboxQuery } from "./mailbox/types";
 import { createMessageListActions } from "./mailbox/listActions";
 import { useSelectedRowScroll } from "./mailbox/listScroll";
-import { displayName, shortDate } from "./mailbox/format";
+import { displayName, pluralRules, shortDate } from "./mailbox/format";
 import { Actions } from "./mailbox/Actions";
 import type { DocumentController } from "./mailbox/document";
 import type { TranslationController } from "./mailbox/translationController";
@@ -62,7 +62,7 @@ export function useMailMenu(
   };
 }
 
-export function Workspace({
+export const Workspace = memo(function Workspace({
   host,
   controller,
   documents,
@@ -172,12 +172,13 @@ export function Workspace({
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [actions, controller, host, listActions, revealSelected, setPendingIntent, translation]);
+  const todayDateString = new Date().toDateString();
   const day = (at: number) =>
-    new Date(at * 1000).toDateString() === new Date().toDateString()
+    new Date(at * 1000).toDateString() === todayDateString
       ? m.studio_list_day_today()
       : m.studio_list_day_earlier();
   const total = (count: number) =>
-    new Intl.PluralRules(uiLocale()).select(count) === "one"
+    pluralRules().select(count) === "one"
       ? m.studio_list_total_one({ count })
       : m.studio_list_total_other({ count });
   return (
@@ -368,7 +369,7 @@ export function Workspace({
             {s.rows.map((row, index) => {
               const key = messageKey(row);
               const selected = selectedKey === key;
-              const checked = s.checked.some((r) => messageKey(r) === key);
+              const checked = s.checkedKeys.has(key);
               return (
                 <Fragment key={key}>
                   {(index === 0 ||
@@ -534,4 +535,4 @@ export function Workspace({
       </div>
     </section>
   );
-}
+});

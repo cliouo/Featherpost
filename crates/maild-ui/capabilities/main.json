@@ -62,6 +62,7 @@
     "allow-ui-finish-upload",
     "allow-ui-cancel-upload",
     "allow-ui-finish-close",
+    "allow-ui-cancel-close",
     "allow-ui-compose-ready",
     "allow-ui-mailbox-profiles",
     "allow-ui-mailbox-query",

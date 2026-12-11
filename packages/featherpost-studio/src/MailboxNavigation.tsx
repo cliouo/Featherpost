@@ -10,7 +10,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { useStore } from "./host/hooks";
+import { shallowEqual, useStore } from "./host/hooks";
 import type { MailboxController } from "./mailbox/controller";
 import { queryOf } from "./mailbox/controller";
 import { Icon } from "./app/Icon";
@@ -70,7 +70,21 @@ export function MailboxNavigation({
   manageAccounts(): void;
 }) {
   useUiLocale();
-  const mail = useStore(mailbox.store);
+  const mail = useStore(
+    mailbox.store,
+    (s) => ({
+      snapshot: s.snapshot,
+      scope: s.scope,
+      account: s.account,
+      folders: s.folders,
+      foldersVersion: s.foldersVersion,
+      profiles: s.profiles,
+      selectedRowAccount: s.selectedRow?.account,
+      selectedRowFolder: s.selectedRow?.folder,
+      syncingScopes: s.syncingScopes,
+    }),
+    shallowEqual,
+  );
   const menu = useContextMenu(),
     { copy } = useStudioActions();
   const ids = useMemo(
@@ -89,11 +103,13 @@ export function MailboxNavigation({
   }, [stored]);
   const [filter, setFilter] = useState("");
   const [manage, setManage] = useState(false);
-  const [expanded, setExpanded] = useState(() => focusedAccount(mail));
+  const [expanded, setExpanded] = useState(() =>
+    focusedAccount(mailbox.store.getSnapshot()),
+  );
   const directory = useRef<HTMLDetailsElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const selectedAccount =
-    mail.selectedRow?.account ?? queryOf(mail.scope).account;
+    mail.selectedRowAccount ?? queryOf(mail.scope).account;
   const firstAccount = ids[0];
   useEffect(() => {
     setExpanded((previous) => previous ?? firstAccount);
@@ -149,7 +165,7 @@ export function MailboxNavigation({
     scope.kind === "smart" && scope.name === "inbox" && !activeGroup;
   const inboxUnread = globalInbox && mail.scope.kind === "unread";
   const unified = view === "unified";
-  const focused = mail.selectedRow?.account ?? queryOf(mail.scope).account;
+  const focused = mail.selectedRowAccount ?? queryOf(mail.scope).account;
   useEffect(() => {
     if (!activeGroup) return;
     const group = groupAccounts(ids, grouping).find(
@@ -372,13 +388,15 @@ export function MailboxNavigation({
                         inert={!opened}
                       >
                         <div>
-                          {mailbox.foldersOf(id).some((f) => f.present) ? (
-                            folders(id, accountMatches(id) ? "" : needle)
-                          ) : (
-                            <p className="nav-no-results">
-                              {m.studio_nav_folders_missing_check()}
-                            </p>
-                          )}
+                          {opened ? (
+                            mailbox.foldersOf(id).some((f) => f.present) ? (
+                              folders(id, accountMatches(id) ? "" : needle)
+                            ) : (
+                              <p className="nav-no-results">
+                                {m.studio_nav_folders_missing_check()}
+                              </p>
+                            )
+                          ) : null}
                         </div>
                       </div>
                     )}
@@ -504,7 +522,7 @@ export function MailboxNavigation({
           aria-label={m.studio_nav_focused_label()}
         >
           <div className="section-label">
-            {mail.selectedRow
+            {mail.selectedRowFolder
               ? m.studio_nav_focused_selected()
               : m.studio_nav_focused_current()}
           </div>
@@ -512,14 +530,14 @@ export function MailboxNavigation({
             <strong>{label(focused)}</strong>
             <small>{address(focused)}</small>
           </div>
-          {mail.selectedRow && (
+          {mail.selectedRowFolder && (
             <p className="message-folder-context">
               {m.studio_nav_message_folder({
                 folder: folderLabel(
                   mailbox
                     .foldersOf(focused)
-                    .find((f) => f.name === mail.selectedRow!.folder),
-                  mail.selectedRow.folder,
+                    .find((f) => f.name === mail.selectedRowFolder),
+                  mail.selectedRowFolder,
                 ),
               })}
             </p>
@@ -528,7 +546,7 @@ export function MailboxNavigation({
           {!mailbox.foldersOf(focused).some((f) => f.present) && (
             <p className="nav-no-results">{m.studio_nav_folders_missing()}</p>
           )}
-          {mail.selectedRow && (
+          {mail.selectedRowFolder && (
             <p className="reply-context">{m.studio_nav_reply_identity()}</p>
           )}
         </section>

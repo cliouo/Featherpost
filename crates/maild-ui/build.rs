@@ -38,6 +38,7 @@ fn main() {
             "ui_finish_upload",
             "ui_cancel_upload",
             "ui_compose_ready",
+            "ui_cancel_close",
             "ui_finish_close",
             "ui_snapshot",
             "ui_mailbox_profiles",

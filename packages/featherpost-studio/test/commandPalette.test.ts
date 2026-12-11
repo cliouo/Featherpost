@@ -80,6 +80,7 @@ function mount(node: ReactNode) {
 
 function flushPaint() {
   return act(async () => {
+    await vi.dynamicImportSettled();
     await new Promise((resolve) =>
       requestAnimationFrame(() => setTimeout(resolve, 0)),
     );

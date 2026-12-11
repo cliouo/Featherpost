@@ -132,7 +132,9 @@ export function messageMenu(row: UiSummary, deps: MailMenuDeps, reading = false)
   const { controller } = deps;
   const s = controller.state;
   const key = messageKey(row);
-  const checked = s.checked.some((r) => messageKey(r) === key);
+  const checked = s.checkedKeys
+    ? s.checkedKeys.has(key)
+    : s.checked.some((r) => messageKey(r) === key);
   if (!reading && checked && s.checked.length > 1) return batchMenu(deps);
   const writable = canWrite(s);
   const rows = [row];

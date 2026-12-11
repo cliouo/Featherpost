@@ -7,11 +7,12 @@ import {
   type PaletteGroup,
 } from "./commandPaletteCatalog";
 import type { ComposeController } from "./compose/controller";
-import { useExternal, useStore } from "./host/hooks";
+import { useExternal } from "./host/hooks";
 import type { Host } from "./host/host";
-import { uiLocale, useUiLocale } from "./i18n";
+import { useUiLocale } from "./i18n";
 import type { StudioView } from "./layout";
 import type { MailboxController } from "./mailbox/controller";
+import { pluralRules } from "./mailbox/format";
 import { LanguageController } from "./settings/language";
 import {
   StudioCommandDialog,
@@ -71,7 +72,7 @@ function formatAnnouncement(
   if (change.count === 0) {
     return m.studio_palette_announce_empty();
   }
-  return new Intl.PluralRules(uiLocale()).select(change.count) === "one"
+  return pluralRules().select(change.count) === "one"
     ? m.studio_palette_announce_results_one({ count: change.count })
     : m.studio_palette_announce_results_other({ count: change.count });
 }
@@ -81,6 +82,18 @@ function formatAnnouncement(
  *
  * - Derives groups from `buildCommandPaletteCatalog` (single context snapshot read per derivation)
  *   only when open, subscribing to host, registry, mailbox, compose, language, and locale stores.
+ * - Renders the localized "Search mail: '{query}'" fallback as a fixed button AFTER the listbox
+ *   so `@ui-sdk` fuzzy ranking and group separators are never disrupted.
+ */
+const NOOP_SUBSCRIBE = () => () => {};
+
+/**
+ * Studio's Global `⌘K` / `Ctrl+K` Command Palette.
+ *
+ * - Keeps ONE single `StudioCommandDialog` mounted across `open: true -> false` so
+ *   `onOpenChangeComplete`, `pendingActionRef`, and `finalFocus` / `focusHandoff` work cleanly.
+ * - While closed (`open === false`), subscribes with a no-op listener so background mailbox,
+ *   compose, host, and registry updates never re-render the closed palette.
  * - Renders the localized "Search mail: '{query}'" fallback as a fixed button AFTER the listbox
  *   so `@ui-sdk` fuzzy ranking and group separators are never disrupted.
  */
@@ -102,11 +115,20 @@ export function CommandPalette({
   container,
 }: CommandPaletteProps) {
   const locale = useUiLocale();
-  const hostState = useStore(host.state);
-  const mailState = useStore(mailbox.store);
-  const composeState = useStore(composer.store);
+  const hostState = useExternal(
+    open ? host.state.subscribe : NOOP_SUBSCRIBE,
+    host.state.getSnapshot,
+  );
+  const mailState = useExternal(
+    open ? mailbox.store.subscribe : NOOP_SUBSCRIBE,
+    mailbox.store.getSnapshot,
+  );
+  const composeState = useExternal(
+    open ? composer.store.subscribe : NOOP_SUBSCRIBE,
+    composer.store.getSnapshot,
+  );
   const registry = useExternal(
-    host.registry.subscribe,
+    open ? host.registry.subscribe : NOOP_SUBSCRIBE,
     host.registry.getSnapshot,
   );
 
@@ -127,7 +149,10 @@ export function CommandPalette({
     };
   }, [externalLanguage]);
 
-  const langState = useStore(language.store);
+  const langState = useExternal(
+    open ? language.store.subscribe : NOOP_SUBSCRIBE,
+    language.store.getSnapshot,
+  );
   const online = hostState.snapshot.phase === "online";
   useEffect(() => {
     if (open && online && language.available) {

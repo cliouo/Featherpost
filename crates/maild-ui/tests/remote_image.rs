@@ -563,6 +563,7 @@ async fn route_remote_fetches_through_proxy_enforces_guards_and_respects_allow_r
             translation: std::sync::Arc::new(std::sync::RwLock::new(None)),
             translation_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_job: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            runtime: Default::default(),
         },
     );
     assert_eq!(
@@ -612,6 +613,7 @@ async fn route_remote_fetches_through_proxy_enforces_guards_and_respects_allow_r
             translation: std::sync::Arc::new(std::sync::RwLock::new(None)),
             translation_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_job: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            runtime: Default::default(),
         },
     );
 
@@ -901,4 +903,210 @@ async fn remote_image_fetcher_hot_reloads_from_daemon_ipc_and_proxy_push() {
     bridge.shutdown().await;
     let _ = shutdown_tx.send(());
     daemon_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn custom_dns_resolver_blocks_dns_rebinding_while_reusing_persistent_client() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::AtomicUsize;
+
+    let fetcher = RemoteImageFetcher::with_proxy_config(
+        ProxyConfig {
+            mode: ProxyMode::Direct,
+            custom: None,
+        },
+        SystemProxySnapshot::default(),
+    );
+
+    let lookup_calls = Arc::new(AtomicUsize::new(0));
+    let lookup_calls_clone = Arc::clone(&lookup_calls);
+    fetcher.set_custom_dns_lookup(Some(Arc::new(move |host: &str| {
+        lookup_calls_clone.fetch_add(1, Ordering::SeqCst);
+        match host {
+            "rebind-loopback.example.test" => Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]),
+            "rebind-rfc1918-10.example.test" => Ok(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]),
+            "rebind-rfc1918-192.example.test" => {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))])
+            }
+            "rebind-linklocal.example.test" => {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))])
+            }
+            "rebind-ipv6-loopback.example.test" => Ok(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]),
+            "rebind-mixed.example.test" => Ok(vec![
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            ]),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "unknown test host",
+            )),
+        }
+    })));
+
+    let initial_client_id = fetcher.client_identity();
+
+    for host in [
+        "rebind-loopback.example.test",
+        "rebind-rfc1918-10.example.test",
+        "rebind-rfc1918-192.example.test",
+        "rebind-linklocal.example.test",
+        "rebind-ipv6-loopback.example.test",
+        "rebind-mixed.example.test",
+    ] {
+        let err = fetcher
+            .fetch_url(&format!("http://{host}/pixel.png"))
+            .await
+            .expect_err("DNS-rebinding non-public target must be blocked at connect time");
+        assert!(
+            matches!(err, RemoteImageError::SsrfBlocked(_)),
+            "expected SsrfBlocked for {host}, got {err:?}"
+        );
+        assert_eq!(
+            fetcher.client_identity(),
+            initial_client_id,
+            "persistent reqwest::Client must be reused across requests (never rebuilt per request)"
+        );
+    }
+    assert_eq!(
+        lookup_calls.load(Ordering::SeqCst),
+        6,
+        "connect-time custom dns_resolver must have handled every lookup once (zero TOCTOU pre-lookup)"
+    );
+}
+
+#[tokio::test]
+async fn remote_image_fetcher_enforces_semaphore_byte_budget_and_eviction_cancellation() {
+    use maild_ui::documents::ResourceBudget;
+    use tokio::sync::Notify;
+
+    // 1. Start a slow local origin + mock HTTP proxy so we can observe concurrency & cancellation.
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let release_gate = Arc::new(Notify::new());
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let active_c = Arc::clone(&active);
+    let peak_c = Arc::clone(&peak);
+    let gate_c = Arc::clone(&release_gate);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let active = Arc::clone(&active_c);
+            let peak = Arc::clone(&peak_c);
+            let gate = Arc::clone(&gate_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                if req.contains("/slow") {
+                    gate.notified().await;
+                }
+                let body = if req.contains("/big") {
+                    vec![b'x'; 2048]
+                } else {
+                    TINY_PNG.to_vec()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    let proxy = start_mock_http_proxy(None, origin_addr).await;
+
+    // Concurrency bound = 2, total in-flight byte budget = 1024 bytes.
+    let budget = Arc::new(ResourceBudget::with_limits(2, 1024));
+    let fetcher = Arc::new(RemoteImageFetcher::with_proxy_config_and_budget(
+        ProxyConfig {
+            mode: ProxyMode::Custom,
+            custom: Some(CustomProxyConfig {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".into(),
+                port: proxy.addr.port(),
+                username: None,
+                password: None,
+                bypass: vec![],
+            }),
+        },
+        SystemProxySnapshot::default(),
+        Arc::clone(&budget),
+    ));
+
+    let store = Arc::new(DocumentStore::new());
+    let token = maild_ui::documents::new_token();
+    store.insert(
+        token.clone(),
+        Document {
+            identity: DocumentIdentity {
+                account: "a".into(),
+                folder: "INBOX".into(),
+                uid: "99".into(),
+            },
+            subject: "Bounds".into(),
+            html: "<p>hi</p>".into(),
+            csp: "default-src 'none'".into(),
+            links: vec![],
+            parts: Default::default(),
+            remote_urls: vec![
+                "http://cdn.example.test/slow/1".into(),
+                "http://cdn.example.test/slow/2".into(),
+                "http://cdn.example.test/slow/3".into(),
+                "http://cdn.example.test/slow/4".into(),
+                "http://cdn.example.test/big".into(),
+            ],
+            allow_remote: true,
+            translation: Arc::new(std::sync::RwLock::new(None)),
+            translation_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            active_job: Arc::new(std::sync::Mutex::new(None)),
+            runtime: Default::default(),
+        },
+    );
+
+    // 2. Byte budget rejects 2048-byte response under 1024-byte budget and releases reserved bytes.
+    let budget_err = fetcher
+        .serve_remote(&store, &token, 4)
+        .await
+        .expect_err("response exceeding in-flight byte budget must fail");
+    assert_eq!(budget_err, RemoteImageError::BudgetExceeded);
+    assert_eq!(budget.inflight_bytes(), 0);
+
+    // 3. Spawn 4 concurrent slow fetches with Semaphore(2): peak active must stay <= 2,
+    //    and releasing/evicting the document immediately cancels all in-flight fetches.
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let f = Arc::clone(&fetcher);
+        let s = Arc::clone(&store);
+        let t = token.clone();
+        handles.push(tokio::spawn(async move { f.serve_remote(&s, &t, idx).await }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "Semaphore(2) must cap concurrent active fetches at <= 2, observed {}",
+        peak.load(Ordering::SeqCst)
+    );
+
+    // Release document -> cancels per-doc CancelToken -> all 4 fetches return Err(Cancelled).
+    assert!(store.release(&token));
+    for handle in handles {
+        let res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("cancelled fetch must finish promptly")
+            .unwrap();
+        assert_eq!(res, Err(RemoteImageError::Cancelled));
+    }
+    release_gate.notify_waiters();
+    assert_eq!(budget.available_permits(), 2);
+    assert_eq!(budget.inflight_bytes(), 0);
 }

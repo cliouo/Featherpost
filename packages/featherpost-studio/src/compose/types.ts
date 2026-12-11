@@ -103,6 +103,7 @@ export interface ComposeBridge {
   onPicked(fn: (files: PickResult[]) => void): Promise<() => void>;
   onClose(fn: () => void): Promise<() => void>;
   close(): Promise<void>;
+  cancelClose?(): Promise<void>;
   ready(): Promise<void>;
 }
 export const attachmentInput = (a: DraftAttachment): AttachmentInput =>

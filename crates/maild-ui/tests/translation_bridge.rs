@@ -207,6 +207,7 @@ fn prepare_doc(
             translation: Arc::new(RwLock::new(None)),
             translation_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_job: Arc::new(Mutex::new(None)),
+            runtime: Default::default(),
         },
     );
     token

@@ -34,8 +34,8 @@ pub mod translation;
 static EMBEDDED_CONTRACT: &str = maild_brand::ui_embedded_contract!();
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::{Emitter as _, Manager as _, Url, WindowEvent};
 
@@ -72,8 +72,12 @@ pub struct AppState {
     pub packages: settings_packages::PackageSelections,
     pub close_allowed: AtomicBool,
     pub guard_ready: AtomicBool,
+    /// P1-14：已有一次用户关闭请求发往前端且尚未确认或取消；第二次关闭将直接强退。
+    pub close_pending: AtomicBool,
     /// ADR-0046：退出流水线（撤窗 → `Accessory` → `app.exit(0)`）已经启动；防重入。
     pub exiting: AtomicBool,
+    /// P1-15：WKWebView WebContent 进程崩溃退避与重试上限状态机。
+    pub crash_recovery: WebContentCrashRecovery,
     /// ADR-0048 决策 8（M2）：壳的语言列表，`ui_locale`、`maild://locale` 与原生菜单都读它。
     pub locale: shell_locale::ShellLocale,
     /// 启动时是否传入了自定义连接参数（`--config/--url/--socket/--pipe`）；为真时禁用平台离线修复入口。
@@ -135,9 +139,16 @@ pub fn run_with_launch_options(
             packages: settings_packages::PackageSelections::default(),
             close_allowed: AtomicBool::new(false),
             guard_ready: AtomicBool::new(false),
+            close_pending: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
+            crash_recovery: WebContentCrashRecovery::new(),
             locale: shell_locale::ShellLocale::default(),
             custom_connection: launch.custom_connection,
+        })
+        // P1-15：使用 Tauri 2.11.5 原生 `Builder::on_web_content_process_terminate` 处理
+        // WKWebView WebContent 进程异常终止，不触碰 wry 0.55.1 的 `WryNavigationDelegate`。
+        .on_web_content_process_terminate(|webview| {
+            handle_web_content_process_terminate(webview);
         })
         // ADR-0033 决策 4：文档与 part 只经令牌可达。处理器在 tokio 上异步跑——part 要经认证连接
         // 向 daemon 取字节；Phase 3 远程图片经 `RemoteImageFetcher`（走 `maild-proxy`）抓取。
@@ -159,9 +170,10 @@ pub fn run_with_launch_options(
                         None => not_found(),
                     },
                     Route::Part(token, part_index) => {
+                        let budget = state.remote_images.budget();
                         match state
                             .bridge
-                            .serve_part(&state.documents, &token, part_index)
+                            .serve_part_bounded(&state.documents, &budget, &token, part_index)
                             .await
                         {
                             Ok((mime, bytes)) => part_response(&mime, bytes),
@@ -218,6 +230,7 @@ pub fn run_with_launch_options(
             commands::ui_finish_upload,
             commands::ui_cancel_upload,
             commands::ui_compose_ready,
+            commands::ui_cancel_close,
             commands::ui_finish_close,
             commands::ui_snapshot,
             commands::ui_mailbox_profiles,
@@ -373,55 +386,304 @@ pub(crate) fn show_and_activate_main_window(app: &tauri::AppHandle) {
 }
 
 /// 后台停机（`agent/stopping`）时，前端收到 `maild://close-request` 后回调 `ui_finish_close` 的
-/// 宽限期。后台已在离场、草稿反正存不进去，超时即直接走 `retire_and_exit`。
-const CLOSE_REQUEST_GRACE: Duration = Duration::from_millis(500);
+/// 宽限期（P1-21：降为 300ms，使其干净落在 daemon `STOP_DRAIN_WINDOW` 350ms 之内）。
+pub(crate) const CLOSE_REQUEST_GRACE: Duration = Duration::from_millis(300);
 
 /// 撤窗并切到 `Accessory` 之后、真正退出之前留给主线程 CFRunLoop 的时间：让 WindowServer 与
 /// `launchservicesd` 提交 `type="UIElement"` 并收走 Dock 图标，再让进程消失。
 const DOCK_SETTLE: Duration = Duration::from_millis(50);
 
+/// P1-15：WebContent 崩溃恢复的退避序列、最大自动重试次数与健康复位窗口。
+pub(crate) const MAX_WEBCONTENT_CRASH_RETRIES: u32 = 3;
+const WEBCONTENT_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(1_000),
+    Duration::from_millis(3_000),
+];
+const WEBCONTENT_HEALTHY_WINDOW: Duration = Duration::from_secs(60);
+
+/// WebContent 崩溃终止后的恢复决策（纯状态机输出，便于单测验证无无限循环）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CrashRecoveryAction {
+    /// 正在退出或已有恢复重载在途，忽略。
+    Ignore,
+    /// 经过有界退避后导航回干净根页面（绝不自动重开崩信）。
+    ReloadAfter { delay: Duration, attempt: u32 },
+    /// 超过自动重试上限：一次性展示清晰恢复页，停止继续自动重载。
+    ShowRecoveryPage { attempts: u32 },
+    /// 恢复页本身也崩溃或已超上限：彻底停止自动重载，杜绝无限循环。
+    Halt,
+}
+
+#[derive(Default, Debug)]
+struct CrashRecoveryInner {
+    consecutive_crashes: u32,
+    last_crash: Option<Instant>,
+    reload_in_flight: bool,
+    recovery_page_shown: bool,
+}
+
+/// WKWebView WebContent 进程崩溃恢复状态机（P1-15）。
+#[derive(Default, Debug)]
+pub struct WebContentCrashRecovery {
+    inner: Mutex<CrashRecoveryInner>,
+}
+
+impl WebContentCrashRecovery {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn on_terminate(&self, now: Instant, exiting: bool) -> CrashRecoveryAction {
+        if exiting {
+            return CrashRecoveryAction::Ignore;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.reload_in_flight {
+            return CrashRecoveryAction::Ignore;
+        }
+        if inner
+            .last_crash
+            .is_some_and(|prev| now.saturating_duration_since(prev) >= WEBCONTENT_HEALTHY_WINDOW)
+        {
+            inner.consecutive_crashes = 0;
+            inner.recovery_page_shown = false;
+        }
+        inner.last_crash = Some(now);
+        inner.consecutive_crashes = inner.consecutive_crashes.saturating_add(1);
+        if inner.consecutive_crashes <= MAX_WEBCONTENT_CRASH_RETRIES {
+            inner.reload_in_flight = true;
+            let idx = (inner.consecutive_crashes - 1) as usize;
+            return CrashRecoveryAction::ReloadAfter {
+                delay: WEBCONTENT_RETRY_BACKOFFS[idx],
+                attempt: inner.consecutive_crashes,
+            };
+        }
+        if !inner.recovery_page_shown {
+            inner.recovery_page_shown = true;
+            return CrashRecoveryAction::ShowRecoveryPage {
+                attempts: inner.consecutive_crashes,
+            };
+        }
+        CrashRecoveryAction::Halt
+    }
+
+    pub(crate) fn finish_reload_attempt(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.reload_in_flight = false;
+    }
+}
+
+/// 构造崩溃恢复时要导航到的干净应用根 URL：剥离路径/查询/锚点（不自动重开上次邮件）；
+/// 若已达重试上限则附加 `?recovery=webcontent` 展示明确恢复页。
+pub(crate) fn clean_recovery_url(
+    current: Option<&Url>,
+    dev_url: Option<&Url>,
+    show_recovery_page: bool,
+) -> Url {
+    let mut base = if let Some(url) = current.filter(|u| {
+        u.scheme() == "tauri"
+            || (cfg!(windows) && u.host_str() == Some("tauri.localhost"))
+            || dev_url.is_some_and(|dev| {
+                u.scheme() == dev.scheme()
+                    && u.host_str() == dev.host_str()
+                    && u.port_or_known_default() == dev.port_or_known_default()
+            })
+    }) {
+        let mut root = url.clone();
+        root.set_path("/");
+        root.set_query(None);
+        root.set_fragment(None);
+        root
+    } else if let Some(dev) = dev_url {
+        let mut root = dev.clone();
+        root.set_path("/");
+        root.set_query(None);
+        root.set_fragment(None);
+        root
+    } else if cfg!(windows) {
+        Url::parse("http://tauri.localhost/").expect("static fallback url")
+    } else {
+        Url::parse("tauri://localhost/").expect("static fallback url")
+    };
+    if show_recovery_page {
+        base.set_query(Some("recovery=webcontent"));
+    }
+    base
+}
+
+/// Tauri 2.11.5 原生 `on_web_content_process_terminate` 回调（P1-15）。
+fn handle_web_content_process_terminate(webview: &tauri::Webview) {
+    let app = webview.app_handle().clone();
+    let state = app.state::<AppState>();
+    // 1. 立即重置关闭守卫与退出放行标志，防止崩溃后的无响应窗口卡死后续关闭。
+    state.guard_ready.store(false, Ordering::SeqCst);
+    state.close_allowed.store(false, Ordering::SeqCst);
+    state.close_pending.store(false, Ordering::SeqCst);
+    // 2. 清空全部打开的文档与交接缓存，取消在途翻译/远图抓取，杜绝自动重开引发崩溃的邮件。
+    let cancelled_jobs = state.documents.clear_all();
+    state.bridge.clear_recent_messages();
+    if !cancelled_jobs.is_empty() {
+        let translation = state.translation.clone();
+        tauri::async_runtime::spawn(async move {
+            for job_id in cancelled_jobs {
+                translation.notify_daemon_cancel_if_external(&job_id).await;
+            }
+        });
+    }
+    let exiting = state.exiting.load(Ordering::SeqCst);
+    let action = state.crash_recovery.on_terminate(Instant::now(), exiting);
+    let current_url = webview.url().ok();
+    let dev_url = if cfg!(dev) {
+        app.config().build.dev_url.clone()
+    } else {
+        None
+    };
+    match action {
+        CrashRecoveryAction::Ignore => {}
+        CrashRecoveryAction::ReloadAfter { delay, attempt } => {
+            eprintln!(
+                "[maild-ui] WebContent 进程异常终止，将在 {}ms 后执行第 {attempt}/{MAX_WEBCONTENT_CRASH_RETRIES} 次干净恢复重载（不自动重开上次邮件）",
+                delay.as_millis()
+            );
+            let target_url = clean_recovery_url(current_url.as_ref(), dev_url.as_ref(), false);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let state = app.state::<AppState>();
+                state.crash_recovery.finish_reload_attempt();
+                if state.exiting.load(Ordering::SeqCst) {
+                    return;
+                }
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Some(window) = handle.get_webview_window("main") {
+                        if let Err(err) = window.navigate(target_url) {
+                            eprintln!("[maild-ui] WebContent 崩溃恢复导航失败: {err}");
+                        }
+                    }
+                });
+            });
+        }
+        CrashRecoveryAction::ShowRecoveryPage { attempts } => {
+            eprintln!(
+                "[maild-ui] WebContent 进程连续崩溃 {attempts} 次，已达自动恢复上限，停止自动重载并显示恢复页面"
+            );
+            let target_url = clean_recovery_url(current_url.as_ref(), dev_url.as_ref(), true);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(window) = handle.get_webview_window("main") {
+                    if let Err(err) = window.navigate(target_url) {
+                        eprintln!("[maild-ui] 无法显示 WebContent 恢复页面: {err}");
+                    }
+                }
+            });
+        }
+        CrashRecoveryAction::Halt => {
+            eprintln!("[maild-ui] WebContent 恢复页面再次崩溃，已彻底停止自动重载循环");
+        }
+    }
+}
+
 /// 谁在请求退出 UI（ADR-0046）。决定前端能否否决这次关闭。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloseTrigger {
     /// 红灯 `×`、`⌘Q`、Dock 右键「退出」、`ExitRequested`：前端 `closeWindow()` 可以否决
-    /// （未保存设置的确认、上传未完成、发送中），否决后窗口留下，没有超时兜底。
+    /// （未保存设置的确认、上传未完成、发送中），首次关闭无短超时（防最小化/JS 节流误杀）；
+    /// 若首次关闭仍挂起未响应时用户再次触发关闭，第二次关闭直接干净强退（P1-14）。
     User,
     /// 菜单栏「退出 <产品名>」→ daemon `agent/stopping`：后台正在停机，`CLOSE_REQUEST_GRACE`
     /// 后无论前端是否回应都退出。
     AgentStopping,
 }
 
-/// ADR-0046：所有「请退出 UI」入口的唯一收口——红灯 `×`、`⌘Q`、Dock 右键「退出」、
+/// 关闭请求状态机裁决结果（纯函数，便于单测覆盖 ADR-0046 与 P1-14 不变量）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseDecision {
+    Ignore,
+    ExitNow,
+    ForceExitSecondClose,
+    AskFrontend { grace: Option<Duration> },
+}
+
+pub(crate) fn decide_close_request(
+    exiting: &AtomicBool,
+    guard_ready: &AtomicBool,
+    close_allowed: &AtomicBool,
+    close_pending: &AtomicBool,
+    trigger: CloseTrigger,
+) -> CloseDecision {
+    if exiting.load(Ordering::SeqCst) {
+        return CloseDecision::Ignore;
+    }
+    if !guard_ready.load(Ordering::SeqCst) || close_allowed.load(Ordering::SeqCst) {
+        return CloseDecision::ExitNow;
+    }
+    match trigger {
+        CloseTrigger::User => {
+            if close_pending.swap(true, Ordering::SeqCst) {
+                CloseDecision::ForceExitSecondClose
+            } else {
+                CloseDecision::AskFrontend { grace: None }
+            }
+        }
+        CloseTrigger::AgentStopping => {
+            close_pending.store(true, Ordering::SeqCst);
+            CloseDecision::AskFrontend {
+                grace: Some(CLOSE_REQUEST_GRACE),
+            }
+        }
+    }
+}
+
+/// ADR-0046 + P1-14：所有「请退出 UI」入口的唯一收口——红灯 `×`、`⌘Q`、Dock 右键「退出」、
 /// `RunEvent::ExitRequested` 与菜单栏「退出 <产品名>」触发的 `agent/stopping`。
 ///
-/// 写信页装好关闭守卫（`ui_compose_ready`）时先发 `maild://close-request` 让前端刷盘草稿，
-/// 前端完成后经 `ui_finish_close` 进 `retire_and_exit`；只有 `CloseTrigger::AgentStopping`
-/// 在 `CLOSE_REQUEST_GRACE` 内没有回音时兜底退出。没有守卫时直接退出。任意线程可调，不阻塞调用方。
+/// 写信页装好关闭守卫（`ui_compose_ready`）时，首次 `CloseTrigger::User` 发 `maild://close-request`
+/// 让前端刷盘草稿或弹窗确认（绝不加短计时强退，保护最小化/JS 节流场景）；若前一次关闭仍挂起时
+/// 用户再次触发关闭，第二次关闭直接进 `retire_and_exit` 干净退出。`CloseTrigger::AgentStopping`
+/// 在 `CLOSE_REQUEST_GRACE`（300ms）后兜底退出。没有守卫时直接退出。任意线程可调，不阻塞调用方。
 pub(crate) fn request_close_and_exit(app: &tauri::AppHandle, trigger: CloseTrigger) {
     let state = app.state::<AppState>();
-    if state.exiting.load(Ordering::SeqCst) {
-        return;
-    }
-    if !state.guard_ready.load(Ordering::SeqCst) || state.close_allowed.load(Ordering::SeqCst) {
-        retire_and_exit(app.clone());
-        return;
-    }
-    if let Err(error) = app.emit("maild://close-request", ()) {
-        eprintln!("[maild-ui] 无法通知前端保存草稿，直接退出: {error}");
-        retire_and_exit(app.clone());
-        return;
-    }
-    if trigger == CloseTrigger::User {
-        return;
-    }
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(CLOSE_REQUEST_GRACE).await;
-        if !handle.state::<AppState>().exiting.load(Ordering::SeqCst) {
-            eprintln!("[maild-ui] 前端未在宽限期内完成关闭，直接退出");
-            retire_and_exit(handle);
+    let decision = decide_close_request(
+        &state.exiting,
+        &state.guard_ready,
+        &state.close_allowed,
+        &state.close_pending,
+        trigger,
+    );
+    match decision {
+        CloseDecision::Ignore => {}
+        CloseDecision::ExitNow => {
+            retire_and_exit(app.clone());
         }
-    });
+        CloseDecision::ForceExitSecondClose => {
+            eprintln!("[maild-ui] 收到第二次关闭请求（前次尚未回应），直接干净退出");
+            retire_and_exit(app.clone());
+        }
+        CloseDecision::AskFrontend { grace } => {
+            if let Err(error) = app.emit("maild://close-request", ()) {
+                eprintln!("[maild-ui] 无法通知前端保存草稿，直接退出: {error}");
+                retire_and_exit(app.clone());
+                return;
+            }
+            if let Some(grace) = grace {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(grace).await;
+                    if !handle.state::<AppState>().exiting.load(Ordering::SeqCst) {
+                        eprintln!("[maild-ui] 前端未在宽限期内完成关闭，直接退出");
+                        retire_and_exit(handle);
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// ADR-0046：退出流水线本体，幂等。主线程上同步撤下主窗口（含原生最小化缩略图）并切到
@@ -433,6 +695,7 @@ pub(crate) fn retire_and_exit(app: tauri::AppHandle) {
     {
         let state = app.state::<AppState>();
         state.close_allowed.store(true, Ordering::SeqCst);
+        state.close_pending.store(false, Ordering::SeqCst);
         if state.exiting.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -507,7 +770,15 @@ fn create_main_window(
 ) -> tauri::Result<()> {
     let app_allows = app_url_allower(app);
     let handle = app.handle().clone();
+    let initial_effective = {
+        let state = app.state::<AppState>();
+        state
+            .locale
+            .initial_startup_effective(state.bridge.locale().effective)
+    };
+    let locale_init_script = shell_locale::startup_locale_init_script(initial_effective.as_deref());
     tauri::WebviewWindowBuilder::from_config(app, &main_window_config())?
+        .initialization_script(&locale_init_script)
         // ADR-0033 决策 2/6：wry 对每一个导航动作（含 iframe 子框架）回调。除应用自身与 `/doc/`
         // 之外一律取消；邮件链接翻译成事件，文档原地不动。
         .on_navigation(
@@ -555,6 +826,45 @@ fn emit_link(app: &tauri::AppHandle, documents: &DocumentStore, token: &str, ind
     };
     if let Err(error) = app.emit(LINK_EVENT, &payload) {
         eprintln!("[maild-ui] 推送链接事件失败: {error}");
+    }
+}
+
+/// 单次拉取 `getProxyConfig { include_secret: true }` 并同步分发给 `RemoteImageFetcher` 与
+/// `TranslationManager`，消除启动、代理变更推送与滞后全量同步时的重复 `getProxyConfig` RPC。
+async fn sync_proxy_config_once(
+    bridge: &Bridge,
+    remote_images: &remote_image::RemoteImageFetcher,
+    translation: &TranslationManager,
+    generation: u64,
+) -> Option<maild_client::ProxyConfigResult> {
+    match bridge.proxy_config_with_secret().await {
+        Ok(result) => {
+            let (config, system) = remote_image::convert_client_proxy_result(&result);
+            remote_images.apply_proxy_config(config.clone(), system.clone(), generation);
+            translation.apply_proxy_snapshot(config, system, generation);
+            Some(result)
+        }
+        Err(error) if error.reason == "proxy_unsupported" => {
+            let system = maild_proxy::detect_system_proxy();
+            remote_images.apply_proxy_config(
+                maild_proxy::ProxyConfig::default(),
+                system.clone(),
+                generation,
+            );
+            translation.apply_proxy_snapshot(
+                maild_proxy::ProxyConfig::default(),
+                system,
+                generation,
+            );
+            None
+        }
+        Err(error) => {
+            eprintln!(
+                "[maild-ui] 同步代理配置失败: code={:?}, reason={}",
+                error.code, error.reason
+            );
+            None
+        }
     }
 }
 
@@ -613,8 +923,7 @@ fn spawn_state_pump(
                 let translation = translation.clone();
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    remote_images.refresh_from_bridge(&bridge, 0).await;
-                    translation.refresh_proxy_from_bridge(&bridge, 0).await;
+                    let _ = sync_proxy_config_once(&bridge, &remote_images, &translation, 0).await;
                     if let Ok(providers) = translation.sync_external_providers_from_daemon().await {
                         let _ = app_handle.emit(TRANSLATION_PROVIDERS_EVENT, &providers);
                     }
@@ -656,8 +965,9 @@ fn spawn_proxy_pump(
                     if let Err(error) = app.emit(PROXY_EVENT, &payload) {
                         eprintln!("[maild-ui] 推送代理偏好事件失败: {error}");
                     }
-                    remote_images.refresh_from_bridge(&bridge, generation).await;
-                    translation.refresh_proxy_from_bridge(&bridge, generation).await;
+                    let _ =
+                        sync_proxy_config_once(&bridge, &remote_images, &translation, generation)
+                            .await;
                 }
                 Ok(maild_app::AppEvent::Notification(
                     maild_client::ServerNotification::TranslationProviders(event),
@@ -670,12 +980,13 @@ fn spawn_proxy_pump(
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if let Ok(config) = bridge.proxy_config().await {
+                    if let Some(result) =
+                        sync_proxy_config_once(&bridge, &remote_images, &translation, 0).await
+                    {
+                        let config = settings::UiProxyConfig::from(result);
                         let payload = settings::UiProxyEvent::from_config(config, 0);
                         let _ = app.emit(PROXY_EVENT, &payload);
                     }
-                    remote_images.refresh_from_bridge(&bridge, 0).await;
-                    translation.refresh_proxy_from_bridge(&bridge, 0).await;
                     if let Ok(providers) = translation.sync_external_providers_from_daemon().await {
                         let _ = app.emit(TRANSLATION_PROVIDERS_EVENT, &providers);
                     }
@@ -843,5 +1154,155 @@ mod intent_tests {
         )
         .await;
         assert_eq!((delivered, calls.into_inner()), (0, 1));
+    }
+
+    #[test]
+    fn webcontent_crash_recovery_enforces_backoff_retry_cap_and_clean_root_url() {
+        let recovery = WebContentCrashRecovery::new();
+        let t0 = Instant::now();
+
+        // Exiting app must ignore WebContent termination.
+        assert_eq!(recovery.on_terminate(t0, true), CrashRecoveryAction::Ignore);
+
+        // Attempt 1..=3 follow bounded exponential backoff; duplicate terminates while reload in-flight are coalesced.
+        assert_eq!(
+            recovery.on_terminate(t0, false),
+            CrashRecoveryAction::ReloadAfter {
+                delay: Duration::from_millis(250),
+                attempt: 1,
+            }
+        );
+        assert_eq!(
+            recovery.on_terminate(t0 + Duration::from_millis(50), false),
+            CrashRecoveryAction::Ignore,
+            "coalesce duplicate terminate while reload timer is in-flight"
+        );
+        recovery.finish_reload_attempt();
+
+        assert_eq!(
+            recovery.on_terminate(t0 + Duration::from_secs(1), false),
+            CrashRecoveryAction::ReloadAfter {
+                delay: Duration::from_millis(1_000),
+                attempt: 2,
+            }
+        );
+        recovery.finish_reload_attempt();
+
+        assert_eq!(
+            recovery.on_terminate(t0 + Duration::from_secs(3), false),
+            CrashRecoveryAction::ReloadAfter {
+                delay: Duration::from_millis(3_000),
+                attempt: 3,
+            }
+        );
+        recovery.finish_reload_attempt();
+
+        // Attempt 4 exceeds cap: show recovery banner ONCE, then Halt forever (zero infinite reload loop).
+        assert_eq!(
+            recovery.on_terminate(t0 + Duration::from_secs(7), false),
+            CrashRecoveryAction::ShowRecoveryPage { attempts: 4 }
+        );
+        assert_eq!(
+            recovery.on_terminate(t0 + Duration::from_secs(8), false),
+            CrashRecoveryAction::Halt
+        );
+        assert_eq!(
+            recovery.on_terminate(t0 + Duration::from_secs(9), false),
+            CrashRecoveryAction::Halt
+        );
+
+        // After a sustained healthy window (>= 60s), retry budget resets cleanly.
+        assert_eq!(
+            recovery.on_terminate(t0 + Duration::from_secs(75), false),
+            CrashRecoveryAction::ReloadAfter {
+                delay: Duration::from_millis(250),
+                attempt: 1,
+            }
+        );
+
+        // clean_recovery_url strips any path/query/fragment so crashed message is NEVER reopened.
+        let dirty = Url::parse("tauri://localhost/mailbox/msg?uid=999#crash").unwrap();
+        let clean = clean_recovery_url(Some(&dirty), None, false);
+        assert_eq!(clean.as_str(), "tauri://localhost/");
+        let banner = clean_recovery_url(Some(&dirty), None, true);
+        assert_eq!(banner.as_str(), "tauri://localhost/?recovery=webcontent");
+    }
+
+    #[test]
+    fn close_guard_waits_safely_on_first_user_close_and_forces_exit_on_second_close() {
+        // Shutdown grace aligns cleanly below daemon STOP_DRAIN_WINDOW (350ms).
+        assert!(CLOSE_REQUEST_GRACE < Duration::from_millis(350));
+
+        let exiting = AtomicBool::new(false);
+        let guard_ready = AtomicBool::new(true);
+        let close_allowed = AtomicBool::new(false);
+        let close_pending = AtomicBool::new(false);
+
+        // First user close (e.g., Cmd+Q while minimized with unsaved settings): asks frontend with NO short timer.
+        assert_eq!(
+            decide_close_request(
+                &exiting,
+                &guard_ready,
+                &close_allowed,
+                &close_pending,
+                CloseTrigger::User
+            ),
+            CloseDecision::AskFrontend { grace: None }
+        );
+        assert!(close_pending.load(Ordering::SeqCst));
+
+        // Second user close while first is still pending/unanswered: force-exit cleanly.
+        assert_eq!(
+            decide_close_request(
+                &exiting,
+                &guard_ready,
+                &close_allowed,
+                &close_pending,
+                CloseTrigger::User
+            ),
+            CloseDecision::ForceExitSecondClose
+        );
+
+        // If frontend explicitly vetoes close (ui_cancel_close clears close_pending), next close is a fresh first close.
+        close_pending.store(false, Ordering::SeqCst);
+        assert_eq!(
+            decide_close_request(
+                &exiting,
+                &guard_ready,
+                &close_allowed,
+                &close_pending,
+                CloseTrigger::User
+            ),
+            CloseDecision::AskFrontend { grace: None }
+        );
+
+        // AgentStopping always carries the bounded 300ms grace period.
+        close_pending.store(false, Ordering::SeqCst);
+        assert_eq!(
+            decide_close_request(
+                &exiting,
+                &guard_ready,
+                &close_allowed,
+                &close_pending,
+                CloseTrigger::AgentStopping
+            ),
+            CloseDecision::AskFrontend {
+                grace: Some(CLOSE_REQUEST_GRACE)
+            }
+        );
+
+        // After WebContent crash resets guard_ready = false, close exits immediately without wedging.
+        guard_ready.store(false, Ordering::SeqCst);
+        close_pending.store(false, Ordering::SeqCst);
+        assert_eq!(
+            decide_close_request(
+                &exiting,
+                &guard_ready,
+                &close_allowed,
+                &close_pending,
+                CloseTrigger::User
+            ),
+            CloseDecision::ExitNow
+        );
     }
 }

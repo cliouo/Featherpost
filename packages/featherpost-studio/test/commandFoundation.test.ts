@@ -180,7 +180,19 @@ describe("PR 1：脏设置离开守卫（先获准离开再产生副作用）", 
           manageAccounts: () => {},
         }),
       );
-      const searchForm = tree.elements.find(
+      const searchBarEl = tree.elements.find(
+        (el) => typeof el.props.openMailbox === "function" && el.props.mailbox === app.mailbox,
+      );
+      expect(searchBarEl).toBeDefined();
+      const searchBarRender = (
+        searchBarEl!.type as unknown as {
+          render: (props: Record<string, unknown>, ref: null) => ReactNode;
+        }
+      ).render;
+      const searchBarTree = capture(() =>
+        searchBarRender(searchBarEl!.props, null),
+      );
+      const searchForm = searchBarTree.elements.find(
         (el) => el.type === "form" && el.props.className === "studio-search",
       );
       expect(searchForm).toBeDefined();

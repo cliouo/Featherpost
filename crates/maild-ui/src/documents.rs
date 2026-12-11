@@ -4,7 +4,7 @@
 //! 好让「一份文档拿不到别的信的字节」与「除了自己的 URL 什么导航都不放行」在单测里钉死。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tauri::http::{header, Response, StatusCode};
@@ -15,19 +15,202 @@ use crate::html::{Link, LINK_PATH, REMOTE_PATH};
 /// 文档与 part 走的自定义协议名（`brand.toml` 的 `uri_scheme`；须与 `tauri.conf.json` CSP 的
 /// `frame-src` 一致）。
 pub const SCHEME: &str = maild_brand::URI_SCHEME;
-/// 同时保留的文档上限（LRU）。切信会主动释放，这只是兜底。
+/// 同时保留的文档上限（LRU）。切信不再主动释放旧令牌，由本表作为有界暖缓存。
 pub const MAX_DOCUMENTS: usize = 8;
+/// 单份文档内 `/part/` 字节缓存上限（4 MiB）；单附件超 2 MiB 不进内存缓存。
+pub const MAX_DOCUMENT_PART_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SINGLE_CACHED_PART_BYTES: usize = 2 * 1024 * 1024;
+/// `Route::Remote` 与 `Route::Part` 共享的并发抓取上限。
+pub const MAX_CONCURRENT_RESOURCE_FETCHES: usize = 8;
+/// `Route::Remote` 与 `Route::Part` 共享的在途字节总预算（32 MiB）。
+pub const MAX_INFLIGHT_RESOURCE_BYTES: usize = 32 * 1024 * 1024;
+
+/// 轻量协作式取消令牌（无外部 crate 依赖），绑定到单份文档的生命周期。
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// 资源抓取并发与在途字节预算错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceBudgetError {
+    Cancelled,
+    ByteBudgetExceeded,
+    Closed,
+}
+
+/// `Route::Remote` 与 `Route::Part` 共享的并发信号量与总在途字节预算。
+#[derive(Debug)]
+pub struct ResourceBudget {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    inflight_bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+impl Default for ResourceBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResourceBudget {
+    pub fn new() -> Self {
+        Self::with_limits(MAX_CONCURRENT_RESOURCE_FETCHES, MAX_INFLIGHT_RESOURCE_BYTES)
+    }
+
+    pub fn with_limits(max_concurrent: usize, max_bytes: usize) -> Self {
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1))),
+            inflight_bytes: Arc::new(AtomicUsize::new(0)),
+            max_bytes,
+        }
+    }
+
+    pub async fn acquire_slot(
+        &self,
+        cancel: Option<&CancelToken>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ResourceBudgetError> {
+        if let Some(token) = cancel {
+            if token.is_cancelled() {
+                return Err(ResourceBudgetError::Cancelled);
+            }
+            tokio::select! {
+                biased;
+                () = token.cancelled() => Err(ResourceBudgetError::Cancelled),
+                permit = Arc::clone(&self.semaphore).acquire_owned() => {
+                    permit.map_err(|_| ResourceBudgetError::Closed)
+                }
+            }
+        } else {
+            Arc::clone(&self.semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| ResourceBudgetError::Closed)
+        }
+    }
+
+    pub fn reserve_bytes(&self, initial: usize) -> Result<InFlightBytesGuard, ResourceBudgetError> {
+        let mut guard = InFlightBytesGuard {
+            inflight_bytes: Arc::clone(&self.inflight_bytes),
+            max_bytes: self.max_bytes,
+            reserved: 0,
+        };
+        if initial > 0 {
+            guard.try_grow(initial)?;
+        }
+        Ok(guard)
+    }
+
+    pub fn inflight_bytes(&self) -> usize {
+        self.inflight_bytes.load(Ordering::SeqCst)
+    }
+
+    pub fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+}
+
+/// RAII 在途字节预留守卫；丢弃时自动归还全部已预留字节。
+#[derive(Debug)]
+pub struct InFlightBytesGuard {
+    inflight_bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+    reserved: usize,
+}
+
+impl InFlightBytesGuard {
+    pub fn try_grow(&mut self, additional: usize) -> Result<(), ResourceBudgetError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let mut current = self.inflight_bytes.load(Ordering::SeqCst);
+        loop {
+            let next = current
+                .checked_add(additional)
+                .ok_or(ResourceBudgetError::ByteBudgetExceeded)?;
+            if next > self.max_bytes {
+                return Err(ResourceBudgetError::ByteBudgetExceeded);
+            }
+            match self.inflight_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    self.reserved += additional;
+                    return Ok(());
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn reserved(&self) -> usize {
+        self.reserved
+    }
+}
+
+impl Drop for InFlightBytesGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.inflight_bytes
+                .fetch_sub(self.reserved, Ordering::SeqCst);
+        }
+    }
+}
 
 /// 文档展示视图（原文 / 双语对照 / 仅译文）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TranslateView {
     Original,
     Bilingual,
     Translated,
 }
 
-/// 解析后的 `/doc/<token>?...` 查询参数。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 解析后的 `/doc/<token>?...` 查询参数（同时作为单视图暗黑缓存的精确 key `(view, rev, dark)`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DocQuery {
     pub view: TranslateView,
     pub rev: Option<u64>,
@@ -231,6 +414,57 @@ pub struct ActiveDocJob {
     pub cancel_notify: Arc<tokio::sync::Notify>,
 }
 
+/// 文档准备时的摘要统计与内容指纹（供暖 LRU 命中时直接返回精确的 `UiDocument`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DocumentMeta {
+    pub truncated: bool,
+    pub remote_refs: usize,
+    pub cid_resolved: usize,
+    pub cid_missing: usize,
+    pub dropped_refs: usize,
+    pub fingerprint: u64,
+}
+
+#[derive(Default, Debug)]
+struct PartCache {
+    entries: HashMap<u32, (String, Arc<Vec<u8>>)>,
+    order: Vec<u32>,
+    total_bytes: usize,
+}
+
+type RenderedViewCache = Arc<Mutex<Option<(DocQuery, Arc<Vec<u8>>)>>>;
+
+/// 单份文档的运行时缓存与取消状态：
+/// - `rendered_cache`：严格按 `(view, rev, dark)` 缓存且每份文档仅保留**当前 1 个视图**，切换视图即淘汰旧视图；
+/// - `part_cache`：有界 `/part/` 字节缓存（≤ 4 MiB / 文档）；
+/// - `cancel_token`：文档淘汰、释放或 WebContent 崩溃时立即取消全部在途远程图片/附件抓取。
+#[derive(Clone, Debug)]
+pub struct DocumentRuntime {
+    pub meta: DocumentMeta,
+    pub cancel_token: CancelToken,
+    rendered_cache: RenderedViewCache,
+    render_cache_hits: Arc<AtomicU64>,
+    part_cache: Arc<Mutex<PartCache>>,
+}
+
+impl Default for DocumentRuntime {
+    fn default() -> Self {
+        Self::with_meta(DocumentMeta::default())
+    }
+}
+
+impl DocumentRuntime {
+    pub fn with_meta(meta: DocumentMeta) -> Self {
+        Self {
+            meta,
+            cancel_token: CancelToken::new(),
+            rendered_cache: Arc::new(Mutex::new(None)),
+            render_cache_hits: Arc::new(AtomicU64::new(0)),
+            part_cache: Arc::new(Mutex::new(PartCache::default())),
+        }
+    }
+}
+
 /// 一份准备好的文档。`html` 已重写；`parts` 是本封可经 part 通道取回的 `part_index → mime`；
 /// `remote_urls` 是 `allow_remote = true` 时经 `/remote/<token>/<idx>` 通道抓取的远程图片白名单表。
 #[derive(Clone, Debug)]
@@ -246,9 +480,112 @@ pub struct Document {
     pub translation: Arc<RwLock<Option<DocumentTranslation>>>,
     pub translation_rev: Arc<AtomicU64>,
     pub active_job: Arc<Mutex<Option<ActiveDocJob>>>,
+    pub runtime: DocumentRuntime,
 }
 
 impl Document {
+    pub fn cancel_token(&self) -> CancelToken {
+        self.runtime.cancel_token.clone()
+    }
+
+    /// 取消本份文档的全部在途工作（远程图片/part 抓取 + 翻译任务）。
+    pub fn cancel_all(&self) -> Option<String> {
+        self.runtime.cancel_token.cancel();
+        self.cancel_active_translation()
+    }
+
+    /// 按严格 `(view, rev, dark)` key 读取或生成当前视图字节；仅保留当前这 1 个视图以封顶内存。
+    pub fn rendered_html_bytes(&self, key: DocQuery, raw_html: &str) -> Arc<Vec<u8>> {
+        {
+            let guard = self
+                .runtime
+                .rendered_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_key, cached_bytes)) = guard.as_ref() {
+                if *cached_key == key {
+                    self.runtime.render_cache_hits.fetch_add(1, Ordering::SeqCst);
+                    return Arc::clone(cached_bytes);
+                }
+            }
+        }
+        let bytes = Arc::new(if key.dark {
+            crate::html::dark_reading_html(raw_html).into_bytes()
+        } else {
+            raw_html.as_bytes().to_vec()
+        });
+        let mut guard = self
+            .runtime
+            .rendered_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((key, Arc::clone(&bytes)));
+        bytes
+    }
+
+    /// 返回当前缓存的唯一渲染视图 key（诊断与单测断言用）。
+    pub fn cached_render_key(&self) -> Option<DocQuery> {
+        self.runtime
+            .rendered_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(key, _)| *key)
+    }
+
+    /// 当前文档缓存的渲染视图数（始终为 0 或 1）。
+    pub fn cached_render_count(&self) -> usize {
+        usize::from(self.cached_render_key().is_some())
+    }
+
+    /// 渲染缓存命中次数（测试与指标用）。
+    pub fn render_cache_hits(&self) -> u64 {
+        self.runtime.render_cache_hits.load(Ordering::SeqCst)
+    }
+
+    /// 从文档内有界 `/part/` 缓存读取附件字节。
+    pub fn get_cached_part(&self, part_index: u32) -> Option<(String, Arc<Vec<u8>>)> {
+        let guard = self
+            .runtime
+            .part_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entries
+            .get(&part_index)
+            .map(|(mime, bytes)| (mime.clone(), Arc::clone(bytes)))
+    }
+
+    /// 将 `/part/` 字节写入文档内有界缓存（单附件 ≤ 2 MiB，总上限 ≤ 4 MiB）。
+    pub fn cache_part(&self, part_index: u32, mime: String, bytes: Arc<Vec<u8>>) {
+        let len = bytes.len();
+        if len > MAX_SINGLE_CACHED_PART_BYTES {
+            return;
+        }
+        let mut guard = self
+            .runtime
+            .part_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, prev)) = guard.entries.remove(&part_index) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.len());
+            guard.order.retain(|&idx| idx != part_index);
+        }
+        while guard.total_bytes.saturating_add(len) > MAX_DOCUMENT_PART_CACHE_BYTES {
+            let Some(oldest) = guard.order.first().copied() else {
+                break;
+            };
+            guard.order.remove(0);
+            if let Some((_, removed)) = guard.entries.remove(&oldest) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        if guard.total_bytes.saturating_add(len) <= MAX_DOCUMENT_PART_CACHE_BYTES {
+            guard.entries.insert(part_index, (mime, bytes));
+            guard.order.push(part_index);
+            guard.total_bytes += len;
+        }
+    }
     /// 登记本份文档的新翻译任务；若已有旧在途任务则先立即取消它。
     pub fn begin_translation_job(
         &self,
@@ -338,6 +675,11 @@ impl Document {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *tr_guard = Some(snapshot);
         *active_guard = None;
+        *self
+            .runtime
+            .rendered_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Some(rev)
     }
 
@@ -395,11 +737,88 @@ impl DocumentStore {
         }
         evicted_docs
             .into_iter()
-            .filter_map(|doc| doc.cancel_active_translation())
+            .filter_map(|doc| doc.cancel_all())
             .collect()
     }
 
     pub fn get(&self, token: &str) -> Option<Arc<Document>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = inner
+            .docs
+            .iter()
+            .position(|(candidate, _)| candidate == token)?;
+        let entry = inner.docs.remove(pos);
+        let doc = Arc::clone(&entry.1);
+        inner.docs.push(entry);
+        Some(doc)
+    }
+
+    /// 按 `(identity, allow_remote)` 命中暖 LRU 文档并提升到最近使用端。
+    /// 若提供了 `expected_fingerprint`，仅当内容指纹一致时命中。
+    pub fn find_by_identity_and_policy(
+        &self,
+        identity: &DocumentIdentity,
+        allow_remote: bool,
+        expected_fingerprint: Option<u64>,
+    ) -> Option<(String, Arc<Document>)> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = inner.docs.iter().rposition(|(_, doc)| {
+            doc.identity == *identity
+                && doc.allow_remote == allow_remote
+                && expected_fingerprint.is_none_or(|fp| doc.runtime.meta.fingerprint == fp)
+        })?;
+        let entry = inner.docs.remove(pos);
+        let result = (entry.0.clone(), Arc::clone(&entry.1));
+        inner.docs.push(entry);
+        Some(result)
+    }
+
+    /// 移除指定邮件身份对应的所有旧令牌（例如切换 `allow_remote` 或正文变动时）并取消在途任务。
+    pub fn remove_by_identity(&self, identity: &DocumentIdentity) -> Vec<String> {
+        let mut removed = Vec::new();
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut idx = 0;
+            while idx < inner.docs.len() {
+                if inner.docs[idx].1.identity == *identity {
+                    removed.push(inner.docs.remove(idx).1);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        removed
+            .into_iter()
+            .filter_map(|doc| doc.cancel_all())
+            .collect()
+    }
+
+    /// 清空全部缓存文档并取消全部在途抓取与翻译（WebContent 崩溃恢复时调用，确保不重开崩信）。
+    pub fn clear_all(&self) -> Vec<String> {
+        let removed: Vec<Arc<Document>> = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.docs.drain(..).map(|(_, doc)| doc).collect()
+        };
+        removed
+            .into_iter()
+            .filter_map(|doc| doc.cancel_all())
+            .collect()
+    }
+
+    /// 校验该 `token` 仍在表中且指向同一份 `Document` 实例（防止放行/撤回远图换 token 后旧任务回写）。
+    pub fn is_live_instance(&self, token: &str, document: &Arc<Document>) -> bool {
         let inner = self
             .inner
             .lock()
@@ -408,20 +827,14 @@ impl DocumentStore {
             .docs
             .iter()
             .find(|(candidate, _)| candidate == token)
-            .map(|(_, document)| Arc::clone(document))
-    }
-
-    /// 校验该 `token` 仍在表中且指向同一份 `Document` 实例（防止放行/撤回远图换 token 后旧任务回写）。
-    pub fn is_live_instance(&self, token: &str, document: &Arc<Document>) -> bool {
-        self.get(token)
-            .is_some_and(|live| Arc::ptr_eq(&live, document))
+            .is_some_and(|(_, live)| Arc::ptr_eq(live, document))
     }
 
     pub fn release(&self, token: &str) -> bool {
         self.release_and_cancel(token).0
     }
 
-    /// 释放指定令牌，并同步取消其上的在途翻译任务；返回 `(是否找到并释放, 被取消的 job_id)`。
+    /// 释放指定令牌，并同步取消其上的在途抓取与翻译任务；返回 `(是否找到并释放, 被取消的 job_id)`。
     pub fn release_and_cancel(&self, token: &str) -> (bool, Option<String>) {
         let removed = {
             let mut inner = self
@@ -435,7 +848,7 @@ impl DocumentStore {
                 .map(|pos| inner.docs.remove(pos).1)
         };
         match removed {
-            Some(doc) => (true, doc.cancel_active_translation()),
+            Some(doc) => (true, doc.cancel_all()),
             None => (false, None),
         }
     }
@@ -552,13 +965,20 @@ pub fn navigation_verdict(
 }
 
 pub fn document_response(document: &Document, dark: bool) -> Response<Vec<u8>> {
-    build_html_document_response(&document.html, &document.csp, dark)
+    let key = DocQuery {
+        view: TranslateView::Original,
+        rev: None,
+        dark,
+    };
+    let bytes = document.rendered_html_bytes(key, &document.html);
+    build_html_response_from_bytes((*bytes).clone(), &document.csp)
 }
 
 /// 根据 `/doc/<token>?translate=bilingual|translated&rev=<n>[&appearance=dark]` 构造响应。
 ///
 /// - GET 永不触发翻译：仅返回已提交且 `rev` 精确匹配的译文快照；
 /// - 重复键、非法参数、缺失/过期 `rev` 一律 fail-closed 返回 404；
+/// - 暗黑与轻色渲染结果按精确 `(view, rev, dark)` 单视图缓存于 `Document` 中；
 /// - 返回的隔离头（CSP、`no-referrer`、`nosniff`、`no-store`）与原文视图完全一致。
 pub fn document_response_for_query(
     document: &Document,
@@ -569,7 +989,8 @@ pub fn document_response_for_query(
     };
     match parsed.view {
         TranslateView::Original => {
-            build_html_document_response(&document.html, &document.csp, parsed.dark)
+            let bytes = document.rendered_html_bytes(parsed, &document.html);
+            build_html_response_from_bytes((*bytes).clone(), &document.csp)
         }
         TranslateView::Bilingual => {
             let Some(requested_rev) = parsed.rev else {
@@ -578,7 +999,8 @@ pub fn document_response_for_query(
             let tr = document.current_translation();
             match tr {
                 Some(snapshot) if snapshot.rev == requested_rev => {
-                    build_html_document_response(&snapshot.bilingual_html, &document.csp, parsed.dark)
+                    let bytes = document.rendered_html_bytes(parsed, &snapshot.bilingual_html);
+                    build_html_response_from_bytes((*bytes).clone(), &document.csp)
                 }
                 _ => not_found(),
             }
@@ -590,7 +1012,8 @@ pub fn document_response_for_query(
             let tr = document.current_translation();
             match tr {
                 Some(snapshot) if snapshot.rev == requested_rev => {
-                    build_html_document_response(&snapshot.translated_html, &document.csp, parsed.dark)
+                    let bytes = document.rendered_html_bytes(parsed, &snapshot.translated_html);
+                    build_html_response_from_bytes((*bytes).clone(), &document.csp)
                 }
                 _ => not_found(),
             }
@@ -598,12 +1021,7 @@ pub fn document_response_for_query(
     }
 }
 
-fn build_html_document_response(raw_html: &str, csp: &str, dark: bool) -> Response<Vec<u8>> {
-    let html = if dark {
-        crate::html::dark_reading_html(raw_html)
-    } else {
-        raw_html.to_string()
-    };
+fn build_html_response_from_bytes(body: Vec<u8>, csp: &str) -> Response<Vec<u8>> {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -611,7 +1029,7 @@ fn build_html_document_response(raw_html: &str, csp: &str, dark: bool) -> Respon
         .header(header::REFERRER_POLICY, "no-referrer")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(html.into_bytes())
+        .body(body)
         .expect("静态头部合法")
 }
 
@@ -683,6 +1101,7 @@ mod tests {
             translation: Arc::new(RwLock::new(None)),
             translation_rev: Arc::new(AtomicU64::new(0)),
             active_job: Arc::new(Mutex::new(None)),
+            runtime: DocumentRuntime::default(),
         }
     }
 
@@ -887,5 +1306,195 @@ mod tests {
             assert_eq!(base.csp_source, format!("{SCHEME}:"));
         }
         assert!(base.doc_url("t").ends_with("/doc/t"));
+    }
+
+    #[test]
+    fn dark_and_translation_six_way_matrix_uses_single_view_cache_and_no_store() {
+        let mut doc = document("42");
+        doc.html = "<html><head></head><body><p>ORIGINAL_ONLY_BODY</p></body></html>".into();
+        let (_flag, _notify, _) = doc.begin_translation_job("job-1".into());
+        let rev = doc
+            .commit_translation(
+                "job-1",
+                "builtin-openai".into(),
+                1,
+                "en".into(),
+                "zh-CN".into(),
+                Some("译文主题".into()),
+                "<html><head></head><body><p>BILINGUAL_ORIG</p><p>BILINGUAL_TRANS</p></body></html>".into(),
+                "<html><head></head><body><p>TRANSLATED_ONLY_BODY</p></body></html>".into(),
+            )
+            .expect("commit translation");
+        assert_eq!(rev, 1);
+
+        let bilingual_light_q = format!("translate=bilingual&rev={rev}&appearance=light");
+        let bilingual_dark_q = format!("translate=bilingual&rev={rev}&appearance=dark");
+        let translated_light_q = format!("translate=translated&rev={rev}&appearance=light");
+        let translated_dark_q = format!("translate=translated&rev={rev}&appearance=dark");
+
+        let cases: Vec<(Option<&str>, DocQuery, &str, &str, bool)> = vec![
+            (
+                Some("appearance=light"),
+                DocQuery {
+                    view: TranslateView::Original,
+                    rev: None,
+                    dark: false,
+                },
+                "ORIGINAL_ONLY_BODY",
+                "TRANSLATED_ONLY_BODY",
+                false,
+            ),
+            (
+                Some("appearance=dark"),
+                DocQuery {
+                    view: TranslateView::Original,
+                    rev: None,
+                    dark: true,
+                },
+                "ORIGINAL_ONLY_BODY",
+                "BILINGUAL_TRANS",
+                true,
+            ),
+            (
+                Some(bilingual_light_q.as_str()),
+                DocQuery {
+                    view: TranslateView::Bilingual,
+                    rev: Some(rev),
+                    dark: false,
+                },
+                "BILINGUAL_TRANS",
+                "TRANSLATED_ONLY_BODY",
+                false,
+            ),
+            (
+                Some(bilingual_dark_q.as_str()),
+                DocQuery {
+                    view: TranslateView::Bilingual,
+                    rev: Some(rev),
+                    dark: true,
+                },
+                "BILINGUAL_TRANS",
+                "TRANSLATED_ONLY_BODY",
+                true,
+            ),
+            (
+                Some(translated_light_q.as_str()),
+                DocQuery {
+                    view: TranslateView::Translated,
+                    rev: Some(rev),
+                    dark: false,
+                },
+                "TRANSLATED_ONLY_BODY",
+                "BILINGUAL_ORIG",
+                false,
+            ),
+            (
+                Some(translated_dark_q.as_str()),
+                DocQuery {
+                    view: TranslateView::Translated,
+                    rev: Some(rev),
+                    dark: true,
+                },
+                "TRANSLATED_ONLY_BODY",
+                "ORIGINAL_ONLY_BODY",
+                true,
+            ),
+        ];
+
+        // Rapidly toggle across all 6 combinations (twice to catch cross-view leakage in dark mode).
+        for round in 0..2 {
+            for (query, expected_key, must_contain, must_not_contain, expect_dark) in &cases {
+                let first = document_response_for_query(&doc, *query);
+                assert_eq!(first.status(), StatusCode::OK, "round {round} {query:?}");
+                assert_eq!(
+                    first.headers()[header::CACHE_CONTROL],
+                    "no-store",
+                    "Cache-Control must always be no-store"
+                );
+                assert_eq!(first.headers()[header::REFERRER_POLICY], "no-referrer");
+                assert_eq!(first.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                assert_eq!(first.headers()[header::CONTENT_SECURITY_POLICY], "default-src 'none'");
+
+                let body = String::from_utf8_lossy(first.body());
+                assert!(body.contains(must_contain), "missing {must_contain} in {body}");
+                assert!(
+                    !body.contains(must_not_contain),
+                    "unexpected {must_not_contain} leaked into {body}"
+                );
+                assert_eq!(
+                    body.contains("#1b1b23"),
+                    *expect_dark,
+                    "dark adaptation mismatch for {query:?}"
+                );
+                assert_eq!(
+                    doc.cached_render_count(),
+                    1,
+                    "Document must cache strictly 1 rendered view at a time"
+                );
+                assert_eq!(doc.cached_render_key(), Some(*expected_key));
+
+                // Second request with identical (view, rev, dark) hits the single-view cache.
+                let hits_before = doc.render_cache_hits();
+                let second = document_response_for_query(&doc, *query);
+                assert_eq!(second.body(), first.body());
+                assert_eq!(second.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(doc.render_cache_hits(), hits_before + 1);
+            }
+        }
+
+        // Switching to a new translation rev invalidates the cached view and fails closed on old rev.
+        let (_f2, _n2, _) = doc.begin_translation_job("job-2".into());
+        let rev2 = doc
+            .commit_translation(
+                "job-2",
+                "builtin-openai".into(),
+                2,
+                "en".into(),
+                "zh-CN".into(),
+                None,
+                "<p>BILINGUAL_V2</p>".into(),
+                "<p>TRANSLATED_V2</p>".into(),
+            )
+            .expect("commit rev 2");
+        assert_eq!(rev2, 2);
+        assert_eq!(doc.cached_render_count(), 0);
+        assert_eq!(
+            document_response_for_query(&doc, Some(&bilingual_dark_q)).status(),
+            StatusCode::NOT_FOUND
+        );
+        let v2_dark = document_response_for_query(
+            &doc,
+            Some("translate=translated&rev=2&appearance=dark"),
+        );
+        assert_eq!(v2_dark.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(v2_dark.body()).contains("TRANSLATED_V2"));
+        assert_eq!(doc.cached_render_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn document_store_eviction_and_clear_all_cancel_per_doc_tokens() {
+        let store = DocumentStore::new();
+        let first_token = new_token();
+        let first_doc = document("evict-me");
+        let first_cancel = first_doc.cancel_token();
+        store.insert(first_token.clone(), first_doc);
+        assert!(!first_cancel.is_cancelled());
+
+        // Insert MAX_DOCUMENTS more documents to evict the first one via LRU.
+        for i in 0..MAX_DOCUMENTS {
+            store.insert(new_token(), document(&format!("d-{i}")));
+        }
+        assert!(first_cancel.is_cancelled(), "LRU eviction must cancel per-doc CancelToken");
+        assert!(store.get(&first_token).is_none());
+
+        // clear_all() must cancel remaining documents (used on WebContent crash termination).
+        let surviving_token = new_token();
+        let surviving_doc = document("survive");
+        let surviving_cancel = surviving_doc.cancel_token();
+        store.insert(surviving_token, surviving_doc);
+        assert!(!surviving_cancel.is_cancelled());
+        let _ = store.clear_all();
+        assert!(surviving_cancel.is_cancelled());
+        assert!(store.is_empty());
     }
 }

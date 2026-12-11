@@ -297,6 +297,9 @@ describe("ui/Switch", () => {
       (s) => s.id === "maild.settings.extensions",
     )!.render;
     const modView = mount(h(ExtensionsSection, { active: true }));
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
     const modSwitch = modView.container.querySelector<HTMLButtonElement>('[role="switch"]')!;
     expect(modSwitch.getAttribute("aria-checked")).toBe("false");
     act(() => {

@@ -175,7 +175,7 @@ export const tauriBridge: MailBridge = {
     release:token=>call('ui_release_file',{token}), finish:(id,version)=>call('ui_finish_upload',{id,version}), cancel:id=>call('ui_cancel_upload',{id}),
     onProgress:async fn=>isTauri()?listen('maild://file-progress',e=>fn(e.payload as import('../compose/types').Progress)):()=>{},
     onPicked:async fn=>isTauri()?listen('maild://files-picked',e=>fn(e.payload as import('../compose/types').PickResult[])):()=>{},
-    onClose:async fn=>isTauri()?listen('maild://close-request',()=>fn()):()=>{}, close:()=>call('ui_finish_close'), ready:()=>call('ui_compose_ready'),
+    onClose:async fn=>isTauri()?listen('maild://close-request',()=>fn()):()=>{}, close:()=>call('ui_finish_close'), cancelClose:()=>call('ui_cancel_close'), ready:()=>call('ui_compose_ready'),
   },
   available: isTauri(),
   snapshot: () => call<UiSnapshot>('ui_snapshot'),
