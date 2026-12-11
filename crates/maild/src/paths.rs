@@ -91,6 +91,14 @@ pub fn assemble_with_paths_from(
         crate::rules::rules_state_path_for(config_path),
     )));
 
+    // 收件箱扁平规则侧车（ADR-0052）：与活动配置同目录，任何模式都装配。文件损坏时服务自身
+    // 停摆（读返回空规则、写拒绝、文件不覆盖），不阻断其余插件。
+    effective.provide::<crate::inbox_rules::InboxRulesService>(Arc::new(
+        crate::inbox_rules::InboxRulesService::open(crate::inbox_rules::rules_path_for(
+            config_path,
+        )),
+    ));
+
     if plugin_config::<FrontendConfig>(toml_text, "frontend")?.is_some() {
         if ensure_managed_parent(&app_paths.data_dir, &app_paths.frontend_dir).is_err() {
             eprintln!("[maild/frontend] 前端目录不可安全准备，将仅提供原生修复入口");

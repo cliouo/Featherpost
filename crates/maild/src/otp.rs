@@ -208,12 +208,19 @@ impl Plugin for OtpPlugin {
                 detected_at: at_unix_secs,
             };
             ctx2.emit::<OtpDetected>(hit.clone());
-            // notify/route bail：rules 等策略可降级为 silent（静默时段/敏感开关）
+            // notify/route bail：rules 等策略可降级为 silent（静默时段/敏感开关/declutter 静音）
             let mut default = NotifyRoute {
-                channel: "system".into(),
+                channel: if msg.declutter_silent {
+                    "silent"
+                } else {
+                    "system"
+                }
+                .into(),
                 sensitive: true,
                 subject: hit.subject.clone(),
                 from: hit.from.clone(),
+                account: hit.account.clone(),
+                declutter_silent: msg.declutter_silent,
             };
             let quiet = ctx2
                 .bail::<QuietHoursQuery>(QuietHoursRequest {

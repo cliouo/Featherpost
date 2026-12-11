@@ -1208,6 +1208,7 @@ timezone_offset_minutes = 480
             sensitive: true,
             subject: "普通验证码".into(),
             from: "sender@example.test".into(),
+            ..Default::default()
         })
         .expect("运行时设置应立即参与路由");
     assert_eq!(route.channel, "silent");

@@ -410,6 +410,12 @@ pub(crate) fn decide_at(
     cfg: &RulesConfig,
     at_unix_secs: u64,
 ) -> Option<NotifyRoute> {
+    if route.declutter_silent {
+        return Some(NotifyRoute {
+            channel: "silent".into(),
+            ..route.clone()
+        });
+    }
     if route.sensitive && !cfg.show_sensitive {
         return Some(NotifyRoute {
             channel: "silent".into(),
@@ -683,6 +689,7 @@ mod tests {
             sensitive: true,
             subject: subject.into(),
             from: "s@t".into(),
+            ..Default::default()
         }
     }
 

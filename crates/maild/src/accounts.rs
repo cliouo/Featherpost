@@ -256,6 +256,15 @@ pub fn assemble_with_options(
         )));
     }
 
+    if ctx
+        .get::<crate::inbox_rules::InboxRulesService>()
+        .is_none()
+    {
+        ctx.provide::<crate::inbox_rules::InboxRulesService>(Arc::new(
+            crate::inbox_rules::InboxRulesService::ephemeral(),
+        ));
+    }
+
     let mut asm = load(&global_registry(), ctx, toml_text)?;
     let entries = mount_account_configs(ctx, account_configs.clone(), &mut asm);
 
