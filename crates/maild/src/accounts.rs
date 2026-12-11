@@ -53,10 +53,15 @@ use crate::transport::{TransportConfig, TransportPlugin};
 
 /// 探测与账户 mutation 共享的全局并发上限（ADR-0015 §8）。
 const MAX_CONCURRENT_ACCOUNT_OPS: usize = 4;
+/// 每账户独立发信并发上限（与全局 4 槽账户目录操作信号量解耦，慢附件上行绝不卡账户管理，P0-2）。
+const MAX_CONCURRENT_SENDS_PER_ACCOUNT: usize = 2;
 /// 单侧探测端到端 deadline。
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
-/// 停止单个账户 runtime 的等待上限。
-const RUNTIME_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 停止单个账户 runtime 的优雅收尾窗口（先给在途 op ~2s 落定再 `abort()`，P1-5）。
+const RUNTIME_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// 停机时等待在途 detached OAuth2 刷新与后台发信落盘的有界窗口（P0-2 / P0-3）。
+const OAUTH_REFRESH_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DRAFT_DELIVERY_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 // —— Accounts 快照服务 ——
 
@@ -531,6 +536,10 @@ pub struct AccountManager {
     catalog_path: PathBuf,
     mutation_lock: tokio::sync::Mutex<()>,
     permits: Arc<tokio::sync::Semaphore>,
+    /// 每账户独立发信信号量：与全局 4 槽 `permits` 隔离，避免慢发信饿死账户管理/探测。
+    send_semaphores: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// 在途后台草稿投递任务句柄（停机时有界等待再中止，避免泄漏并让 DraftDeliveryGuard 收尾）。
+    draft_deliveries: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     state: Mutex<ManagerState>,
     accounts: Arc<Accounts>,
     shutting_down: AtomicBool,
@@ -652,6 +661,8 @@ impl AccountManager {
             catalog_path: options.catalog_path,
             mutation_lock: tokio::sync::Mutex::new(()),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),
+            send_semaphores: Mutex::new(std::collections::HashMap::new()),
+            draft_deliveries: Mutex::new(Vec::new()),
             state: Mutex::new(ManagerState {
                 catalog,
                 runtimes: Vec::new(),
@@ -883,7 +894,10 @@ impl AccountManager {
                     .get_access_token(&account_id, &oauth_ref, OAuthMailScope::Imap)
                     .await
                     .map(|token| SecretBuffer::new(token.as_bytes().to_vec()))
-                    .map_err(|error| ReceiveError::new(error.to_detail_code(), error.fixed_message()))
+                    .map_err(|error| {
+                        ReceiveError::new(error.to_detail_code(), error.fixed_message())
+                            .with_retry_after(error.retry_after_secs.map(std::time::Duration::from_secs))
+                    })
             })
         }))
     }
@@ -964,13 +978,28 @@ impl AccountManager {
             .map(|index| state.runtimes.remove(index).1)
     }
 
-    /// 停止一个 runtime 并等待退出。
-    async fn stop_runtime(runtime: ManagedRuntime) {
+    /// 停止一个 runtime：先发出关断信号等待 `RUNTIME_STOP_TIMEOUT`（~2s）让在途 op 优雅收敛，
+    /// 超时后立即 `abort()` 并等待取消完成，防止黑洞代理拖死停机或遗留僵尸任务（P1-5）。
+    async fn stop_runtime(mut runtime: ManagedRuntime) {
         runtime.receive.shutdown();
-        let _ = tokio::time::timeout(RUNTIME_STOP_TIMEOUT, runtime.task).await;
+        if tokio::time::timeout(RUNTIME_STOP_TIMEOUT, &mut runtime.task)
+            .await
+            .is_err()
+        {
+            runtime.task.abort();
+            let _ = runtime.task.await;
+        }
     }
 
-    /// 关停全部受管 runtime（先拒绝新写请求并关闭所有 OAuth 临时监听/句柄，再按插入序逆序释放）。
+    /// 登记一个后台草稿投递任务，供停机时做有界收尾。
+    pub(crate) fn track_draft_delivery(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.draft_deliveries.lock().unwrap();
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(handle);
+    }
+
+    /// 关停全部受管 runtime（先拒绝新写请求并关闭所有 OAuth 临时监听/句柄，再按插入序逆序释放，
+    /// 并有界等待在途 detached OAuth 刷新与后台发信落盘）。
     pub async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.oauth_flows.shutdown();
@@ -985,6 +1014,33 @@ impl AccountManager {
         for runtime in runtimes.into_iter().rev() {
             Self::stop_runtime(runtime).await;
         }
+        // 给在途后台草稿投递短暂收敛窗口；超时后 abort，触发 DraftDeliveryGuard 落定 unknown。
+        let deliveries: Vec<tokio::task::JoinHandle<()>> = {
+            let mut tasks = self.draft_deliveries.lock().unwrap();
+            tasks.retain(|h| !h.is_finished());
+            std::mem::take(&mut *tasks)
+        };
+        if !deliveries.is_empty() {
+            let mut handles = deliveries;
+            let wait_res = tokio::time::timeout(DRAFT_DELIVERY_SHUTDOWN_TIMEOUT, async {
+                for handle in &mut handles {
+                    let _ = handle.await;
+                }
+            })
+            .await;
+            if wait_res.is_err() {
+                for handle in handles {
+                    if !handle.is_finished() {
+                        handle.abort();
+                        let _ = handle.await;
+                    }
+                }
+            }
+        }
+        // 有界等待在途 detached OAuth 刷新完成 Keychain 写盘（P0-3）。
+        self.oauth
+            .wait_for_inflight_refreshes(OAUTH_REFRESH_SHUTDOWN_TIMEOUT)
+            .await;
     }
 
     fn reject_if_shutting_down(&self) -> Result<(), ManagerError> {
@@ -1000,6 +1056,26 @@ impl AccountManager {
             .acquire_owned()
             .await
             .map_err(|_| ManagerError::Internal("并发信号量已关闭".into()))
+    }
+
+    /// 每账户独立发信并发许可（与全局 4 槽目录操作 `permits` 完全隔离，P0-2）。
+    async fn acquire_send_permit(
+        &self,
+        account: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ManagerError> {
+        let sem = {
+            let mut map = self.send_semaphores.lock().unwrap();
+            map.entry(account.to_string())
+                .or_insert_with(|| {
+                    Arc::new(tokio::sync::Semaphore::new(
+                        MAX_CONCURRENT_SENDS_PER_ACCOUNT,
+                    ))
+                })
+                .clone()
+        };
+        sem.acquire_owned()
+            .await
+            .map_err(|_| ManagerError::Internal("发信并发信号量已关闭".into()))
     }
 
     // —— 目录发布 ——
@@ -3053,7 +3129,7 @@ impl AccountManager {
         from_address: Option<&str>,
     ) -> Result<String, ManagerError> {
         self.reject_if_shutting_down()?;
-        let _permit = self.acquire_permit().await?;
+        let _permit = self.acquire_send_permit(account).await?;
 
         let profile = {
             let state = self.state.lock().unwrap();
@@ -3974,6 +4050,8 @@ mod tests {
             catalog_path: PathBuf::new(),
             mutation_lock: Default::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),
+            send_semaphores: Mutex::new(std::collections::HashMap::new()),
+            draft_deliveries: Mutex::new(Vec::new()),
             state: Mutex::new(ManagerState {
                 catalog,
                 runtimes: Vec::new(),

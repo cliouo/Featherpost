@@ -359,13 +359,16 @@ async fn second_sync_asks_only_for_uids_after_the_cursor() {
         "游标之后不得再拉全量正文: {log:?}"
     );
     assert!(
-        bodies.iter().any(|(_, range, _)| range == "2:*"),
+        bodies.iter().any(|(_, range, _)| range == "2" || range == "2:*"),
         "第二次应只请求游标之后的 UID: {log:?}"
     );
-    // 对账是 O(mailbox)，每个文件夹每次会话只做一次。
+    // 对账是 O(mailbox)，每个文件夹每次会话只做一次（区别于只取 UID 的轻量探针）。
     let reconciles = log
         .iter()
-        .filter(|(_, _, items)| !items.to_ascii_uppercase().contains("BODY"))
+        .filter(|(_, _, items)| {
+            let upper = items.to_ascii_uppercase();
+            !upper.contains("BODY") && upper.contains("FLAGS")
+        })
         .count();
     assert_eq!(reconciles, 1, "标记对账每次会话只做一次: {log:?}");
     // `N:*` 会带回最大 UID 那一条；客户端必须自行过滤，不能重复落库。

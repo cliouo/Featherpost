@@ -57,6 +57,215 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::
 
 pub(crate) type Conn = Box<dyn ImapIo>;
 
+/// 记录单条 IMAP 会话最近一次收发真实字节的时间戳，以及会话是否因超时/取消而帧失步。
+///
+/// 一旦命令 future 在响应中途被丢弃（超时或停机强制取消），`async-imap` 内部读状态未定义，
+/// 必须立即置 `poisoned = true` 并作废重建会话，绝不可继续复用该会话（P1-5）。
+#[derive(Debug)]
+struct IoActivity {
+    epoch: tokio::time::Instant,
+    last_ms: AtomicU64,
+    poisoned: AtomicBool,
+}
+
+impl IoActivity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            epoch: tokio::time::Instant::now(),
+            last_ms: AtomicU64::new(0),
+            poisoned: AtomicBool::new(false),
+        })
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(ms, Ordering::Release);
+    }
+
+    fn last_activity(&self) -> tokio::time::Instant {
+        self.epoch + Duration::from_millis(self.last_ms.load(Ordering::Acquire))
+    }
+
+    fn mark_poisoned(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug)]
+struct ActivityIo {
+    inner: Conn,
+    activity: Arc<IoActivity>,
+}
+
+impl tokio::io::AsyncRead for ActivityIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.activity.touch();
+        }
+        poll
+    }
+}
+
+impl tokio::io::AsyncWrite for ActivityIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = poll {
+            if n > 0 {
+                self.activity.touch();
+            }
+        }
+        poll
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandAbort {
+    TimedOut,
+    Shutdown,
+}
+
+fn imap_timeout_error(abort: CommandAbort) -> async_imap::error::Error {
+    let message = match abort {
+        CommandAbort::TimedOut => "IMAP 命令超时",
+        CommandAbort::Shutdown => "IMAP 命令因关断而中止",
+    };
+    async_imap::error::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
+}
+
+/// 控制类 IMAP 命令的有界超时包装（`CAPABILITY`/`ID`/`LIST`/`SELECT`/`STORE`/`MOVE`/`COPY`/`EXPUNGE`/`SEARCH`）。
+///
+/// 关断信号到达后给在途 op 留出 [`SHUTDOWN_INFLIGHT_GRACE`] 优雅收尾窗口，减少 ADR-0027 `unknown` 状态；
+/// 超时或强制取消时立即将 `activity` 置为 `poisoned`，确保会话绝不被复用。
+async fn with_control_timeout<F, T>(
+    activity: &IoActivity,
+    receive: &Receive,
+    limit: Duration,
+    fut: F,
+) -> Result<T, CommandAbort>
+where
+    F: std::future::Future<Output = T>,
+{
+    if activity.is_poisoned() {
+        return Err(CommandAbort::TimedOut);
+    }
+    let grace = stage_timeouts().shutdown_grace;
+    let mut shutdown_rx = receive.shutdown_rx();
+    let mut shutdown_triggered = receive.is_shutdown();
+    let now = tokio::time::Instant::now();
+    let mut deadline = now + limit;
+    if shutdown_triggered {
+        deadline = deadline.min(now + grace);
+    }
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(res),
+            _ = tokio::time::sleep_until(deadline) => {
+                activity.mark_poisoned();
+                if shutdown_triggered {
+                    return Err(CommandAbort::Shutdown);
+                }
+                crate::diag_log::health().record_imap_timeout();
+                return Err(CommandAbort::TimedOut);
+            }
+            _ = shutdown_rx.changed(), if !shutdown_triggered => {
+                shutdown_triggered = true;
+                deadline = deadline.min(tokio::time::Instant::now() + grace);
+            }
+        }
+    }
+}
+
+/// 数据面 IMAP 命令的不活动超时包装（`FETCH BODY`/`FETCH HEADER`/`FETCH FLAGS`/`APPEND`）。
+///
+/// 只要底层 TCP/TLS 流持续收发字节（例如 64 KB/s 慢代理拉取 30 MiB 邮件），超时就会顺延而不会误杀；
+/// 一旦黑洞代理连续 `limit` 无字节进展，则立即置 `poisoned` 并中断重连（P1-5）。
+async fn with_inactivity_timeout<F, T>(
+    activity: &IoActivity,
+    receive: &Receive,
+    limit: Duration,
+    fut: F,
+) -> Result<T, CommandAbort>
+where
+    F: std::future::Future<Output = T>,
+{
+    if activity.is_poisoned() {
+        return Err(CommandAbort::TimedOut);
+    }
+    activity.touch();
+    let grace = stage_timeouts().shutdown_grace;
+    let mut shutdown_rx = receive.shutdown_rx();
+    let mut shutdown_deadline = receive
+        .is_shutdown()
+        .then(|| tokio::time::Instant::now() + grace);
+    tokio::pin!(fut);
+    loop {
+        let inactivity_deadline = activity.last_activity() + limit;
+        let effective_deadline = match shutdown_deadline {
+            Some(sd) => inactivity_deadline.min(sd),
+            None => inactivity_deadline,
+        };
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(res),
+            _ = tokio::time::sleep_until(effective_deadline) => {
+                let now = tokio::time::Instant::now();
+                if shutdown_deadline.is_some_and(|sd| now >= sd) {
+                    activity.mark_poisoned();
+                    return Err(CommandAbort::Shutdown);
+                }
+                if now >= activity.last_activity() + limit {
+                    activity.mark_poisoned();
+                    crate::diag_log::health().record_imap_timeout();
+                    return Err(CommandAbort::TimedOut);
+                }
+            }
+            _ = shutdown_rx.changed(), if shutdown_deadline.is_none() => {
+                shutdown_deadline = Some(tokio::time::Instant::now() + grace);
+            }
+        }
+    }
+}
+
+/// 并发排空 `async-imap 0.9.7` 的 `bounded(100)` 未请求响应通道，防止单条命令期间收到 >100 条
+/// unsolicited 响应时阻塞读循环（P0-1）；随会话结束自动 abort。
+struct UnsolicitedDrainGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for UnsolicitedDrainGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// 每次连接尝试前取回秘密的同步回调。受管密码账户经 Keychain 取入短生命周期缓冲，
 /// 秘密不进入长期 `ReceiveConfig`（ADR-0015 §5）。
 pub type SecretFetcher = Arc<dyn Fn() -> Result<SecretBuffer, ReceiveError> + Send + Sync>;
@@ -83,6 +292,7 @@ pub struct ReceiveError {
     code: AccountDetailCode,
     message: String,
     server_detail: String,
+    retry_after: Option<Duration>,
 }
 
 impl ReceiveError {
@@ -92,6 +302,7 @@ impl ReceiveError {
             code,
             message: message.into(),
             server_detail: String::new(),
+            retry_after: None,
         }
     }
 
@@ -106,7 +317,17 @@ impl ReceiveError {
             code,
             message: format!("{prefix}: {detail}"),
             server_detail: crate::probe::sanitize_detail(&detail),
+            retry_after: None,
         }
+    }
+
+    pub fn with_retry_after(mut self, delay: Option<Duration>) -> Self {
+        self.retry_after = delay;
+        self
+    }
+
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
     }
 
     pub fn code(&self) -> AccountDetailCode {
@@ -410,6 +631,14 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_DONE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 控制面 IMAP 命令（SELECT/STORE/MOVE/COPY/EXPUNGE/SEARCH/LIST/CAPABILITY/ID）有界超时。
+const CONTROL_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// 数据面 IMAP 命令（FETCH BODY/FLAGS、APPEND）不活动超时：无字节收发达此时长才判死连接。
+const DATA_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30);
+/// 关断信号到达时给在途 IMAP 命令的优雅收尾窗口，尽量减少 ADR-0027 `unknown` 状态。
+const SHUTDOWN_INFLIGHT_GRACE: Duration = Duration::from_secs(2);
+/// `LOGOUT` 优雅挥手上限。
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(2);
 /// 单次 IDLE 的最长等待：RFC 2177 建议 ≤29 分钟续期，留余量取 25 分钟。
 const IDLE_RENEW_INTERVAL: Duration = Duration::from_secs(25 * 60);
 /// TCP keepalive 空闲探测起点已迁入 `maild-proxy::tunnel`（ADR-0041 决策 3）。
@@ -427,6 +656,9 @@ struct StageTimeouts {
     login: Duration,
     idle_init: Duration,
     idle_done: Duration,
+    control_command: Duration,
+    data_inactivity: Duration,
+    shutdown_grace: Duration,
     /// `None` = 用 provider 模块的反向调用预算。
     provider_call: Option<Duration>,
 }
@@ -438,6 +670,9 @@ const STAGE_TIMEOUTS: StageTimeouts = StageTimeouts {
     login: LOGIN_TIMEOUT,
     idle_init: IDLE_INIT_TIMEOUT,
     idle_done: IDLE_DONE_TIMEOUT,
+    control_command: CONTROL_COMMAND_TIMEOUT,
+    data_inactivity: DATA_INACTIVITY_TIMEOUT,
+    shutdown_grace: SHUTDOWN_INFLIGHT_GRACE,
     provider_call: None,
 };
 
@@ -856,10 +1091,15 @@ impl Plugin for ReceivePlugin {
             CredentialSource::Inline,
         ));
 
-        // 卸载逆：关断信号 → 等任务退出
+        // 卸载逆：关断信号 → 给在途 op 留出优雅收尾窗口，超时后再 abort
         ctx.effect_async(async move {
             receive.shutdown();
-            let _ = task.await;
+            let mut task = task;
+            let grace = stage_timeouts().shutdown_grace + Duration::from_millis(500);
+            if tokio::time::timeout(grace, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
         });
         Ok(())
     }
@@ -935,7 +1175,10 @@ async fn run_loop(
                 // 其余凭据读取失败（例如钥匙串锁定、429、5xx、网络故障）是可恢复状态：退避后重试。
                 receive.set_offline(&ctx, &error);
                 receive.set_online(false);
-                let delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
+                let mut delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
+                if let Some(retry_after) = error.retry_after() {
+                    delay = delay.max(retry_after);
+                }
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 match receive.backoff_sleep_with_proxy(delay, &mut proxy_rx).await {
                     BackoffWake::Shutdown => return,
@@ -963,6 +1206,9 @@ async fn run_loop(
                 continue;
             }
             Err(e) => {
+                if receive.is_shutdown() {
+                    return;
+                }
                 if e.code() == AccountDetailCode::OAuthReauthRequired {
                     receive.halt_for_reauth(&ctx, &e);
                     receive.wait_for_shutdown_only().await;
@@ -1015,33 +1261,63 @@ fn pseudo_random() -> u64 {
         .unwrap_or(0)
 }
 
-/// RFC 2971 `ID`：网易（163 / 126 / yeah.net）等服务商要求客户端在 LOGIN 之后自报身份，
-/// 否则接下来的命令会被以 "Unsafe Login" 拒绝，表现为账户永远连不上。
+/// 合并建连后的 `CAPABILITY` 读取与可选 RFC 2971 `ID` 握手：至多发送 1 次 `CAPABILITY`，
+/// 从同一份结果中提取 `MOVE`/`UIDPLUS`/`CONDSTORE` 与 `ID` 能力（去重 Phase 1'A）。
 ///
-/// ID 是可选扩展：只在服务器宣告 CAPABILITY 时发送，失败也不终止会话——绝大多数服务商
-/// 根本不需要它，不能让一个可选握手挡住正常连接。这里只报客户端名和版本，不带任何
-/// 账户、地址或主机信息。
-async fn identify_client(
+/// ID 仍是可选扩展：服务器返回 `NO`/`BAD` 不终止会话；但任一命令超时导致帧失步时必须
+/// 返回错误并作废重建会话（P1-5）。
+async fn negotiate_capabilities_and_id(
     session: &mut async_imap::Session<Conn>,
     account: &str,
-) {
-    let supported = match session.capabilities().await {
-        Ok(capabilities) => capabilities.has_str("ID"),
+    activity: &IoActivity,
+    receive: &Receive,
+) -> Result<ServerCapabilities, ReceiveError> {
+    let timeout = stage_timeouts().control_command;
+    let caps_outcome = with_control_timeout(activity, receive, timeout, session.capabilities())
+        .await
+        .map_err(|abort| match abort {
+            CommandAbort::Shutdown => ReceiveError::new(AccountDetailCode::SyncFailed, "IMAP 握手因关断中止"),
+            CommandAbort::TimedOut => ReceiveError::new(AccountDetailCode::SyncFailed, "IMAP CAPABILITY 超时"),
+        })?;
+    let (capabilities, supports_id) = match caps_outcome {
+        Ok(capabilities) => (
+            ServerCapabilities {
+                move_command: capabilities.has_str("MOVE"),
+                uidplus: capabilities.has_str("UIDPLUS"),
+                condstore: capabilities.has_str("CONDSTORE"),
+            },
+            capabilities.has_str("ID"),
+        ),
         Err(error) => {
-            eprintln!("[maild/receive] 账户 {account}: 读取 CAPABILITY 失败（继续）: {error}");
-            return;
+            eprintln!("[maild/receive] 账户 {account}: 读取 CAPABILITY 失败（按最小能力处理）: {error}");
+            (ServerCapabilities::default(), false)
         }
     };
-    if !supported {
-        return;
+    if supports_id {
+        let identification = [
+            ("name", Some(maild_brand::SLUG)),
+            ("version", Some(env!("CARGO_PKG_VERSION"))),
+        ];
+        match with_control_timeout(activity, receive, timeout, session.id(identification)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                eprintln!("[maild/receive] 账户 {account}: IMAP ID 被拒绝（继续）: {error}");
+            }
+            Err(CommandAbort::Shutdown) => {
+                return Err(ReceiveError::new(
+                    AccountDetailCode::SyncFailed,
+                    "IMAP ID 因关断中止",
+                ));
+            }
+            Err(CommandAbort::TimedOut) => {
+                return Err(ReceiveError::new(
+                    AccountDetailCode::SyncFailed,
+                    "IMAP ID 超时",
+                ));
+            }
+        }
     }
-    let identification = [
-        ("name", Some(maild_brand::SLUG)),
-        ("version", Some(env!("CARGO_PKG_VERSION"))),
-    ];
-    if let Err(error) = session.id(identification).await {
-        eprintln!("[maild/receive] 账户 {account}: IMAP ID 被拒绝（继续）: {error}");
-    }
+    Ok(capabilities)
 }
 
 /// 一次连接会话：登录 → SELECT → 抓取循环（IDLE 或轮询），直到断线或关断。
@@ -1063,7 +1339,7 @@ async fn serve(
             )
         })
         .unwrap_or_else(ProxyConnector::direct_only);
-    let client = connect_client_with_proxy(cfg, &connector).await?;
+    let (client, activity) = connect_client_with_proxy(cfg, &connector).await?;
     let password = std::str::from_utf8(secret.expose()).map_err(fixed(
         AccountDetailCode::CredentialInvalid,
         "账户密码不是有效的 UTF-8 文本",
@@ -1086,17 +1362,30 @@ async fn serve(
     // 认证完成：立即释放秘密缓冲（协议库内部的一次性拷贝由其自身边界负责）。
     // password 是 secret 的借用，NLL 在此之后结束；drop(secret) 清零并释放缓冲。
     drop(secret);
-    identify_client(&mut session, &cfg.account).await;
 
-    let capabilities = read_capabilities(&mut session, &cfg.account).await;
+    // 启动与会话同生命周期的并发排空任务，持续消费 `async-imap 0.9.7` 的 `bounded(100)`
+    // 未请求响应通道，防止单条命令期间收到 >100 条响应时读循环死锁（P0-1）。
+    let unsolicited_rx = session.unsolicited_responses.clone();
+    let _unsolicited_drain = UnsolicitedDrainGuard(tokio::spawn(async move {
+        while unsolicited_rx.recv().await.is_ok() {}
+    }));
+
+    let capabilities =
+        negotiate_capabilities_and_id(&mut session, &cfg.account, &activity, receive).await?;
     // LIST → 登记文件夹 → 决定本次会话的同步目标。targets[0] 用于挂 IDLE。
-    let mut targets = match discover_folders(&mut session, cfg, ctx, receive).await {
+    let mut targets = match discover_folders(&mut session, cfg, ctx, receive, &activity).await {
         Ok(mut targets) if !targets.is_empty() => {
             targets.truncate(MAX_SYNCED_FOLDERS);
             targets
         }
         result => {
             if let Err(error) = result {
+                if receive.is_shutdown() {
+                    return Ok(ServeExit::Shutdown);
+                }
+                if activity.is_poisoned() {
+                    return Err(error);
+                }
                 eprintln!(
                     "[maild/receive] 账户 {}: LIST 失败，退回单信箱: {error}",
                     cfg.account
@@ -1126,6 +1415,8 @@ async fn serve(
     let mut sync = SyncSession {
         account: &cfg.account,
         ctx,
+        receive,
+        activity: Arc::clone(&activity),
         capabilities,
         initial_sync_limit: cfg.initial_sync_limit,
         folders: HashMap::new(),
@@ -1145,7 +1436,7 @@ async fn serve(
     if cfg.idle {
         loop {
             if receive.is_shutdown() {
-                let _ = session.logout().await;
+                let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                 return Ok(ServeExit::Shutdown);
             }
             sync.sync_folder(&mut session, &targets[0]).await?;
@@ -1155,24 +1446,36 @@ async fn serve(
             }
             // 写队列在 IDLE 之间的间隙执行：读写因此天然串行，
             // IMAP 会话的选中状态不需要并发保护（ADR-0027 决策 8）。
-            drain_pending_ops(&mut session, &cfg.account, ctx, &mut sync.selected, capabilities)
-                .await?;
+            drain_pending_ops(
+                &mut session,
+                &cfg.account,
+                ctx,
+                &mut sync.selected,
+                capabilities,
+                &activity,
+                receive,
+            )
+            .await?;
             // 清完队列可能已经离开首个文件夹，IDLE 必须挂回去。
             ensure_selected(
                 &mut session,
                 &mut sync.selected,
                 &targets[0].name,
                 capabilities.condstore,
+                &activity,
+                receive,
             )
             .await?;
-            // 非 IDLE 期间服务器推来的 EXISTS 等会堆进 async-imap 的未请求响应通道
-            // （容量 100、每条可能引用一整块读缓冲）。没人消费就会一直驻留，挂机越久越满。
             drain_unsolicited(&session);
 
             let mut idle = session.idle();
             tokio::time::timeout(stage_timeouts().idle_init, idle.init())
                 .await
-                .map_err(fixed(AccountDetailCode::IdleTimeout, "IDLE 启动超时"))?
+                .map_err(|_| {
+                    activity.mark_poisoned();
+                    crate::diag_log::health().record_imap_timeout();
+                    ReceiveError::new(AccountDetailCode::IdleTimeout, "IDLE 启动超时")
+                })?
                 .map_err(stage(AccountDetailCode::IdleFailed, "IDLE 失败"))?;
             let (waiter, stop) = idle.wait();
             // sweep 到期要能把 IDLE 叫醒；续期点再按 RFC 2177 封顶 25 分钟。
@@ -1191,20 +1494,20 @@ async fn serve(
                             e,
                         ));
                     }
-                    session = finish_idle(idle).await?;
+                    session = finish_idle(idle, &activity).await?;
                 }
                 _ = tokio::time::sleep(idle_for) => {
                     drop(stop);
-                    session = finish_idle(idle).await?;
+                    session = finish_idle(idle, &activity).await?;
                 }
                 _ = wake_rx.changed() => {
                     drop(stop);
-                    session = finish_idle(idle).await?;
+                    session = finish_idle(idle, &activity).await?;
                 }
                 _ = sync_rx.changed() => {
                     drop(stop);
-                    session = finish_idle(idle).await?;
-                    match sync.refresh_on_wake(&mut session, cfg, receive, &mut targets).await {
+                    session = finish_idle(idle, &activity).await?;
+                    match sync.refresh_on_wake(&mut session, cfg, receive, &mut targets).await? {
                         Some(true) => next_sweep = tokio::time::Instant::now() + sweep_interval,
                         Some(false) => {}
                         None => next_sweep = tokio::time::Instant::now(),
@@ -1212,43 +1515,46 @@ async fn serve(
                 }
                 request = search_rx.recv() => {
                     drop(stop);
-                    session = finish_idle(idle).await?;
+                    session = finish_idle(idle, &activity).await?;
                     if let Some(request) = request {
                         serve_server_search(
                             &mut session,
                             &cfg.account,
                             &mut sync.selected,
                             capabilities,
+                            &activity,
+                            receive,
                             request,
                         )
-                        .await;
+                        .await?;
                     }
                 }
                 request = fetch_rx.recv() => {
                     drop(stop);
-                    session = finish_idle(idle).await?;
+                    session = finish_idle(idle, &activity).await?;
                     if let Some(request) = request {
-                        sync.serve_fetch_by_uid(&mut session, &targets, request).await;
+                        sync.serve_fetch_by_uid(&mut session, &targets, request).await?;
                     }
                 }
                 _ = wait_proxy_changed(proxy_rx) => {
                     drop(stop);
-                    if let Ok(mut session) = finish_idle(idle).await {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+                    if let Ok(mut session) = finish_idle(idle, &activity).await {
+                        let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                     }
                     return Ok(ServeExit::ProxyChanged);
                 }
                 _ = reauth_rx.changed() => {
                     drop(stop);
-                    if let Ok(mut session) = finish_idle(idle).await {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+                    if let Ok(mut session) = finish_idle(idle, &activity).await {
+                        let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                     }
                     return Ok(ServeExit::ReauthRequired);
                 }
                 _ = shutdown_rx.changed() => {
                     drop(stop);
-                    session = finish_idle(idle).await?;
-                    let _ = session.logout().await;
+                    if let Ok(mut session) = finish_idle(idle, &activity).await {
+                        let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
+                    }
                     return Ok(ServeExit::Shutdown);
                 }
             }
@@ -1256,8 +1562,16 @@ async fn serve(
     } else {
         // 每次连接先立即抓取一次，之后由共享 scheduler 产生固定延迟 tick。
         sync.sync_folder(&mut session, &targets[0]).await?;
-        drain_pending_ops(&mut session, &cfg.account, ctx, &mut sync.selected, capabilities)
-            .await?;
+        drain_pending_ops(
+            &mut session,
+            &cfg.account,
+            ctx,
+            &mut sync.selected,
+            capabilities,
+            &activity,
+            receive,
+        )
+        .await?;
         let scheduler = scheduler.ok_or_else(|| {
             ReceiveError::new(AccountDetailCode::PollFailed, "轮询 receive 缺少 scheduler 服务")
         })?;
@@ -1301,7 +1615,7 @@ async fn serve(
                     true
                 }
                 _ = sync_rx.changed() => {
-                    match sync.refresh_on_wake(&mut session, cfg, receive, &mut targets).await {
+                    match sync.refresh_on_wake(&mut session, cfg, receive, &mut targets).await? {
                         Some(all) => {
                             if all {
                                 next_sweep = tokio::time::Instant::now() + sweep_interval;
@@ -1321,6 +1635,8 @@ async fn serve(
                         ctx,
                         &mut sync.selected,
                         capabilities,
+                        &activity,
+                        receive,
                     )
                     .await?;
                     false
@@ -1332,28 +1648,30 @@ async fn serve(
                             &cfg.account,
                             &mut sync.selected,
                             capabilities,
+                            &activity,
+                            receive,
                             request,
                         )
-                        .await;
+                        .await?;
                     }
                     false
                 }
                 request = fetch_rx.recv() => {
                     if let Some(request) = request {
-                        sync.serve_fetch_by_uid(&mut session, &targets, request).await;
+                        sync.serve_fetch_by_uid(&mut session, &targets, request).await?;
                     }
                     false
                 }
                 _ = reauth_rx.changed() => {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+                    let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                     return Ok(ServeExit::ReauthRequired);
                 }
                 _ = wait_proxy_changed(proxy_rx) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+                    let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                     return Ok(ServeExit::ProxyChanged);
                 }
                 _ = shutdown_rx.changed() => {
-                    let _ = session.logout().await;
+                    let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                     return Ok(ServeExit::Shutdown);
                 }
             };
@@ -1365,8 +1683,16 @@ async fn serve(
                 sync.sweep_secondary_folders(&mut session, &targets).await?;
                 next_sweep = tokio::time::Instant::now() + sweep_interval;
             }
-            drain_pending_ops(&mut session, &cfg.account, ctx, &mut sync.selected, capabilities)
-                .await?;
+            drain_pending_ops(
+                &mut session,
+                &cfg.account,
+                ctx,
+                &mut sync.selected,
+                capabilities,
+                &activity,
+                receive,
+            )
+            .await?;
         }
     }
 }
@@ -1374,10 +1700,18 @@ async fn serve(
 /// 结束一次 IDLE 并取回会话。`DONE` 之后等不到 tagged 应答 = 连接已死（ADR-0041 决策 3）。
 async fn finish_idle(
     idle: async_imap::extensions::idle::Handle<Conn>,
+    activity: &IoActivity,
 ) -> Result<async_imap::Session<Conn>, ReceiveError> {
     tokio::time::timeout(stage_timeouts().idle_done, idle.done())
         .await
-        .map_err(fixed(AccountDetailCode::IdleTimeout, "IDLE done 超时（连接可能已失效）"))?
+        .map_err(|_| {
+            activity.mark_poisoned();
+            crate::diag_log::health().record_imap_timeout();
+            ReceiveError::new(
+                AccountDetailCode::IdleTimeout,
+                "IDLE done 超时（连接可能已失效）",
+            )
+        })?
         .map_err(stage(AccountDetailCode::IdleFailed, "IDLE done 失败"))
 }
 
@@ -1394,20 +1728,25 @@ fn imap_quoted(value: &str) -> String {
 
 /// 在当前连接上执行一次服务器检索并回传结果（ADR-0029 决策 11）。
 ///
-/// **不用 `?`**：一次搜索失败不该把收信连接一起带走。错误原样回给请求方，
-/// 连接继续；真正的连接故障会在下一次同步时暴露。
+/// 业务级拒绝（NO/BAD）回给请求方而不带走收信连接；但若命令超时导致帧状态未定义
+/// （`activity.is_poisoned()`），必须返回致命错误立即作废并重建会话（P1-5）。
+#[allow(clippy::too_many_arguments)]
 async fn serve_server_search(
     session: &mut async_imap::Session<Conn>,
     account: &str,
     selected: &mut Selected,
     capabilities: ServerCapabilities,
+    activity: &IoActivity,
+    receive: &Receive,
     request: ServerSearchRequest,
-) {
+) -> Result<(), ReceiveError> {
     let outcome = run_server_search(
         session,
         account,
         selected,
         capabilities,
+        activity,
+        receive,
         &request.folder,
         &request.query,
         request.since,
@@ -1415,6 +1754,13 @@ async fn serve_server_search(
     )
     .await;
     let _ = request.reply.send(outcome);
+    if activity.is_poisoned() {
+        return Err(ReceiveError::new(
+            AccountDetailCode::SyncFailed,
+            "服务器检索超时，重建 IMAP 会话",
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1423,15 +1769,24 @@ async fn run_server_search(
     account: &str,
     selected: &mut Selected,
     capabilities: ServerCapabilities,
+    activity: &IoActivity,
+    receive: &Receive,
     folder: &str,
     query: &str,
     since: Option<u64>,
     until: Option<u64>,
 ) -> Result<Vec<MessageSummary>, String> {
     // 服务器检索是 RPC，报错仍是协议 `error.message`（ADR-0048 L6 不涉及）。
-    ensure_selected(session, selected, folder, capabilities.condstore)
-        .await
-        .map_err(|error| error.to_string())?;
+    ensure_selected(
+        session,
+        selected,
+        folder,
+        capabilities.condstore,
+        activity,
+        receive,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     // 非 ASCII 查询必须声明字符集。RFC 3501 严格来说要求用 literal 传 8bit，
     // 但那需要续行握手；这里用 `CHARSET UTF-8` + 引用串，服务器不接受时回 BAD，
     // 原样透出给用户，而不是假装搜过了（ADR-0029 决策 11）。
@@ -1440,9 +1795,11 @@ async fn run_server_search(
     } else {
         format!("CHARSET UTF-8 TEXT {}", imap_quoted(query))
     };
-    let hits = session
-        .uid_search(criteria)
+    let control_timeout = stage_timeouts().control_command;
+    let data_timeout = stage_timeouts().data_inactivity;
+    let hits = with_control_timeout(activity, receive, control_timeout, session.uid_search(criteria))
         .await
+        .map_err(|_| "服务器检索超时".to_string())?
         .map_err(|error| format!("服务器检索失败: {error}"))?;
     let mut uids: Vec<u32> = hits.into_iter().collect();
     // 最近的在前，并且有上限——服务器可能命中整个信箱。
@@ -1452,15 +1809,23 @@ async fn run_server_search(
         return Ok(Vec::new());
     }
     let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-    let fetches = session
-        .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])")
-        .await
-        .map_err(|error| format!("服务器检索取头失败: {error}"))?;
+    let fetches = with_inactivity_timeout(
+        activity,
+        receive,
+        data_timeout,
+        session.uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])"),
+    )
+    .await
+    .map_err(|_| "服务器检索取头超时".to_string())?
+    .map_err(|error| format!("服务器检索取头失败: {error}"))?;
     futures::pin_mut!(fetches);
     let now = now_unix();
     let max_arrival = now.saturating_add(mime::DATE_FUTURE_TOLERANCE_SECS);
     let mut out: Vec<MessageSummary> = Vec::new();
-    while let Some(fetch) = fetches.next().await {
+    while let Some(fetch) = with_inactivity_timeout(activity, receive, data_timeout, fetches.next())
+        .await
+        .map_err(|_| "服务器检索取头超时".to_string())?
+    {
         let fetch = fetch.map_err(|error| format!("服务器检索取头出错: {error}"))?;
         let Some(uid) = fetch.uid else { continue };
         let header = fetch.header().unwrap_or_default();
@@ -1494,6 +1859,7 @@ async fn run_server_search(
 }
 
 /// 与服务器对账标记位，并（在全量轮次）发现已被其他客户端 `EXPUNGE` 的消息。
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_folder_flags(
     session: &mut async_imap::Session<Conn>,
     target: &SyncTarget,
@@ -1502,6 +1868,8 @@ async fn reconcile_folder_flags(
     ctx: &Context,
     selected: &Selected,
     capabilities: ServerCapabilities,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<(), ReceiveError> {
     let server_modseq = selected
         .as_ref()
@@ -1524,14 +1892,24 @@ async fn reconcile_folder_flags(
         None => "(UID FLAGS)".to_string(),
     };
 
+    let data_timeout = stage_timeouts().data_inactivity;
     let mut observed: Vec<(u32, ObservedFlags)> = Vec::new();
     {
-        let fetches = session
-            .uid_fetch("1:*", query)
-            .await
-            .map_err(sync_stage("对账 FETCH 失败"))?;
+        let fetches = with_inactivity_timeout(
+            activity,
+            receive,
+            data_timeout,
+            session.uid_fetch("1:*", query),
+        )
+        .await
+        .map_err(fixed(AccountDetailCode::SyncFailed, "对账 FETCH 超时"))?
+        .map_err(sync_stage("对账 FETCH 失败"))?;
         futures::pin_mut!(fetches);
-        while let Some(fetch) = fetches.next().await {
+        while let Some(fetch) =
+            with_inactivity_timeout(activity, receive, data_timeout, fetches.next())
+                .await
+                .map_err(fixed(AccountDetailCode::SyncFailed, "对账 FETCH 流超时"))?
+        {
             let fetch = fetch.map_err(sync_stage("对账 FETCH 流出错"))?;
             let Some(uid) = fetch.uid else { continue };
             let mut flags = ObservedFlags::default();
@@ -1579,8 +1957,13 @@ async fn drain_pending_ops(
     ctx: &Context,
     selected: &mut Selected,
     capabilities: ServerCapabilities,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<(), ReceiveError> {
     loop {
+        if receive.is_shutdown() {
+            return Ok(());
+        }
         let Some(store) = store_of(ctx) else {
             return Ok(());
         };
@@ -1594,7 +1977,8 @@ async fn drain_pending_ops(
             settle_op(ctx, &op, OpState::Failed, "文件夹记录已丢失");
             continue;
         }
-        let (outcome, detail, fatal) = execute_op(session, &op, selected, capabilities).await;
+        let (outcome, detail, fatal) =
+            execute_op(session, &op, selected, capabilities, activity, receive).await;
         settle_op(ctx, &op, outcome, &detail);
         if let Some(error) = fatal {
             return Err(error);
@@ -1673,16 +2057,35 @@ async fn execute_op(
     op: &PendingOp,
     selected: &mut Selected,
     capabilities: ServerCapabilities,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> (OpState, String, Option<ReceiveError>) {
     let done = || (OpState::Done, String::new(), None);
+    let timeouts = stage_timeouts();
     if op.kind == OpKind::Append {
-        // APPEND 的实参就是 mailbox 名，不需要先选中它。
-        return match session.append(&op.folder, op.payload.as_bytes()).await {
-            Ok(()) => done(),
-            Err(error) => op_failure(OP_APPEND_FAILED, &error),
+        // APPEND 属于数据面大载荷上传：按不活动超时计时，允许慢代理连续上传大邮件（P1-5）。
+        return match with_inactivity_timeout(
+            activity,
+            receive,
+            timeouts.data_inactivity,
+            session.append(&op.folder, op.payload.as_bytes()),
+        )
+        .await
+        {
+            Ok(Ok(())) => done(),
+            Ok(Err(error)) => op_failure(OP_APPEND_FAILED, &error),
+            Err(abort) => op_failure(OP_APPEND_FAILED, &imap_timeout_error(abort)),
         };
     }
-    if let Err(error) = select_mailbox(session, selected, &op.folder, capabilities.condstore).await
+    if let Err(error) = select_mailbox(
+        session,
+        selected,
+        &op.folder,
+        capabilities.condstore,
+        activity,
+        receive,
+    )
+    .await
     {
         // 服务器明确拒绝（文件夹不存在）= 命令根本没发出，是 failed 而不是未知——
         // 消息应该回到源文件夹，而不是留在「结果未知」的限台上等用户裁决。
@@ -1697,7 +2100,7 @@ async fn execute_op(
             };
             let sign = if payload.value { "+" } else { "-" };
             let query = format!("{sign}FLAGS.SILENT ({})", payload.flag.imap_name());
-            match drain_store(session, &op.uid, &query).await {
+            match drain_store(session, &op.uid, &query, activity, receive).await {
                 Ok(()) => done(),
                 Err(error) => op_failure(OP_STORE_FAILED, &error),
             }
@@ -1707,16 +2110,35 @@ async fn execute_op(
                 return (OpState::Failed, "move 载荷无法解析".into(), None);
             };
             if capabilities.move_command {
-                return match session.uid_mv(&op.uid, &payload.target).await {
-                    Ok(()) => done(),
-                    Err(error) => op_failure(OP_MOVE_FAILED, &error),
+                return match with_control_timeout(
+                    activity,
+                    receive,
+                    timeouts.control_command,
+                    session.uid_mv(&op.uid, &payload.target),
+                )
+                .await
+                {
+                    Ok(Ok(())) => done(),
+                    Ok(Err(error)) => op_failure(OP_MOVE_FAILED, &error),
+                    Err(abort) => op_failure(OP_MOVE_FAILED, &imap_timeout_error(abort)),
                 };
             }
             // 降级链：COPY → +\Deleted →（仅在 UIDPLUS 下）UID EXPUNGE。
-            if let Err(error) = session.uid_copy(&op.uid, &payload.target).await {
-                return op_failure(OP_COPY_FAILED, &error);
+            match with_control_timeout(
+                activity,
+                receive,
+                timeouts.control_command,
+                session.uid_copy(&op.uid, &payload.target),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return op_failure(OP_COPY_FAILED, &error),
+                Err(abort) => return op_failure(OP_COPY_FAILED, &imap_timeout_error(abort)),
             }
-            if let Err(error) = drain_store(session, &op.uid, "+FLAGS.SILENT (\\Deleted)").await {
+            if let Err(error) =
+                drain_store(session, &op.uid, "+FLAGS.SILENT (\\Deleted)", activity, receive).await
+            {
                 let (state, detail, fatal) = op_failure(OP_COPY_UNMARKED, &error);
                 // COPY 已经成功，源件是否清理未知——不能报成 failed（会把消息放回来）。
                 let state = if state == OpState::Failed {
@@ -1734,7 +2156,7 @@ async fn execute_op(
                     None,
                 );
             }
-            match drain_expunge(session, &op.uid).await {
+            match drain_expunge(session, &op.uid, activity, receive).await {
                 Ok(()) => done(),
                 Err(error) => {
                     // 同上：COPY 已成功，源件残留与否不改变「移动已完成」这个事实。
@@ -1750,25 +2172,39 @@ async fn drain_store(
     session: &mut async_imap::Session<Conn>,
     uid: &str,
     query: &str,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<(), async_imap::error::Error> {
-    let updates = session.uid_store(uid, query).await?;
-    futures::pin_mut!(updates);
-    while let Some(update) = updates.next().await {
-        update?;
-    }
-    Ok(())
+    let timeout = stage_timeouts().control_command;
+    with_control_timeout(activity, receive, timeout, async {
+        let updates = session.uid_store(uid, query).await?;
+        futures::pin_mut!(updates);
+        while let Some(update) = updates.next().await {
+            update?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(imap_timeout_error)?
 }
 
 async fn drain_expunge(
     session: &mut async_imap::Session<Conn>,
     uid: &str,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<(), async_imap::error::Error> {
-    let expunged = session.uid_expunge(uid).await?;
-    futures::pin_mut!(expunged);
-    while let Some(item) = expunged.next().await {
-        item?;
-    }
-    Ok(())
+    let timeout = stage_timeouts().control_command;
+    with_control_timeout(activity, receive, timeout, async {
+        let expunged = session.uid_expunge(uid).await?;
+        futures::pin_mut!(expunged);
+        while let Some(item) = expunged.next().await {
+            item?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(imap_timeout_error)?
 }
 
 /// 按 `tls` 模式建立连接：
@@ -1777,18 +2213,26 @@ async fn drain_expunge(
 /// - implicit：直接 TLS 握手（993）
 #[cfg(test)]
 async fn connect_client(cfg: &ReceiveConfig) -> Result<Client<Conn>, ReceiveError> {
-    connect_client_with_proxy(cfg, &ProxyConnector::direct_only()).await
+    connect_client_with_proxy(cfg, &ProxyConnector::direct_only())
+        .await
+        .map(|(client, _)| client)
 }
 
 async fn connect_client_with_proxy(
     cfg: &ReceiveConfig,
     connector: &ProxyConnector,
-) -> Result<Client<Conn>, ReceiveError> {
+) -> Result<(Client<Conn>, Arc<IoActivity>), ReceiveError> {
     let stream = connect_via_proxy(cfg, connector).await?;
     // 握手阶段同样可能撞上半开连接：整体设上限（ADR-0041 决策 3）。
-    tokio::time::timeout(stage_timeouts().handshake, negotiate(cfg, stream))
+    let conn = tokio::time::timeout(stage_timeouts().handshake, negotiate(cfg, stream))
         .await
-        .map_err(fixed(AccountDetailCode::TlsTimeout, "TLS / STARTTLS 握手超时"))?
+        .map_err(fixed(AccountDetailCode::TlsTimeout, "TLS / STARTTLS 握手超时"))??;
+    let activity = IoActivity::new();
+    let wrapped: Conn = Box::new(ActivityIo {
+        inner: conn,
+        activity: Arc::clone(&activity),
+    });
+    Ok((Client::new(wrapped), activity))
 }
 
 /// 经 [`ProxyConnector`] 建立直连或代理隧道（单地址 10s、总计 20s，含 TCP keepalive）。
@@ -1858,7 +2302,7 @@ fn map_proxy_error(prefix: &str, error: ProxyError) -> ReceiveError {
     }
 }
 
-async fn negotiate(cfg: &ReceiveConfig, stream: ProxyStream) -> Result<Client<Conn>, ReceiveError> {
+async fn negotiate(cfg: &ReceiveConfig, stream: ProxyStream) -> Result<Conn, ReceiveError> {
     match cfg.tls.as_str() {
         "implicit" => {
             let conn = build_tls_connector(cfg)?;
@@ -1884,7 +2328,7 @@ async fn negotiate(cfg: &ReceiveConfig, stream: ProxyStream) -> Result<Client<Co
                     greeting,
                 ));
             }
-            Ok(Client::new(Box::new(tls) as Conn))
+            Ok(Box::new(tls) as Conn)
         }
         "starttls" => {
             // RFC 2595 §2.2：逐字节读行——OK 之后的 TLS ClientHello 字节
@@ -1931,7 +2375,7 @@ async fn negotiate(cfg: &ReceiveConfig, stream: ProxyStream) -> Result<Client<Co
                 .connect(&cfg.server, stream)
                 .await
                 .map_err(stage(AccountDetailCode::TlsFailed, "TLS 握手失败"))?;
-            Ok(Client::new(Box::new(tls) as Conn))
+            Ok(Box::new(tls) as Conn)
         }
         _ => {
             if cfg.auth == AuthMethod::OAuth2 {
@@ -1940,7 +2384,7 @@ async fn negotiate(cfg: &ReceiveConfig, stream: ProxyStream) -> Result<Client<Co
                     "OAuth2 收信拒绝明文 IMAP 连接",
                 ));
             }
-            Ok(Client::new(Box::new(stream) as Conn))
+            Ok(Box::new(stream) as Conn)
         }
     }
 }
@@ -2131,23 +2575,6 @@ struct ServerCapabilities {
 /// 对账只跳过「最近这么久」内的本地乐观改写（ADR-0027 决策 6）。
 const RECONCILE_SKIP_SECS: u64 = 60;
 
-async fn read_capabilities(
-    session: &mut async_imap::Session<Conn>,
-    account: &str,
-) -> ServerCapabilities {
-    match session.capabilities().await {
-        Ok(capabilities) => ServerCapabilities {
-            move_command: capabilities.has_str("MOVE"),
-            uidplus: capabilities.has_str("UIDPLUS"),
-            condstore: capabilities.has_str("CONDSTORE"),
-        },
-        Err(error) => {
-            eprintln!("[maild/receive] 账户 {account}: 读取 CAPABILITY 失败（按最小能力处理）: {error}");
-            ServerCapabilities::default()
-        }
-    }
-}
-
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2164,15 +2591,22 @@ async fn select_mailbox(
     selected: &mut Selected,
     name: &str,
     condstore: bool,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<(), async_imap::error::Error> {
     if selected.as_ref().is_some_and(|current| current.name == name) {
         return Ok(());
     }
     *selected = None;
+    let timeout = stage_timeouts().control_command;
     let mailbox = if condstore {
-        session.select_condstore(name).await?
+        with_control_timeout(activity, receive, timeout, session.select_condstore(name))
+            .await
+            .map_err(imap_timeout_error)??
     } else {
-        session.select(name).await?
+        with_control_timeout(activity, receive, timeout, session.select(name))
+            .await
+            .map_err(imap_timeout_error)??
     };
     *selected = Some(SelectedMailbox {
         name: name.to_string(),
@@ -2189,8 +2623,10 @@ async fn ensure_selected(
     selected: &mut Selected,
     name: &str,
     condstore: bool,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<(), ReceiveError> {
-    select_mailbox(session, selected, name, condstore)
+    select_mailbox(session, selected, name, condstore, activity, receive)
         .await
         .map_err(sync_stage(format!("SELECT {name} 失败")))
 }
@@ -2241,14 +2677,20 @@ async fn discover_folders(
     cfg: &ReceiveConfig,
     ctx: &Context,
     receive: &Receive,
+    activity: &IoActivity,
 ) -> Result<Vec<SyncTarget>, ReceiveError> {
     if store_of(ctx).is_none() {
         return Ok(vec![fallback_target(cfg)]);
     }
 
-    let listed = tokio::time::timeout(Duration::from_secs(30), list_mailboxes(session))
-        .await
-        .map_err(fixed(AccountDetailCode::SyncFailed, "LIST 超时"))??;
+    let listed = with_control_timeout(
+        activity,
+        receive,
+        stage_timeouts().control_command,
+        list_mailboxes(session),
+    )
+    .await
+    .map_err(fixed(AccountDetailCode::SyncFailed, "LIST 超时"))??;
     if !listed.iter().any(|entry| entry.selectable) {
         return Err(ReceiveError::new(
             AccountDetailCode::SyncFailed,
@@ -2448,9 +2890,9 @@ impl RecentUids {
 
 /// 一次正文抓取计划。
 enum FetchPlan {
-    /// 刚 SELECT 过且 UIDNEXT 表明游标之后没有新邮件：零正文开销。
+    /// 刚 SELECT 过且 UIDNEXT 表明游标之后没有新邮件，或 UID 探针确认无新 UID：零正文开销。
     Nothing,
-    /// `{start}:*` 一条命令流式处理（小增量的常态路径，与 v4 行为一致）。
+    /// `{start}:*` 一条命令流式处理（仅在已知有新邮件的冷启小信箱或刚 SELECT 且 UIDNEXT > start 时使用）。
     Stream,
     /// 已知 UID 清单，按 [`FETCH_BATCH_SIZE`] 分批抓取。`notify_from` 之前的
     /// 主文件夹邮件静默落库（冷启动截断，ADR-0041 决策 1）。
@@ -2458,6 +2900,7 @@ enum FetchPlan {
         uids: Vec<u32>,
         highest: u32,
         notify_from: u32,
+        shrink_memory: bool,
     },
 }
 
@@ -2465,6 +2908,8 @@ enum FetchPlan {
 struct SyncSession<'a> {
     account: &'a str,
     ctx: &'a Context,
+    receive: &'a Receive,
+    activity: Arc<IoActivity>,
     capabilities: ServerCapabilities,
     initial_sync_limit: usize,
     /// 以服务器线上文件夹名为键；条目数受 `MAX_SYNCED_FOLDERS` 约束。
@@ -2479,9 +2924,10 @@ impl SyncSession<'_> {
         cfg: &ReceiveConfig,
         receive: &Receive,
         targets: &mut Vec<SyncTarget>,
-    ) -> Option<bool> {
+    ) -> Result<Option<bool>, ReceiveError> {
         let request = receive.take_manual_sync();
-        let outcome = match discover_folders(session, cfg, self.ctx, receive).await {
+        let outcome = match discover_folders(session, cfg, self.ctx, receive, &self.activity).await
+        {
             Err(error) => Err(error),
             Ok(mut refreshed) => {
                 self.selected = None;
@@ -2512,17 +2958,26 @@ impl SyncSession<'_> {
                 result
             }
         };
+        let fatal_error = if self.activity.is_poisoned() || self.receive.is_shutdown() {
+            outcome.as_ref().err().cloned()
+        } else {
+            None
+        };
         if let Err(error) = &outcome {
             eprintln!(
                 "[maild/receive] 账户 {}: 手动同步失败: {error}",
                 self.account
             );
         }
-        request.map(|(id, folder)| {
+        let swept = request.map(|(id, folder)| {
             let swept_all = folder.is_none() && outcome.is_ok();
             receive.finish_manual_sync(id, outcome.map_err(|error| error.to_string()));
             swept_all
-        })
+        });
+        if let Some(error) = fatal_error {
+            return Err(error);
+        }
+        Ok(swept)
     }
 
     fn folder_mut(&mut self, name: &str) -> &mut FolderSession {
@@ -2532,9 +2987,13 @@ impl SyncSession<'_> {
         self.folders.get_mut(name).expect("刚插入")
     }
 
-    /// 逐个增量同步剩余文件夹，结束后回到首个文件夹（IDLE 挂在它上面）。
+    /// 逐个增量同步剩余文件夹。
     ///
-    /// 单个文件夹失败不终止整轮：一个权限受限或刚被删掉的 mailbox 不该让整账户掉线。
+    /// 单个文件夹的业务级失败不终止整轮；但若会话超时/帧失步（`activity.is_poisoned()`），
+    /// 必须立即返回致命错误作废并重建会话（P1-5）。
+    ///
+    /// 不再在末尾发裸 `SELECT INBOX` + 置空 `selected`：调用方后续通过带 `CONDSTORE` 的
+    /// `ensure_selected` 一次性切回主文件夹，消除双重 `SELECT INBOX`（Phase 1'A）。
     async fn sweep_secondary_folders(
         &mut self,
         session: &mut async_imap::Session<Conn>,
@@ -2542,7 +3001,13 @@ impl SyncSession<'_> {
     ) -> Result<Option<ReceiveError>, ReceiveError> {
         let mut first_error = None;
         for target in targets.iter().skip(1) {
+            if self.receive.is_shutdown() {
+                break;
+            }
             if let Err(error) = self.sync_folder(session, target).await {
+                if self.activity.is_poisoned() || self.receive.is_shutdown() {
+                    return Err(error);
+                }
                 eprintln!(
                     "[maild/receive] 账户 {}: 同步文件夹 {} 失败（继续）: {error}",
                     self.account, target.display_name
@@ -2550,14 +3015,6 @@ impl SyncSession<'_> {
                 self.selected = None;
                 first_error.get_or_insert(error);
             }
-        }
-        if targets.len() > 1 {
-            session
-                .select(&targets[0].name)
-                .await
-                .map_err(sync_stage(format!("SELECT {} 失败", targets[0].display_name)))?;
-            // 重新 SELECT 后 UIDVALIDITY 由下一次 sync_folder 重新读取。
-            self.selected = None;
         }
         Ok(first_error)
     }
@@ -2567,9 +3024,10 @@ impl SyncSession<'_> {
     /// 主文件夹走既有 `MailReceived` waterfall → `MailFiltered` 链路；其余文件夹直接落库，
     /// 不经过 filters、不触发 OTP、不发通知（ADR-0026 决策 9）。
     ///
-    /// 低占用约束（ADR-0041 决策 1）：
-    /// - 刚 SELECT 过时用 UIDNEXT 判断游标之后有没有新邮件，没有就一条 FETCH 都不发——
-    ///   省掉 `N:*` 每次把最后一封旧邮件的整个正文重传一遍；
+    /// 低占用约束（ADR-0041 决策 1 + Phase 1'A P0-1）：
+    /// - 刚 SELECT 过时用 UIDNEXT 判断游标之后有没有新邮件，没有就一条 FETCH 都不发；
+    /// - `uid_next` 未知时先发轻量 `UID FETCH {start}:* (UID)` 探针（几十字节），确认有
+    ///   `uid >= start_uid` 才拉 `BODY.PEEK[]`，根除 RFC 3501 `N:*` 重复下载最新大邮件；
     /// - 冷启动（无游标）且信箱超过 `initial_sync_limit` 封时，只拉最新的那一段；
     /// - 待抓 UID 多时按 [`FETCH_BATCH_SIZE`] 分批。
     async fn sync_folder(
@@ -2579,9 +3037,18 @@ impl SyncSession<'_> {
     ) -> Result<(), ReceiveError> {
         let account = self.account;
         let ctx = self.ctx;
-        ensure_selected(session, &mut self.selected, &target.name, self.capabilities.condstore)
-            .await?;
-        // UIDNEXT 只在刚 SELECT 完的那一刻可信：取走即作废，之后的同步回到 `N:*`。
+        let receive = self.receive;
+        let activity = Arc::clone(&self.activity);
+        ensure_selected(
+            session,
+            &mut self.selected,
+            &target.name,
+            self.capabilities.condstore,
+            &activity,
+            receive,
+        )
+        .await?;
+        // UIDNEXT 只在刚 SELECT 完的那一刻可信：取走即作废，之后的同步改走轻量 UID 探针。
         let (uid_validity, exists, fresh_uid_next) = match self.selected.as_mut() {
             Some(current) => (current.uid_validity, current.exists, current.uid_next.take()),
             None => (0, 0, None),
@@ -2644,6 +3111,8 @@ impl SyncSession<'_> {
                     start_uid,
                     0,
                     &mut highest,
+                    &activity,
+                    receive,
                 )
                 .await?;
             }
@@ -2651,8 +3120,9 @@ impl SyncSession<'_> {
                 uids,
                 highest: listed_highest,
                 notify_from,
+                shrink_memory,
             } => {
-                batched = !uids.is_empty();
+                batched = shrink_memory && !uids.is_empty();
                 let state = self.folder_mut(&target.name);
                 for chunk in uids.chunks(FETCH_BATCH_SIZE) {
                     let set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -2666,6 +3136,8 @@ impl SyncSession<'_> {
                         start_uid,
                         notify_from,
                         &mut highest,
+                        &activity,
+                        receive,
                     )
                     .await?;
                 }
@@ -2686,9 +3158,14 @@ impl SyncSession<'_> {
                     ctx,
                     &self.selected,
                     self.capabilities,
+                    &activity,
+                    receive,
                 )
                 .await
                 {
+                    if activity.is_poisoned() || receive.is_shutdown() {
+                        return Err(error);
+                    }
                     eprintln!(
                         "[maild/receive] 账户 {account}: 文件夹 {} 标记对账失败（继续）: {error}",
                         target.display_name
@@ -2720,7 +3197,7 @@ impl SyncSession<'_> {
         Ok(())
     }
 
-    /// 决定这一轮怎么抓正文（ADR-0041 决策 1）。
+    /// 决定这一轮怎么抓正文（ADR-0041 决策 1 + Phase 1'A P0-1）。
     async fn plan_fetch(
         &mut self,
         session: &mut async_imap::Session<Conn>,
@@ -2738,7 +3215,9 @@ impl SyncSession<'_> {
         let cold = start_uid <= 1;
         if cold && limit > 0 && exists as usize > limit {
             // 冷启动大信箱：先只要 UID（几个字节一条），绝不发 `UID FETCH 1:* BODY.PEEK[]`。
-            let mut uids = list_uids_for_cold_start(session, exists, limit).await?;
+            let mut uids =
+                list_uids_for_cold_start(session, exists, limit, &self.activity, self.receive)
+                    .await?;
             let total = uids.len().max(exists as usize);
             let highest = uids.last().copied().unwrap_or(0);
             let truncated = total > limit;
@@ -2764,34 +3243,65 @@ impl SyncSession<'_> {
                 uids,
                 highest,
                 notify_from,
+                shrink_memory: true,
+            });
+        }
+        // `uid_next` 未知（IDLE 唤醒 / 续期 / 本地写队列触发）：先发轻量 `UID FETCH {start}:* (UID)`
+        // 探针，仅对真正 `uid >= start_uid` 的新邮件拉正文，彻底消除 RFC 3501 `N:*` 重复下载最新整信。
+        if fresh_uid_next.is_none() {
+            let range = format!("{start_uid}:*");
+            let mut uids = fetch_uid_list(session, &range, &self.activity, self.receive).await?;
+            uids.retain(|uid| *uid >= start_uid);
+            uids.sort_unstable();
+            uids.dedup();
+            if uids.is_empty() {
+                return Ok(FetchPlan::Nothing);
+            }
+            let highest = uids.last().copied().unwrap_or(0);
+            let shrink_memory = uids.len() > FETCH_BATCH_SIZE;
+            return Ok(FetchPlan::Batches {
+                uids,
+                highest,
+                notify_from: 0,
+                shrink_memory,
             });
         }
         // 已知积压超过一批（长时间离线后重连）：先取 UID 清单再分批。
         let backlog = fresh_uid_next.map(|next| next.saturating_sub(start_uid) as usize);
         if backlog.is_some_and(|count| count > FETCH_BATCH_SIZE) {
-            let uids = list_uids_from(session, start_uid).await?;
+            let uids = list_uids_from(session, start_uid, &self.activity, self.receive).await?;
             let highest = uids.last().copied().unwrap_or(0);
             return Ok(FetchPlan::Batches {
                 uids,
                 highest,
                 notify_from: 0,
+                shrink_memory: true,
             });
         }
         Ok(FetchPlan::Stream)
     }
 
-    /// 在当前连接上按需拉取一封并回传结果（ADR-0041 决策 4）。不用 `?`：一次失败不该
-    /// 把收信连接带走，真正的连接故障会在下一次同步时暴露。
+    /// 在当前连接上按需拉取一封并回传结果（ADR-0041 决策 4）。
+    ///
+    /// 业务级失败不带走收信连接；但若命令超时导致会话帧状态未定义（`activity.is_poisoned()`），
+    /// 必须向上返回致命错误立即重建会话（P1-5）。
     async fn serve_fetch_by_uid(
         &mut self,
         session: &mut async_imap::Session<Conn>,
         targets: &[SyncTarget],
         request: FetchByUidRequest,
-    ) {
+    ) -> Result<(), ReceiveError> {
         let outcome = self
             .fetch_by_uid(session, targets, &request.folder, request.uid)
             .await;
         let _ = request.reply.send(outcome);
+        if self.activity.is_poisoned() {
+            return Err(ReceiveError::new(
+                AccountDetailCode::SyncFailed,
+                "按需拉取超时，重建 IMAP 会话",
+            ));
+        }
+        Ok(())
     }
 
     async fn fetch_by_uid(
@@ -2802,9 +3312,16 @@ impl SyncSession<'_> {
         uid: u32,
     ) -> Result<Option<MailMessage>, String> {
         // 按需拉取是 RPC，报错仍是协议 `error.message`（ADR-0048 L6 不涉及）。
-        ensure_selected(session, &mut self.selected, folder, self.capabilities.condstore)
-            .await
-            .map_err(|error| error.to_string())?;
+        ensure_selected(
+            session,
+            &mut self.selected,
+            folder,
+            self.capabilities.condstore,
+            &self.activity,
+            self.receive,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         let role = match targets.iter().find(|target| target.name == folder) {
             Some(target) => target.role,
             None => store_of(self.ctx)
@@ -2813,14 +3330,24 @@ impl SyncSession<'_> {
         };
         let guard = parse_guard_of(self.ctx);
         let now = now_unix();
+        let data_timeout = stage_timeouts().data_inactivity;
         let mut found: Option<(MailMessage, bool)> = None;
         {
-            let fetches = session
-                .uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-                .await
-                .map_err(|error| format!("按需拉取 FETCH 失败: {error}"))?;
+            let fetches = with_inactivity_timeout(
+                &self.activity,
+                self.receive,
+                data_timeout,
+                session.uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODY.PEEK[])"),
+            )
+            .await
+            .map_err(|_| "按需拉取 FETCH 超时".to_string())?
+            .map_err(|error| format!("按需拉取 FETCH 失败: {error}"))?;
             futures::pin_mut!(fetches);
-            while let Some(fetch) = fetches.next().await {
+            while let Some(fetch) =
+                with_inactivity_timeout(&self.activity, self.receive, data_timeout, fetches.next())
+                    .await
+                    .map_err(|_| "按需拉取 FETCH 流超时".to_string())?
+            {
                 let fetch = fetch.map_err(|error| format!("按需拉取 FETCH 流出错: {error}"))?;
                 // 服务器可能夹带别的 FETCH（例如并发的标记变化）；只认请求的那一封。
                 if fetch.uid != Some(uid) || found.is_some() {
@@ -2873,9 +3400,19 @@ async fn list_uids_for_cold_start(
     session: &mut async_imap::Session<Conn>,
     exists: u32,
     limit: usize,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<Vec<u32>, ReceiveError> {
     let from_seq = (exists as usize).saturating_sub(limit).saturating_add(1);
-    if let Ok(hits) = session.uid_search(format!("{from_seq}:*")).await {
+    let search_outcome = with_control_timeout(
+        activity,
+        receive,
+        stage_timeouts().control_command,
+        session.uid_search(format!("{from_seq}:*")),
+    )
+    .await
+    .map_err(fixed(AccountDetailCode::SyncFailed, "冷启动 UID SEARCH 超时"))?;
+    if let Ok(hits) = search_outcome {
         let mut uids: Vec<u32> = hits.into_iter().collect();
         if !uids.is_empty() {
             uids.sort_unstable();
@@ -2883,7 +3420,7 @@ async fn list_uids_for_cold_start(
             return Ok(uids);
         }
     }
-    let mut uids = fetch_uid_list(session, "1:*").await?;
+    let mut uids = fetch_uid_list(session, "1:*", activity, receive).await?;
     uids.sort_unstable();
     uids.dedup();
     Ok(uids)
@@ -2894,11 +3431,21 @@ async fn list_uids_for_cold_start(
 async fn list_uids_from(
     session: &mut async_imap::Session<Conn>,
     start_uid: u32,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<Vec<u32>, ReceiveError> {
     let range = format!("{start_uid}:*");
-    let mut uids: Vec<u32> = match session.uid_search(format!("UID {range}")).await {
+    let search_outcome = with_control_timeout(
+        activity,
+        receive,
+        stage_timeouts().control_command,
+        session.uid_search(format!("UID {range}")),
+    )
+    .await
+    .map_err(fixed(AccountDetailCode::SyncFailed, "增量 UID SEARCH 超时"))?;
+    let mut uids: Vec<u32> = match search_outcome {
         Ok(hits) if !hits.is_empty() => hits.into_iter().collect(),
-        _ => fetch_uid_list(session, &range).await?,
+        _ => fetch_uid_list(session, &range, activity, receive).await?,
     };
     uids.retain(|uid| *uid >= start_uid);
     uids.sort_unstable();
@@ -2910,14 +3457,20 @@ async fn list_uids_from(
 async fn fetch_uid_list(
     session: &mut async_imap::Session<Conn>,
     range: &str,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<Vec<u32>, ReceiveError> {
-    let fetches = session
-        .uid_fetch(range, "(UID)")
+    let timeout = stage_timeouts().control_command;
+    let fetches = with_inactivity_timeout(activity, receive, timeout, session.uid_fetch(range, "(UID)"))
         .await
+        .map_err(fixed(AccountDetailCode::SyncFailed, "UID 清单 FETCH 超时"))?
         .map_err(sync_stage("UID 清单 FETCH 失败"))?;
     futures::pin_mut!(fetches);
     let mut uids = Vec::new();
-    while let Some(fetch) = fetches.next().await {
+    while let Some(fetch) = with_inactivity_timeout(activity, receive, timeout, fetches.next())
+        .await
+        .map_err(fixed(AccountDetailCode::SyncFailed, "UID 清单 FETCH 流超时"))?
+    {
         let fetch = fetch.map_err(sync_stage("UID 清单 FETCH 流出错"))?;
         if let Some(uid) = fetch.uid {
             uids.push(uid);
@@ -2941,15 +3494,26 @@ async fn fetch_and_deliver(
     start_uid: u32,
     notify_from: u32,
     highest: &mut u32,
+    activity: &IoActivity,
+    receive: &Receive,
 ) -> Result<(), ReceiveError> {
-    let fetches = session
-        .uid_fetch(uid_set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-        .await
-        .map_err(sync_stage("UID FETCH 失败"))?;
+    let data_timeout = stage_timeouts().data_inactivity;
+    let fetches = with_inactivity_timeout(
+        activity,
+        receive,
+        data_timeout,
+        session.uid_fetch(uid_set, "(UID FLAGS INTERNALDATE BODY.PEEK[])"),
+    )
+    .await
+    .map_err(fixed(AccountDetailCode::SyncFailed, "UID FETCH 超时"))?
+    .map_err(sync_stage("UID FETCH 失败"))?;
     futures::pin_mut!(fetches);
     let guard = parse_guard_of(ctx);
     let now = now_unix();
-    while let Some(fetch) = fetches.next().await {
+    while let Some(fetch) = with_inactivity_timeout(activity, receive, data_timeout, fetches.next())
+        .await
+        .map_err(fixed(AccountDetailCode::SyncFailed, "FETCH 流超时"))?
+    {
         let fetch = fetch.map_err(sync_stage("FETCH 流出错"))?;
         let Some(uid) = fetch.uid else { continue };
         // RFC 3501 的 `N:*`：当 N 大于最大 UID 时服务器仍会返回最大 UID 那一条。
@@ -4143,6 +4707,483 @@ mod tests {
         );
         for ours in ["用户放弃", "flag 载荷无法解析", "文件夹记录已丢失", "SELECT Other 失败: x"] {
             assert_eq!(op_failure_server_text("INBOX", ours), None, "{ours}");
+        }
+    }
+
+    // —— Phase 1'A 门禁 2：IMAP 超时作废防错位、慢链路大邮件不活动超时、黑洞代理与停机优雅窗口 ——
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn store_timeout_invalidates_session_and_prevents_response_misalignment() {
+        let _short = ShortTimeouts::apply(|t| {
+            t.control_command = Duration::from_millis(250);
+            t.data_inactivity = Duration::from_millis(250);
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sessions = Arc::new(AtomicU64::new(0));
+        let conn2_tags = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let server_sessions = Arc::clone(&sessions);
+        let server_tags = Arc::clone(&conn2_tags);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let session_num = server_sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                let tags = Arc::clone(&server_tags);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(r).lines();
+                    if w.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut idling = false;
+                    let mut idle_tag = String::new();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let trimmed = line.trim_end_matches('\r');
+                        if idling && trimmed.trim() == "DONE" {
+                            idling = false;
+                            let _ = w.write_all(format!("{idle_tag} OK IDLE done\r\n").as_bytes()).await;
+                            continue;
+                        }
+                        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                        let (Some(tag), Some(cmd)) = (parts.first(), parts.get(1)) else {
+                            continue;
+                        };
+                        let tag = tag.to_string();
+                        let upper = cmd.to_ascii_uppercase();
+                        if session_num >= 2 {
+                            tags.lock().unwrap().push(format!("{tag}:{upper}"));
+                        }
+                        match upper.as_str() {
+                            "CAPABILITY" => {
+                                let _ = w
+                                    .write_all(
+                                        format!(
+                                            "* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY\r\n"
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                            }
+                            "LOGIN" => {
+                                let _ = w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                            }
+                            "LIST" => {
+                                let _ = w
+                                    .write_all(
+                                        format!(
+                                            "* LIST () \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n"
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                            }
+                            "SELECT" => {
+                                let _ = w
+                                    .write_all(
+                                        format!(
+                                            "* FLAGS (\\Seen \\Flagged)\r\n* 1 EXISTS\r\n* OK [UIDVALIDITY 1] v\r\n* OK [UIDNEXT 2] n\r\n{tag} OK [READ-WRITE] SELECT\r\n"
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                            }
+                            "IDLE" => {
+                                idling = true;
+                                idle_tag = tag;
+                                let _ = w.write_all(b"+ idling\r\n").await;
+                            }
+                            "UID" if parts.get(2).map(|s| s.to_ascii_uppercase()).as_deref() == Some("FETCH") => {
+                                let raw = b"From: a@example.test\r\nSubject: test\r\n\r\nhi";
+                                let items = parts.get(4..).map(|r| r.join(" ")).unwrap_or_default();
+                                if items.to_ascii_uppercase().contains("BODY") {
+                                    let _ = w
+                                        .write_all(
+                                            format!(
+                                                "* 1 FETCH (UID 1 FLAGS () BODY[] {{{}}}\r\n",
+                                                raw.len()
+                                            )
+                                            .as_bytes(),
+                                        )
+                                        .await;
+                                    let _ = w.write_all(raw).await;
+                                    let _ = w.write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes()).await;
+                                } else {
+                                    let _ = w
+                                        .write_all(
+                                            format!(
+                                                "* 1 FETCH (UID 1 FLAGS ())\r\n{tag} OK FETCH\r\n"
+                                            )
+                                            .as_bytes(),
+                                        )
+                                        .await;
+                                }
+                            }
+                            "UID" if parts.get(2).map(|s| s.to_ascii_uppercase()).as_deref() == Some("STORE") => {
+                                if session_num == 1 {
+                                    // 延迟超过 control_command(250ms)，随后发送迟到响应验证会话已被作废而非错位读入。
+                                    tokio::time::sleep(Duration::from_millis(600)).await;
+                                    let _ = w.write_all(format!("{tag} OK STALE STORE\r\n").as_bytes()).await;
+                                } else {
+                                    let _ = w.write_all(format!("{tag} OK STORE\r\n").as_bytes()).await;
+                                }
+                            }
+                            "LOGOUT" => {
+                                let _ = w.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                                break;
+                            }
+                            _ => {
+                                let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        ctx.provide::<Store>(Arc::clone(&store));
+        let cfg = ReceiveConfig {
+            account: "acc".into(),
+            server: "127.0.0.1".into(),
+            port,
+            username: "u".into(),
+            password: "p".into(),
+            reconnect_secs: 1,
+            idle: true,
+            tls: "none".into(),
+            ..ReceiveConfig::default()
+        };
+        let receive = Receive::new("acc");
+        let task = tokio::spawn(run_loop(
+            cfg,
+            ctx.clone(),
+            receive.clone(),
+            None,
+            CredentialSource::Inline,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), receive.wait_online())
+            .await
+            .expect("首次上线");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while store.folder_by_name("acc", "INBOX").unwrap().is_none() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // 入队本地 Flag op：会话 1 上 STORE 超时 → 立即作废会话 1，op 进入 unknown 并由 Flag 重试机制在会话 2 干净执行。
+        let msg = MailMessage {
+            account: "acc".into(),
+            folder: "INBOX".into(),
+            uid: "1".into(),
+            ..MailMessage::default()
+        };
+        store.insert_message(&msg).unwrap();
+        let receipt = store
+            .queue_flag_receipt(
+                "acc",
+                "INBOX",
+                &["1".to_string()],
+                crate::pending::MessageFlag::Seen,
+                true,
+                now_unix(),
+            )
+            .unwrap();
+        assert_eq!(receipt.queued_uids.len(), 1);
+        receive.wake_writes();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let s = sessions.load(Ordering::SeqCst);
+            let pending_ops = store.list_pending_ops(Some("acc"), true, 50).unwrap();
+            let op_done = pending_ops.is_empty();
+            if s >= 2 && op_done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "会话未在超时后重建并完成后续 op: sessions={s}, pending={pending_ops:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(sessions.load(Ordering::SeqCst) >= 2, "超时后必须作废旧会话并建立新连接");
+        assert!(
+            conn2_tags.lock().unwrap().iter().any(|entry| entry.ends_with(":UID")),
+            "重建会话 2 上应正常执行后续 UID STORE 且无 tagged 响应错位: {:?}",
+            *conn2_tags.lock().unwrap()
+        );
+
+        receive.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_throttled_stream_completes_multi_mb_fetch_without_inactivity_timeout() {
+        // 不活动超时设为 350ms，但总传输耗时 ~1000ms（约 3 倍于不活动超时），验证活跃流式传输绝不被误杀。
+        let _short = ShortTimeouts::apply(|t| {
+            t.data_inactivity = Duration::from_millis(350);
+            t.control_command = Duration::from_secs(5);
+        });
+
+        let payload_len = 2 * 1024 * 1024; // 2 MiB
+        let mut raw = b"From: big@example.test\r\nSubject: throttled-multi-mb\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'A', payload_len));
+        let raw = Arc::new(raw);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sessions = Arc::new(AtomicU64::new(0));
+        let server_sessions = Arc::clone(&sessions);
+        let server_raw = Arc::clone(&raw);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                server_sessions.fetch_add(1, Ordering::SeqCst);
+                let raw = Arc::clone(&server_raw);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(r).lines();
+                    if w.write_all(b"* OK ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut idling = false;
+                    let mut idle_tag = String::new();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let trimmed = line.trim_end_matches('\r');
+                        if idling && trimmed.trim() == "DONE" {
+                            idling = false;
+                            let _ = w.write_all(format!("{idle_tag} OK IDLE\r\n").as_bytes()).await;
+                            continue;
+                        }
+                        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                        let (Some(tag), Some(cmd)) = (parts.first(), parts.get(1)) else {
+                            continue;
+                        };
+                        let tag = tag.to_string();
+                        match cmd.to_ascii_uppercase().as_str() {
+                            "CAPABILITY" => {
+                                let _ = w.write_all(format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK\r\n").as_bytes()).await;
+                            }
+                            "LOGIN" => {
+                                let _ = w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                            }
+                            "LIST" => {
+                                let _ = w.write_all(format!("* LIST () \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes()).await;
+                            }
+                            "SELECT" => {
+                                let _ = w.write_all(format!("* FLAGS (\\Seen)\r\n* 1 EXISTS\r\n* OK [UIDVALIDITY 1] v\r\n* OK [UIDNEXT 2] n\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes()).await;
+                            }
+                            "IDLE" => {
+                                idling = true;
+                                idle_tag = tag;
+                                let _ = w.write_all(b"+ idling\r\n").await;
+                            }
+                            "UID" if parts.get(2).map(|s| s.to_ascii_uppercase()).as_deref() == Some("FETCH") => {
+                                let items = parts.get(4..).map(|r| r.join(" ")).unwrap_or_default();
+                                if items.to_ascii_uppercase().contains("BODY") {
+                                    let _ = w
+                                        .write_all(
+                                            format!(
+                                                "* 1 FETCH (UID 1 FLAGS () BODY[] {{{}}}\r\n",
+                                                raw.len()
+                                            )
+                                            .as_bytes(),
+                                        )
+                                        .await;
+                                    // 32 次 × 64 KiB，每次间隔 30ms ≈ 960ms（> 2.5× data_inactivity），持续有字节流。
+                                    for chunk in raw.chunks(64 * 1024) {
+                                        if w.write_all(chunk).await.is_err() {
+                                            return;
+                                        }
+                                        let _ = w.flush().await;
+                                        tokio::time::sleep(Duration::from_millis(30)).await;
+                                    }
+                                    let _ = w.write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes()).await;
+                                } else {
+                                    let _ = w.write_all(format!("* 1 FETCH (UID 1 FLAGS ())\r\n{tag} OK FETCH\r\n").as_bytes()).await;
+                                }
+                            }
+                            "LOGOUT" => {
+                                let _ = w.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                                break;
+                            }
+                            _ => {
+                                let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        ctx.provide::<Store>(Arc::clone(&store));
+        let received = Arc::new(Mutex::new(Vec::<MailMessage>::new()));
+        let rec_clone = Arc::clone(&received);
+        let _listener = ctx.on_emit::<MailFiltered>(move |msg| {
+            rec_clone.lock().unwrap().push(msg);
+        });
+        let cfg = ReceiveConfig {
+            account: "slow".into(),
+            server: "127.0.0.1".into(),
+            port,
+            username: "u".into(),
+            password: "p".into(),
+            idle: true,
+            tls: "none".into(),
+            ..ReceiveConfig::default()
+        };
+        let receive = Receive::new("slow");
+        let start = tokio::time::Instant::now();
+        let task = tokio::spawn(run_loop(
+            cfg,
+            ctx,
+            receive.clone(),
+            None,
+            CredentialSource::Inline,
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while received.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "限速大邮件应在不活动超时下完整送达");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            start.elapsed() >= Duration::from_millis(700),
+            "传输应真实跨越多个不活动窗口: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(sessions.load(Ordering::SeqCst), 1, "单连接完成慢速大邮件，绝不触发重连");
+        assert_eq!(received.lock().unwrap()[0].subject, "throttled-multi-mb");
+
+        receive.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blackhole_proxy_aborts_within_inactivity_timeout_and_respects_shutdown_grace() {
+        // 1) 黑洞代理在 FETCH 正文中途停流：必须在 data_inactivity(300ms) 内中止并递增超时计数。
+        {
+            let _short = ShortTimeouts::apply(|t| {
+                t.data_inactivity = Duration::from_millis(300);
+                t.control_command = Duration::from_secs(5);
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server_task = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                let (r, mut w) = stream.into_split();
+                let mut lines = tokio::io::BufReader::new(r).lines();
+                let _ = w.write_all(b"* OK ready\r\n").await;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    let (Some(tag), Some(cmd)) = (parts.first(), parts.get(1)) else { continue };
+                    match cmd.to_ascii_uppercase().as_str() {
+                        "CAPABILITY" => {
+                            let _ = w.write_all(format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK\r\n").as_bytes()).await;
+                        }
+                        "LOGIN" => {
+                            let _ = w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                        }
+                        "SELECT" => {
+                            let _ = w.write_all(format!("* FLAGS (\\Seen)\r\n* 1 EXISTS\r\n* OK [UIDVALIDITY 1] v\r\n* OK [UIDNEXT 2] n\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes()).await;
+                        }
+                        "UID" => {
+                            // 宣告 10000 字节但只发 16 字节随后黑洞静默。
+                            let _ = w.write_all(b"* 1 FETCH (UID 1 FLAGS () BODY[] {10000}\r\nSubject: stall\r\n").await;
+                            let _ = w.flush().await;
+                            std::future::pending::<()>().await;
+                        }
+                        _ => {
+                            let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                }
+            });
+
+            let before = crate::diag_log::health().imap_timeouts.load(Ordering::Relaxed);
+            let started = tokio::time::Instant::now();
+            let err = serve_once(&config(port, "none"), b"p").await;
+            let elapsed = started.elapsed();
+            assert_eq!(err.code(), AccountDetailCode::SyncFailed);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "黑洞流应在 300ms 不活动超时后迅速中止，实际 {elapsed:?}"
+            );
+            assert!(
+                crate::diag_log::health().imap_timeouts.load(Ordering::Relaxed) > before,
+                "黑洞超时应记录 imap_timeouts 健康计数"
+            );
+            server_task.abort();
+        }
+
+        // 2) 长不活动超时（30s）下遇到黑洞流时收到 shutdown_rx：须在 ~2s 优雅窗口后立即干净退出。
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let in_fetch = Arc::new(tokio::sync::Notify::new());
+            let in_fetch_srv = Arc::clone(&in_fetch);
+            let server_task = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                let (r, mut w) = stream.into_split();
+                let mut lines = tokio::io::BufReader::new(r).lines();
+                let _ = w.write_all(b"* OK ready\r\n").await;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    let (Some(tag), Some(cmd)) = (parts.first(), parts.get(1)) else { continue };
+                    match cmd.to_ascii_uppercase().as_str() {
+                        "CAPABILITY" => {
+                            let _ = w.write_all(format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK\r\n").as_bytes()).await;
+                        }
+                        "LOGIN" => {
+                            let _ = w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                        }
+                        "SELECT" => {
+                            let _ = w.write_all(format!("* FLAGS (\\Seen)\r\n* 1 EXISTS\r\n* OK [UIDVALIDITY 1] v\r\n* OK [UIDNEXT 2] n\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes()).await;
+                        }
+                        "UID" => {
+                            let _ = w.write_all(b"* 1 FETCH (UID 1 FLAGS () BODY[] {10000}\r\nSubject: blackhole\r\n").await;
+                            let _ = w.flush().await;
+                            in_fetch_srv.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        _ => {
+                            let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                }
+            });
+
+            let ctx = Context::new();
+            let receive = Receive::new("bh");
+            let task = tokio::spawn(run_loop(
+                config(port, "none"),
+                ctx,
+                receive.clone(),
+                None,
+                CredentialSource::Inline,
+            ));
+            tokio::time::timeout(Duration::from_secs(5), in_fetch.notified())
+                .await
+                .expect("进入黑洞 FETCH");
+            let shutdown_at = tokio::time::Instant::now();
+            receive.shutdown();
+            tokio::time::timeout(Duration::from_secs(4), task)
+                .await
+                .expect("shutdown_rx 必须在 ~2-3s 内中止黑洞流")
+                .unwrap();
+            let elapsed = shutdown_at.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(1800) && elapsed <= Duration::from_secs(3),
+                "应提供 ~2s 优雅窗口后中止，实际 {elapsed:?}"
+            );
+            server_task.abort();
         }
     }
 }

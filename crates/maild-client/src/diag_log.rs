@@ -26,6 +26,7 @@ pub struct HealthCounters {
     pub data_push_dropped: AtomicU64,
     pub poison_pills_quarantined: AtomicU64,
     pub mime_depth_degraded: AtomicU64,
+    pub imap_timeouts: AtomicU64,
 }
 
 impl HealthCounters {
@@ -34,6 +35,7 @@ impl HealthCounters {
             data_push_dropped: AtomicU64::new(0),
             poison_pills_quarantined: AtomicU64::new(0),
             mime_depth_degraded: AtomicU64::new(0),
+            imap_timeouts: AtomicU64::new(0),
         }
     }
 
@@ -49,6 +51,10 @@ impl HealthCounters {
 
     pub fn record_mime_depth_degraded(&self) -> u64 {
         self.mime_depth_degraded.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn record_imap_timeout(&self) -> u64 {
+        self.imap_timeouts.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
 

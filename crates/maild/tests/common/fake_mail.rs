@@ -119,6 +119,20 @@ struct State {
     smtp_credentials: Option<(String, String)>,
     /// 每次 SMTP AUTH 的 (机制, 是否成功)，断言协商结果用。
     smtp_auth_log: Mutex<Vec<(String, bool)>>,
+    /// 统计经 `UID FETCH ... BODY.PEEK[]` 传输的正文字节数（Phase 1'A P0-1 门禁）。
+    body_bytes_transferred: AtomicU64,
+    /// 统计收到的 `CAPABILITY` 命令次数（Phase 1'A 握手去重门禁）。
+    capability_commands: AtomicUsize,
+    /// 每次 `SELECT` / `EXAMINE` 的 mailbox 名记录（Phase 1'A 消除双 SELECT INBOX 门禁）。
+    select_log: Mutex<Vec<String>>,
+    /// 下一次 `UID STORE` 期间向 INBOX 注入的新邮件并在 tagged OK 前附带 `* N EXISTS`。
+    inject_mail_during_next_store: Mutex<Option<Vec<u8>>>,
+    /// 下一次 `UID FETCH` 期间先注入的未请求响应条数（>100 条测试 bounded(100) 不死锁）。
+    unsolicited_burst_on_next_fetch: AtomicUsize,
+    /// SMTP DATA 接收完毕后响应 `250 OK` 前的模拟上行延迟（毫秒）。
+    smtp_data_delay_ms: AtomicU64,
+    /// IMAP `UID SEARCH` 处理前的模拟慢搜索延迟（毫秒）。
+    search_delay_ms: AtomicU64,
 }
 
 #[allow(dead_code)] // 仅文件夹刷新测试使用异常回复。
@@ -346,12 +360,14 @@ impl State {
             return;
         }
         let mut extra = self.extra.lock().unwrap();
-        let entry = extra.entry(mailbox.to_string()).or_insert_with(|| MailboxState {
-            attributes: String::new(),
-            uid_validity: 1,
-            next_uid: 1,
-            messages: Vec::new(),
-        });
+        let entry = extra
+            .entry(mailbox.to_string())
+            .or_insert_with(|| MailboxState {
+                attributes: String::new(),
+                uid_validity: 1,
+                next_uid: 1,
+                messages: Vec::new(),
+            });
         let uid = entry.next_uid;
         entry.next_uid += 1;
         entry.messages.push(RawMessage {
@@ -364,7 +380,10 @@ impl State {
 
     fn remove(&self, mailbox: &str, uid: u64) {
         if Self::is_inbox(mailbox) {
-            self.messages.lock().unwrap().retain(|message| message.uid != uid);
+            self.messages
+                .lock()
+                .unwrap()
+                .retain(|message| message.uid != uid);
             return;
         }
         if let Some(entry) = self.extra.lock().unwrap().get_mut(mailbox) {
@@ -459,17 +478,17 @@ impl FakeMail {
     pub async fn start_imap_implicit_and_smtp_starttls_with_login(
         password: &str,
     ) -> io::Result<FakeMail> {
-        Self::start_with_options(Some(ImapTlsMode::Implicit), true, Some(password.to_string()))
-            .await
+        Self::start_with_options(
+            Some(ImapTlsMode::Implicit),
+            true,
+            Some(password.to_string()),
+        )
+        .await
     }
 
     /// 服务端侧撤销/更换密码（模拟用户在 provider 处改密）。
     pub fn rotate_imap_password(&self, new_password: &str) {
-        *self
-            .state
-            .imap_password
-            .lock()
-            .unwrap() = Some(new_password.to_string());
+        *self.state.imap_password.lock().unwrap() = Some(new_password.to_string());
     }
 
     async fn start_with_options(
@@ -508,6 +527,13 @@ impl FakeMail {
             smtp_auth,
             smtp_credentials,
             smtp_auth_log: Mutex::new(Vec::new()),
+            body_bytes_transferred: AtomicU64::new(0),
+            capability_commands: AtomicUsize::new(0),
+            select_log: Mutex::new(Vec::new()),
+            inject_mail_during_next_store: Mutex::new(None),
+            unsolicited_burst_on_next_fetch: AtomicUsize::new(0),
+            smtp_data_delay_ms: AtomicU64::new(0),
+            search_delay_ms: AtomicU64::new(0),
         });
         let acceptor = if imap_tls.is_some() || smtp_tls != SmtpTlsMode::Plain {
             Some(Arc::new(make_tls_acceptor()?))
@@ -632,12 +658,14 @@ impl FakeMail {
             return;
         }
         let mut extra = self.state.extra.lock().unwrap();
-        let entry = extra.entry(mailbox.to_string()).or_insert_with(|| MailboxState {
-            attributes: String::new(),
-            uid_validity: 1,
-            next_uid: 1,
-            messages: Vec::new(),
-        });
+        let entry = extra
+            .entry(mailbox.to_string())
+            .or_insert_with(|| MailboxState {
+                attributes: String::new(),
+                uid_validity: 1,
+                next_uid: 1,
+                messages: Vec::new(),
+            });
         let uid = entry.next_uid;
         entry.next_uid += 1;
         entry.messages.push(RawMessage {
@@ -651,7 +679,9 @@ impl FakeMail {
     /// 翻转某个 mailbox 的 `UIDVALIDITY`（模拟服务器侧 UID 空间重编号）。
     pub fn set_uid_validity(&self, mailbox: &str, value: u64) {
         if State::is_inbox(mailbox) {
-            self.state.inbox_uid_validity.store(value, Ordering::Relaxed);
+            self.state
+                .inbox_uid_validity
+                .store(value, Ordering::Relaxed);
             return;
         }
         if let Some(entry) = self.state.extra.lock().unwrap().get_mut(mailbox) {
@@ -689,6 +719,50 @@ impl FakeMail {
 
     pub fn imap_connections(&self) -> usize {
         self.state.imap_sessions.load(Ordering::Relaxed)
+    }
+
+    pub fn body_bytes_transferred(&self) -> u64 {
+        self.state.body_bytes_transferred.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_body_bytes_transferred(&self) {
+        self.state
+            .body_bytes_transferred
+            .store(0, Ordering::Relaxed);
+    }
+
+    pub fn capability_commands(&self) -> usize {
+        self.state.capability_commands.load(Ordering::Relaxed)
+    }
+
+    pub fn select_log(&self) -> Vec<String> {
+        self.state.select_log.lock().unwrap().clone()
+    }
+
+    /// 在下一次 `UID STORE` 命令处理期间向 INBOX 投递一封新邮件并立刻推送 `* N EXISTS`。
+    pub fn inject_mail_during_next_store(&self, raw: Vec<u8>) {
+        *self.state.inject_mail_during_next_store.lock().unwrap() = Some(raw);
+    }
+
+    /// 在下一次 `UID FETCH` 命令处理期间先注入 `count` 条未请求响应。
+    pub fn inject_unsolicited_burst_on_next_fetch(&self, count: usize) {
+        self.state
+            .unsolicited_burst_on_next_fetch
+            .store(count, Ordering::Relaxed);
+    }
+
+    /// 模拟慢 SMTP 上行：在 `DATA` 结束后延迟回 `250 OK`。
+    pub fn set_smtp_data_delay(&self, delay: std::time::Duration) {
+        self.state
+            .smtp_data_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// 模拟慢 IMAP `UID SEARCH` 延迟。
+    pub fn set_search_delay(&self, delay: std::time::Duration) {
+        self.state
+            .search_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
     }
 }
 
@@ -870,9 +944,7 @@ where
             && state.smtp_credentials.is_some()
             && !authenticated
         {
-            let _ = w
-                .write_all(b"530 5.7.0 Authentication required\r\n")
-                .await;
+            let _ = w.write_all(b"530 5.7.0 Authentication required\r\n").await;
         } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
             let _ = w.write_all(b"250 OK\r\n").await;
         } else if upper.starts_with("DATA") {
@@ -895,6 +967,10 @@ where
             if raw.is_empty() {
                 let _ = w.write_all(b"554 no data\r\n").await;
             } else {
+                let delay_ms = state.smtp_data_delay_ms.load(Ordering::Relaxed);
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
                 state.deliver(raw);
                 let _ = w.write_all(b"250 OK queued\r\n").await;
             }
@@ -1070,10 +1146,9 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
 
                 match cmd.as_str() {
                     "CAPABILITY" => {
+                        state.capability_commands.fetch_add(1, Ordering::Relaxed);
                         let advertised = state.capabilities.lock().unwrap().clone();
-                        out.extend_from_slice(
-                            format!("* CAPABILITY {advertised}\r\n").as_bytes(),
-                        );
+                        out.extend_from_slice(format!("* CAPABILITY {advertised}\r\n").as_bytes());
                         out.extend_from_slice(
                             format!("{tag} OK CAPABILITY completed\r\n").as_bytes(),
                         );
@@ -1111,6 +1186,7 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             .get(2)
                             .map(|value| value.trim_matches('"').to_string())
                             .unwrap_or_else(|| "INBOX".to_string());
+                        state.select_log.lock().unwrap().push(selected.clone());
                         let n = state.mailbox_count(&selected);
                         out.extend_from_slice(b"* FLAGS (\\Seen \\Flagged \\Answered)\r\n");
                         out.extend_from_slice(format!("* {n} EXISTS\r\n").as_bytes());
@@ -1173,8 +1249,19 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                         if parts.get(2).map(|s| s.to_ascii_uppercase()).as_deref()
                             == Some("SEARCH") =>
                     {
-                        state.command_log.lock().unwrap().push(line.trim().to_string());
-                        let query = parts.get(3..).map(|rest| rest.join(" ")).unwrap_or_default();
+                        state
+                            .command_log
+                            .lock()
+                            .unwrap()
+                            .push(line.trim().to_string());
+                        let delay_ms = state.search_delay_ms.load(Ordering::Relaxed);
+                        if delay_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        }
+                        let query = parts
+                            .get(3..)
+                            .map(|rest| rest.join(" "))
+                            .unwrap_or_default();
                         let needle = query
                             .split('"')
                             .nth(1)
@@ -1197,9 +1284,7 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             format!("* SEARCH {}\r\n", hits.join(" "))
                         };
                         out.extend_from_slice(listed.as_bytes());
-                        out.extend_from_slice(
-                            format!("{tag} OK SEARCH completed\r\n").as_bytes(),
-                        );
+                        out.extend_from_slice(format!("{tag} OK SEARCH completed\r\n").as_bytes());
                     }
                     "UID"
                         if parts.get(2).map(|s| s.to_ascii_uppercase()).as_deref()
@@ -1207,7 +1292,10 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                     {
                         state.imap_fetches.fetch_add(1, Ordering::Relaxed);
                         let range = parts.get(3).copied().unwrap_or("1:*").to_string();
-                        let items = parts.get(4..).map(|rest| rest.join(" ")).unwrap_or_default();
+                        let items = parts
+                            .get(4..)
+                            .map(|rest| rest.join(" "))
+                            .unwrap_or_default();
                         let upper_items = items.to_ascii_uppercase();
                         // 标记对账只要 FLAGS，不带正文——与增量抓取区分开。
                         let bodyless = !upper_items.contains("BODY");
@@ -1234,6 +1322,18 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             .unwrap_or(1);
                         let all = state.mailbox_snapshot(&selected);
                         let highest = all.iter().map(|(uid, _, _, _)| *uid).max();
+                        let burst = state
+                            .unsolicited_burst_on_next_fetch
+                            .swap(0, Ordering::Relaxed);
+                        if burst > 0 {
+                            let n = state.mailbox_count(&selected).max(1);
+                            for i in 0..burst {
+                                out.extend_from_slice(
+                                    format!("* {n} EXISTS\r\n* OK [ALERT] burst-{i}\r\n")
+                                        .as_bytes(),
+                                );
+                            }
+                        }
                         let mut emitted = 0usize;
                         for (i, (uid, flags, internal_date, raw)) in all.iter().enumerate() {
                             match &explicit {
@@ -1242,7 +1342,8 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                 _ => {}
                             }
                             let seq = i + 1;
-                            let internal_attr = match (want_internal_date, internal_date.as_deref()) {
+                            let internal_attr = match (want_internal_date, internal_date.as_deref())
+                            {
                                 (true, Some(dt)) => format!(" INTERNALDATE \"{dt}\""),
                                 _ => String::new(),
                             };
@@ -1274,6 +1375,9 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                 continue;
                             }
                             let len = raw.len();
+                            state
+                                .body_bytes_transferred
+                                .fetch_add(len as u64, Ordering::Relaxed);
                             out.extend_from_slice(
                                 format!(
                                     "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[] {{{len}}}\r\n"
@@ -1284,8 +1388,13 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             out.extend_from_slice(b")\r\n");
                             emitted += 1;
                         }
-                        // 对账用的全量请求即使空集也如实返回空——存在性对账依赖这一点。
-                        if emitted == 0 && !bodyless && !header_only && explicit.is_none() {
+                        // RFC 3501 §6.4.8：`N:*` 在 N 大于最大 UID 时仍返回最大 UID 那一条。
+                        // 对账用的全量 `1:*` 空集如实返回空；`start > 1` 无论是否带 BODY 均如实返回最大 UID。
+                        if emitted == 0
+                            && !header_only
+                            && explicit.is_none()
+                            && (!bodyless || start > 1)
+                        {
                             if let Some(highest) = highest {
                                 let (index, (uid, flags, internal_date, raw)) = all
                                     .iter()
@@ -1293,30 +1402,50 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                     .find(|(_, (uid, _, _, _))| *uid == highest)
                                     .expect("最大 UID 必在快照内");
                                 let seq = index + 1;
-                                let len = raw.len();
-                                let internal_attr = match (want_internal_date, internal_date.as_deref()) {
-                                    (true, Some(dt)) => format!(" INTERNALDATE \"{dt}\""),
-                                    _ => String::new(),
-                                };
-                                out.extend_from_slice(
-                                    format!(
-                                        "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[] {{{len}}}\r\n"
-                                    )
-                                    .as_bytes(),
-                                );
-                                out.extend_from_slice(raw);
-                                out.extend_from_slice(b")\r\n");
+                                let internal_attr =
+                                    match (want_internal_date, internal_date.as_deref()) {
+                                        (true, Some(dt)) => format!(" INTERNALDATE \"{dt}\""),
+                                        _ => String::new(),
+                                    };
+                                if bodyless {
+                                    out.extend_from_slice(
+                                        format!(
+                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr})\r\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                } else {
+                                    let len = raw.len();
+                                    state
+                                        .body_bytes_transferred
+                                        .fetch_add(len as u64, Ordering::Relaxed);
+                                    out.extend_from_slice(
+                                        format!(
+                                            "* {seq} FETCH (UID {uid} FLAGS ({flags}){internal_attr} BODY[] {{{len}}}\r\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                    out.extend_from_slice(raw);
+                                    out.extend_from_slice(b")\r\n");
+                                }
                             }
                         }
                         out.extend_from_slice(format!("{tag} OK FETCH completed\r\n").as_bytes());
                     }
                     "UID"
                         if matches!(
-                            parts.get(2).map(|value| value.to_ascii_uppercase()).as_deref(),
+                            parts
+                                .get(2)
+                                .map(|value| value.to_ascii_uppercase())
+                                .as_deref(),
                             Some("STORE") | Some("COPY") | Some("MOVE") | Some("EXPUNGE")
                         ) =>
                     {
-                        state.command_log.lock().unwrap().push(line.trim().to_string());
+                        state
+                            .command_log
+                            .lock()
+                            .unwrap()
+                            .push(line.trim().to_string());
                         let sub = parts[2].to_ascii_uppercase();
                         let uid: u64 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
                         match sub.as_str() {
@@ -1331,6 +1460,12 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                                     .to_string();
                                 if !flag.is_empty() {
                                     state.set_flag(&selected, uid, &flag, on);
+                                }
+                                if let Some(injected) =
+                                    state.inject_mail_during_next_store.lock().unwrap().take()
+                                {
+                                    let n = state.deliver(injected);
+                                    out.extend_from_slice(format!("* {n} EXISTS\r\n").as_bytes());
                                 }
                                 out.extend_from_slice(
                                     format!("{tag} OK STORE completed\r\n").as_bytes(),
@@ -1371,13 +1506,12 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             }
                             _ => {
                                 // UID EXPUNGE：只清掉指定 uid 且带 \\Deleted 的那条。
-                                let deleted = state
-                                    .mailbox_snapshot(&selected)
-                                    .into_iter()
-                                    .any(|(existing, flags, _, _)| {
+                                let deleted = state.mailbox_snapshot(&selected).into_iter().any(
+                                    |(existing, flags, _, _)| {
                                         existing == uid
                                             && flags.to_ascii_lowercase().contains("deleted")
-                                    });
+                                    },
+                                );
                                 if deleted {
                                     state.remove(&selected, uid);
                                 }
@@ -1389,7 +1523,11 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                     }
                     "APPEND" => {
                         // RFC 3501：`APPEND <mailbox> [flags] {N}` → `+` 续行 → N 字节字面量。
-                        state.command_log.lock().unwrap().push(line.trim().to_string());
+                        state
+                            .command_log
+                            .lock()
+                            .unwrap()
+                            .push(line.trim().to_string());
                         let target = parts
                             .get(2)
                             .map(|value| value.trim_matches('"').to_string())
@@ -1397,7 +1535,10 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                         let literal: usize = parts
                             .last()
                             .and_then(|value| {
-                                value.trim_matches(|c| c == '{' || c == '}' || c == '+').parse().ok()
+                                value
+                                    .trim_matches(|c| c == '{' || c == '}' || c == '+')
+                                    .parse()
+                                    .ok()
                             })
                             .unwrap_or(0);
                         if w.write_all(b"+ Ready for literal data\r\n").await.is_err() {
@@ -1414,9 +1555,7 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                         }
                         raw.truncate(literal);
                         state.append(&target, "", Some(now_imap_internal_date()), raw);
-                        out.extend_from_slice(
-                            format!("{tag} OK APPEND completed\r\n").as_bytes(),
-                        );
+                        out.extend_from_slice(format!("{tag} OK APPEND completed\r\n").as_bytes());
                     }
                     "LOGOUT" => {
                         out.extend_from_slice(b"* BYE logging out\r\n");

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use maild_client::{
@@ -29,6 +30,10 @@ const MAX_LOCALE_TAGS: usize = 32;
 const MAX_LOCALE_TAG_BYTES: usize = 64;
 /// 快照一次发出的请求数：status、listAccounts、listMessageSummaries、getLocalePreference。
 const SNAPSHOT_REQUESTS: usize = 4;
+
+#[cfg(test)]
+static TEST_DEADLINE_WAKEUPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 type RefreshWaiter = oneshot::Sender<Result<(), ClientError>>;
 
@@ -333,11 +338,15 @@ impl Actor {
                 synchronized,
             };
         }
-        let tick_period = self.options.request_timeout.min(Duration::from_millis(100));
-        let mut deadline_tick = tokio::time::interval(tick_period);
-
+        // 仅在 `pending` 非空时动态挂接 `sleep_until(min_deadline)`，空闲期间彻底消除 10 Hz 定时唤醒（Phase 1'A）。
         loop {
             let mut shutdown = self.shutdown.clone();
+            let next_deadline = pending.values().map(|request| request.deadline).min();
+            let deadline_sleep = async {
+                if let Some(deadline) = next_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            };
             tokio::select! {
                 biased;
                 _ = wait_for_shutdown(&mut shutdown) => {
@@ -463,10 +472,13 @@ impl Actor {
                         }
                     }
                 }
-                _ = deadline_tick.tick() => {
+                _ = deadline_sleep, if next_deadline.is_some() => {
+                    #[cfg(test)]
+                    TEST_DEADLINE_WAKEUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let now = Instant::now();
                     let timed_out = pending
                         .iter()
-                        .filter_map(|(id, request)| (request.deadline <= Instant::now()).then_some(*id))
+                        .filter_map(|(id, request)| (request.deadline <= now).then_some(*id))
                         .collect::<Vec<_>>();
                     for id in timed_out {
                         if let Some(request) = pending.remove(&id) {
@@ -3188,5 +3200,112 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_ipc_actor_incurs_zero_timer_wakeups_and_fires_pending_deadlines_promptly() {
+        let client = RpcClient::new(Endpoint::Http {
+            url: "http://127.0.0.1:7394/rpc".into(),
+            token: "t".repeat(32),
+        })
+        .unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (state_tx, mut state_rx) = watch::channel(ViewState::new(TransportKind::Unix));
+        let (event_tx, _events) = broadcast::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut options = test_options();
+        options.request_timeout = Duration::from_millis(150);
+        let mut actor = Actor {
+            client: Arc::new(client),
+            options,
+            commands: cmd_rx,
+            state_tx,
+            events: event_tx,
+            shutdown: shutdown_rx,
+            state: ViewState::new(TransportKind::Unix),
+        };
+        let (server, client_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_read, mut srv_write) = tokio::io::split(server);
+        let mut srv_lines = tokio::io::BufReader::new(srv_read).lines();
+
+        // 模拟服务端：仅回复初始 4 条快照请求；后续用户请求有意静默不回以测试超时精准触发。
+        let server_task = tokio::spawn(async move {
+            while let Ok(Some(line)) = srv_lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "status" => json!({"version": "0.1.0", "accounts": [], "message_count": 0}),
+                    "listAccounts" => json!({"accounts": []}),
+                    "listMessageSummaries" => json!({"messages": [], "total": 0}),
+                    "getLocalePreference" => json!({"effective": ["zh-Hans"]}),
+                    _ => continue,
+                };
+                let resp = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                srv_write.write_all(resp.as_bytes()).await.unwrap();
+                srv_write.write_all(b"\n").await.unwrap();
+                srv_write.flush().await.unwrap();
+            }
+        });
+
+        let session_task = tokio::spawn(async move {
+            actor
+                .run_ipc_session(StreamConnection::from_stream(client_stream))
+                .await
+        });
+
+        // 等快照全部完成，此时 pending 为空。
+        wait_until(&mut state_rx, |s| s.phase == ConnectionPhase::Online).await;
+        tokio::task::yield_now().await;
+
+        TEST_DEADLINE_WAKEUPS.store(0, std::sync::atomic::Ordering::SeqCst);
+        // 空闲静置 350ms（旧 100ms 固定 tick 会唤醒 3-4 次）：必须是严格的 0 Hz（零定时唤醒）。
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(
+            TEST_DEADLINE_WAKEUPS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "pending 为空时 IPC actor 空闲期间必须为 0 次定时唤醒"
+        );
+
+        // 发送一个 150ms 超时的挂起请求：必须按 deadline 精准超时且只触发 1 次唤醒。
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let sent_at = Instant::now();
+        cmd_tx
+            .send(Command::Request {
+                method: "slowNoReply".into(),
+                params: json!({}),
+                deadline: sent_at + Duration::from_millis(150),
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+            .await
+            .expect("挂起请求须在 2s 内超时返回")
+            .unwrap()
+            .expect_err("静默请求必须超时失败");
+        let elapsed = sent_at.elapsed();
+        assert_eq!(err.kind, ErrorKind::Connection);
+        assert!(
+            elapsed >= Duration::from_millis(130) && elapsed < Duration::from_millis(500),
+            "deadline 应精准触发，实际耗时 {elapsed:?}"
+        );
+        assert_eq!(
+            TEST_DEADLINE_WAKEUPS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "单个超时请求只应触发 1 次 deadline 唤醒"
+        );
+
+        // 恢复空闲后再静置 350ms：回到严格 0 Hz，唤醒计数不再增长。
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(
+            TEST_DEADLINE_WAKEUPS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "pending 清空后再次空闲必须保持 0 次额外定时唤醒"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = session_task.await;
+        server_task.abort();
     }
 }
