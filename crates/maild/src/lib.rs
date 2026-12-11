@@ -61,6 +61,7 @@ pub mod search;
 pub mod store;
 pub mod translation_provider;
 pub mod transport;
+pub mod unsubscribe;
 pub mod uploads;
 
 pub use accounts::{assemble, global_registry, Accounts};

@@ -733,7 +733,7 @@ fn method_policy(method: &str) -> MethodPolicy {
         // 可读主体删用户的邮件，并进 messages_send 是投递域——ADR-0027 决策 9 的判断成立，
         // 缺的只是它自己的词。
         "markMessages" | "moveMessages" | "deleteMessages" | "listPendingOps"
-        | "resolvePendingOp" => MethodPolicy::Capability("mailbox_write"),
+        | "resolvePendingOp" | "unsubscribeMessage" => MethodPolicy::Capability("mailbox_write"),
         // 受托管理面（ADR-0030 决策 4/5）：仅前端 manifest 可声明，external plugin 词表不含
         // 它们——后台插件没有理由改账户配置，更没有理由装下一个插件。
         "listAccountProfiles" | "probeAccount" | "createAccount" | "updateAccount"
@@ -947,6 +947,7 @@ pub async fn dispatch_with_session(
         "deleteMessages" => delete_messages(ctx, &request.params).await,
         "listPendingOps" => list_pending_ops(ctx, &request.params).await,
         "resolvePendingOp" => resolve_pending_op(ctx, &request.params).await,
+        "unsubscribeMessage" => unsubscribe_message(ctx, &request.params).await,
         "send" => send(ctx, &request.params).await,
         "getSettings" => get_settings(ctx).await,
         "setSettings" => set_settings(ctx, &request.params).await,
@@ -1263,11 +1264,19 @@ async fn fetch_server_message(ctx: &Context, params: &Value) -> HandlerResult {
             stored
         }
     };
+    let unsubscribe = {
+        let store = store.clone();
+        let msg_ref = message.clone();
+        tokio::task::spawn_blocking(move || load_unsubscribe_view(&store, &msg_ref))
+            .await
+            .map_err(|e| internal(format!("查询任务失败: {e}")))?
+            .map_err(|e| internal(format!("查询失败: {e}")))?
+    };
     let remote_content = ctx
         .get::<ReadingPolicy>()
         .map(|policy| policy.decide(&message.sender))
         .unwrap_or(RemoteContentDecision::FALLBACK);
-    Ok(json!({ "message": message, "remote_content": remote_content }))
+    build_message_detail_payload(message, remote_content, unsubscribe)
 }
 
 /// `discoverEmailProvider`：添加账户向导的服务商识别（ADR-0042）。
@@ -2217,9 +2226,115 @@ async fn get_message(ctx: &Context, params: &Value) -> HandlerResult {
     };
     let account = account.to_owned();
     let uid = uid.to_owned();
-    let message = tokio::task::spawn_blocking(move || {
-        store.get_message(&account, folder.as_deref(), &uid)
+    let (message, unsubscribe) = tokio::task::spawn_blocking(move || {
+        let Some(message) = store.get_message(&account, folder.as_deref(), &uid)? else {
+            return Ok::<_, rusqlite::Error>(None);
+        };
+        let unsubscribe = load_unsubscribe_view(&store, &message)?;
+        Ok(Some((message, unsubscribe)))
     })
+    .await
+    .map_err(|e| internal(format!("查询任务失败: {e}")))?
+    .map_err(|e| internal(format!("查询失败: {e}")))?
+    .ok_or_else(|| JsonRpcError {
+        code: MESSAGE_NOT_FOUND,
+        message: "message not found".into(),
+        data: None,
+    })?;
+    // ADR-0032 决策 5：策略结论放在 `message` 的同级——它不是这封信的事实，是此刻的策略。
+    // 服务未装配时给与缺省策略一致的结论，消费者永远能读到这个键。
+    let remote_content = ctx
+        .get::<ReadingPolicy>()
+        .map(|policy| policy.decide(&message.sender))
+        .unwrap_or(RemoteContentDecision::FALLBACK);
+    build_message_detail_payload(message, remote_content, unsubscribe)
+}
+
+fn load_unsubscribe_view(
+    store: &Store,
+    message: &MailMessage,
+) -> Result<Option<crate::unsubscribe::UnsubscribeView>, rusqlite::Error> {
+    let Some(target) =
+        store.lookup_unsubscribe_target(&message.account, &message.folder, &message.uid)?
+    else {
+        return Ok(None);
+    };
+    let sender_addr = crate::unsubscribe::normalized_sender_addr(&message.sender);
+    let sender_unsubscribed_at = if sender_addr.is_empty() {
+        None
+    } else {
+        store.unsubscribed_sender_at(&message.account, &sender_addr)?
+    };
+    Ok(crate::unsubscribe::build_unsubscribe_view(
+        &target,
+        sender_unsubscribed_at,
+    ))
+}
+
+fn build_message_detail_payload(
+    message: MailMessage,
+    remote_content: RemoteContentDecision,
+    unsubscribe: Option<crate::unsubscribe::UnsubscribeView>,
+) -> HandlerResult {
+    let mut payload = json!({ "message": message, "remote_content": remote_content });
+    if let Some(unsub) = unsubscribe {
+        payload["unsubscribe"] = serde_json::to_value(unsub)
+            .map_err(|e| internal(format!("序列化退订元数据失败: {e}")))?;
+    }
+    Ok(payload)
+}
+
+/// `unsubscribeMessage`：执行 RFC 8058 One-Click 退订或记录手动退订（v0.6 P3-PR3）。
+///
+/// 安全约束：绝不接受调用方传入的任何 URL 参数，仅按 `(account, folder, uid)`
+/// 从本地 `Store` 读取已校验的 `message_unsubscribe` 目标。
+async fn unsubscribe_message(ctx: &Context, params: &Value) -> HandlerResult {
+    let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
+    let object = params
+        .as_object()
+        .ok_or_else(|| invalid_params("参数必须是对象"))?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "account" | "folder" | "uid" | "recordManual"))
+    {
+        return Err(invalid_params(
+            "参数只能包含 `account`、`folder`、`uid` 与可选 `recordManual`",
+        ));
+    }
+    let account = object
+        .get("account")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 256)
+        .ok_or_else(|| invalid_params("`account` 必须是非空字符串"))?
+        .to_owned();
+    let folder = object
+        .get("folder")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= MAX_FOLDER_NAME_BYTES)
+        .ok_or_else(|| invalid_params("`folder` 必须是非空字符串"))?
+        .to_owned();
+    let uid = object
+        .get("uid")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= MAX_ATTACHMENT_UID_BYTES)
+        .ok_or_else(|| invalid_params("`uid` 必须是非空字符串"))?
+        .to_owned();
+    let record_manual = match object.get("recordManual") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(invalid_params("`recordManual` 必须是布尔值或 null")),
+    };
+
+    let (message, target) = {
+        let store = store.clone();
+        let (account, folder, uid) = (account.clone(), folder.clone(), uid.clone());
+        tokio::task::spawn_blocking(move || {
+            let Some(message) = store.get_message(&account, Some(&folder), &uid)? else {
+                return Ok::<_, rusqlite::Error>(None);
+            };
+            let target = store.lookup_unsubscribe_target(&account, &folder, &uid)?;
+            Ok(Some((message, target)))
+        })
         .await
         .map_err(|e| internal(format!("查询任务失败: {e}")))?
         .map_err(|e| internal(format!("查询失败: {e}")))?
@@ -2227,14 +2342,143 @@ async fn get_message(ctx: &Context, params: &Value) -> HandlerResult {
             code: MESSAGE_NOT_FOUND,
             message: "message not found".into(),
             data: None,
+        })?
+    };
+
+    let canonical_folder = if message.folder.is_empty() {
+        folder
+    } else {
+        message.folder.clone()
+    };
+    let sender_addr = crate::unsubscribe::normalized_sender_addr(&message.sender);
+
+    if record_manual {
+        let target_host = target
+            .as_ref()
+            .and_then(crate::unsubscribe::extract_target_host_for_manual)
+            .ok_or_else(|| JsonRpcError {
+                code: INVALID_PARAMS,
+                message: "message has no valid unsubscribe metadata".into(),
+                data: Some(json!({ "reason": "no_unsubscribe_metadata" })),
+            })?;
+        let now = unix_now();
+        let recorded = {
+            let store = store.clone();
+            let (account, canonical_folder, uid, sender_addr, target_host) = (
+                account.clone(),
+                canonical_folder.clone(),
+                uid.clone(),
+                sender_addr.clone(),
+                target_host.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                store.record_unsubscribed(
+                    &account,
+                    &canonical_folder,
+                    &uid,
+                    &sender_addr,
+                    &target_host,
+                    now,
+                )
+            })
+            .await
+            .map_err(|e| internal(format!("写入任务失败: {e}")))?
+            .map_err(|e| internal(format!("写入退订记录失败: {e}")))?
+        };
+        if !recorded {
+            return Err(JsonRpcError {
+                code: MESSAGE_NOT_FOUND,
+                message: "message not found".into(),
+                data: None,
+            });
+        }
+        emit_mailbox_changed(
+            ctx,
+            "folder",
+            Some(account),
+            Some(canonical_folder),
+        );
+        return Ok(json!({
+            "ok": true,
+            "mode": "manual",
+            "unsubscribedAt": now,
+            "targetHost": target_host,
+        }));
+    }
+
+    let target = target
+        .filter(|t| t.one_click && !t.https_url.is_empty())
+        .ok_or_else(|| JsonRpcError {
+            code: INVALID_PARAMS,
+            message: "message does not support RFC 8058 one-click unsubscribe".into(),
+            data: Some(json!({ "reason": "one_click_unsupported" })),
         })?;
-    // ADR-0032 决策 5：策略结论放在 `message` 的同级——它不是这封信的事实，是此刻的策略。
-    // 服务未装配时给与缺省策略一致的结论，消费者永远能读到这个键。
-    let remote_content = ctx
-        .get::<ReadingPolicy>()
-        .map(|policy| policy.decide(&message.sender))
-        .unwrap_or(RemoteContentDecision::FALLBACK);
-    Ok(json!({ "message": message, "remote_content": remote_content }))
+
+    let injected_executor = ctx.get::<crate::unsubscribe::UnsubscribeExecutor>();
+    let executor: &crate::unsubscribe::UnsubscribeExecutor = match injected_executor.as_deref() {
+        Some(custom) => custom,
+        None => crate::unsubscribe::global_executor(),
+    };
+    let proxy = ctx.get::<ProxyService>();
+    let key = crate::unsubscribe::UnsubscribeKey::new(
+        account.clone(),
+        canonical_folder.clone(),
+        uid.clone(),
+    );
+
+    let persist_ctx = ctx.clone();
+    let persist_store = store.clone();
+    let persist_account = account.clone();
+    let persist_folder = canonical_folder.clone();
+    let persist_uid = uid.clone();
+    let persist_sender = sender_addr.clone();
+
+    match executor
+        .execute_one_click_with_persist(key, &target.https_url, proxy.as_deref(), move |success| {
+            let target_host = success.target_host.clone();
+            async move {
+                let now = unix_now();
+                let acct = persist_account.clone();
+                let fld = persist_folder.clone();
+                let u = persist_uid.clone();
+                let snd = persist_sender.clone();
+                let host = target_host.clone();
+                tokio::task::spawn_blocking(move || {
+                    persist_store.record_unsubscribed(&acct, &fld, &u, &snd, &host, now)
+                })
+                .await
+                .map_err(|e| format!("写入任务失败: {e}"))?
+                .map_err(|e| format!("写入退订记录失败: {e}"))?;
+                emit_mailbox_changed(
+                    &persist_ctx,
+                    "folder",
+                    Some(persist_account),
+                    Some(persist_folder),
+                );
+                Ok(now)
+            }
+        })
+        .await
+    {
+        Ok(outcome) => Ok(json!({
+            "ok": true,
+            "mode": "one_click",
+            "unsubscribedAt": outcome.unsubscribed_at,
+            "targetHost": outcome.target_host,
+        })),
+        Err(crate::unsubscribe::ExecutePersistError::Unsubscribe(err)) => {
+            let mut payload = json!({
+                "ok": false,
+                "mode": "one_click",
+                "reason": err.reason_code(),
+            });
+            if let Some(status) = err.http_status {
+                payload["httpStatus"] = json!(status);
+            }
+            Ok(payload)
+        }
+        Err(crate::unsubscribe::ExecutePersistError::Storage(msg)) => Err(internal(msg)),
+    }
 }
 
 // —— 附件字节通道与阅读策略（ADR-0032） ——
@@ -6079,6 +6323,13 @@ fn is_whitelisted_network_rpc(request: &JsonRpcRequest) -> bool {
                 .and_then(Value::as_str)
                 == Some("server")
         }
+        "unsubscribeMessage" => {
+            request
+                .params
+                .get("recordManual")
+                .and_then(Value::as_bool)
+                != Some(true)
+        }
         _ => false,
     }
 }
@@ -6100,6 +6351,7 @@ async fn execute_whitelisted_network_rpc(
         "testProxy" => test_proxy(ctx, params).await,
         "send" => send(ctx, params).await,
         "sendFromAccount" => send_from_account_rpc(ctx, params).await,
+        "unsubscribeMessage" => unsubscribe_message(ctx, params).await,
         _ => Err(JsonRpcError {
             code: METHOD_NOT_FOUND,
             message: format!("method not found: {method}"),
@@ -7498,6 +7750,7 @@ mod tests {
             ("deleteMessages", Capability("mailbox_write")),
             ("listPendingOps", Capability("mailbox_write")),
             ("resolvePendingOp", Capability("mailbox_write")),
+            ("unsubscribeMessage", Capability("mailbox_write")),
             // 纯读：拼草稿不落库、不投递（决策 8）。
             ("prepareReply", Capability("messages_read")),
             // ADR-0032 决策 4：附件字节属于同一封信的同一份内容；策略是应用级开关。
@@ -10820,6 +11073,484 @@ mod tests {
             .await;
             assert_eq!(resp.error.unwrap().code, INVALID_PARAMS);
         }
+    }
+
+    fn unsub_test_message(
+        account: &str,
+        uid: &str,
+        sender: &str,
+        subject: &str,
+        body: &str,
+        received_at: u64,
+    ) -> MailMessage {
+        MailMessage {
+            account: account.into(),
+            uid: uid.into(),
+            folder: "INBOX".into(),
+            folder_role: "inbox".into(),
+            sender: sender.into(),
+            subject: subject.into(),
+            body: body.into(),
+            received_at,
+            sort_at: received_at,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_message_exposes_normalized_unsubscribe_view_with_priority_and_sender_history() {
+        let store = Arc::new(Store::open("").unwrap());
+        let mut m_one_click =
+            unsub_test_message("acc", "1", "News <news@example.com>", "OneClick", "body", 100);
+        m_one_click.unsubscribe = Some(crate::mime::UnsubscribeMeta {
+            https_url: "https://unsub.example.com/u/1".into(),
+            mailto_uri: "mailto:leave@example.com?subject=Stop%20Now&body=Bye".into(),
+            one_click: true,
+        });
+        store.insert_message(&m_one_click).unwrap();
+
+        let mut m_https = unsub_test_message("acc", "2", "news@example.com", "HttpsOnly", "body", 101);
+        m_https.unsubscribe = Some(crate::mime::UnsubscribeMeta {
+            https_url: "https://prefs.example.com/optout".into(),
+            mailto_uri: "mailto:leave@example.com".into(),
+            one_click: false,
+        });
+        store.insert_message(&m_https).unwrap();
+
+        let mut m_mailto = unsub_test_message("acc", "3", "digest@list.org", "MailtoOnly", "body", 102);
+        m_mailto.unsubscribe = Some(crate::mime::UnsubscribeMeta {
+            https_url: String::new(),
+            mailto_uri: "mailto:unsub@list.org?subject=Leave".into(),
+            one_click: false,
+        });
+        store.insert_message(&m_mailto).unwrap();
+
+        let m_plain = unsub_test_message("acc", "4", "friend@example.net", "Plain", "body", 103);
+        store.insert_message(&m_plain).unwrap();
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        // 1. one_click > https > mailto
+        let r1 = dispatch(
+            &ctx,
+            &request("getMessage", json!({ "account": "acc", "folder": "INBOX", "uid": "1" }), json!(1)),
+        )
+        .await
+        .result
+        .expect("m1 ok");
+        assert!(r1["message"].get("unsubscribe").is_none());
+        assert_eq!(r1["unsubscribe"]["kind"], "one_click");
+        assert_eq!(r1["unsubscribe"]["targetHost"], "unsub.example.com");
+        assert_eq!(r1["unsubscribe"]["url"], "https://unsub.example.com/u/1");
+        assert_eq!(r1["unsubscribe"]["mailto"]["to"], "leave@example.com");
+        assert_eq!(r1["unsubscribe"]["mailto"]["subject"], "Stop Now");
+        assert_eq!(r1["unsubscribe"]["mailto"]["body"], "Bye");
+        assert_eq!(r1["unsubscribe"]["unsubscribedAt"], Value::Null);
+        assert_eq!(r1["unsubscribe"]["senderUnsubscribedAt"], Value::Null);
+
+        // 2. https > mailto when one_click == false
+        let r2 = dispatch(
+            &ctx,
+            &request("getMessage", json!({ "account": "acc", "folder": "INBOX", "uid": "2" }), json!(2)),
+        )
+        .await
+        .result
+        .expect("m2 ok");
+        assert_eq!(r2["unsubscribe"]["kind"], "https");
+        assert_eq!(r2["unsubscribe"]["targetHost"], "prefs.example.com");
+        assert_eq!(r2["unsubscribe"]["url"], "https://prefs.example.com/optout");
+
+        // 3. mailto fallback when https_url is empty
+        let r3 = dispatch(
+            &ctx,
+            &request("getMessage", json!({ "account": "acc", "folder": "INBOX", "uid": "3" }), json!(3)),
+        )
+        .await
+        .result
+        .expect("m3 ok");
+        assert_eq!(r3["unsubscribe"]["kind"], "mailto");
+        assert_eq!(r3["unsubscribe"]["targetHost"], "list.org");
+        assert!(r3["unsubscribe"].get("url").is_none());
+        assert_eq!(r3["unsubscribe"]["mailto"]["to"], "unsub@list.org");
+        assert_eq!(r3["unsubscribe"]["mailto"]["subject"], "Leave");
+        assert_eq!(r3["unsubscribe"]["mailto"]["body"], Value::Null);
+
+        // 4. Plain message without List-Unsubscribe omits `unsubscribe`
+        let r4 = dispatch(
+            &ctx,
+            &request("getMessage", json!({ "account": "acc", "folder": "INBOX", "uid": "4" }), json!(4)),
+        )
+        .await
+        .result
+        .expect("m4 ok");
+        assert!(r4.get("unsubscribe").is_none());
+
+        // 5. After recording manual unsubscribe on m1, m1 has unsubscribedAt + senderUnsubscribedAt,
+        //    and m2 (same sender news@example.com) reflects senderUnsubscribedAt while its own unsubscribedAt stays null.
+        let manual = dispatch(
+            &ctx,
+            &request(
+                "unsubscribeMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "1", "recordManual": true }),
+                json!(5),
+            ),
+        )
+        .await
+        .result
+        .expect("recordManual ok");
+        let ts = manual["unsubscribedAt"].as_u64().expect("timestamp");
+        assert_eq!(manual["ok"], true);
+        assert_eq!(manual["mode"], "manual");
+
+        let r1_after = dispatch(
+            &ctx,
+            &request("getMessage", json!({ "account": "acc", "folder": "INBOX", "uid": "1" }), json!(6)),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(r1_after["unsubscribe"]["unsubscribedAt"], ts);
+        assert_eq!(r1_after["unsubscribe"]["senderUnsubscribedAt"], ts);
+
+        let r2_after = dispatch(
+            &ctx,
+            &request("getMessage", json!({ "account": "acc", "folder": "INBOX", "uid": "2" }), json!(7)),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(r2_after["unsubscribe"]["unsubscribedAt"], Value::Null);
+        assert_eq!(r2_after["unsubscribe"]["senderUnsubscribedAt"], ts);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsubscribe_message_enforces_capability_rejects_unknown_fields_and_supports_record_manual() {
+        let store = Arc::new(Store::open("").unwrap());
+        let mut m_mailto =
+            unsub_test_message("acc", "10", "Alerts <alerts@shop.example>", "Promo", "body", 200);
+        m_mailto.unsubscribe = Some(crate::mime::UnsubscribeMeta {
+            https_url: String::new(),
+            mailto_uri: "mailto:leave@shop.example?subject=Stop".into(),
+            one_click: false,
+        });
+        store.insert_message(&m_mailto).unwrap();
+
+        let m_plain = unsub_test_message("acc", "11", "peer@shop.example", "Hi", "body", 201);
+        store.insert_message(&m_plain).unwrap();
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        let mailbox_events: Arc<std::sync::Mutex<Vec<MailboxChangedEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&mailbox_events);
+        let _listener = ctx.on_emit::<MailboxChanged>(move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        });
+
+        // 1. Plugin & Frontend principals without `mailbox_write` receive -32016 (METHOD_NOT_PERMITTED).
+        let req = request(
+            "unsubscribeMessage",
+            json!({ "account": "acc", "folder": "INBOX", "uid": "10", "recordManual": true }),
+            json!(1),
+        );
+        let mut plugin_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        plugin_session
+            .principal
+            .set(Principal::Plugin("org.example.reader".into()));
+        let plugin_resp =
+            dispatch_with_session(&ctx, RequestOrigin::UnixSocket, &mut plugin_session, &req).await;
+        assert_eq!(plugin_resp.error.unwrap().code, METHOD_NOT_PERMITTED);
+
+        let mut frontend_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        frontend_session
+            .principal
+            .set(Principal::Frontend("org.example.readonly-ui".into()));
+        let frontend_resp =
+            dispatch_with_session(&ctx, RequestOrigin::UnixSocket, &mut frontend_session, &req)
+                .await;
+        assert_eq!(frontend_resp.error.unwrap().code, METHOD_NOT_PERMITTED);
+
+        // 2. Reject caller-supplied unknown fields (especially `url` / `https_url` / `target`!).
+        for bad_params in [
+            json!({ "account": "acc", "folder": "INBOX", "uid": "10", "url": "https://evil.example.com/u" }),
+            json!({ "account": "acc", "folder": "INBOX", "uid": "10", "https_url": "https://evil.example.com/u" }),
+            json!({ "account": "acc", "folder": "INBOX", "uid": "10", "recordManual": "yes" }),
+            json!({ "account": "acc", "uid": "10" }),
+            json!({ "account": "", "folder": "INBOX", "uid": "10" }),
+        ] {
+            let resp = dispatch(&ctx, &request("unsubscribeMessage", bad_params, json!(2))).await;
+            assert_eq!(resp.error.unwrap().code, INVALID_PARAMS);
+        }
+
+        // 3. Non-existent message -> MESSAGE_NOT_FOUND (-32002).
+        let missing = dispatch(
+            &ctx,
+            &request(
+                "unsubscribeMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "999" }),
+                json!(3),
+            ),
+        )
+        .await;
+        assert_eq!(missing.error.unwrap().code, MESSAGE_NOT_FOUND);
+
+        // 4. `recordManual: true` on message without unsubscribe metadata -> INVALID_PARAMS.
+        let no_meta = dispatch(
+            &ctx,
+            &request(
+                "unsubscribeMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "11", "recordManual": true }),
+                json!(4),
+            ),
+        )
+        .await;
+        let err = no_meta.error.unwrap();
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert_eq!(err.data.unwrap()["reason"], "no_unsubscribe_metadata");
+
+        // 5. One-click on mailto-only message -> INVALID_PARAMS (`one_click_unsupported`).
+        let unsupported = dispatch(
+            &ctx,
+            &request(
+                "unsubscribeMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "10" }),
+                json!(5),
+            ),
+        )
+        .await;
+        let err = unsupported.error.unwrap();
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert_eq!(err.data.unwrap()["reason"], "one_click_unsupported");
+
+        // 6. `recordManual: true` on mailto-only message persists unsubscribed_at + history & emits MailboxChanged.
+        let manual = dispatch(&ctx, &req).await.result.expect("manual ok");
+        let ts = manual["unsubscribedAt"].as_u64().unwrap();
+        assert_eq!(manual["ok"], true);
+        assert_eq!(manual["mode"], "manual");
+        assert_eq!(manual["targetHost"], "shop.example");
+        assert_eq!(
+            store
+                .lookup_unsubscribe_target("acc", "INBOX", "10")
+                .unwrap()
+                .unwrap()
+                .unsubscribed_at,
+            Some(ts)
+        );
+        assert_eq!(
+            store
+                .unsubscribed_sender_at("acc", "alerts@shop.example")
+                .unwrap(),
+            Some(ts)
+        );
+        let events = mailbox_events.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].scope, "folder");
+        assert_eq!(events[0].account.as_deref(), Some("acc"));
+        assert_eq!(events[0].folder.as_deref(), Some("INBOX"));
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_message_one_click_executes_persists_dedups_and_surfaces_structured_failures() {
+        use crate::unsubscribe::test_support::{spawn_https_server, TestTlsMaterial};
+        use crate::unsubscribe::{UnsubscribeExecutor, UnsubscribeTestOverrides};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let tls = TestTlsMaterial::new(&["unsub.example.com"]);
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let slow_hits_clone = Arc::clone(&slow_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tls.acceptor.clone();
+        let slow_server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let hits = Arc::clone(&slow_hits_clone);
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp: &[u8] = match path {
+                        "/ok" => {
+                            hits.fetch_add(1, AtomicOrdering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/r302" => {
+                            b"HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/err500" => {
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 15\r\nConnection: close\r\n\r\nPRIVATE_HTML_DB"
+                        }
+                        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    };
+                    let _ = stream.write_all(resp).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let store = Arc::new(Store::open("").unwrap());
+        let insert_one_click = |uid: &str, sender: &str, path: &str| {
+            let mut m = unsub_test_message("acc", uid, sender, "Subj", "body", 300);
+            m.unsubscribe = Some(crate::mime::UnsubscribeMeta {
+                https_url: format!("https://unsub.example.com:{}{}", addr.port(), path),
+                mailto_uri: String::new(),
+                one_click: true,
+            });
+            store.insert_message(&m).unwrap();
+        };
+        insert_one_click("1", "Weekly <weekly@example.com>", "/ok");
+        insert_one_click("2", "Redir <redir@example.com>", "/r302");
+        insert_one_click("3", "Fail <fail@example.com>", "/err500");
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+        ctx.provide::<UnsubscribeExecutor>(Arc::new(UnsubscribeExecutor::with_test_overrides(
+            UnsubscribeTestOverrides {
+                extra_root_ca_der: Some(tls.ca_der.clone()),
+                connect_host_override: Some("127.0.0.1".to_string()),
+                addr_policy_override: Some(None),
+                timeout_override: Some(Duration::from_secs(5)),
+            },
+        )));
+
+        let mailbox_events: Arc<std::sync::Mutex<Vec<MailboxChangedEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&mailbox_events);
+        let _listener = ctx.on_emit::<MailboxChanged>(move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        });
+
+        // 1. Concurrent calls for the same message coalesce into 1 HTTP POST + 1 MailboxChanged + identical unsubscribedAt.
+        let req1 = request(
+            "unsubscribeMessage",
+            json!({ "account": "acc", "folder": "INBOX", "uid": "1" }),
+            json!(10),
+        );
+        let req2 = request(
+            "unsubscribeMessage",
+            json!({ "account": "acc", "folder": "INBOX", "uid": "1" }),
+            json!(11),
+        );
+        let (r1, r2) = tokio::join!(dispatch(&ctx, &req1), dispatch(&ctx, &req2));
+        let res1 = r1.result.expect("call 1 ok");
+        let res2 = r2.result.expect("call 2 ok");
+        assert_eq!(res1["ok"], true);
+        assert_eq!(res1["mode"], "one_click");
+        assert_eq!(res1["targetHost"], "unsub.example.com");
+        assert_eq!(res1["unsubscribedAt"], res2["unsubscribedAt"]);
+        assert_eq!(slow_hits.load(AtomicOrdering::SeqCst), 1);
+        let ts = res1["unsubscribedAt"].as_u64().unwrap();
+        assert_eq!(
+            store
+                .lookup_unsubscribe_target("acc", "INBOX", "1")
+                .unwrap()
+                .unwrap()
+                .unsubscribed_at,
+            Some(ts)
+        );
+        assert_eq!(
+            store
+                .unsubscribed_sender_at("acc", "weekly@example.com")
+                .unwrap(),
+            Some(ts)
+        );
+        assert_eq!(mailbox_events.lock().unwrap().len(), 1);
+
+        // 2. 302 redirect -> structured `redirect_requires_browser`, no DB write, no MailboxChanged.
+        let r302 = dispatch(
+            &ctx,
+            &request(
+                "unsubscribeMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "2" }),
+                json!(12),
+            ),
+        )
+        .await
+        .result
+        .expect("structured failure result");
+        assert_eq!(r302["ok"], false);
+        assert_eq!(r302["mode"], "one_click");
+        assert_eq!(r302["reason"], "redirect_requires_browser");
+        assert_eq!(
+            store
+                .lookup_unsubscribe_target("acc", "INBOX", "2")
+                .unwrap()
+                .unwrap()
+                .unsubscribed_at,
+            None
+        );
+        assert_eq!(mailbox_events.lock().unwrap().len(), 1);
+
+        // 3. 500 -> structured `http_status` with numeric code only (zero remote body leak).
+        let r500 = dispatch(
+            &ctx,
+            &request(
+                "unsubscribeMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "3" }),
+                json!(13),
+            ),
+        )
+        .await
+        .result
+        .expect("structured failure result");
+        assert_eq!(r500["ok"], false);
+        assert_eq!(r500["reason"], "http_status");
+        assert_eq!(r500["httpStatus"], 500);
+        assert!(!r500.to_string().contains("PRIVATE_HTML_DB"));
+        assert_eq!(mailbox_events.lock().unwrap().len(), 1);
+
+        // 4. SSRF blocked (production addr_policy blocks loopback dial) -> `ssrf_blocked`.
+        let ssrf_ctx = Context::new();
+        ssrf_ctx.provide::<Store>(Arc::clone(&store));
+        ssrf_ctx.provide::<UnsubscribeExecutor>(Arc::new(UnsubscribeExecutor::with_test_overrides(
+            UnsubscribeTestOverrides {
+                extra_root_ca_der: Some(tls.ca_der),
+                connect_host_override: Some("127.0.0.1".to_string()),
+                addr_policy_override: None, // production is_public_ip
+                timeout_override: Some(Duration::from_secs(5)),
+            },
+        )));
+        let (unused_addr, _rec, unused_server) = spawn_https_server(tls.acceptor, |_| Vec::new()).await;
+        let mut m_ssrf = unsub_test_message("acc", "4", "ssrf@example.com", "S", "b", 301);
+        m_ssrf.unsubscribe = Some(crate::mime::UnsubscribeMeta {
+            https_url: format!("https://rebind.example.com:{}/u", unused_addr.port()),
+            mailto_uri: String::new(),
+            one_click: true,
+        });
+        store.insert_message(&m_ssrf).unwrap();
+
+        let rssrf = dispatch(
+            &ssrf_ctx,
+            &request(
+                "unsubscribeMessage",
+                json!({ "account": "acc", "folder": "INBOX", "uid": "4" }),
+                json!(14),
+            ),
+        )
+        .await
+        .result
+        .expect("structured ssrf result");
+        assert_eq!(rssrf["ok"], false);
+        assert_eq!(rssrf["reason"], "ssrf_blocked");
+
+        slow_server.abort();
+        unused_server.abort();
     }
 
     #[cfg(windows)]
