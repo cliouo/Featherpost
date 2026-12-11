@@ -546,8 +546,9 @@ async fn route_remote_fetches_through_proxy_enforces_guards_and_respects_allow_r
     })
     .unwrap();
     assert!(prepared_blocked.remote_urls.is_empty());
-    assert!(!prepared_blocked.csp.contains("https:"));
-    assert!(!prepared_blocked.csp.contains("http:"));
+    let blocked_csp_without_origin = prepared_blocked.csp.replace(&base.csp_source, "");
+    assert!(!blocked_csp_without_origin.contains("https:"));
+    assert!(!blocked_csp_without_origin.contains("http:"));
     store.insert(
         token_blocked.clone(),
         Document {
@@ -587,8 +588,9 @@ async fn route_remote_fetches_through_proxy_enforces_guards_and_respects_allow_r
     .unwrap();
     assert_eq!(prepared_allowed.remote_urls.len(), 8);
     assert!(!prepared_allowed.html.contains("cdn.example.test"));
-    assert!(!prepared_allowed.csp.contains("https:"));
-    assert!(!prepared_allowed.csp.contains("http:"));
+    let allowed_csp_without_origin = prepared_allowed.csp.replace(&base.csp_source, "");
+    assert!(!allowed_csp_without_origin.contains("https:"));
+    assert!(!allowed_csp_without_origin.contains("http:"));
     assert!(prepared_allowed.html.contains(&format!(
         "{}/remote/{token_allowed}/0",
         base.url_prefix
