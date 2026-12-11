@@ -839,12 +839,25 @@ kbd {
   font-size: 9px;
   color: var(--studio-muted);
 }
+.message-list-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
 .message-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: scroll;
   overflow-x: hidden;
   overscroll-behavior: contain;
+}
+.message-scroll.has-batch-pill {
+  scroll-padding-bottom: var(--batch-pill-clearance);
+}
+.message-scroll.has-batch-pill .message-list-body {
+  padding-bottom: var(--batch-pill-clearance);
 }
 .message-scroll:focus {
   outline: none;
@@ -1012,8 +1025,8 @@ kbd {
 }
 .row-marker {
   position: absolute;
-  left: 11px;
-  top: 17px;
+  left: 10px;
+  top: 16px;
   width: 4px;
   height: 4px;
   border-radius: 50%;
@@ -1082,24 +1095,37 @@ kbd {
 }
 .row-check {
   position: absolute;
-  left: 6px;
-  top: 10px;
-  width: 13px;
-  height: 13px;
+  left: 5px;
+  top: 11px;
+  width: 14px;
+  height: 14px;
   z-index: 1;
   opacity: 0;
   margin: 0;
   cursor: pointer;
 }
-.message-row:hover .row-check,
+.row-check::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+}
+.message-column.is-selecting .message-row .row-check,
 .message-row:focus-within .row-check,
 .message-row.checked .row-check {
   opacity: 1;
 }
-.message-row:hover .row-marker,
+.message-column.is-selecting .message-row .row-marker,
 .message-row:focus-within .row-marker,
 .message-row.checked .row-marker {
   opacity: 0;
+}
+@media (hover: hover) {
+  .message-row:hover .row-check {
+    opacity: 1;
+  }
+  .message-row:hover .row-marker {
+    opacity: 0;
+  }
 }
 .list-footer {
   height: 30px;
@@ -1916,7 +1942,6 @@ kbd {
 .notice button {
   margin-left: 8px;
 }
-.batch-toolbar,
 .batch-report {
   display: flex;
   gap: 7px;
@@ -1927,11 +1952,142 @@ kbd {
   background: var(--studio-surface);
   animation: fp-reveal-down var(--motion-fast) var(--ease-standard);
 }
-.batch-toolbar strong {
-  font-size: 11px;
+.batch-pill {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: var(--batch-pill-offset, 10px);
+  margin: 0 auto;
+  width: fit-content;
+  max-width: calc(100% - 20px);
+  min-height: var(--batch-pill-height, 40px);
+  z-index: var(--z-floating-bar, 20);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 5px 6px 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--studio-border);
+  background: var(--studio-surface);
+  color: var(--studio-text);
+  box-shadow: 0 8px 24px rgba(18, 22, 32, 0.14), 0 1px 3px rgba(18, 22, 32, 0.08);
+  animation: fp-pill-in var(--motion-fast) var(--ease-standard);
 }
-.batch-toolbar button {
-  font-size: 11px;
+:root[data-studio-theme="dark"] .batch-pill {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.3);
+}
+.batch-pill-count {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--studio-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  padding-right: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.batch-pill-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.batch-pill-divider {
+  width: 0;
+  height: 16px;
+  margin: 0 4px;
+  border-inline-start: 1px solid var(--studio-border);
+  flex-shrink: 0;
+}
+.batch-pill-btn {
+  min-width: 28px;
+  min-height: 28px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  color: var(--studio-secondary);
+}
+.batch-pill-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+.batch-pill-btn[aria-pressed="true"] {
+  background: var(--studio-tint);
+  color: var(--studio-text);
+}
+.batch-pill-btn[aria-pressed="true"] .icon {
+  fill: currentColor;
+}
+.batch-pill-btn[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.42;
+}
+.batch-pill-btn:active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--active-bg);
+  transform: scale(0.95);
+}
+.batch-pill-btn[aria-disabled="true"]:active {
+  background: none;
+  transform: none;
+}
+.batch-pill-danger {
+  color: var(--studio-danger);
+}
+@media (hover: hover) {
+  .batch-pill-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: var(--hover-bg);
+    color: var(--studio-text);
+  }
+  .batch-pill-btn[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: var(--hover-bg-strong);
+    color: var(--studio-text);
+  }
+  .batch-pill-btn[aria-disabled="true"]:hover {
+    background: none;
+    color: var(--studio-secondary);
+  }
+  .batch-pill-danger:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: var(--hover-danger-bg);
+    color: var(--hover-danger-ink);
+  }
+}
+.batch-pill-overflow {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.batch-pill-overflow > button[aria-expanded="true"],
+.batch-pill-overflow > button[data-open] {
+  background: var(--studio-tint);
+  color: var(--studio-text);
+}
+.batch-pill-overflow-panel {
+  min-width: 156px;
+}
+.batch-pill-overflow-panel .studio-dropdown-item {
+  gap: 8px;
+}
+.batch-pill-overflow-panel .studio-dropdown-item .icon {
+  width: 14px;
+  height: 14px;
+}
+.batch-pill-overflow-hint {
+  padding: 4px 9px 6px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--studio-muted);
+  max-width: 220px;
+}
+@media (forced-colors: active) {
+  .batch-pill {
+    border-color: ButtonText;
+  }
+  .batch-pill-btn[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+  }
 }
 .dialog-overlay {
   position: fixed;
@@ -2442,6 +2598,12 @@ kbd {
 :root[data-density="compact"] .row-snippet {
   display: none;
 }
+:root[data-density="compact"] .row-marker {
+  top: 13px;
+}
+:root[data-density="compact"] .row-check {
+  top: 8px;
+}
 @media (max-width: 1350px) {
   :root,
   :root[data-studio-theme] {
@@ -2578,5 +2740,8 @@ kbd {
   .remote-row,
   .remote-row::before {
     transition: none;
+  }
+  .batch-pill {
+    animation: none;
   }
 }

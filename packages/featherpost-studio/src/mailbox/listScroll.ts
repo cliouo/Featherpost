@@ -49,6 +49,7 @@ export interface RevealIntent {
 }
 
 export const SCROLL_DURATION_MS = 120;
+export const DEFAULT_BATCH_PILL_CLEARANCE = 64;
 const REPEAT_MAX_DURATION_MS = 45;
 const REPEAT_SNAP_INTERVAL_MS = 20;
 const EPSILON = 0.5;
@@ -371,13 +372,15 @@ export interface VirtualListMetrics {
 export function useVirtualListMetrics<C extends HTMLElement>(
   containerRef: React.RefObject<C | null>,
   sampleKey: string,
+  options?: { minBottomInset?: number },
 ): VirtualListMetrics {
+  const minBottomInset = Math.max(0, options?.minBottomInset ?? 0);
   const [metrics, setMetrics] = useState<VirtualListMetrics>({
     viewportHeight: DEFAULT_VIEWPORT_HEIGHT,
     rowHeight: DEFAULT_ROW_HEIGHT,
     groupHeight: DEFAULT_GROUP_HEIGHT,
     topInset: 0,
-    bottomInset: 0,
+    bottomInset: minBottomInset,
   });
 
   useEffect(() => {
@@ -398,6 +401,7 @@ export function useVirtualListMetrics<C extends HTMLElement>(
         topInset = parsePx(style.scrollPaddingTop);
         bottomInset = parsePx(style.scrollPaddingBottom);
       }
+      bottomInset = Math.max(bottomInset, minBottomInset);
       setMetrics((prev) => {
         const rowHeight = measuredRow > 0 ? measuredRow : prev.rowHeight;
         const groupHeight = measuredGroup > 0 ? measuredGroup : prev.groupHeight;
@@ -425,7 +429,7 @@ export function useVirtualListMetrics<C extends HTMLElement>(
     const observer = new ResizeObserver(measure);
     observer.observe(container);
     return () => observer.disconnect();
-  }, [containerRef, sampleKey]);
+  }, [containerRef, sampleKey, minBottomInset]);
 
   return metrics;
 }
@@ -488,7 +492,10 @@ export function useVirtualSelectedRowScroll<
       if (!geometry) return false;
       const effectiveViewport =
         container.clientHeight > 0 ? container.clientHeight : viewportHeight;
-      const effectiveScrollHeight = Math.max(container.scrollHeight, totalHeight);
+      const effectiveScrollHeight = Math.max(
+        container.scrollHeight,
+        totalHeight + bottomInset,
+      );
       const targetTop = computeRevealScrollTop({
         scrollTop: container.scrollTop,
         viewportHeight: effectiveViewport,

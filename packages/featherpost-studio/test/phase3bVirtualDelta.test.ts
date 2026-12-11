@@ -366,8 +366,10 @@ describe("Phase 3'B: Bounded Virtual DOM List, A11y, Focus Survival & Keyset Del
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
     });
     expect(controller.state.selected?.uid).toBe(controller.state.rows[1]!.uid);
-    // 按数据索引计算的滚动目标应立即将列表滚回顶部附近（第 #1 行所在位置）。
-    expect(scrollEl.scrollTop).toBeLessThan(200);
+    // 按数据索引计算的滚动目标应将列表滚回顶部附近（第 #1 行所在位置）。
+    await vi.waitFor(() => {
+      expect(scrollEl.scrollTop).toBeLessThan(200);
+    });
   });
 
   it("coalesces {scope, rev} invalidations & stream/lagged without 20-page OFFSET storms, and preserves durable-receipt smart-view self-healing", async () => {

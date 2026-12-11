@@ -21,12 +21,13 @@ import {
 import type { MailboxQuery } from "./mailbox/types";
 import { createMessageListActions } from "./mailbox/listActions";
 import {
+  DEFAULT_BATCH_PILL_CLEARANCE,
   useVirtualListMetrics,
   useVirtualSelectedRowScroll,
 } from "./mailbox/listScroll";
 import { computeVirtualLayout } from "./mailbox/virtualList";
 import { displayName, pluralRules, shortDate } from "./mailbox/format";
-import { Actions } from "./mailbox/Actions";
+import { BatchActionPill, BatchOverlays } from "./mailbox/Actions";
 import type { DocumentController } from "./mailbox/document";
 import type { TranslationController } from "./mailbox/translationController";
 import type { ComposeController } from "./compose/controller";
@@ -139,6 +140,8 @@ export const Workspace = memo(function Workspace({
   const focusedControlRef = useRef<"open" | "check">("open");
   const listHasFocusRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const hasBatchPill = s.checked.length > 0;
 
   const todayDateString = new Date().toDateString();
   const day = useCallback(
@@ -151,7 +154,8 @@ export const Workspace = memo(function Workspace({
 
   const metrics = useVirtualListMetrics(
     scrollContainerRef,
-    `${scopeKey}:${s.rows.length > 0 ? 1 : 0}`,
+    `${scopeKey}:${s.rows.length > 0 ? 1 : 0}:${hasBatchPill ? 1 : 0}`,
+    { minBottomInset: hasBatchPill ? DEFAULT_BATCH_PILL_CLEARANCE : 0 },
   );
 
   const layout = useMemo(
@@ -334,6 +338,49 @@ export const Workspace = memo(function Workspace({
     ],
   );
 
+  const tabbableGlobalIndex = useMemo(() => {
+    if (
+      focusedGlobalIndex !== null &&
+      focusedGlobalIndex >= layout.mountGlobalStart &&
+      focusedGlobalIndex < layout.mountGlobalEnd
+    ) {
+      return focusedGlobalIndex;
+    }
+    if (
+      selectedGlobalIndex >= layout.mountGlobalStart &&
+      selectedGlobalIndex < layout.mountGlobalEnd
+    ) {
+      return selectedGlobalIndex;
+    }
+    return layout.items[0]?.globalIndex ?? 0;
+  }, [
+    focusedGlobalIndex,
+    layout.items,
+    layout.mountGlobalEnd,
+    layout.mountGlobalStart,
+    selectedGlobalIndex,
+  ]);
+
+  const restoreFocusToMessageList = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const targetIdx =
+      focusedGlobalIndexRef.current ??
+      (selectedGlobalIndex >= 0 ? selectedGlobalIndex : tabbableGlobalIndex);
+    const targetBtn =
+      container.querySelector<HTMLElement>(
+        `[data-index="${targetIdx}"] .message-open`,
+      ) ??
+      container.querySelector<HTMLElement>('.message-open[tabindex="0"]') ??
+      container.querySelector<HTMLElement>(".message-open");
+    listHasFocusRef.current = true;
+    if (targetBtn) {
+      targetBtn.focus({ preventScroll: true });
+    } else {
+      container.focus({ preventScroll: true });
+    }
+  }, [selectedGlobalIndex, tabbableGlobalIndex]);
+
   useEffect(() => {
     const stepList = (delta: 1 | -1, repeat: boolean) => {
       const intent = { repeat, revealGroupHeader: delta < 0 };
@@ -391,7 +438,24 @@ export const Workspace = memo(function Workspace({
         e.preventDefault();
         stepList(-1, e.repeat);
       }
-      if (e.key === "Escape") listActions.clearOpenSelection();
+      if (e.key === "Escape") {
+        if (controller.store.getSnapshot().checked.length > 0) {
+          e.preventDefault();
+          const pill = stageRef.current?.querySelector(".batch-pill");
+          const focusInPill = Boolean(
+            pill &&
+              typeof document !== "undefined" &&
+              document.activeElement &&
+              pill.contains(document.activeElement),
+          );
+          controller.selectLoaded(false);
+          if (focusInPill) {
+            restoreFocusToMessageList();
+          }
+        } else {
+          listActions.clearOpenSelection();
+        }
+      }
       if (
         e.shiftKey &&
         !e.repeat &&
@@ -412,28 +476,15 @@ export const Workspace = memo(function Workspace({
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [actions, controller, host, listActions, revealSelected, setPendingIntent, translation]);
-  const tabbableGlobalIndex = useMemo(() => {
-    if (
-      focusedGlobalIndex !== null &&
-      focusedGlobalIndex >= layout.mountGlobalStart &&
-      focusedGlobalIndex < layout.mountGlobalEnd
-    ) {
-      return focusedGlobalIndex;
-    }
-    if (
-      selectedGlobalIndex >= layout.mountGlobalStart &&
-      selectedGlobalIndex < layout.mountGlobalEnd
-    ) {
-      return selectedGlobalIndex;
-    }
-    return layout.items[0]?.globalIndex ?? 0;
   }, [
-    focusedGlobalIndex,
-    layout.items,
-    layout.mountGlobalEnd,
-    layout.mountGlobalStart,
-    selectedGlobalIndex,
+    actions,
+    controller,
+    host,
+    listActions,
+    restoreFocusToMessageList,
+    revealSelected,
+    setPendingIntent,
+    translation,
   ]);
   const total = (count: number) =>
     pluralRules().select(count) === "one"
@@ -451,14 +502,17 @@ export const Workspace = memo(function Workspace({
           {s.syncError}
         </div>
       )}
-      <Actions
+      <BatchOverlays
         controller={controller}
         openActivity={() => host.openView(ACTIVITY)}
       />
       <div
         className={`mail-columns ${s.selected ? "has-selection" : ""} ${s.snapshot.phase === "online" && !s.snapshot.accounts.length ? "is-onboarding" : ""}`}
       >
-        <section className="message-column" aria-label={m.studio_list_label()}>
+        <section
+          className={`message-column${hasBatchPill ? " is-selecting" : ""}`}
+          aria-label={m.studio_list_label()}
+        >
           <header className="list-heading">
             <div className="breadcrumb">
               {context.account
@@ -577,28 +631,29 @@ export const Workspace = memo(function Workspace({
             视口外的邮件行不会挂载到 DOM，因此 WKWebView 原生页内查找（Cmd+F）仅覆盖当前视口附近已挂载行；
             全库检索请使用 Featherpost 内置搜索（`/` 或 `⌘⇧F`，直连 daemon SQLite FTS5 + `instr` 精准语义）。
           */}
-          <div
-            ref={setScrollEl}
-            className="message-scroll"
-            tabIndex={-1}
-            aria-busy={s.loadingRows}
-            onWheel={cancelScroll}
-            onScroll={handleListScroll}
-            onFocus={() => {
-              listHasFocusRef.current = true;
-            }}
-            onBlur={(e) => {
-              if (
-                e.relatedTarget instanceof Node &&
-                e.currentTarget.contains(e.relatedTarget)
-              ) {
-                return;
-              }
-              if (e.relatedTarget !== null) {
-                listHasFocusRef.current = false;
-              }
-            }}
-          >
+          <div ref={stageRef} className="message-list-stage">
+            <div
+              ref={setScrollEl}
+              className={`message-scroll${hasBatchPill ? " has-batch-pill" : ""}`}
+              tabIndex={-1}
+              aria-busy={s.loadingRows}
+              onWheel={cancelScroll}
+              onScroll={handleListScroll}
+              onFocus={() => {
+                listHasFocusRef.current = true;
+              }}
+              onBlur={(e) => {
+                if (
+                  e.relatedTarget instanceof Node &&
+                  e.currentTarget.contains(e.relatedTarget)
+                ) {
+                  return;
+                }
+                if (e.relatedTarget !== null) {
+                  listHasFocusRef.current = false;
+                }
+              }}
+            >
             <div className="message-list-body" key={scopeKey}>
             {s.rowsError && (
               <div className="notice error" role="alert">
@@ -791,6 +846,12 @@ export const Workspace = memo(function Workspace({
               </>
             )}
             </div>
+            </div>
+            <BatchActionPill
+              controller={controller}
+              stageRef={stageRef}
+              restoreFocus={restoreFocusToMessageList}
+            />
           </div>
           <footer className="list-footer">
             <span>
