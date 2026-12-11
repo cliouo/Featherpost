@@ -21,16 +21,17 @@ export class FakeCompose implements ComposeBridge {
     | ((id: string, version: number, patch: Patch) => Promise<Draft>)
     | null = null;
   sendHook: ((id: string, version: number) => Promise<Draft>) | null = null;
+  senderList: Sender[] = [
+    {
+      account: "demo",
+      address: "me@example.test",
+      label: "个人",
+      available: true,
+      simple: false,
+    },
+  ];
   async senders(): Promise<Sender[]> {
-    return [
-      {
-        account: "demo",
-        address: "me@example.test",
-        label: "个人",
-        available: true,
-        simple: false,
-      },
-    ];
+    return structuredClone(this.senderList);
   }
   async drafts(offset = 0): Promise<{ drafts: DraftSummary[]; total: number }> {
     return {

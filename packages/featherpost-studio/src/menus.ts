@@ -97,6 +97,8 @@ export interface MailMenuDeps {
   reply(row: UiSummary, mode: ReplyMode): void;
   copy(text: string, what: string): void;
   findSender(address: string): void;
+  toggleMute?(row: UiSummary, muted: boolean): void;
+  autoDeclutterSender?(row: UiSummary): void;
 }
 
 export function canWrite(state: Pick<MailboxState, "snapshot" | "busy">): boolean {
@@ -175,6 +177,22 @@ export function messageMenu(row: UiSummary, deps: MailMenuDeps, reading = false)
       disabled: !writable,
       entries: moveTargets(deps, rows),
       empty: m.studio_menu_no_other_folders(),
+    },
+    !!deps.toggleMute && {
+      kind: "item",
+      label: row.thread_muted
+        ? m.studio_menu_unmute_thread()
+        : m.studio_menu_mute_thread(),
+      icon: "bell-off",
+      disabled: !writable,
+      run: () => deps.toggleMute!(row, !row.thread_muted),
+    },
+    !!address && !!deps.autoDeclutterSender && {
+      kind: "item",
+      label: m.studio_menu_auto_declutter_sender(),
+      icon: "sliders",
+      disabled: !writable,
+      run: () => deps.autoDeclutterSender!(row),
     },
     separator,
     !reading && {
@@ -257,7 +275,12 @@ export function batchMenu(deps: MailMenuDeps): MenuEntry[] {
 /** Right-click on a sender or recipient address in the reading pane. */
 export function addressMenu(
   sender: string,
-  deps: { compose(address: string): void; copy(text: string, what: string): void; findSender(address: string): void },
+  deps: {
+    compose(address: string): void;
+    copy(text: string, what: string): void;
+    findSender(address: string): void;
+    autoArchiveSender?(address: string): void;
+  },
   writable: boolean,
 ): MenuEntry[] {
   const address = addressOnly(sender);
@@ -271,6 +294,13 @@ export function addressMenu(
     named && { kind: "item", label: m.studio_menu_copy_name_address(), run: () => deps.copy(sender.trim(), m.studio_menu_what_name_address()) },
     separator,
     { kind: "item", label: m.studio_menu_find_exchanged(), icon: "search", run: () => deps.findSender(address) },
+    !!deps.autoArchiveSender && {
+      kind: "item",
+      label: m.studio_menu_auto_archive_sender(),
+      icon: "archive",
+      disabled: !writable,
+      run: () => deps.autoArchiveSender!(address),
+    },
   ]);
 }
 

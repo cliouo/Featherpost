@@ -2765,3 +2765,156 @@ kbd {
     animation: none;
   }
 }
+
+/* —— v0.6 P3: Unsubscribe, Mute Thread & Quick Rule Editor —— */
+.row-muted-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--studio-muted);
+}
+.muted-thread-banner {
+  margin: 0 0 16px;
+}
+.muted-thread-banner .icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+.unsubscribe-sender-hint {
+  color: var(--studio-muted);
+}
+.unsubscribe-mailto-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 16px 0;
+  padding: 12px 14px;
+  background: var(--studio-canvas);
+  border: 1px solid var(--studio-border);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.unsubscribe-mailto-card > div {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  min-width: 0;
+}
+.unsubscribe-mailto-card strong {
+  color: var(--studio-muted);
+  font-weight: 500;
+  flex-shrink: 0;
+  min-width: 48px;
+}
+.unsubscribe-mailto-card code,
+.unsubscribe-mailto-card span {
+  overflow-wrap: anywhere;
+  color: var(--studio-text);
+}
+.unsubscribe-notice {
+  margin-top: 12px;
+}
+.declutter-rule-dialog {
+  width: min(520px, calc(100vw - 48px));
+}
+.declutter-rule-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 16px;
+}
+.declutter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.declutter-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--studio-secondary);
+}
+.declutter-field-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.declutter-match-segment {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 7px;
+  background: var(--studio-canvas);
+  border: 1px solid var(--studio-border);
+  width: fit-content;
+}
+.declutter-segment-btn {
+  padding: 5px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--studio-secondary);
+  background: transparent;
+  transition:
+    background-color var(--motion-instant) var(--ease-standard),
+    color var(--motion-instant) var(--ease-standard);
+}
+.declutter-segment-btn.active {
+  background: var(--studio-surface);
+  color: var(--studio-text);
+  font-weight: 520;
+  box-shadow: 0 1px 2px #00000014;
+}
+@media (hover: hover) {
+  .declutter-segment-btn:not(.active):hover:not(:disabled) {
+    background: var(--hover-bg);
+    color: var(--studio-text);
+  }
+}
+.declutter-input {
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 10px;
+  border: 1px solid var(--studio-border);
+  border-radius: 6px;
+  background: var(--studio-surface);
+  color: var(--studio-text);
+  font-size: 12px;
+}
+@media (hover: hover) {
+  .declutter-input:hover:not(:disabled) {
+    border-color: var(--hover-border);
+  }
+}
+.declutter-field-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--studio-muted);
+}
+.declutter-backfill-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--studio-canvas);
+  border: 1px solid var(--studio-soft-border);
+}
+.declutter-backfill-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--studio-text);
+  cursor: pointer;
+}
+.declutter-backfill-count {
+  padding-left: 22px;
+  font-size: 11px;
+  color: var(--studio-muted);
+}
+.declutter-error {
+  margin: 0;
+}

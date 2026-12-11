@@ -2,9 +2,10 @@ import {FakeSettings} from './fakeSettings';
 import {FakeMailbox} from './fakeMailbox';
 import { FakeCompose } from './fakeCompose';
 import type {
-  FolderIdentity, LocaleBridge, MailBridge, MessageIdentity, OpenIntent, UiDocument, UiFolder, UiFrontendInfo, UiLink,
-  UiLocale, UiLocalePreference, UiLocaleUpdate, UiMessage, UiPage, UiReadingPolicy, UiReadingPolicyPatch, UiSnapshot,
-  UiSummary,
+  FolderIdentity, LocaleBridge, MailBridge, MessageIdentity, OpenIntent, UiBackfillPreview, UiBackfillResult,
+  UiDocument, UiFolder, UiFrontendInfo, UiInboxRule, UiInboxRulesSnapshot, UiLink,
+  UiLocale, UiLocalePreference, UiLocaleUpdate, UiMessage, UiPage, UiReadingPolicy, UiReadingPolicyPatch,
+  UiSetThreadMutedResult, UiSnapshot, UiSummary, UiUnsubscribeResult,
 } from '../src/bridge/types';
 import { BridgeError } from '../src/bridge/errors';
 import { BRAND } from '../src/brand';
@@ -94,6 +95,29 @@ export class FakeBridge implements MailBridge {
   /** P1-PR4：可选 macOS Quick Look 附件预览钩子。 */
   previewAttachment?: (identity: MessageIdentity, partIndex: number) => Promise<'opened' | 'closed'>;
   closeAttachmentPreview?: () => Promise<void>;
+  /** 可选外部链接打开钩子。 */
+  openedExternalUrls: string[] = [];
+  openExternalUrl = async (url: string) => {
+    this.openedExternalUrls.push(url);
+  };
+  /** v0.6 P3：退订、静音与收件箱规则模拟状态。 */
+  unsubscribeCalls: Array<{ identity: MessageIdentity; opts?: { recordManual?: boolean } }> = [];
+  unsubscribeHook:
+    | ((identity: MessageIdentity, opts?: { recordManual?: boolean }) => Promise<UiUnsubscribeResult>)
+    | null = null;
+  muteCalls: Array<{ identity: MessageIdentity; muted: boolean; opts?: { archiveExisting?: boolean } }> = [];
+  muteHook:
+    | ((identity: MessageIdentity, muted: boolean, opts?: { archiveExisting?: boolean }) => Promise<UiSetThreadMutedResult>)
+    | null = null;
+  inboxRulesSnapshot: UiInboxRulesSnapshot = { revision: 1, rules: [], persisted: true };
+  setInboxRulesCalls: Array<{ rules: UiInboxRule[]; expectedRevision?: number }> = [];
+  setInboxRulesHook:
+    | ((rules: UiInboxRule[], expectedRevision?: number) => Promise<UiInboxRulesSnapshot>)
+    | null = null;
+  backfillPreviews: UiInboxRule[] = [];
+  backfillPreviewHook: ((rule: UiInboxRule) => Promise<UiBackfillPreview>) | null = null;
+  backfillApplies: UiInboxRule[] = [];
+  backfillApplyHook: ((rule: UiInboxRule) => Promise<UiBackfillResult>) | null = null;
 
   async snapshot() {
     return online;
@@ -164,6 +188,76 @@ export class FakeBridge implements MailBridge {
       .concat((patch.trust ?? []).map((value) => ({ value: value.toLowerCase(), kind: value.includes('@') ? 'address' : 'domain', added_at: 1 })));
     this.policy = { ...this.policy, remote_content: patch.remote_content ?? this.policy.remote_content, trusted_senders: trusted };
     return this.policy;
+  }
+  async unsubscribeMessage(
+    identity: MessageIdentity,
+    opts?: { recordManual?: boolean },
+  ): Promise<UiUnsubscribeResult> {
+    this.unsubscribeCalls.push({ identity: { ...identity }, opts });
+    if (this.unsubscribeHook) return this.unsubscribeHook(identity, opts);
+    return {
+      ok: true,
+      mode: opts?.recordManual ? 'manual' : 'one_click',
+      unsubscribed_at: 1_760_000_000,
+      target_host: 'lists.example.com',
+    };
+  }
+  async setThreadMuted(
+    identity: MessageIdentity,
+    muted: boolean,
+    opts?: { archiveExisting?: boolean },
+  ): Promise<UiSetThreadMutedResult> {
+    this.muteCalls.push({ identity: { ...identity }, muted, opts });
+    if (this.muteHook) return this.muteHook(identity, muted, opts);
+    return {
+      ok: true,
+      muted,
+      thread_id: 1,
+      muted_ref_count: muted ? 1 : 0,
+      changed: true,
+      archived: muted && opts?.archiveExisting !== false ? 1 : 0,
+      archive_unavailable: false,
+    };
+  }
+  async getInboxRules(): Promise<UiInboxRulesSnapshot> {
+    return structuredClone(this.inboxRulesSnapshot);
+  }
+  async setInboxRules(
+    rules: UiInboxRule[],
+    expectedRevision?: number,
+  ): Promise<UiInboxRulesSnapshot> {
+    this.setInboxRulesCalls.push({ rules: structuredClone(rules), expectedRevision });
+    if (this.setInboxRulesHook) return this.setInboxRulesHook(rules, expectedRevision);
+    if (expectedRevision !== undefined && expectedRevision !== this.inboxRulesSnapshot.revision) {
+      throw new BridgeError({
+        code: 'conflict',
+        reason: 'rules_conflict',
+        message: '收件箱规则已在别处更新，请刷新后重试。',
+      });
+    }
+    this.inboxRulesSnapshot = {
+      revision: this.inboxRulesSnapshot.revision + 1,
+      rules: structuredClone(rules),
+      persisted: this.inboxRulesSnapshot.persisted,
+    };
+    return structuredClone(this.inboxRulesSnapshot);
+  }
+  async previewInboxRuleBackfill(rule: UiInboxRule): Promise<UiBackfillPreview> {
+    this.backfillPreviews.push(structuredClone(rule));
+    if (this.backfillPreviewHook) return this.backfillPreviewHook(rule);
+    return { matched: 0, cap: 500, truncated: false };
+  }
+  async applyInboxRuleBackfill(rule: UiInboxRule): Promise<UiBackfillResult> {
+    this.backfillApplies.push(structuredClone(rule));
+    if (this.backfillApplyHook) return this.backfillApplyHook(rule);
+    return {
+      matched: 0,
+      queued: 0,
+      unchanged: 0,
+      remaining: 0,
+      truncated: false,
+      archive_unavailable: false,
+    };
   }
 }
 

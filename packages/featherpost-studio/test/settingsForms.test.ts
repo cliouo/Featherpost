@@ -329,12 +329,13 @@ it("settings module titles and pages follow the UI language without re-registeri
   host.registerBuiltin(bundle);
   try {
     const titles = () => host.registry.getSnapshot().settings.map(({ value }) => value.title);
-    expect(titles()).toEqual(["账户", "外观与操作", "通知与规则", "地址与别名", "扩展", "网络与代理", "翻译", "后台与存储"]);
+    expect(titles()).toEqual(["账户", "外观与操作", "通知与规则", "自动整理", "地址与别名", "扩展", "网络与代理", "翻译", "后台与存储"]);
     applyEffectiveLocales(["en"]);
     expect(titles()).toEqual([
       "Accounts",
       "Appearance & behavior",
       "Notifications & rules",
+      "Auto-declutter",
       "Addresses & aliases",
       "Extensions",
       "Network & proxy",

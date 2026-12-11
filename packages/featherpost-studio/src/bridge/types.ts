@@ -135,6 +135,7 @@ export interface UiSummary extends MessageIdentity {
   answered: boolean;
   deleted: boolean;
   thread_id: number;
+  thread_muted?: boolean;
 }
 
 export interface UiAttachment {
@@ -154,6 +155,87 @@ export interface UiRemoteContent {
   reason: 'default' | 'trusted_address' | 'trusted_domain' | 'allow_all' | string;
 }
 
+export interface UiUnsubscribeMailto {
+  to: string;
+  subject?: string | null;
+  body?: string | null;
+}
+
+export type UiUnsubscribeKind = 'one_click' | 'https' | 'mailto';
+
+export interface UiUnsubscribeInfo {
+  kind: UiUnsubscribeKind | string;
+  target_host: string;
+  url?: string | null;
+  mailto?: UiUnsubscribeMailto | null;
+  unsubscribed_at: number | null;
+  sender_unsubscribed_at: number | null;
+}
+
+export interface UiUnsubscribeResult {
+  ok: boolean;
+  mode: 'one_click' | 'manual' | string;
+  unsubscribed_at?: number | null;
+  target_host?: string | null;
+  reason?:
+    | 'redirect_requires_browser'
+    | 'ssrf_blocked'
+    | 'http_status'
+    | 'timeout'
+    | 'network_failed'
+    | string
+    | null;
+  http_status?: number | null;
+}
+
+export interface UiSetThreadMutedResult {
+  ok: boolean;
+  muted: boolean;
+  thread_id?: number | null;
+  muted_ref_count?: number | null;
+  changed?: boolean | null;
+  archived: number;
+  archive_unavailable: boolean;
+}
+
+export type UiRuleMatchKind = 'sender' | 'domain' | 'subject_contains';
+
+export type UiRuleAction =
+  | { type: 'mark_read' }
+  | { type: 'archive' }
+  | { type: 'move_to_folder'; folder: string }
+  | { type: 'mute_notify' };
+
+export interface UiInboxRule {
+  id: string;
+  enabled: boolean;
+  account?: string | null;
+  match_kind: UiRuleMatchKind;
+  pattern: string;
+  action: UiRuleAction;
+}
+
+export interface UiInboxRulesSnapshot {
+  revision: number;
+  rules: UiInboxRule[];
+  persisted: boolean;
+}
+
+export interface UiBackfillPreview {
+  matched: number;
+  cap: number;
+  truncated: boolean;
+}
+
+export interface UiBackfillResult {
+  matched: number;
+  queued: number;
+  unchanged: number;
+  remaining: number;
+  truncated: boolean;
+  archive_unavailable: boolean;
+}
+
 export interface UiMessage extends UiSummary {
   cc: string;
   reply_to: string;
@@ -162,6 +244,7 @@ export interface UiMessage extends UiSummary {
   html_bytes: number;
   attachments: UiAttachment[];
   remote_content: UiRemoteContent;
+  unsubscribe?: UiUnsubscribeInfo | null;
 }
 
 /** `ui_prepare_html` 的结果（ADR-0033）。`token`/`url` 为 null = 这封信没有 HTML。 */
@@ -346,6 +429,23 @@ export interface MailBridge {
   proxy?: ProxyBridge;
   /** 可选：受控邮件翻译桥（ADR-0050）。 */
   translation?: TranslationBridge;
+  // —— v0.6 P3（ADR-0052）：退订、会话静音与扁平收件箱规则 ——
+  unsubscribeMessage?(
+    identity: MessageIdentity,
+    opts?: { recordManual?: boolean },
+  ): Promise<UiUnsubscribeResult>;
+  setThreadMuted?(
+    identity: MessageIdentity,
+    muted: boolean,
+    opts?: { archiveExisting?: boolean },
+  ): Promise<UiSetThreadMutedResult>;
+  getInboxRules?(): Promise<UiInboxRulesSnapshot>;
+  setInboxRules?(
+    rules: UiInboxRule[],
+    expectedRevision?: number,
+  ): Promise<UiInboxRulesSnapshot>;
+  previewInboxRuleBackfill?(rule: UiInboxRule): Promise<UiBackfillPreview>;
+  applyInboxRuleBackfill?(rule: UiInboxRule): Promise<UiBackfillResult>;
 }
 
 export function isUiError(value: unknown): value is UiError {

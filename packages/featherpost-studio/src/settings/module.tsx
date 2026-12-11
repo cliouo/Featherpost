@@ -34,6 +34,9 @@ const LazyNetworkProxy = lazy(() =>
 const LazyNotifications = lazy(() =>
   import("./Notifications").then((mod) => ({ default: mod.Notifications })),
 );
+const LazyDeclutter = lazy(() =>
+  import("./Declutter").then((mod) => ({ default: mod.Declutter })),
+);
 const LazyTranslation = lazy(() =>
   import("./Translation.tsx").then((mod) => ({ default: mod.Translation })),
 );
@@ -57,6 +60,7 @@ const descriptions: Record<string, () => string> = {
   "maild.settings.accounts": m.studio_settings_description_accounts,
   "maild.settings.appearance": m.studio_settings_description_appearance,
   "maild.settings.notifications": m.studio_settings_description_notifications,
+  "maild.settings.declutter": m.studio_settings_description_declutter,
   "maild.settings.addresses": m.studio_settings_description_addresses,
   "maild.settings.extensions": m.studio_settings_description_extensions,
   "maild.settings.network": m.studio_settings_description_network,
@@ -526,6 +530,18 @@ export function settingsModule(
         render: () => (
           <Suspense fallback={null}>
             <LazyNotifications controller={controller} />
+          </Suspense>
+        ),
+      },
+      {
+        id: "maild.settings.declutter",
+        get title() {
+          return m.studio_settings_section_declutter();
+        },
+        order: 55,
+        render: () => (
+          <Suspense fallback={null}>
+            <LazyDeclutter host={host} controller={controller} />
           </Suspense>
         ),
       },

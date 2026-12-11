@@ -9,6 +9,7 @@ import type {
   UiMailboxInvalidation,
   UiMessage,
   UiPage,
+  UiSetThreadMutedResult,
   UiSnapshot,
   UiSummary,
   UiSummaryCursor,
@@ -1633,6 +1634,60 @@ export class MailboxController {
     const key = messageKey(row);
     if (this.isRemote(row) && !this.state.remote.fetched.includes(key)) return null;
     return this.perform({ action: "mark", flag, value: !row[flag] }, [row]);
+  }
+  async setThreadMuted(
+    row: UiSummary,
+    muted: boolean,
+    opts?: { archiveExisting?: boolean },
+  ): Promise<UiSetThreadMutedResult | null> {
+    const { snapshot, busy } = this.state;
+    if (
+      busy ||
+      snapshot.phase !== "online" ||
+      compatBlocksWrites(snapshot) ||
+      !this.bridge.setThreadMuted
+    )
+      return null;
+    const key = messageKey(row);
+    if (this.isRemote(row) && !this.state.remote.fetched.includes(key)) return null;
+    const result = await this.bridge.setThreadMuted(
+      { account: row.account, folder: row.folder, uid: row.uid },
+      muted,
+      opts ?? { archiveExisting: muted },
+    );
+    const resolvedThreadId = result.thread_id ?? (row.thread_id > 0 ? row.thread_id : null);
+    const matchesTarget = (item: UiSummary) =>
+      messageKey(item) === key ||
+      (resolvedThreadId !== null &&
+        resolvedThreadId > 0 &&
+        item.account === row.account &&
+        item.thread_id === resolvedThreadId);
+    const patchRow = <T extends UiSummary>(item: T): T =>
+      matchesTarget(item) && Boolean(item.thread_muted) !== result.muted
+        ? { ...item, thread_muted: result.muted }
+        : item;
+    for (const cached of this.rows.values()) {
+      cached.rows = cached.rows.map(patchRow);
+      cached.pages = cached.pages.map((p) => ({ ...p, rows: p.rows.map(patchRow) }));
+    }
+    this.loadedPages = this.loadedPages.map((p) => ({ ...p, rows: p.rows.map(patchRow) }));
+    for (const [detailKey, cachedDetail] of this.details.entries()) {
+      if (matchesTarget(cachedDetail)) {
+        this.details.set(detailKey, patchRow(cachedDetail));
+      }
+    }
+    const { rows, threadRows, remote, selectedRow, detail } = this.state;
+    this.patch({
+      rows: rows.map(patchRow),
+      threadRows: threadRows.map(patchRow),
+      remote: { ...remote, rows: remote.rows.map(patchRow) },
+      selectedRow: selectedRow && patchRow(selectedRow),
+      detail: detail && patchRow(detail),
+    });
+    if (this.state.snapshot.phase === "online") {
+      void this.refresh(false);
+    }
+    return result;
   }
   private anchor: string | null = null;
   private anchorGlobalIndex: number | null = null;
