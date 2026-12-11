@@ -105,6 +105,7 @@ const ACTION_COMMAND_IDS = new Set([
 const NAVIGATION_COMMAND_IDS = new Set([
   "maild.mailbox.open-inbox",
   "maild.mailbox.open-starred",
+  "maild.mailbox.open-attachments",
   "maild.compose.open-drafts",
   "maild.mailbox.open-activity",
   "maild.settings.open",
@@ -125,6 +126,7 @@ const LEAVE_GUARD_COMMAND_IDS = new Set([
   "maild.compose.new",
   "maild.mailbox.open-inbox",
   "maild.mailbox.open-starred",
+  "maild.mailbox.open-attachments",
   "maild.mailbox.open-activity",
   "maild.mailbox.filter-all",
   "maild.mailbox.filter-unread",
@@ -452,6 +454,7 @@ export function buildCommandPaletteCatalog(
   const fixedNavOrder = [
     "maild.mailbox.open-inbox",
     "maild.mailbox.open-starred",
+    "maild.mailbox.open-attachments",
     "maild.compose.open-drafts",
     "maild.mailbox.open-activity",
     "maild.settings.open",

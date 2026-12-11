@@ -235,4 +235,27 @@ describe("applyEffectiveLocales", () => {
       );
     });
   });
+
+  it("keeps Starred and With attachments quick-view labels and empty states consistent across zh-CN and en", () => {
+    inLocale("zh-CN", () => {
+      expect(m.studio_nav_starred()).toBe("已星标");
+      expect(m.studio_scope_starred()).toBe("已星标");
+      expect(m.mailbox_smart_starred()).toBe("已星标");
+      expect(m.studio_nav_attachments()).toBe("带附件");
+      expect(m.studio_scope_attachments()).toBe("带附件");
+      expect(m.mailbox_smart_attachments()).toBe("带附件");
+      expect(m.studio_list_empty_starred()).toBe("没有已星标邮件");
+      expect(m.studio_list_empty_attachments()).toBe("没有带附件的邮件");
+    });
+    inLocale("en", () => {
+      expect(m.studio_nav_starred()).toBe("Starred");
+      expect(m.studio_scope_starred()).toBe("Starred");
+      expect(m.mailbox_smart_starred()).toBe("Starred");
+      expect(m.studio_nav_attachments()).toBe("With attachments");
+      expect(m.studio_scope_attachments()).toBe("With attachments");
+      expect(m.mailbox_smart_attachments()).toBe("With attachments");
+      expect(m.studio_list_empty_starred()).toBe("No starred messages");
+      expect(m.studio_list_empty_attachments()).toBe("No messages with attachments");
+    });
+  });
 });

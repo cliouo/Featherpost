@@ -235,7 +235,12 @@ describe("08-B mailbox workspace", () => {
     c.selectSmart("starred");
     c.setUnreadFilter(true);
     const initial = bridge.mailbox.queries.at(-1)!;
-    expect(initial.query).toEqual({ flagged: true, seen: false });
+    expect(initial.query).toEqual({
+      flagged: true,
+      exclude_trash_spam: true,
+      accounts: ["demo", "other"],
+      seen: false,
+    });
     initial.d.resolve({ messages: rows, total: rows.length });
     await flush();
     vi.useFakeTimers();
@@ -256,6 +261,164 @@ describe("08-B mailbox workspace", () => {
     expect(c.state.rows).toEqual([rows[1]]);
     expect(c.state.total).toBe(1);
     expect(c.state.selectedRow).toMatchObject({ uid: "1", seen: true, flagged: false });
+  });
+
+  it("queries With Attachments via listMessageSummaries with exclude_trash_spam, active accounts, Unread sub-tab, and unreadPin", async () => {
+    const rows = ["1", "2"].map((uid, i) => ({
+      ...summary("INBOX", uid),
+      sort_at: 200 - i * 10,
+      seen: false,
+      has_attachments: true,
+    }));
+    const { bridge, c } = await ready();
+    c.selectSmart("attachments");
+    const initial = bridge.mailbox.queries.at(-1)!;
+    expect(initial.query).toEqual({
+      has_attachments: true,
+      exclude_trash_spam: true,
+      accounts: ["demo", "other"],
+    });
+    expect(initial.query.search).not.toBe(true);
+    initial.d.resolve({ messages: rows, total: rows.length });
+    await flush();
+
+    c.setUnreadFilter(true);
+    const unreadReq = bridge.mailbox.queries.at(-1)!;
+    expect(unreadReq.query).toEqual({
+      has_attachments: true,
+      exclude_trash_spam: true,
+      accounts: ["demo", "other"],
+      seen: false,
+    });
+    unreadReq.d.resolve({ messages: rows, total: rows.length });
+    await flush();
+
+    vi.useFakeTimers();
+    c.selectMessage(c.state.rows[0]);
+    bridge.detailRequests[0].d.resolve(
+      message("INBOX", "1", { sort_at: 200, seen: false, has_attachments: true }),
+    );
+    await vi.advanceTimersByTimeAsync(1500);
+    const afterRead = bridge.mailbox.queries.at(-1)!;
+    expect(afterRead.query).toEqual(unreadReq.query);
+    afterRead.d.resolve({ messages: [rows[1]], total: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Reading an unread message with attachments pins it in place rather than jumping away.
+    expect(c.state.rows.map((r) => r.uid)).toEqual(["1", "2"]);
+    expect(c.state.rows[0].seen).toBe(true);
+    expect(c.state.total).toBe(2);
+    expect(c.step(1)?.uid).toBe("2");
+    expect(c.state.rows.map((r) => r.uid)).toEqual(["2"]);
+    expect(c.state.total).toBe(1);
+  });
+
+  it("preserves open reading pane when unstarring inside Starred and allows immediate re-star undo", async () => {
+    const rows = [
+      { ...summary("INBOX", "1"), flagged: true },
+      { ...summary("INBOX", "2"), flagged: true },
+    ];
+    const { bridge, c } = await ready();
+    c.selectSmart("starred");
+    const initial = bridge.mailbox.queries.at(-1)!;
+    expect(initial.query).toEqual({
+      flagged: true,
+      exclude_trash_spam: true,
+      accounts: ["demo", "other"],
+    });
+    initial.d.resolve({ messages: rows, total: rows.length });
+    await flush();
+
+    c.selectMessage(c.state.rows[0]);
+    bridge.detailRequests[0].d.resolve(message("INBOX", "1", { flagged: true }));
+    await flush();
+
+    await c.toggleSelected("flagged");
+    const afterUnstar = bridge.mailbox.queries.at(-1)!;
+    afterUnstar.d.resolve({ messages: [rows[1]], total: 1 });
+    await flush();
+
+    // Reading pane stays open with flagged=false so the user can immediately undo.
+    expect(c.state.rows.map((r) => r.uid)).toEqual(["2"]);
+    expect(c.state.selected).toEqual({ account: "demo", folder: "INBOX", uid: "1" });
+    expect(c.state.selectedRow).toMatchObject({ uid: "1", flagged: false });
+    expect(c.state.detail).toMatchObject({ uid: "1" });
+
+    await c.toggleSelected("flagged");
+    expect(bridge.mailbox.writes.at(-1)).toEqual({
+      action: "mark",
+      flag: "flagged",
+      value: true,
+      account: "demo",
+      folder: "INBOX",
+      uids: ["1"],
+    });
+    const afterRestar = bridge.mailbox.queries.at(-1)!;
+    afterRestar.d.resolve({ messages: rows, total: rows.length });
+    await flush();
+    expect(c.state.rows.map((r) => r.uid)).toEqual(["1", "2"]);
+    expect(c.state.selectedRow).toMatchObject({ uid: "1", flagged: true });
+  });
+
+  it("scopes quick views to active accounts on removal and filters {scope, rev} invalidations by active accounts", async () => {
+    const { bridge, c } = await ready();
+    c.selectSmart("attachments");
+    const initial = bridge.mailbox.queries.at(-1)!;
+    expect(initial.query).toEqual({
+      has_attachments: true,
+      exclude_trash_spam: true,
+      accounts: ["demo", "other"],
+    });
+    initial.d.resolve({
+      messages: [{ ...summary("INBOX", "1"), has_attachments: true }],
+      total: 1,
+    });
+    await flush();
+
+    vi.useFakeTimers();
+    const countBeforeRemovedEvent = bridge.mailbox.queries.length;
+    // Invalidation from a removed/unknown account must NOT trigger a list refresh.
+    c.acceptInvalidation({
+      scope: "folder",
+      account: "removed-account",
+      folder: "INBOX",
+      rev: 10,
+      lagged: false,
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(bridge.mailbox.queries).toHaveLength(countBeforeRemovedEvent);
+
+    // Invalidation from an active account DOES refresh With Attachments with exclude_trash_spam + active accounts.
+    c.acceptInvalidation({
+      scope: "folder",
+      account: "demo",
+      folder: "INBOX",
+      rev: 11,
+      lagged: false,
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(bridge.mailbox.queries).toHaveLength(countBeforeRemovedEvent + 1);
+    const refreshed = bridge.mailbox.queries.at(-1)!;
+    expect(refreshed.query).toEqual({
+      has_attachments: true,
+      exclude_trash_spam: true,
+      accounts: ["demo", "other"],
+    });
+    refreshed.d.resolve({ messages: [], total: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Removing 'other' from snapshot updates quick-view accounts scope so retained rows never leak.
+    c.acceptSnapshot({
+      ...c.state.snapshot,
+      revision: c.state.snapshot.revision + 1,
+      accounts: [{ account: "demo", state: "online", detail: "" }],
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(bridge.mailbox.queries.at(-1)!.query).toEqual({
+      has_attachments: true,
+      exclude_trash_spam: true,
+      accounts: ["demo"],
+    });
   });
 
   it("starts with one daemon-paged inbox query and preserves equal UIDs across accounts", async () => {

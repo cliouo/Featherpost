@@ -150,7 +150,9 @@ export function scopeContext(
           : m.studio_scope_all_inboxes()
         : !query.search && query.flagged
           ? m.studio_scope_starred()
-          : m.studio_scope_all_mail());
+          : !query.search && query.has_attachments
+            ? m.studio_scope_attachments()
+            : m.studio_scope_all_mail());
   return {
     account: query.account,
     accounts: query.accounts,
