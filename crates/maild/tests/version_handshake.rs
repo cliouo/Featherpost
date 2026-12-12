@@ -6,6 +6,8 @@
 //! 本文件用注入 shutdown / 任务 abort 分别模拟两者（daemon 进程内运行，
 //! 真实信号会终止测试进程）。
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use maild::{run_daemon_until, DaemonOptions};

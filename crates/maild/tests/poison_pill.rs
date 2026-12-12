@@ -48,7 +48,7 @@ fn assembly_toml(imap_port: u16, db_path: &str) -> String {
         r#"
 [plugins.store]
 [plugins.store.config]
-db_path = "{db_path}"
+db_path = {db_path:?}
 
 [[accounts]]
 account = "e2e"

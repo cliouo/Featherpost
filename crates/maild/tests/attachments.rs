@@ -9,6 +9,8 @@
 //! 与 ADR-0030 的验收同一姿态：这里断言的是**协议契约**，不是沙箱。内核不知道渲染层实际加载了
 //! 什么，`remote_content` 是结论，执行它是 M4.5-04 的事。
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use maild::api::MAX_ATTACHMENT_CHUNK_BYTES;

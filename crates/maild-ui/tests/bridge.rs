@@ -3,6 +3,8 @@
 //! 钉住的性质：桥以 `frontend:<FRONTEND_ID>`（`maild_brand::BUNDLED_FRONTEND_ID`）主体运行而不是 `user`；投影只给 UI 该看的；
 //! 四类错误码；包未安装时不降级、不静默。
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use maild::events::{MailAttachment, MailMessage};

@@ -61,19 +61,34 @@ fn install_trace_logger() -> &'static CapturingTraceLogger {
 
 fn make_tls(host: &str) -> (Vec<u8>, tokio_rustls::TlsAcceptor) {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut ca_params =
-        rcgen::CertificateParams::new(vec!["Trace Test CA".to_string()]).unwrap();
+    let now = std::time::SystemTime::now();
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.distinguished_name = rcgen::DistinguishedName::new();
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Trace Test CA");
+    ca_params.not_before = (now - Duration::from_secs(86_400)).into();
+    ca_params.not_after = (now + Duration::from_secs(3650 * 86_400)).into();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![
         rcgen::KeyUsagePurpose::KeyCertSign,
         rcgen::KeyUsagePurpose::CrlSign,
     ];
+    ca_params.use_authority_key_identifier_extension = true;
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
 
     let mut leaf_params = rcgen::CertificateParams::new(vec![host.to_string()]).unwrap();
+    leaf_params.distinguished_name = rcgen::DistinguishedName::new();
+    leaf_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, host);
+    leaf_params.not_before = (now - Duration::from_secs(86_400)).into();
+    leaf_params.not_after = (now + Duration::from_secs(30 * 86_400)).into();
+    leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
     leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    leaf_params.use_authority_key_identifier_extension = true;
     let leaf_key = rcgen::KeyPair::generate().unwrap();
     let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
 

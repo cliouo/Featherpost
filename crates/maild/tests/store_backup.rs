@@ -254,7 +254,12 @@ fn maild_backup_cli_creates_verified_snapshot_and_refuses_second_publish() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("备份完成"));
+    let ctl = &maild_l10n::negotiate(&maild::locale_preference::system_preferred_languages())
+        .messages()
+        .ctl;
+    let expected = (ctl.backup_done)(&format!("{destination:?}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(&expected), "stdout: {stdout}");
     assert!(output.stderr.is_empty());
     assert_backup_contents(&destination, &body);
 

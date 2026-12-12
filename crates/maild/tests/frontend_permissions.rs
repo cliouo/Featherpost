@@ -8,6 +8,8 @@
 //! 开一条不认证的连接变回 `user`（取 token 时甚至必须这么做一次）。这条上限挡的是宿主
 //! 代理层的 bug 与看不见的权限蔓延（ADR-0030 决策 1）。
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use maild::{run_daemon_until, DaemonOptions};

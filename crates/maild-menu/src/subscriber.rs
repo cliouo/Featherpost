@@ -572,14 +572,17 @@ mod tests {
 
     impl TempSocketDir {
         fn new(label: &str) -> Self {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let dir = std::env::temp_dir().join(format!(
-                "maild-menu-{label}-{}-{unique}",
-                std::process::id()
-            ));
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            // Keep Unix socket path short so macOS CI's long `$TMPDIR` never overflows `SUN_LEN`.
+            let base = if std::path::Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let _ = label;
+            let dir = base.join(format!("mm-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             #[cfg(unix)]
             {

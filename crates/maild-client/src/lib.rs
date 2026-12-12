@@ -6154,6 +6154,7 @@ mod tests {
         assert!(result.is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn config_derived_relative_socket_uses_managed_runtime_directory() {
         let directory = tempfile::tempdir().unwrap();

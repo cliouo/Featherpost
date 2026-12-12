@@ -97,10 +97,14 @@ fn open_private_lock_file(path: &Path) -> Result<File, TranslateError> {
     {
         use std::os::windows::fs::OpenOptionsExt as _;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
         };
-        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        opts.access_mode(
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+        )
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(path).map_err(|err| {
         if is_symlink_open_error(&err) {
@@ -403,28 +407,38 @@ fn secure_single_sqlite_file(path: &Path, create_if_missing: bool) -> Result<(),
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        };
+        let acl_access = FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER;
+        let share_all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         let file = if create_if_missing {
             match win_acl::create_exclusive_private_file_windows(path) {
                 Ok(f) => f,
                 Err(_) => OpenOptions::new()
-                    .read(true)
-                    .write(true)
+                    .access_mode(acl_access)
+                    .share_mode(share_all)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(path)
-                    .map_err(|_| TranslateError::Cache("failed to open cache file".into()))?,
+                    .map_err(|err| {
+                        TranslateError::Cache(format!("failed to open cache file: {}", err.kind()))
+                    })?,
             }
         } else {
             match OpenOptions::new()
-                .read(true)
-                .write(true)
+                .access_mode(acl_access)
+                .share_mode(share_all)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(path)
             {
                 Ok(f) => f,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(_) => {
-                    return Err(TranslateError::Cache("failed to open cache sidecar".into()));
+                Err(err) => {
+                    return Err(TranslateError::Cache(format!(
+                        "failed to open cache sidecar: {}",
+                        err.kind()
+                    )));
                 }
             }
         };
@@ -475,17 +489,18 @@ mod win_acl {
     };
     use windows_sys::Win32::Security::{
         AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACCESS_ALLOWED_ACE,
-        ACCESS_ALLOWED_ACE_TYPE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER,
+        ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
+        TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
         CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use crate::error::TranslateError;
@@ -556,8 +571,7 @@ mod win_acl {
     }
 
     impl OwnedSecurityDescriptor {
-        fn for_user(sid: &str) -> Result<Self, TranslateError> {
-            let sddl = format!("O:{sid}G:{sid}D:P(A;;GA;;;{sid})");
+        fn from_sddl(sddl: &str) -> Result<Self, TranslateError> {
             let mut sddl_w: Vec<u16> = sddl.encode_utf16().collect();
             sddl_w.push(0);
             let mut descriptor = null_mut();
@@ -577,6 +591,17 @@ mod win_acl {
                 ));
             }
             Ok(Self { ptr: descriptor })
+        }
+
+        fn for_user(sid: &str) -> Result<Self, TranslateError> {
+            Self::from_sddl(&format!("O:{sid}G:{sid}D:P(A;;GA;;;{sid})"))
+        }
+
+        /// Directory DACL with Object+Container inheritance `(OI)(CI)` so `SetNamedSecurityInfoW`
+        /// propagates user-only full control to pre-existing children (e.g., legacy v1 SQLite files)
+        /// instead of stripping inherited ACEs into an inaccessible empty DACL.
+        fn for_user_dir(sid: &str) -> Result<Self, TranslateError> {
+            Self::from_sddl(&format!("O:{sid}G:{sid}D:P(A;OICI;GA;;;{sid})"))
         }
 
         fn dacl(&self) -> Result<*mut ACL, TranslateError> {
@@ -612,7 +637,7 @@ mod win_acl {
 
     pub fn set_user_private_acl_on_path(path: &Path) -> Result<(), TranslateError> {
         let user = CurrentUserSid::query()?;
-        let sd = OwnedSecurityDescriptor::for_user(&user.sid_string)?;
+        let sd = OwnedSecurityDescriptor::for_user_dir(&user.sid_string)?;
         let dacl = sd.dacl()?;
         let mut wide = to_wide_null(path);
         let status = unsafe {
@@ -629,9 +654,9 @@ mod win_acl {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(TranslateError::Io(
-                "failed to apply Windows user-private ACL on path".into(),
-            ));
+            return Err(TranslateError::Io(format!(
+                "failed to apply Windows user-private ACL on path (win32={status})"
+            )));
         }
         Ok(())
     }
@@ -654,9 +679,9 @@ mod win_acl {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(TranslateError::Io(
-                "failed to apply Windows user-private ACL on handle".into(),
-            ));
+            return Err(TranslateError::Io(format!(
+                "failed to apply Windows user-private ACL on handle (win32={status})"
+            )));
         }
         Ok(())
     }
@@ -673,7 +698,7 @@ mod win_acl {
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
                 0,
                 &sa,
                 CREATE_NEW,
@@ -764,7 +789,7 @@ mod win_acl {
                     "GetSecurityDescriptorControl failed".into(),
                 ));
             }
-            if control & (SE_DACL_PROTECTED as u16) == 0 {
+            if control & SE_DACL_PROTECTED == 0 {
                 return Err(TranslateError::ConfigUnavailable(
                     "file DACL is not protected against inheritance".into(),
                 ));

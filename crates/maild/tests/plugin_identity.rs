@@ -5,6 +5,8 @@
 //! 拒绝 spawn 且核心照常）、每 spawn 凭证轮换注入。脚本依赖的用例限 Unix；
 //! Windows named pipe 认证路径由 CI job 钉死。
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use maild::{run_daemon_until, DaemonOptions};

@@ -68,6 +68,8 @@ async fn named_pipe_supports_plugin_authentication_and_revocation() {
     let seam = IdentitySeam::open(directory.path().join("plugin_auth.toml"));
     let ctx = cordis::Context::new();
     ctx.provide::<IdentitySeam>(seam.clone());
+    seam.reconcile(PluginKind::External, &["org.example.pipe"])
+        .expect("建立插件身份条目");
     let token = seam
         .rotate(PluginKind::External, "org.example.pipe")
         .expect("轮换出新凭证");

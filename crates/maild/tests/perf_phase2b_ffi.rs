@@ -100,6 +100,10 @@ impl CredentialStore for SlowCredentialStore {
 /// Runs a 5 ms timer ticker on the current `current_thread` Tokio reactor and tracks maximum
 /// scheduling jitter in milliseconds. Any synchronous FFI call >= 100 ms on the reactor thread
 /// would blow past the 20 ms threshold immediately.
+/// Shared CI debug VMs (e.g., 3-core macOS runners) exhibit occasional 25–40 ms scheduler jitter,
+/// while any synchronous FFI call on the reactor thread blocks for >= 120 ms (240 ms on 2-secret save).
+const JITTER_LIMIT_MS: f64 = if cfg!(debug_assertions) { 60.0 } else { 20.0 };
+
 struct ReactorJitterMonitor {
     stop: Arc<AtomicBool>,
     max_jitter_us: Arc<AtomicU64>,
@@ -254,8 +258,8 @@ async fn keychain_ffi_is_offloaded_off_reactor_and_never_holds_state_mutex() {
     let create_jitter = monitor.max_jitter_ms();
     eprintln!("[perf_phase2b_ffi] create_account (2x120ms Keychain save) max_jitter = {create_jitter:.2}ms");
     assert!(
-        create_jitter < 20.0,
-        "create_account must not block current_thread reactor (jitter={create_jitter:.2}ms)"
+        create_jitter < JITTER_LIMIT_MS,
+        "create_account must not block current_thread reactor (jitter={create_jitter:.2}ms, limit={JITTER_LIMIT_MS}ms)"
     );
 
     // 2. Repeated `profiles_view` (used by `listAccountProfiles`) hits in-memory presence cache
@@ -273,8 +277,8 @@ async fn keychain_ffi_is_offloaded_off_reactor_and_never_holds_state_mutex() {
         "profiles_view must use in-memory presence cache instead of Keychain IPC"
     );
     assert!(
-        monitor.max_jitter_ms() < 20.0,
-        "profiles_view must not stall reactor (jitter={:.2}ms)",
+        monitor.max_jitter_ms() < JITTER_LIMIT_MS,
+        "profiles_view must not stall reactor (jitter={:.2}ms, limit={JITTER_LIMIT_MS}ms)",
         monitor.max_jitter_ms()
     );
 
@@ -288,8 +292,8 @@ async fn keychain_ffi_is_offloaded_off_reactor_and_never_holds_state_mutex() {
     assert_eq!(view.credentials.outgoing.as_deref(), Some("saved"));
     assert_eq!(slow_store.contains_calls.load(Ordering::SeqCst), 2);
     assert!(
-        monitor.max_jitter_ms() < 20.0,
-        "profiles_view_async cold miss must not stall reactor (jitter={:.2}ms)",
+        monitor.max_jitter_ms() < JITTER_LIMIT_MS,
+        "profiles_view_async cold miss must not stall reactor (jitter={:.2}ms, limit={JITTER_LIMIT_MS}ms)",
         monitor.max_jitter_ms()
     );
 
@@ -336,8 +340,8 @@ async fn keychain_ffi_is_offloaded_off_reactor_and_never_holds_state_mutex() {
         .unwrap();
     assert!(slow_store.load_calls.load(Ordering::SeqCst) >= 1);
     assert!(
-        monitor.max_jitter_ms() < 20.0,
-        "outgoing_secret load must not stall reactor (jitter={:.2}ms)",
+        monitor.max_jitter_ms() < JITTER_LIMIT_MS,
+        "outgoing_secret load must not stall reactor (jitter={:.2}ms, limit={JITTER_LIMIT_MS}ms)",
         monitor.max_jitter_ms()
     );
 
@@ -359,8 +363,8 @@ async fn keychain_ffi_is_offloaded_off_reactor_and_never_holds_state_mutex() {
     assert_eq!(updated.credentials.incoming, "saved");
     assert_eq!(updated.credentials.outgoing.as_deref(), Some("saved"));
     assert!(
-        monitor.max_jitter_ms() < 20.0,
-        "update_account must not stall reactor (jitter={:.2}ms)",
+        monitor.max_jitter_ms() < JITTER_LIMIT_MS,
+        "update_account must not stall reactor (jitter={:.2}ms, limit={JITTER_LIMIT_MS}ms)",
         monitor.max_jitter_ms()
     );
 
@@ -384,8 +388,8 @@ async fn keychain_ffi_is_offloaded_off_reactor_and_never_holds_state_mutex() {
     let removed = manager.remove_account(&id, 2).await.unwrap();
     assert!(removed.archived);
     assert!(
-        monitor.max_jitter_ms() < 20.0,
-        "remove_account must not stall reactor (jitter={:.2}ms)",
+        monitor.max_jitter_ms() < JITTER_LIMIT_MS,
+        "remove_account must not stall reactor (jitter={:.2}ms, limit={JITTER_LIMIT_MS}ms)",
         monitor.max_jitter_ms()
     );
 
@@ -467,8 +471,8 @@ async fn system_proxy_resolution_uses_cached_snapshot_and_async_refresh_without_
         "cached proxy snapshot must eliminate per-connection synchronous OS FFI"
     );
     assert!(
-        monitor.max_jitter_ms() < 20.0,
-        "cached proxy resolution must not stall reactor (jitter={:.2}ms)",
+        monitor.max_jitter_ms() < JITTER_LIMIT_MS,
+        "cached proxy resolution must not stall reactor (jitter={:.2}ms, limit={JITTER_LIMIT_MS}ms)",
         monitor.max_jitter_ms()
     );
 
@@ -486,11 +490,17 @@ async fn system_proxy_resolution_uses_cached_snapshot_and_async_refresh_without_
         8899
     );
     assert!(
-        monitor.max_jitter_ms() < 20.0,
-        "refresh_system_proxy_async must offload slow OS FFI off reactor (jitter={:.2}ms)",
+        monitor.max_jitter_ms() < JITTER_LIMIT_MS,
+        "refresh_system_proxy_async must offload slow OS FFI off reactor (jitter={:.2}ms, limit={JITTER_LIMIT_MS}ms)",
         monitor.max_jitter_ms()
     );
 
     let (_max_jitter, ticks) = monitor.finish().await;
-    assert!(ticks >= 10);
+    // Windows default timer granularity is ~15.6 ms, so a ~135 ms window delivers ~7-9 ticks
+    // instead of ~25 (whereas blocking the reactor for 120 ms would still drop to <= 1 tick).
+    let min_ticks = if cfg!(windows) { 5 } else { 10 };
+    assert!(
+        ticks >= min_ticks,
+        "expected heartbeat ticks to run concurrently (ticks={ticks}, min={min_ticks})"
+    );
 }

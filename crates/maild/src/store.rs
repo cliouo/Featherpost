@@ -1551,10 +1551,31 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         migrations::run_optimize(&conn, false);
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
-        // checkpoint 会回一行（busy, log, checkpointed）：用 query_row 读完。
-        let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-            row.get::<_, i64>(0)
-        });
+        // 先做不阻塞读写的 PASSIVE checkpoint；若全部帧已落盘（busy == 0 && checkpointed == log > 0），
+        // 再以零等待（busy_timeout = 0）尝试非阻塞 TRUNCATE：无活跃读者时立即截断 -wal 回收磁盘，
+        // 若此刻有读者进入则立刻返回 busy=1，绝不阻塞读/写。
+        if let Ok((busy, log, checkpointed)) =
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+        {
+            if busy == 0 && log > 0 && checkpointed == log {
+                let prev_timeout = conn
+                    .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+                    .ok();
+                let _ = conn.busy_timeout(std::time::Duration::ZERO);
+                let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    row.get::<_, i64>(0)
+                });
+                if let Some(ms) = prev_timeout {
+                    let _ = conn.busy_timeout(std::time::Duration::from_millis(ms.max(0) as u64));
+                }
+            }
+        }
     }
 
     /// 当前数据库的磁盘与内容占用快照。读失败的分量按 0 计（观测接口不该报错）。

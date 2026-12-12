@@ -5,6 +5,8 @@
 //! 成功且 supervised child 以新代凭证重启 → rollback 回旧版（清单即时反映）→
 //! remove 后清单消失且旧凭证吊销。脚本类用例限 Unix。
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use maild::{run_daemon_until, DaemonOptions};

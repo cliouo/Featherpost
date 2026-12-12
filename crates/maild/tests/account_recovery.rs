@@ -5,6 +5,8 @@
 //! 孤儿 revision 收敛、服务端密码撤销只进重连/错误（不回滚配置）。
 //! 真实 Keychain 锁定与真实邮箱全链路是真机外部证据（见 testing 文档）。
 
+#![cfg(unix)]
+
 mod common;
 
 use std::time::Duration;

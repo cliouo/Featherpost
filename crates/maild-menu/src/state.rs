@@ -173,6 +173,7 @@ impl MenuState {
         self.snapshot = Some(snapshot);
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn apply_locale(
         &mut self,
         effective: &[String],
