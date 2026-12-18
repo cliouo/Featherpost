@@ -6,7 +6,7 @@
 .studio-settings button.studio-picker {
   display: inline-flex; align-items: center; justify-content: space-between; gap: 12px;
   width: 100%; min-width: 0; min-height: 38px; padding: 9px 12px;
-  border: 1px solid var(--studio-border); border-radius: 7px;
+  border: 1px solid var(--studio-control-border); border-radius: 7px;
   background: var(--studio-surface); color: var(--studio-text);
   font: inherit; font-size: 12px; line-height: 18px; text-align: left;
   box-shadow: none; cursor: pointer;
@@ -20,7 +20,7 @@
 .studio-picker[data-open] .studio-picker-chevron { transform: rotate(180deg); color: var(--studio-text); }
 @media (hover: hover) {
   .studio-picker:not([data-disabled]):hover,
-  .studio-settings button.studio-picker:not([data-disabled]):hover { background: var(--hover-surface); border-color: var(--hover-border); }
+  .studio-settings button.studio-picker:not([data-disabled]):hover { background: var(--hover-surface); border-color: var(--studio-muted); }
   .studio-search .studio-picker:not([data-disabled]):hover { background: var(--hover-bg); border-color: var(--studio-border); color: var(--studio-text); }
   .studio-search .studio-picker:not([data-disabled]):hover .studio-picker-chevron { color: var(--studio-text); }
 }
@@ -37,7 +37,7 @@
   padding: 4px;
   border: 1px solid var(--studio-border); border-radius: 9px;
   background: var(--studio-surface); color: var(--studio-text);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  font-family: var(--font-sans);
   font-size: 12px; line-height: 18px;
   box-shadow: 0 12px 36px #0002, 0 2px 8px #0001;
   transform-origin: var(--transform-origin);
@@ -59,7 +59,7 @@
     color var(--motion-instant) var(--ease-standard);
 }
 .studio-picker-option[data-highlighted] { background: var(--studio-tint); }
-.studio-picker-option[data-selected] { font-weight: 550; }
+.studio-picker-option[data-selected] { font-weight: 500; }
 .studio-picker-option[data-disabled] { color: var(--studio-muted); opacity: .5; cursor: default; }
 .studio-picker-check { flex-shrink: 0; color: var(--studio-text); }
 .studio-activity .activity-account-filter .studio-picker { width: 220px; max-width: 100%; }

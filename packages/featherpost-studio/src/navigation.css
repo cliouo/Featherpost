@@ -144,7 +144,7 @@
 .grouped-account .account-identity strong {
   display: block;
   font-size: 11px;
-  font-weight: 450;
+  font-weight: 500;
 }
 .grouped-account .account-identity small {
   display: block;
@@ -252,7 +252,7 @@
   height: 14px;
 }
 .account-directory > summary strong {
-  font-weight: 550;
+  font-weight: 600;
   flex: 1;
 }
 .account-directory > p {
@@ -294,7 +294,7 @@
 .focused-identity strong {
   display: block;
   font-size: 14px;
-  font-weight: 550;
+  font-weight: 600;
 }
 .focused-identity small {
   display: block;
@@ -375,7 +375,7 @@
 }
 .group-manager h3 {
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 600;
   margin: 22px 0 12px;
 }
 .group-name-form {
@@ -395,14 +395,14 @@
   width: 100%;
   padding: 9px;
   font-size: 12px;
-  border: 1px solid var(--studio-border);
+  border: 1px solid var(--studio-control-border);
   border-radius: 5px;
   background: var(--studio-surface);
   color: var(--studio-text);
 }
 @media (hover: hover) {
   .group-manager .group-name-form input:hover:not(:disabled) {
-    border-color: var(--hover-border);
+    border-color: var(--studio-muted);
   }
 }
 .group-name-form > button {

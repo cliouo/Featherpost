@@ -440,7 +440,7 @@ async fn light_and_dark_mode_bilingual_and_translated_with_spoofed_sender_protec
     assert!(bilingual_dark_body.contains("border-left:2px solid #60a5fa!important"));
 
     // Sender's spoofed `<p class="fp-tr-block" data-fp-tr="1">` had its `data-fp-tr` stripped by
-    // `html::prepare`, so dark_reading_html styles that `<p>` as regular email text (#e4e4ed), NOT #cfd6e6!
+    // `html::prepare`, so dark_reading_html styles that `<p>` as regular email text (DARK_TEXT_FG), NOT #cfd6e6!
     let p_tag_start = bilingual_dark_body
         .find("<p class=\"fp-tr-block\"")
         .expect("sender p tag present");
@@ -451,7 +451,7 @@ async fn light_and_dark_mode_bilingual_and_translated_with_spoofed_sender_protec
         "prepare must strip spoofed sender data-fp-tr: {sender_p_open}"
     );
     assert!(
-        sender_p_open.contains("color:#e4e4ed!important"),
+        sender_p_open.contains(&format!("color:{}!important", maild_ui::html::DARK_TEXT_FG)),
         "spoofed .fp-tr-block must not receive trusted translation dark style: {sender_p_open}"
     );
     assert!(
@@ -461,7 +461,7 @@ async fn light_and_dark_mode_bilingual_and_translated_with_spoofed_sender_protec
 
     // Direct dark_reading_html check on bare spoofed class without data-fp-tr:
     let spoofed_only = dark_reading_html("<p class=\"fp-tr-block\">Fake</p>");
-    assert!(spoofed_only.contains("color:#e4e4ed!important"));
+    assert!(spoofed_only.contains(&format!("color:{}!important", maild_ui::html::DARK_TEXT_FG)));
     assert!(!spoofed_only.contains("#cfd6e6"));
 
     // Translated-only dark mode keeps cid image and safe `/link/<token>/0` link!

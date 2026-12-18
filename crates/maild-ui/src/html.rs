@@ -8,7 +8,7 @@
 
 #![deny(clippy::string_slice, clippy::indexing_slicing)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -33,6 +33,25 @@ pub const LINK_PATH: &str = "link";
 pub const REMOTE_PATH: &str = "remote";
 /// 单封文档去重后的远程图片 URL 上限。超出上限的引用会被中和（不保留原始公网 URL）。
 pub const MAX_REMOTE_URLS: usize = 256;
+
+/// 受信任的零特指度根字体回退样式标记属性；发件人原文中的同名属性一律剥离。
+pub const BASE_FALLBACK_ATTR: &str = "data-fp-base";
+
+/// 零特指度根字体回退样式（ADR-0033 补充决策）：仅针对 `:where(html)`，
+/// 绝不针对 `body`，也不注入字号、行高、边距、颜色、背景或 `-webkit-text-size-adjust`。
+pub const BASE_FALLBACK_STYLE: &str = concat!(
+    "<style data-fp-base=\"1\">",
+    ":where(html){font-family:-apple-system,BlinkMacSystemFont,\"SF Pro Text\",\"Segoe UI\",",
+    "\"PingFang SC\",\"Hiragino Sans GB\",\"Microsoft YaHei\",sans-serif;}",
+    "</style>"
+);
+
+/// 深色阅读画布色板（与 Featherpost Studio 深色 `--studio-surface` 精确对齐）。
+pub const DARK_SURFACE_BG: &str = "#22242c";
+pub const DARK_ELEVATED_BG: &str = "#2a2d37";
+pub const DARK_TEXT_FG: &str = "#eaecf2";
+pub const DARK_LINK_FG: &str = "#8ec2ff";
+pub const DARK_BORDER: &str = "#3b3e4a";
 
 /// 整个元素（含内容）删除的标签。`form` 单独处理：删标签保内容，版式常靠它排布。
 const REMOVED_ELEMENTS: &[&str] = &[
@@ -346,6 +365,7 @@ impl Rewriter<'_> {
                 || DROPPED_ATTRIBUTES.contains(&lower.as_str())
                 || lower == maild_translate::TRUSTED_TR_ATTR
                 || lower.starts_with("data-fp-tr-")
+                || lower == BASE_FALLBACK_ATTR
             {
                 el.remove_attribute(&name);
                 continue;
@@ -571,7 +591,7 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared, String> {
     let csp = document_csp(input.csp_source);
     let inject = format!(
         "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\
-         <meta name=\"referrer\" content=\"no-referrer\">"
+         <meta name=\"referrer\" content=\"no-referrer\">{BASE_FALLBACK_STYLE}"
     );
     let truncated = input.html.trim_end().ends_with(TRUNCATION_MARKER);
     let rewriter = Rewriter {
@@ -582,9 +602,11 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared, String> {
     };
     let state = Rc::new(RefCell::new(State::default()));
     let style_buffer = Rc::new(RefCell::new(String::new()));
+    let injected_base = Cell::new(false);
 
     let element_state = Rc::clone(&state);
     let inject_for_head = inject.clone();
+    let injected_base_ref = &injected_base;
     let style_state = Rc::clone(&state);
     let style_buffer_for_text = Rc::clone(&style_buffer);
     let rewriter_ref = &rewriter;
@@ -594,9 +616,11 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared, String> {
         RewriteStrSettings {
             element_content_handlers: vec![
                 element!("head", move |el| {
-                    element_state.borrow_mut().saw_head = true;
-                    // 插入的内容不会再被处理器处理，原样输出。
-                    el.prepend(&inject_for_head, ContentType::Html);
+                    if !injected_base_ref.replace(true) {
+                        element_state.borrow_mut().saw_head = true;
+                        // 插入的内容不会再被处理器处理，原样输出。
+                        el.prepend(&inject_for_head, ContentType::Html);
+                    }
                     Ok(())
                 }),
                 element!("*", {
@@ -689,11 +713,11 @@ pub fn dark_reading_html(html: &str) -> String {
                      border-color:#60a5fa!important;box-shadow:none!important;"
                 )
             } else {
-                let background = if tag == "html" || tag == "body" { "#1b1b23" }
-                    else if el.get_attribute("bgcolor").is_some() || original.to_ascii_lowercase().contains("background") { "#252530" }
+                let background = if tag == "html" || tag == "body" { DARK_SURFACE_BG }
+                    else if el.get_attribute("bgcolor").is_some() || original.to_ascii_lowercase().contains("background") { DARK_ELEVATED_BG }
                     else { "transparent" };
-                let foreground = if tag == "a" || tag == "area" { "#b1ccff" } else { "#e4e4ed" };
-                format!("{original};background-color:{background}!important;background-image:none!important;color:{foreground}!important;border-color:#454550!important;box-shadow:none!important;")
+                let foreground = if tag == "a" || tag == "area" { DARK_LINK_FG } else { DARK_TEXT_FG };
+                format!("{original};background-color:{background}!important;background-image:none!important;color:{foreground}!important;border-color:{DARK_BORDER}!important;box-shadow:none!important;")
             };
             let _ = el.set_attribute("style", &style);
             Ok(())
@@ -701,7 +725,7 @@ pub fn dark_reading_html(html: &str) -> String {
         ..RewriteStrSettings::new()
     }).unwrap_or_else(|_| html.to_owned());
     // Fragments may have no explicit html/body tags for the element handler.
-    format!("<style>html:root,html:root body{{background-color:#1b1b23!important;color:#e4e4ed!important;color-scheme:dark}}html:root{{min-height:100%}}</style>{adapted}")
+    format!("<style>html:root,html:root body{{background-color:{DARK_SURFACE_BG}!important;color:{DARK_TEXT_FG}!important;color-scheme:dark;-webkit-font-smoothing:antialiased}}html:root{{min-height:100%}}</style>{adapted}")
 }
 
 #[cfg(test)]
@@ -750,9 +774,12 @@ mod tests {
             false,
         );
         let dark = dark_reading_html(&prepared.html);
-        assert!(dark.contains("background-color:#1b1b23!important"));
-        assert!(dark.contains("color:#e4e4ed!important"));
-        assert!(dark.contains("color:#b1ccff!important"));
+        assert!(dark.contains(&format!("background-color:{DARK_SURFACE_BG}!important")));
+        assert!(dark.contains(&format!("background-color:{DARK_ELEVATED_BG}!important")));
+        assert!(dark.contains(&format!("color:{DARK_TEXT_FG}!important")));
+        assert!(dark.contains(&format!("color:{DARK_LINK_FG}!important")));
+        assert!(dark.contains(&format!("border-color:{DARK_BORDER}!important")));
+        assert!(dark.contains("-webkit-font-smoothing:antialiased"));
         assert!(dark.contains(&format!(
             "src=\"{}/part/{TOKEN}/3\" style=\"width:80px\"",
             prefix()
@@ -777,8 +804,9 @@ mod tests {
             let prepared = run(source, false);
             let dark = dark_reading_html(&prepared.html);
             assert!(dark.contains("html:root"));
-            assert!(dark.contains("background-color:#1b1b23!important"));
-            assert!(dark.contains("color:#e4e4ed!important"));
+            assert!(dark.contains(&format!("background-color:{DARK_SURFACE_BG}!important")));
+            assert!(dark.contains(&format!("color:{DARK_TEXT_FG}!important")));
+            assert!(dark.contains("-webkit-font-smoothing:antialiased"));
             assert!(!dark.contains("invert("));
         }
     }
@@ -875,15 +903,33 @@ mod tests {
                 out.html
             );
         }
-        // 我们只注入三条 meta，不注入字体或版式。
-        assert!(out.html.contains("<meta charset=\"utf-8\">"));
+        // 我们只注入三条 meta 与零特指度 `:where(html)` 根字体回退，不注入其他版式。
+        let charset_pos = out
+            .html
+            .find("<meta charset=\"utf-8\">")
+            .expect("charset meta present");
+        let base_pos = out
+            .html
+            .find(BASE_FALLBACK_STYLE)
+            .expect("zero-specificity :where(html) fallback present");
+        assert!(
+            charset_pos < base_pos,
+            "<meta charset=\"utf-8\"> must precede BASE_FALLBACK_STYLE"
+        );
         assert!(out
             .html
             .contains("<meta http-equiv=\"Content-Security-Policy\""));
         assert!(out
             .html
             .contains("<meta name=\"referrer\" content=\"no-referrer\">"));
-        assert!(!out.html.contains("font-family"), "不注入字体");
+        assert_eq!(out.html.matches("data-fp-base=\"1\"").count(), 1);
+        assert_eq!(
+            out.html.matches("font-family").count(),
+            1,
+            "only the injected :where(html) fallback sets font-family"
+        );
+        assert!(!out.html.contains(":where(html,body)"));
+        assert!(!out.html.contains("text-size-adjust"));
         assert!(!out.truncated);
     }
 
@@ -1172,5 +1218,84 @@ mod tests {
         }
         // 边界恰好为 12 字节含 `&` 和 `;`（`&#x1F600;` 为 9 字节，合法；11 字节内 `;` 正常解码）
         assert_eq!(decode_entities("&#x1F600;&amp;你好世界"), "😀&你好世界");
+    }
+
+    #[test]
+    fn base_fallback_injected_once_strips_spoofed_attr_and_stays_zero_specificity_html_only() {
+        // Verify BASE_FALLBACK_STYLE contract itself.
+        assert!(BASE_FALLBACK_STYLE.contains("<style data-fp-base=\"1\">:where(html){font-family:"));
+        assert!(!BASE_FALLBACK_STYLE.contains(":where(html,body)"));
+        assert!(!BASE_FALLBACK_STYLE.contains(":where(html, body)"));
+        assert!(!BASE_FALLBACK_STYLE.contains("!important"));
+        assert!(!BASE_FALLBACK_STYLE.contains("font-size"));
+        assert!(!BASE_FALLBACK_STYLE.contains("line-height"));
+        assert!(!BASE_FALLBACK_STYLE.contains("text-size-adjust"));
+
+        // Headless fragment gets exactly one <head> with charset first, then BASE_FALLBACK_STYLE.
+        let fragment = run("<p>Plain fragment</p>", false);
+        assert!(fragment.html.starts_with("<head><meta charset=\"utf-8\">"));
+        assert_eq!(fragment.html.matches(BASE_FALLBACK_STYLE).count(), 1);
+        assert_eq!(fragment.html.matches("<meta charset=\"utf-8\">").count(), 1);
+        assert_eq!(fragment.remote_refs, 0);
+
+        // Duplicate malformed <head> + spoofed data-fp-base on sender <style> and <div>:
+        // injection happens strictly once and untrusted data-fp-base attributes are stripped.
+        let malformed = concat!(
+            "<html><head><title>First</title></head>",
+            "<head><style data-fp-base=\"1\">.sender{color:green}</style></head>",
+            "<body data-fp-base=\"spoof\"><div data-fp-base=\"1\">Hello</div></body></html>",
+        );
+        let out = run(malformed, false);
+        assert_eq!(out.html.matches("<meta charset=\"utf-8\">").count(), 1);
+        assert_eq!(out.html.matches(BASE_FALLBACK_STYLE).count(), 1);
+        assert_eq!(
+            out.html.matches("data-fp-base").count(),
+            1,
+            "spoofed sender data-fp-base must be stripped: {}",
+            out.html
+        );
+        assert!(out.html.contains("<style>.sender{color:green}</style>"));
+        assert!(out.html.contains("<body><div>Hello</div></body>"));
+    }
+
+    #[test]
+    fn base_fallback_preserves_sender_root_and_body_font_declarations() {
+        let cases = [
+            (
+                "<html><head><style>html { font-family: Georgia !important; }</style></head><body><p>Serif</p></body></html>",
+                "html { font-family: Georgia !important; }",
+            ),
+            (
+                "<html><head><style>:root { font-family: serif; }</style></head><body><p>Root serif</p></body></html>",
+                ":root { font-family: serif; }",
+            ),
+            (
+                "<html><head><style>body { font-family: Georgia, serif; }</style></head><body><p>Body serif</p></body></html>",
+                "body { font-family: Georgia, serif; }",
+            ),
+            (
+                "<html><body style=\"font-family:serif\"><p>Inline serif</p></body></html>",
+                "<body style=\"font-family:serif\">",
+            ),
+        ];
+
+        for (source, expected_sender_css) in cases {
+            let out = run(source, false);
+            let fallback_pos = out
+                .html
+                .find(BASE_FALLBACK_STYLE)
+                .expect("BASE_FALLBACK_STYLE injected");
+            let sender_pos = out
+                .html
+                .find(expected_sender_css)
+                .expect("sender font declaration preserved");
+            assert!(
+                fallback_pos < sender_pos,
+                "BASE_FALLBACK_STYLE must precede sender rule: {}",
+                out.html
+            );
+            assert!(out.csp.contains("font-src 'none'"));
+            assert_eq!(out.remote_refs, 0);
+        }
     }
 }
