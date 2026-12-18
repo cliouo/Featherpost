@@ -22,9 +22,10 @@
     transform var(--motion-instant) var(--ease-standard);
 }
 .palette-trigger .icon {
-  width: 13px;
-  height: 13px;
-  color: var(--studio-muted);
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.4;
+  color: var(--studio-secondary);
 }
 .palette-trigger kbd {
   font-size: 11px;
@@ -41,7 +42,7 @@
     color: var(--studio-text);
   }
   .palette-trigger:hover:not(:disabled) .icon {
-    color: var(--studio-secondary);
+    color: var(--studio-text);
   }
 }
 
@@ -80,12 +81,12 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--studio-muted);
+  color: var(--studio-secondary);
   flex: none;
 }
 .command-palette-input-icon .icon {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
 }
 
 .command-palette-input {
@@ -185,11 +186,11 @@
   justify-content: center;
   width: 18px;
   height: 18px;
-  color: var(--studio-muted);
+  color: var(--studio-secondary);
   flex: none;
 }
 .command-palette-item[data-highlighted] .command-palette-item-icon {
-  color: var(--studio-secondary);
+  color: var(--studio-text);
 }
 .command-palette-item[data-danger] .command-palette-item-icon {
   color: inherit;
@@ -197,6 +198,7 @@
 .command-palette-item-icon .icon {
   width: 14px;
   height: 14px;
+  stroke-width: 1.4;
 }
 
 .command-palette-item-copy {
@@ -302,6 +304,9 @@
   .command-palette-fallback:hover:not(:disabled) {
     background: var(--hover-bg);
   }
+  .command-palette-fallback:hover:not(:disabled) .command-palette-fallback-icon {
+    color: var(--studio-text);
+  }
 }
 .command-palette-fallback-icon {
   display: inline-flex;
@@ -309,12 +314,13 @@
   justify-content: center;
   width: 18px;
   height: 18px;
-  color: var(--studio-muted);
+  color: var(--studio-secondary);
   flex: none;
 }
 .command-palette-fallback-icon .icon {
   width: 14px;
   height: 14px;
+  stroke-width: 1.4;
 }
 .command-palette-fallback-copy {
   display: flex;

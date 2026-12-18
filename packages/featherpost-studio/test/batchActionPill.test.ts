@@ -685,12 +685,13 @@ describe("BatchActionPill & in-place checkbox multi-select (P1-PR3 / #26)", () =
     expect(tokensCss).toContain("@keyframes fp-pill-in");
 
     // studio.css alignment: comfortable 60px (59px inner: 8 + 20 + 4 + 20 + 7; .row-top [8, 28] center Y=18)
-    // .row-marker (left 10 + 4/2 = 12, top 16 + 4/2 = 18) matches .row-check (left 5 + 14/2 = 12, top 11 + 14/2 = 18);
-    // compact 52px (51px inner: 5 + 20 + 2 + 20 + 4; .row-top [5, 25] center Y=15): 13+2=15 vs 8+7=15.
-    expect(studioCss).toMatch(/\.row-marker\s*\{[^}]*left:\s*10px;[^}]*top:\s*16px;[^}]*width:\s*4px;[^}]*height:\s*4px;/s);
+    // .row-marker (left 9 + 6/2 = 12, top 15 + 6/2 = 18) matches .row-check (left 5 + 14/2 = 12, top 11 + 14/2 = 18);
+    // compact 52px (51px inner: 5 + 20 + 2 + 20 + 4; .row-top [5, 25] center Y=15): 12+3=15 vs 8+7=15.
+    // With 1px checkbox border, padding box is 12×12px so inset: -6px yields an exact 24×24px hit target.
+    expect(studioCss).toMatch(/\.row-marker\s*\{[^}]*left:\s*9px;[^}]*top:\s*15px;[^}]*width:\s*6px;[^}]*height:\s*6px;/s);
     expect(studioCss).toMatch(/\.row-check\s*\{[^}]*left:\s*5px;[^}]*top:\s*11px;[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
-    expect(studioCss).toMatch(/\.row-check::after\s*\{[^}]*inset:\s*-5px;/s);
-    expect(studioCss).toMatch(/:root\[data-density="compact"\]\s+\.row-marker\s*\{[^}]*top:\s*13px;/s);
+    expect(studioCss).toMatch(/\.row-check::after\s*\{[^}]*inset:\s*-6px;/s);
+    expect(studioCss).toMatch(/:root\[data-density="compact"\]\s+\.row-marker\s*\{[^}]*top:\s*12px;/s);
     expect(studioCss).toMatch(/:root\[data-density="compact"\]\s+\.row-check\s*\{[^}]*top:\s*8px;/s);
     expect(studioCss).toMatch(/\.message-open\s*\{[^}]*padding:\s*8px[^;]*7px 24px;/s);
 

@@ -7,7 +7,7 @@
 @media (hover: hover) {
   .studio-activity .activity-refresh:hover:not(:disabled) { background: var(--hover-surface); border-color: var(--hover-border); color: var(--studio-text); }
 }
-.studio-activity .activity-refresh .icon { width: 14px; height: 14px; }
+.studio-activity .activity-refresh .icon { width: 14px; height: 14px; stroke-width: 1.4; }
 .studio-activity .activity-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 28px 0 20px; flex-shrink: 0; }
 .studio-activity .activity-account-filter { display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--studio-secondary); min-width: 0; }
 .studio-activity .activity-account-filter select { appearance: none; -webkit-appearance: none; height: 36px; min-width: 180px; max-width: 280px; padding: 0 36px 0 12px; background-color: var(--studio-surface); color: var(--studio-text); font: inherit; border: 1px solid var(--studio-control-border); border-radius: 7px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%234a4d57' stroke-width='1.6'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E"); background-position: right 12px center; background-size: 12px; background-repeat: no-repeat; }
@@ -35,7 +35,7 @@
 .studio-activity .activity-state { display: block; color: var(--studio-secondary); font-size: 12px; line-height: 19px; }
 .studio-activity .state-unknown .activity-state { color: var(--warning); font-weight: 600; }
 .studio-activity .state-failed .activity-state { color: var(--studio-danger); font-weight: 600; }
-.studio-activity .activity-state::before { content: ''; display: inline-block; width: 5px; height: 5px; margin: 0 7px 2px 0; border: 1px solid currentColor; border-radius: 50%; }
+.studio-activity .activity-state::before { content: ''; display: inline-block; width: 6px; height: 6px; margin: 0 7px 2px 0; border: 1px solid currentColor; border-radius: 50%; }
 .studio-activity .state-done .activity-state::before { background: var(--studio-muted); border-color: var(--studio-muted); }
 .studio-activity .activity-record small { display: block; color: var(--studio-muted); font-size: 11px; line-height: 18px; margin-top: 2px; }
 .studio-activity .activity-time time { font-size: 12px; line-height: 19px; color: var(--studio-secondary); }
