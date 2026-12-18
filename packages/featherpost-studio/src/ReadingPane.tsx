@@ -319,7 +319,8 @@ export function ReadingPane({
           side="bottom"
         >
           <button
-            className="text-button"
+            type="button"
+            className="text-button reader-action-label"
             aria-label={m.studio_reader_archive()}
             disabled={!row || !writable}
             onClick={() => void controller.perform({ action: "archive" })}
@@ -349,7 +350,8 @@ export function ReadingPane({
           side="bottom"
         >
           <button
-            className="text-button"
+            type="button"
+            className="text-button reader-action-label"
             aria-label={m.studio_reader_move_title()}
             disabled={!row || !writable}
             onClick={() => controller.requestAction("move")}
@@ -432,6 +434,7 @@ export function ReadingPane({
             side="bottom"
           >
             <button
+              type="button"
               className="text-button reading-theme"
               onClick={() =>
                 setOriginalFor(originalColors ? null : messageKey(row))
