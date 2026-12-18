@@ -12,13 +12,14 @@
   padding: 5px 8px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: var(--r-sm, 6px);
-  background: #35353f;
-  color: #fff;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  background: #1f2128;
+  color: #ffffff;
+  font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 450;
+  font-weight: 400;
   line-height: 1.4;
-  letter-spacing: -0.005em;
+  letter-spacing: 0;
+  -webkit-font-smoothing: antialiased;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2), 0 1px 3px rgba(0, 0, 0, 0.14);
   pointer-events: auto;
   transform-origin: var(--transform-origin);
@@ -30,8 +31,8 @@
 }
 
 :root[data-studio-theme="dark"] .studio-tooltip {
-  background: #32323c;
-  color: #f2f2f7;
+  background: #30333e;
+  color: #f1f2f6;
   border-color: rgba(255, 255, 255, 0.12);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.3);
 }
@@ -73,5 +74,5 @@
 
 :root[data-studio-theme="dark"] .studio-tooltip-shortcut {
   background: rgba(255, 255, 255, 0.12);
-  color: rgba(242, 242, 247, 0.88);
+  color: rgba(241, 242, 246, 0.88);
 }

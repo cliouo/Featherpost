@@ -1267,7 +1267,7 @@ mod tests {
             response.headers(),
             "appearance must not relax isolation headers"
         );
-        assert!(String::from_utf8_lossy(dark.body()).contains("#1b1b23"));
+        assert!(String::from_utf8_lossy(dark.body()).contains(crate::html::DARK_SURFACE_BG));
         assert_eq!(doc.html, "<p>1</p>", "the cached original stays unchanged");
 
         let part = part_response("image/png", vec![1, 2, 3]);
@@ -1422,7 +1422,7 @@ mod tests {
                     "unexpected {must_not_contain} leaked into {body}"
                 );
                 assert_eq!(
-                    body.contains("#1b1b23"),
+                    body.contains(crate::html::DARK_SURFACE_BG),
                     *expect_dark,
                     "dark adaptation mismatch for {query:?}"
                 );

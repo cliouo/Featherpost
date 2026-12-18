@@ -229,6 +229,16 @@ UX-SPEC §4/DESIGN §5），纯文本时是 `<pre>` 自滚；附件条固定在�
 被当成可选；主窗口配置从 JSON 挪进代码，少了一处可读的声明。Windows 的协议形态只有代码路径没有
 验收。
 
+## 补充决策（2026-12-17）：零特指度根字体回退（`:where(html)`）
+
+原决策 3 约定「不注入字体」。实际阅读未声明 `font-family` 的 HTML 邮件（例如简单通知、GitHub/系统告警、纯语义 HTML 邮件）时，macOS WKWebView 会回退到 Times / 宋体（Songti），与 Featherpost Studio 的系统无衬线阅读界面割裂且小字号发虚。
+
+为此补充一条**最小边界**修订：
+
+1. **仅注入零特指度 `:where(html)` 系统无衬线字体回退**：`html::prepare` 在 `<meta charset="utf-8">`、CSP `<meta>` 与 `referrer` `<meta>` 之后（`<meta charset="utf-8">` 保持绝对第一位），仅注入一次受信任的 `<style data-fp-base="1">:where(html){font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}</style>`。
+2. **绝不作用 `body`，绝不注入其他版式属性**：严禁使用 `:where(html, body)`（经 WKWebView 实测，给 `body` 设置回退会截断发件人 `html { font-family: Georgia !important; }` 或 `:root { font-family: serif; }` 的继承）；严禁注入 `font-size`、`line-height`、`margin`、`color`、`background` 或 `-webkit-text-size-adjust`。
+3. **卫生与幂等保证**：重写器剥离发件人原文中任何伪造的 `data-fp-base` 属性，并保证即便畸形输入包含多个 `<head>` 标签也只注入一次；CSP（`font-src 'none'`、`sandbox=""`、`no-referrer`）与 `remote_refs` 计数语义保持不变。
+
 ## 参考
 
 - ADR-0024 决策 5、ADR-0031 决策 4/9、ADR-0032 决策 3/5/6
