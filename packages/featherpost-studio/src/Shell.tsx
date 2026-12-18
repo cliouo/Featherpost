@@ -6,6 +6,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -71,6 +72,8 @@ const LazyShortcutHelpDialog = lazy(() =>
 
 // i18n-lint-allow-cjk: 全角加号是按钮的装饰图标（aria-hidden），不是文案
 const PLUS = "＋";
+const useIsoLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export { isGlobalShortcutBlocked } from "./shortcuts";
 
@@ -90,6 +93,11 @@ function SyncStatusButton({
     }),
     shallowEqual,
   );
+  const statusLabel = syncing
+    ? m.studio_sync_status_syncing()
+    : online
+      ? m.studio_sync_status_online()
+      : m.studio_sync_status_connecting();
   return (
     <StudioTooltip
       label={m.studio_sync_now()}
@@ -97,18 +105,14 @@ function SyncStatusButton({
       side="bottom"
     >
       <button
+        type="button"
         className={`sync-status ${syncing ? "spinning" : ""}`}
+        aria-label={`${statusLabel} · ${m.studio_sync_now()}`}
         disabled={!online || syncPending}
         onClick={() => void mailbox.syncNow()}
       >
         <Icon name="refresh" />
-        <span>
-          {syncing
-            ? m.studio_sync_status_syncing()
-            : online
-              ? m.studio_sync_status_online()
-              : m.studio_sync_status_connecting()}
-        </span>
+        <span>{statusLabel}</span>
       </button>
     </StudioTooltip>
   );
@@ -321,8 +325,10 @@ export function Studio({
     shortcutsOpenRef = useRef(shortcutsOpen);
   shortcutsOpenRef.current = shortcutsOpen;
 
-  useEffect(() => applyTheme(shellState.preferences), [shellState.preferences]);
-  useEffect(() => {
+  useIsoLayoutEffect(() => {
+    applyTheme(shellState.preferences);
+  }, [shellState.preferences]);
+  useIsoLayoutEffect(() => {
     document.documentElement.dataset.studioTheme = dark ? "dark" : "light";
   }, [dark]);
   useEffect(() => {
@@ -681,9 +687,11 @@ export function Studio({
                 />
               </div>
               <footer className="sidebar-footer">
-                <button className="add-account" onClick={setup}>
-                  <span aria-hidden="true">{PLUS}</span>{" "}
-                  {m.studio_account_add()}
+                <button type="button" className="add-account" onClick={setup}>
+                  <span aria-hidden="true">{PLUS}</span>
+                  <span className="add-account-label">
+                    {m.studio_account_add()}
+                  </span>
                 </button>
                 <StudioTooltip
                   label={m.studio_shortcuts_open()}

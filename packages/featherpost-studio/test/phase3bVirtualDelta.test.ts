@@ -14,7 +14,11 @@ import {
   PAGE_SIZE,
   messageKey,
 } from "../src/mailbox/controller";
-import { MAX_MOUNTED_ROWS } from "../src/mailbox/virtualList";
+import {
+  DEFAULT_GROUP_HEIGHT,
+  DEFAULT_ROW_HEIGHT,
+  MAX_MOUNTED_ROWS,
+} from "../src/mailbox/virtualList";
 import { groupedBridge } from "../src/groupQuery";
 import type { UiPage, UiSummary, UiSummaryCursor } from "../src/bridge/types";
 import type { MailboxQuery } from "../src/mailbox/types";
@@ -198,7 +202,7 @@ describe("Phase 3'B: Bounded Virtual DOM List, A11y, Focus Survival & Keyset Del
     // 拖动滚动条直接跳到第 50,000 封与第 99,950 封，验证端到端滚动 DOM 始终 ≤ 40 且内存有界。
     for (const targetIndex of [200, 1_100, 50_000, 99_950, 0]) {
       await act(async () => {
-        scrollEl.scrollTop = targetIndex * 58;
+        scrollEl.scrollTop = targetIndex * DEFAULT_ROW_HEIGHT;
         scrollEl.dispatchEvent(new Event("scroll"));
         await flush();
       });
@@ -208,7 +212,7 @@ describe("Phase 3'B: Bounded Virtual DOM List, A11y, Focus Survival & Keyset Del
     // 即使在极端高的视口（4,000px）下，DOM 节点也严格受 MAX_MOUNTED_ROWS = 40 硬封顶。
     Object.defineProperty(scrollEl, "clientHeight", { value: 4_000, configurable: true });
     await act(async () => {
-      scrollEl.scrollTop = 10 * 58;
+      scrollEl.scrollTop = 10 * DEFAULT_ROW_HEIGHT;
       scrollEl.dispatchEvent(new Event("scroll"));
       await flush();
     });
@@ -264,7 +268,7 @@ describe("Phase 3'B: Bounded Virtual DOM List, A11y, Focus Survival & Keyset Del
 
     // 滚动到第 #200 行，使第 #5 行从虚拟 DOM 卸载。
     await act(async () => {
-      scrollEl.scrollTop = 200 * 58;
+      scrollEl.scrollTop = 200 * DEFAULT_ROW_HEIGHT;
       scrollEl.dispatchEvent(new Event("scroll"));
       await flush();
     });
@@ -314,7 +318,10 @@ describe("Phase 3'B: Bounded Virtual DOM List, A11y, Focus Survival & Keyset Del
     const { container } = mountWorkspace(host, controller, documents, composer);
     const scrollEl = container.querySelector<HTMLDivElement>(".message-scroll")!;
     Object.defineProperty(scrollEl, "clientHeight", { value: 600, configurable: true });
-    Object.defineProperty(scrollEl, "scrollHeight", { value: 300 * 58 + 22, configurable: true });
+    Object.defineProperty(scrollEl, "scrollHeight", {
+      value: 300 * DEFAULT_ROW_HEIGHT + DEFAULT_GROUP_HEIGHT,
+      configurable: true,
+    });
 
     // 1. Shift+click 跨未挂载虚拟行范围选择：选中第 #5 行 -> 滚到第 #200 行（#5 卸载）-> Shift+click #200。
     const check5 = container.querySelector<HTMLButtonElement>('[data-index="5"] .row-check')!;
@@ -326,7 +333,7 @@ describe("Phase 3'B: Bounded Virtual DOM List, A11y, Focus Survival & Keyset Del
     expect(controller.state.checked[0]!.uid).toBe(controller.state.rows[5]!.uid);
 
     await act(async () => {
-      scrollEl.scrollTop = 200 * 58;
+      scrollEl.scrollTop = 200 * DEFAULT_ROW_HEIGHT;
       scrollEl.dispatchEvent(new Event("scroll"));
       await flush();
     });
@@ -354,7 +361,7 @@ describe("Phase 3'B: Bounded Virtual DOM List, A11y, Focus Survival & Keyset Del
       controller.selectMessage(controller.state.rows[0]!);
     });
     await act(async () => {
-      scrollEl.scrollTop = 200 * 58;
+      scrollEl.scrollTop = 200 * DEFAULT_ROW_HEIGHT;
       scrollEl.dispatchEvent(new Event("scroll"));
       await flush();
     });

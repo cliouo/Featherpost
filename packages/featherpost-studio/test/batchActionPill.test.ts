@@ -18,6 +18,10 @@ import {
   DEFAULT_BATCH_PILL_CLEARANCE,
   computeRevealScrollTop,
 } from "../src/mailbox/listScroll";
+import {
+  DEFAULT_GROUP_HEIGHT,
+  DEFAULT_ROW_HEIGHT,
+} from "../src/mailbox/virtualList";
 import { StudioTooltipProvider, Z_INDEX_TOKENS } from "../src/ui";
 import type { UiSummary } from "../src/bridge/types";
 import type { Receipt } from "../src/mailbox/types";
@@ -680,14 +684,15 @@ describe("BatchActionPill & in-place checkbox multi-select (P1-PR3 / #26)", () =
     expect(tokensCss).toContain("--z-floating-bar: 20;");
     expect(tokensCss).toContain("@keyframes fp-pill-in");
 
-    // studio.css alignment: .row-marker (left 10 + 4/2 = 12, top 16 + 4/2 = 18)
-    // matches .row-check (left 5 + 14/2 = 12, top 11 + 14/2 = 18); compact: 13+2=15 vs 8+7=15.
+    // studio.css alignment: comfortable 60px (59px inner: 8 + 20 + 4 + 20 + 7; .row-top [8, 28] center Y=18)
+    // .row-marker (left 10 + 4/2 = 12, top 16 + 4/2 = 18) matches .row-check (left 5 + 14/2 = 12, top 11 + 14/2 = 18);
+    // compact 52px (51px inner: 5 + 20 + 2 + 20 + 4; .row-top [5, 25] center Y=15): 13+2=15 vs 8+7=15.
     expect(studioCss).toMatch(/\.row-marker\s*\{[^}]*left:\s*10px;[^}]*top:\s*16px;[^}]*width:\s*4px;[^}]*height:\s*4px;/s);
     expect(studioCss).toMatch(/\.row-check\s*\{[^}]*left:\s*5px;[^}]*top:\s*11px;[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
     expect(studioCss).toMatch(/\.row-check::after\s*\{[^}]*inset:\s*-5px;/s);
     expect(studioCss).toMatch(/:root\[data-density="compact"\]\s+\.row-marker\s*\{[^}]*top:\s*13px;/s);
     expect(studioCss).toMatch(/:root\[data-density="compact"\]\s+\.row-check\s*\{[^}]*top:\s*8px;/s);
-    expect(studioCss).toMatch(/\.message-open\s*\{[^}]*padding:\s*7px[^;]*24px;/s);
+    expect(studioCss).toMatch(/\.message-open\s*\{[^}]*padding:\s*8px[^;]*7px 24px;/s);
 
     // .message-list-stage has NO overflow: hidden (tooltips never clipped)
     const stageRule = /\.message-list-stage\s*\{([^}]*)\}/.exec(studioCss)?.[1] ?? "";
@@ -695,15 +700,16 @@ describe("BatchActionPill & in-place checkbox multi-select (P1-PR3 / #26)", () =
     expect(stageRule).not.toMatch(/overflow\s*:\s*hidden/);
 
     // Bottom clearance reveals last row cleanly above the 64px floating pill
-    // 20 rows (58px each) + 22px date-group = 1182px content; +64px padding-bottom = 1246px scrollHeight
+    // 20 rows (60px each) + 24px date-group = 1224px content; +64px padding-bottom = 1288px scrollHeight
+    const contentHeight = 20 * DEFAULT_ROW_HEIGHT + DEFAULT_GROUP_HEIGHT;
     const targetScrollTop = computeRevealScrollTop({
-      scrollTop: 682,
+      scrollTop: contentHeight - 500,
       viewportHeight: 500,
-      scrollHeight: 1182 + DEFAULT_BATCH_PILL_CLEARANCE,
-      itemTop: 1124,
-      itemBottom: 1182,
+      scrollHeight: contentHeight + DEFAULT_BATCH_PILL_CLEARANCE,
+      itemTop: contentHeight - DEFAULT_ROW_HEIGHT,
+      itemBottom: contentHeight,
       bottomInset: DEFAULT_BATCH_PILL_CLEARANCE,
     });
-    expect(targetScrollTop).toBe(746);
+    expect(targetScrollTop).toBe(contentHeight - 500 + DEFAULT_BATCH_PILL_CLEARANCE);
   });
 });

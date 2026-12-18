@@ -3,6 +3,7 @@ import {
   DEFAULT_GROUP_HEIGHT,
   DEFAULT_ROW_HEIGHT,
   DEFAULT_VIEWPORT_HEIGHT,
+  type VirtualListLayout,
   type VirtualRowGeometry,
 } from "./virtualList";
 
@@ -46,6 +47,27 @@ export interface ListScroller {
 export interface RevealIntent {
   repeat?: boolean;
   revealGroupHeader?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface AnchoredScrollInput {
+  readonly scrollTop: number;
+  readonly oldLayout: Pick<
+    VirtualListLayout,
+    "totalHeight" | "visibleGlobalStart" | "getRowGeometry"
+  >;
+  readonly newLayout: Pick<
+    VirtualListLayout,
+    "totalHeight" | "getRowGeometry"
+  >;
+  readonly windowStart: number;
+  readonly rowCount: number;
+  readonly oldRowHeight: number;
+  readonly newRowHeight: number;
+  readonly oldGroupHeight: number;
+  readonly newGroupHeight: number;
+  readonly viewportHeight: number;
+  readonly bottomInset?: number;
 }
 
 export const SCROLL_DURATION_MS = 120;
@@ -126,6 +148,111 @@ export function computeRevealScrollTop(input: RevealScrollInput): number | null 
 
   if (target === null || Math.abs(target - scrollTop) <= EPSILON) return null;
   return target;
+}
+
+/**
+ * Preserve the first visible message and its proportional pixel offset when row
+ * or date-group geometry changes during a live density switch.
+ */
+export function computeAnchoredScrollTop(input: AnchoredScrollInput): number {
+  const {
+    scrollTop,
+    oldLayout,
+    newLayout,
+    windowStart,
+    rowCount,
+    oldRowHeight,
+    newRowHeight,
+    oldGroupHeight,
+    newGroupHeight,
+    viewportHeight,
+    bottomInset = 0,
+  } = input;
+
+  const safeOldScrollTop = Math.max(0, scrollTop);
+  const maxScrollTop = Math.max(
+    0,
+    newLayout.totalHeight + Math.max(0, bottomInset) - Math.max(1, viewportHeight),
+  );
+  if (safeOldScrollTop <= 0) return 0;
+  if (oldRowHeight === newRowHeight && oldGroupHeight === newGroupHeight) {
+    return clamp(safeOldScrollTop, 0, maxScrollTop);
+  }
+
+  const anchorLocalIndex = oldLayout.visibleGlobalStart - windowStart;
+  if (rowCount > 0 && anchorLocalIndex >= 0 && anchorLocalIndex < rowCount) {
+    const oldGeom = oldLayout.getRowGeometry(anchorLocalIndex);
+    const newGeom = newLayout.getRowGeometry(anchorLocalIndex);
+    if (oldGeom && newGeom) {
+      if (
+        oldGeom.groupHeaderTop !== null &&
+        newGeom.groupHeaderTop !== null &&
+        safeOldScrollTop < oldGeom.itemTop
+      ) {
+        const oldHeaderSpan = Math.max(1, oldGeom.itemTop - oldGeom.groupHeaderTop);
+        const newHeaderSpan = Math.max(0, newGeom.itemTop - newGeom.groupHeaderTop);
+        const ratio = clamp(
+          (safeOldScrollTop - oldGeom.groupHeaderTop) / oldHeaderSpan,
+          0,
+          1,
+        );
+        return clamp(
+          newGeom.groupHeaderTop + Math.round(ratio * newHeaderSpan),
+          0,
+          maxScrollTop,
+        );
+      }
+
+      const oldSpan = Math.max(1, oldGeom.itemBottom - oldGeom.itemTop);
+      const newSpan = Math.max(1, newGeom.itemBottom - newGeom.itemTop);
+      const ratio = clamp((safeOldScrollTop - oldGeom.itemTop) / oldSpan, 0, 1);
+      return clamp(
+        newGeom.itemTop + Math.round(ratio * newSpan),
+        0,
+        maxScrollTop,
+      );
+    }
+  }
+
+  const safeOldRow = Math.max(1, oldRowHeight);
+  const safeNewRow = Math.max(1, newRowHeight);
+  if (rowCount > 0) {
+    const oldFirst = oldLayout.getRowGeometry(0);
+    const newFirst = newLayout.getRowGeometry(0);
+    if (
+      oldFirst &&
+      newFirst &&
+      safeOldScrollTop < (oldFirst.groupHeaderTop ?? oldFirst.itemTop)
+    ) {
+      if (safeOldScrollTop <= oldGroupHeight) {
+        const ratio = oldGroupHeight > 0 ? safeOldScrollTop / oldGroupHeight : 0;
+        return clamp(Math.round(ratio * newGroupHeight), 0, maxScrollTop);
+      }
+      const rowsAbove = (safeOldScrollTop - oldGroupHeight) / safeOldRow;
+      return clamp(
+        Math.round(newGroupHeight + rowsAbove * safeNewRow),
+        0,
+        maxScrollTop,
+      );
+    }
+
+    const oldLast = oldLayout.getRowGeometry(rowCount - 1);
+    const newLast = newLayout.getRowGeometry(rowCount - 1);
+    if (oldLast && newLast && safeOldScrollTop >= oldLast.itemBottom) {
+      const rowsBelow = (safeOldScrollTop - oldLast.itemBottom) / safeOldRow;
+      return clamp(
+        Math.round(newLast.itemBottom + rowsBelow * safeNewRow),
+        0,
+        maxScrollTop,
+      );
+    }
+  }
+
+  return clamp(
+    Math.round(safeOldScrollTop * (safeNewRow / safeOldRow)),
+    0,
+    maxScrollTop,
+  );
 }
 
 const STICKY_CANDIDATE_SELECTOR =
@@ -372,39 +499,87 @@ export interface VirtualListMetrics {
 export function useVirtualListMetrics<C extends HTMLElement>(
   containerRef: React.RefObject<C | null>,
   sampleKey: string,
-  options?: { minBottomInset?: number },
+  options?: {
+    minBottomInset?: number;
+    defaultRowHeight?: number;
+    defaultGroupHeight?: number;
+  },
 ): VirtualListMetrics {
   const minBottomInset = Math.max(0, options?.minBottomInset ?? 0);
+  const defaultRowHeight = Math.max(
+    1,
+    options?.defaultRowHeight ?? DEFAULT_ROW_HEIGHT,
+  );
+  const defaultGroupHeight = Math.max(
+    0,
+    options?.defaultGroupHeight ?? DEFAULT_GROUP_HEIGHT,
+  );
+  const prevDefaultRowHeightRef = useRef(defaultRowHeight);
+  const prevDefaultGroupHeightRef = useRef(defaultGroupHeight);
   const [metrics, setMetrics] = useState<VirtualListMetrics>({
     viewportHeight: DEFAULT_VIEWPORT_HEIGHT,
-    rowHeight: DEFAULT_ROW_HEIGHT,
-    groupHeight: DEFAULT_GROUP_HEIGHT,
+    rowHeight: defaultRowHeight,
+    groupHeight: defaultGroupHeight,
     topInset: 0,
     bottomInset: minBottomInset,
   });
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    const defaultRowChanged =
+      prevDefaultRowHeightRef.current !== defaultRowHeight;
+    const defaultGroupChanged =
+      prevDefaultGroupHeightRef.current !== defaultGroupHeight;
+    prevDefaultRowHeightRef.current = defaultRowHeight;
+    prevDefaultGroupHeightRef.current = defaultGroupHeight;
+
+    if (!container) {
+      if (defaultRowChanged || defaultGroupChanged) {
+        setMetrics((prev) => ({
+          ...prev,
+          rowHeight: defaultRowChanged ? defaultRowHeight : prev.rowHeight,
+          groupHeight: defaultGroupChanged
+            ? defaultGroupHeight
+            : prev.groupHeight,
+          bottomInset: Math.max(prev.bottomInset, minBottomInset),
+        }));
+      }
+      return;
+    }
 
     const measure = () => {
-      const nextViewport =
-        container.clientHeight > 0 ? container.clientHeight : DEFAULT_VIEWPORT_HEIGHT;
+      const isVisible = container.clientHeight > 0;
       const rowEl = container.querySelector<HTMLElement>(".message-row");
       const groupEl = container.querySelector<HTMLElement>(".date-group");
       const measuredRow = rowEl ? rowEl.offsetHeight : 0;
       const measuredGroup = groupEl ? groupEl.offsetHeight : 0;
       let topInset = 0;
       let bottomInset = 0;
-      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      if (
+        typeof window !== "undefined" &&
+        typeof window.getComputedStyle === "function"
+      ) {
         const style = window.getComputedStyle(container);
         topInset = parsePx(style.scrollPaddingTop);
         bottomInset = parsePx(style.scrollPaddingBottom);
       }
       bottomInset = Math.max(bottomInset, minBottomInset);
       setMetrics((prev) => {
-        const rowHeight = measuredRow > 0 ? measuredRow : prev.rowHeight;
-        const groupHeight = measuredGroup > 0 ? measuredGroup : prev.groupHeight;
+        const nextViewport = isVisible
+          ? container.clientHeight
+          : prev.viewportHeight || DEFAULT_VIEWPORT_HEIGHT;
+        const rowHeight =
+          measuredRow > 0
+            ? measuredRow
+            : defaultRowChanged
+              ? defaultRowHeight
+              : prev.rowHeight;
+        const groupHeight =
+          measuredGroup > 0
+            ? measuredGroup
+            : defaultGroupChanged
+              ? defaultGroupHeight
+              : prev.groupHeight;
         if (
           prev.viewportHeight === nextViewport &&
           prev.rowHeight === rowHeight &&
@@ -425,11 +600,31 @@ export function useVirtualListMetrics<C extends HTMLElement>(
     };
 
     measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(container);
-    return () => observer.disconnect();
-  }, [containerRef, sampleKey, minBottomInset]);
+    const cleanups: Array<() => void> = [];
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(container);
+      cleanups.push(() => observer.disconnect());
+    }
+    if (typeof document !== "undefined") {
+      const onVisibility = () => {
+        if (!document.hidden) measure();
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      cleanups.push(() =>
+        document.removeEventListener("visibilitychange", onVisibility),
+      );
+    }
+    return () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }, [
+    containerRef,
+    sampleKey,
+    minBottomInset,
+    defaultRowHeight,
+    defaultGroupHeight,
+  ]);
 
   return metrics;
 }
@@ -452,6 +647,9 @@ export function useVirtualSelectedRowScroll<
   viewportHeight: number;
   topInset: number;
   bottomInset: number;
+  rowHeight?: number;
+  groupHeight?: number;
+  shouldRealignOnGeometryChange?: () => boolean;
   onSyncScrollTop?: (scrollTop: number) => void;
 }) {
   const {
@@ -463,6 +661,9 @@ export function useVirtualSelectedRowScroll<
     viewportHeight,
     topInset,
     bottomInset,
+    rowHeight,
+    groupHeight,
+    shouldRealignOnGeometryChange,
     onSyncScrollTop,
   } = opts;
 
@@ -471,6 +672,10 @@ export function useVirtualSelectedRowScroll<
   const scrollerRef = useRef<ListScroller | null>(null);
   const pendingIntentRef = useRef<RevealIntent | null>(null);
   const lastScrolledKeyRef = useRef<string | null>(null);
+  const lastGeometryRef = useRef<{
+    rowHeight: number | undefined;
+    groupHeight: number | undefined;
+  }>({ rowHeight, groupHeight });
 
   const setRemoteSelectedRowRef = useCallback((el: R | null) => {
     remoteRowRef.current = el;
@@ -511,7 +716,10 @@ export function useVirtualSelectedRowScroll<
       if (targetTop === null) {
         scroller.cancel();
       } else {
-        scroller.scrollTo(container, targetTop, { repeat: intent.repeat });
+        scroller.scrollTo(container, targetTop, {
+          repeat: intent.repeat,
+          reducedMotion: intent.reducedMotion,
+        });
         onSyncScrollTop?.(container.scrollTop);
       }
       return true;
@@ -532,7 +740,12 @@ export function useVirtualSelectedRowScroll<
         revealGroupHeader: intent.revealGroupHeader,
       });
       if (targetTop === null) scroller.cancel();
-      else scroller.scrollTo(container, targetTop, { repeat: intent.repeat });
+      else {
+        scroller.scrollTo(container, targetTop, {
+          repeat: intent.repeat,
+          reducedMotion: intent.reducedMotion,
+        });
+      }
       return true;
     },
     [revealIndex, selectedLocalIndex],
@@ -546,19 +759,41 @@ export function useVirtualSelectedRowScroll<
   }, [scope]);
 
   useEffect(() => {
+    const geometryChanged =
+      lastGeometryRef.current.rowHeight !== rowHeight ||
+      lastGeometryRef.current.groupHeight !== groupHeight;
+    lastGeometryRef.current = { rowHeight, groupHeight };
+
     if (!selectedKey) {
       scrollerRef.current?.cancel();
       lastScrolledKeyRef.current = null;
       pendingIntentRef.current = null;
       return;
     }
-    if (selectedKey === lastScrolledKeyRef.current) return;
-    const intent = pendingIntentRef.current;
-    if (revealSelected(intent ?? undefined)) {
+    if (selectedKey === lastScrolledKeyRef.current && !geometryChanged) return;
+    if (
+      geometryChanged &&
+      selectedKey === lastScrolledKeyRef.current &&
+      shouldRealignOnGeometryChange &&
+      !shouldRealignOnGeometryChange()
+    ) {
+      return;
+    }
+    const intent =
+      pendingIntentRef.current ??
+      (geometryChanged ? { reducedMotion: true } : undefined);
+    if (revealSelected(intent)) {
       lastScrolledKeyRef.current = selectedKey;
       pendingIntentRef.current = null;
     }
-  }, [selectedKey, selectedLocalIndex, revealSelected]);
+  }, [
+    selectedKey,
+    selectedLocalIndex,
+    rowHeight,
+    groupHeight,
+    shouldRealignOnGeometryChange,
+    revealSelected,
+  ]);
 
   return {
     listRef,

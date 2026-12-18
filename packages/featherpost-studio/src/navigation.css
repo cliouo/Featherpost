@@ -12,7 +12,7 @@
   flex-shrink: 0;
 }
 .view-switch button {
-  font-size: 10px;
+  font-size: 12px;
   padding: 5px 9px;
   border-radius: 4px;
   color: var(--studio-muted);
@@ -33,7 +33,7 @@
   }
 }
 .group-manage {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--studio-secondary);
   padding: 2px 7px;
   border-radius: 5px;
@@ -75,17 +75,17 @@
   }
 }
 .group-toggle strong {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--studio-secondary);
   transition: color var(--motion-fast) var(--ease-standard);
 }
 .group-toggle small {
-  font-size: 9px;
+  font-size: 11px;
 }
 .group-toggle .group-count {
   margin-left: auto;
-  font-size: 10px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 .group-toggle[aria-expanded="false"] .chevron {
@@ -112,7 +112,7 @@
 }
 .grouped-account.account-has-address.account-expanded .account-heading,
 .directory-body .grouped-account.account-has-address .account-heading {
-  height: 48px;
+  height: 54px;
 }
 .grouped-account .account-heading:active:not(:disabled) {
   background: var(--active-bg);
@@ -143,7 +143,8 @@
 }
 .grouped-account .account-identity strong {
   display: block;
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 18px;
   font-weight: 500;
 }
 .grouped-account .account-identity small {
@@ -151,8 +152,8 @@
   height: 0;
   opacity: 0;
   visibility: hidden;
-  font-size: 9px;
-  line-height: 14px;
+  font-size: 11px;
+  line-height: 16px;
   margin-top: 0;
   transition:
     height var(--motion-base) var(--ease-standard),
@@ -165,8 +166,8 @@
 }
 .grouped-account.account-expanded .account-identity small,
 .directory-body .grouped-account .account-identity small {
-  height: 14px;
-  margin-top: 3px;
+  height: 16px;
+  margin-top: 2px;
   opacity: 1;
   visibility: visible;
 }
@@ -216,7 +217,7 @@
 }
 .empty-group {
   margin: 3px 8px 12px 18px;
-  font-size: 10px;
+  font-size: 12px;
   color: var(--studio-muted);
   line-height: 1.6;
 }
@@ -233,7 +234,7 @@
   padding: 5px 7px;
   border-radius: 6px;
   list-style: none;
-  font-size: 11px;
+  font-size: 12px;
 }
 @media (hover: hover) {
   .account-directory > summary:hover {
@@ -257,7 +258,7 @@
 }
 .account-directory > p {
   margin: 5px 7px 0;
-  font-size: 9px;
+  font-size: 11px;
   color: var(--studio-muted);
 }
 .directory-body {
@@ -299,13 +300,13 @@
 .focused-identity small {
   display: block;
   margin-top: 5px;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--studio-muted);
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .reply-context {
-  font-size: 9px;
+  font-size: 11px;
   color: var(--studio-muted);
   line-height: 1.7;
   padding: 15px 9px;
@@ -313,7 +314,7 @@
 .message-folder-context {
   margin: 0 8px 9px;
   color: var(--studio-secondary);
-  font-size: 11px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 .group-filters {
@@ -332,7 +333,7 @@
   min-width: 0;
   padding: 7px;
   border-radius: 5px;
-  font-size: 10px;
+  font-size: 12px;
   color: var(--studio-secondary);
 }
 .group-filters button > span {
@@ -342,7 +343,7 @@
 }
 .group-filters button small {
   color: var(--studio-muted);
-  font-size: 9px;
+  font-size: 11px;
 }
 .group-filters button[aria-pressed="true"] {
   background: var(--studio-tint);
@@ -369,7 +370,7 @@
   padding: 18px 2px 0;
 }
 .group-manager > p {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--studio-muted);
   line-height: 1.7;
 }
@@ -389,7 +390,7 @@
   flex-direction: column;
   gap: 8px;
   flex: 1;
-  font-size: 11px;
+  font-size: 12px;
 }
 .group-manager .group-name-form input {
   width: 100%;
@@ -408,7 +409,7 @@
 .group-name-form > button {
   padding: 9px 13px;
   border-radius: 5px;
-  font-size: 11px;
+  font-size: 12px;
 }
 .group-definitions > div {
   display: flex;
@@ -424,7 +425,7 @@
 }
 .group-definitions button {
   color: var(--studio-secondary);
-  font-size: 10px;
+  font-size: 12px;
   padding: 5px 8px;
   border-radius: 5px;
 }
@@ -464,7 +465,7 @@
   font-weight: 500;
 }
 .mailbox-assignment small {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--studio-muted);
   margin-top: 4px;
 }
@@ -472,13 +473,20 @@
   width: 150px;
   flex-shrink: 0;
 }
+@media (max-width: 1350px) {
+  .studio.studio-unified {
+    --list-width: 370px;
+  }
+  .view-switch button {
+    padding: 5px 8px;
+  }
+}
 @media (max-width: 1120px) {
   .studio.studio-unified {
     --nav-width: 205px;
     --list-width: 355px;
   }
   .view-switch button {
-    font-size: 9px;
-    padding: 5px 6px;
+    padding: 4px 7px;
   }
 }

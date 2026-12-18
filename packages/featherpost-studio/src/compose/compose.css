@@ -293,7 +293,7 @@
   cursor: default;
 }
 .recipient-suggest-primary {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 1.35;
   overflow: hidden;
@@ -320,11 +320,11 @@
 }
 .inline-composer .recipient-chip {
   min-height: 24px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .cc-toggle {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: 12px;
 }
 .field-error {
   display: block;
@@ -602,11 +602,11 @@
     min-height: 30px;
   }
   .compose-heading-actions .text-button {
-    font-size: 11px;
+    font-size: 12px;
   }
   .compose-save {
     width: 100%;
-    font-size: 10px;
+    font-size: 11px;
   }
   .compose-footer {
     padding: 10px 14px;

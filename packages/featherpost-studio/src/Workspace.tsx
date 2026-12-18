@@ -22,10 +22,16 @@ import type { MailboxQuery } from "./mailbox/types";
 import { createMessageListActions } from "./mailbox/listActions";
 import {
   DEFAULT_BATCH_PILL_CLEARANCE,
+  computeAnchoredScrollTop,
   useVirtualListMetrics,
   useVirtualSelectedRowScroll,
 } from "./mailbox/listScroll";
-import { computeVirtualLayout } from "./mailbox/virtualList";
+import {
+  COMPACT_ROW_HEIGHT,
+  DEFAULT_GROUP_HEIGHT,
+  DEFAULT_ROW_HEIGHT,
+  computeVirtualLayout,
+} from "./mailbox/virtualList";
 import { displayName, pluralRules, shortDate } from "./mailbox/format";
 import { BatchActionPill, BatchOverlays } from "./mailbox/Actions";
 import type { DocumentController } from "./mailbox/document";
@@ -61,6 +67,9 @@ import {
 } from "./shortcuts";
 
 export { isShortcutBlockedTarget } from "./shortcuts";
+
+const useIsoLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 /** Menu actions shared by list rows and the reading pane. */
 export function useMailMenu(
@@ -177,10 +186,17 @@ export const Workspace = memo(function Workspace({
     [todayDateString],
   );
 
+  const density = useStore(host.state, (h) => h.preferences.density);
+  const defaultRowHeight =
+    density === "compact" ? COMPACT_ROW_HEIGHT : DEFAULT_ROW_HEIGHT;
   const metrics = useVirtualListMetrics(
     scrollContainerRef,
-    `${scopeKey}:${s.rows.length > 0 ? 1 : 0}:${hasBatchPill ? 1 : 0}`,
-    { minBottomInset: hasBatchPill ? DEFAULT_BATCH_PILL_CLEARANCE : 0 },
+    `${scopeKey}:${density}:${s.rows.length > 0 ? 1 : 0}:${hasBatchPill ? 1 : 0}:${s.selected ? 1 : 0}`,
+    {
+      minBottomInset: hasBatchPill ? DEFAULT_BATCH_PILL_CLEARANCE : 0,
+      defaultRowHeight,
+      defaultGroupHeight: DEFAULT_GROUP_HEIGHT,
+    },
   );
 
   const layout = useMemo(
@@ -207,6 +223,17 @@ export const Workspace = memo(function Workspace({
     ],
   );
 
+  const prevGeometryRef = useRef({
+    scopeKey,
+    rowHeight: metrics.rowHeight,
+    groupHeight: metrics.groupHeight,
+  });
+  const selectedVisibleBeforeSwitchRef = useRef(true);
+  const shouldRealignOnGeometryChange = useCallback(
+    () => selectedVisibleBeforeSwitchRef.current,
+    [],
+  );
+
   const {
     listRef,
     setRemoteSelectedRowRef,
@@ -222,6 +249,9 @@ export const Workspace = memo(function Workspace({
     viewportHeight: metrics.viewportHeight,
     topInset: metrics.topInset,
     bottomInset: metrics.bottomInset,
+    rowHeight: metrics.rowHeight,
+    groupHeight: metrics.groupHeight,
+    shouldRealignOnGeometryChange,
     onSyncScrollTop: (nextTop) => setScrollTop(nextTop),
   });
 
@@ -233,6 +263,87 @@ export const Workspace = memo(function Workspace({
     },
     [listRef],
   );
+
+  // 切换密度导致行高/分组头高度变化时，先保留首条可见邮件与相对像素偏移，
+  // 并记录切换前选中行是否在视口内，供选中行重对齐使用。
+  useIsoLayoutEffect(() => {
+    const prev = prevGeometryRef.current;
+    prevGeometryRef.current = {
+      scopeKey,
+      rowHeight: metrics.rowHeight,
+      groupHeight: metrics.groupHeight,
+    };
+    if (
+      prev.scopeKey !== scopeKey ||
+      (prev.rowHeight === metrics.rowHeight &&
+        prev.groupHeight === metrics.groupHeight)
+    ) {
+      return;
+    }
+    const container = scrollContainerRef.current;
+    const oldScrollTop = container ? container.scrollTop : scrollTop;
+    const effectiveViewport =
+      container && container.clientHeight > 0
+        ? container.clientHeight
+        : metrics.viewportHeight;
+    const oldLayout = computeVirtualLayout({
+      rows: s.rows,
+      windowStart: s.windowStart,
+      total: s.total,
+      scrollTop: oldScrollTop,
+      viewportHeight: effectiveViewport,
+      rowHeight: prev.rowHeight,
+      groupHeight: prev.groupHeight,
+      dayOf: day,
+    });
+    if (selectedLocalIndex >= 0) {
+      const oldSelectedGeom = oldLayout.getRowGeometry(selectedLocalIndex);
+      const oldVisibleTop = oldScrollTop + metrics.topInset;
+      const oldVisibleBottom =
+        oldScrollTop + effectiveViewport - metrics.bottomInset;
+      selectedVisibleBeforeSwitchRef.current =
+        oldSelectedGeom !== null &&
+        oldSelectedGeom.itemBottom > oldVisibleTop &&
+        oldSelectedGeom.itemTop < oldVisibleBottom;
+    } else {
+      selectedVisibleBeforeSwitchRef.current = false;
+    }
+    const anchoredTop = computeAnchoredScrollTop({
+      scrollTop: oldScrollTop,
+      oldLayout,
+      newLayout: layout,
+      windowStart: s.windowStart,
+      rowCount: s.rows.length,
+      oldRowHeight: prev.rowHeight,
+      newRowHeight: metrics.rowHeight,
+      oldGroupHeight: prev.groupHeight,
+      newGroupHeight: metrics.groupHeight,
+      viewportHeight: effectiveViewport,
+      bottomInset: metrics.bottomInset,
+    });
+    cancelScroll();
+    if (container && container.scrollTop !== anchoredTop) {
+      container.scrollTop = anchoredTop;
+    }
+    if (scrollTop !== anchoredTop) {
+      setScrollTop(anchoredTop);
+    }
+  }, [
+    cancelScroll,
+    day,
+    layout,
+    metrics.bottomInset,
+    metrics.groupHeight,
+    metrics.rowHeight,
+    metrics.topInset,
+    metrics.viewportHeight,
+    s.rows,
+    s.total,
+    s.windowStart,
+    scopeKey,
+    scrollTop,
+    selectedLocalIndex,
+  ]);
 
   // 切换作用域时复位滚动位置与焦点索引。
   useEffect(() => {

@@ -1,7 +1,8 @@
 import type { UiSummary } from "../bridge/types";
 
-export const DEFAULT_ROW_HEIGHT = 58;
-export const DEFAULT_GROUP_HEIGHT = 22;
+export const DEFAULT_ROW_HEIGHT = 60;
+export const COMPACT_ROW_HEIGHT = 52;
+export const DEFAULT_GROUP_HEIGHT = 24;
 export const DEFAULT_VIEWPORT_HEIGHT = 600;
 export const DEFAULT_OVERSCAN = 4;
 /**
