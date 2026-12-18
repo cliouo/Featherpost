@@ -12,7 +12,7 @@
   padding: 0 5px;
   border-radius: 5px;
   font-size: 12px;
-  color: var(--studio-muted);
+  color: var(--studio-secondary);
   flex: none;
   transition:
     background-color var(--motion-fast) var(--ease-standard),
@@ -20,8 +20,9 @@
     transform var(--motion-instant) var(--ease-standard);
 }
 .studio-search > .search-filter-trigger .icon {
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.4;
 }
 .studio-search > .search-filter-trigger.is-active,
 .studio-search > .search-filter-trigger[aria-expanded="true"],

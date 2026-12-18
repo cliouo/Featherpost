@@ -202,6 +202,14 @@ strong {
   stroke-linejoin: round;
   flex-shrink: 0;
 }
+.icon path,
+.brand-feather path {
+  vector-effect: non-scaling-stroke;
+}
+.icon[data-icon="more"],
+.icon[data-icon="more"] path {
+  stroke-width: 2;
+}
 .spacer {
   flex: 1;
 }
@@ -243,8 +251,8 @@ kbd {
   letter-spacing: -0.02em;
 }
 .brand-feather {
-  width: 23px;
-  height: 23px;
+  width: 24px;
+  height: 24px;
   stroke: currentColor;
   stroke-width: 1.5;
   stroke-linecap: round;
@@ -263,7 +271,7 @@ kbd {
   gap: 9px;
   padding: 0 11px;
   min-width: 0;
-  color: var(--studio-muted);
+  color: var(--studio-secondary);
   transition:
     border-color var(--motion-fast) var(--ease-standard),
     background-color var(--motion-fast) var(--ease-standard),
@@ -272,12 +280,13 @@ kbd {
 @media (hover: hover) {
   .studio-search:hover {
     border-color: var(--studio-muted);
-    color: var(--studio-secondary);
+    color: var(--studio-text);
   }
 }
 .studio-search .icon {
   width: 14px;
   height: 14px;
+  stroke-width: 1.4;
 }
 .studio-search input {
   flex: 1;
@@ -357,8 +366,9 @@ kbd {
   }
 }
 .sync-status .icon {
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.4;
 }
 .compose-button {
   height: 35px;
@@ -454,6 +464,9 @@ kbd {
   background: var(--studio-tint);
   color: var(--studio-text);
 }
+.side-link.is-active .icon {
+  color: var(--studio-text);
+}
 .side-link:active:not(:disabled) {
   background: var(--active-bg);
 }
@@ -463,16 +476,16 @@ kbd {
     color: var(--studio-text);
   }
   .side-link:not(.is-active):hover:not(:disabled) .icon {
-    color: var(--studio-secondary);
+    color: var(--studio-text);
   }
   .side-link.is-active:hover:not(:disabled) {
     background: var(--hover-bg-strong);
   }
 }
 .side-link .icon {
-  width: 15px;
-  height: 15px;
-  color: var(--studio-muted);
+  width: 16px;
+  height: 16px;
+  color: var(--studio-secondary);
   transition: color var(--motion-fast) var(--ease-standard);
 }
 .account-filter {
@@ -485,7 +498,7 @@ kbd {
   height: 30px;
   margin: 18px 1px 14px;
   padding: 0 8px;
-  color: var(--studio-muted);
+  color: var(--studio-secondary);
   transition:
     border-color var(--motion-fast) var(--ease-standard),
     color var(--motion-fast) var(--ease-standard);
@@ -493,12 +506,13 @@ kbd {
 @media (hover: hover) {
   .account-filter:hover {
     border-color: var(--studio-muted);
-    color: var(--studio-secondary);
+    color: var(--studio-text);
   }
 }
 .account-filter .icon {
   width: 12px;
   height: 12px;
+  stroke-width: 1.25;
 }
 .account-filter input {
   width: 100%;
@@ -667,7 +681,8 @@ kbd {
 .folder-link > .icon {
   width: 14px;
   height: 14px;
-  color: var(--studio-muted);
+  stroke-width: 1.4;
+  color: var(--studio-secondary);
   transition: color var(--motion-fast) var(--ease-standard);
 }
 .folder-root-row .folder-link > .icon {
@@ -707,7 +722,7 @@ kbd {
     color: var(--studio-text);
   }
   .folder-row:not(.is-active):not(:has(.folder-link:disabled)):hover .folder-link > .icon {
-    color: var(--studio-secondary);
+    color: var(--studio-text);
   }
   .folder-row.is-active:hover {
     background: var(--hover-bg);
@@ -1070,15 +1085,16 @@ kbd {
   display: none;
 }
 .row-extras .icon {
-  height: 11px;
-  width: 11px;
+  width: 12px;
+  height: 12px;
+  stroke-width: 1.25;
 }
 .row-marker {
   position: absolute;
-  left: 10px;
-  top: 16px;
-  width: 4px;
-  height: 4px;
+  left: 9px;
+  top: 15px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: transparent;
   pointer-events: none;
@@ -1095,8 +1111,8 @@ kbd {
   height: 14px;
   padding: 0;
   margin: 0;
-  border: 1.5px solid var(--studio-muted);
-  border-radius: 3.5px;
+  border: 1px solid var(--studio-muted);
+  border-radius: 4px;
   background: var(--studio-surface);
   color: var(--studio-on-primary);
   flex-shrink: 0;
@@ -1139,8 +1155,8 @@ kbd {
   pointer-events: none;
 }
 .studio-checkbox-indicator svg {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   display: block;
 }
 .row-check {
@@ -1157,7 +1173,7 @@ kbd {
 .row-check::after {
   content: "";
   position: absolute;
-  inset: -5px;
+  inset: -6px;
 }
 .message-column.is-selecting .message-row .row-check,
 .message-row:focus-within .row-check,
@@ -1210,8 +1226,8 @@ kbd {
   animation: fp-fade-in var(--motion-base) var(--ease-standard);
 }
 .empty-list > .icon {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   margin-bottom: 14px;
 }
 .empty-list h2 {
@@ -1302,8 +1318,8 @@ kbd {
   min-width: 0;
 }
 .reader-actions .icon {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
 }
 .reader-actions .text-button {
   font-size: 12px;
@@ -1331,14 +1347,14 @@ kbd {
   display: none !important;
 }
 .icon-button {
-  width: 26px;
-  height: 27px;
+  width: 28px;
+  height: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 4px;
   border-radius: 5px;
-  color: var(--studio-muted);
+  color: var(--studio-secondary);
   flex: none;
 }
 .icon-button.active {
@@ -1805,11 +1821,12 @@ kbd {
 .attachment-preview-button {
   width: 24px;
   height: 24px;
-  color: var(--studio-muted);
+  color: var(--studio-secondary);
 }
 .attachment-preview-button .icon {
   width: 14px;
   height: 14px;
+  stroke-width: 1.4;
 }
 .file-icon {
   display: grid;
@@ -1883,6 +1900,7 @@ kbd {
 .reply-bar .icon {
   width: 14px;
   height: 14px;
+  stroke-width: 1.4;
 }
 .reader-empty,
 .welcome-studio {
@@ -1901,9 +1919,9 @@ kbd {
 }
 .reader-empty > .icon,
 .welcome-studio > .icon {
-  width: 35px;
-  height: 35px;
-  stroke-width: 1;
+  width: 36px;
+  height: 36px;
+  stroke-width: 1.5;
 }
 .reader-empty h2,
 .welcome-studio h2 {
@@ -2089,8 +2107,8 @@ kbd {
   color: var(--studio-secondary);
 }
 .batch-pill-btn .icon {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
 }
 .batch-pill-btn[aria-pressed="true"] {
   background: var(--studio-tint);
@@ -2152,6 +2170,7 @@ kbd {
 .batch-pill-overflow-panel .studio-dropdown-item .icon {
   width: 14px;
   height: 14px;
+  stroke-width: 1.4;
 }
 .batch-pill-overflow-hint {
   padding: 4px 9px 6px;
@@ -2428,20 +2447,22 @@ kbd {
 }
 .toast {
   position: fixed;
-  inset: auto auto 24px 50%;
-  margin: 0;
-  border: 0;
+  inset: auto 16px 24px 16px;
+  width: fit-content;
+  max-width: min(560px, calc(100vw - 32px));
+  margin: 0 auto;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   overflow: visible;
-  transform: translate(-50%, 8px);
-  background: var(--studio-primary);
-  color: var(--studio-on-primary);
+  overflow-wrap: anywhere;
+  transform: translateY(8px);
+  background: #1f2128;
+  color: #ffffff;
   padding: 11px 20px;
   border-radius: 9px;
   box-shadow: 0 5px 25px #0002;
   z-index: var(--z-toast, 2000);
   font-size: 12px;
   -webkit-font-smoothing: antialiased;
-  max-width: 80vw;
   opacity: 0;
   pointer-events: none;
   transition:
@@ -2449,11 +2470,13 @@ kbd {
     transform var(--motion-fast) var(--ease-exit);
 }
 :root[data-studio-theme="dark"] .toast {
-  -webkit-font-smoothing: auto;
+  background: #30333e;
+  color: #f4f5f8;
+  border-color: rgba(255, 255, 255, 0.12);
 }
 .toast.show {
   opacity: 1;
-  transform: translate(-50%, 0);
+  transform: none;
   transition:
     opacity var(--motion-base) var(--ease-standard),
     transform var(--motion-base) var(--ease-standard);
@@ -2691,7 +2714,7 @@ kbd {
   max-width: none;
 }
 :root[data-density="compact"] .row-marker {
-  top: 13px;
+  top: 12px;
 }
 :root[data-density="compact"] .row-check {
   top: 8px;
@@ -2703,7 +2726,7 @@ kbd {
   }
   .reader-actions .reader-action-label {
     min-width: 28px;
-    height: 27px;
+    height: 28px;
     padding: 4px;
   }
   .reader-actions .reader-action-label > span {
@@ -2762,7 +2785,7 @@ kbd {
   }
   .reader-actions .reader-action-label {
     min-width: 28px;
-    height: 27px;
+    height: 28px;
     padding: 4px;
   }
   .reader-actions .reader-action-label > span {
@@ -2783,7 +2806,8 @@ kbd {
     font-size: 14px;
   }
   .brand-feather {
-    width: 19px;
+    width: 20px;
+    height: 20px;
   }
   .studio-search {
     margin-left: 12px;
@@ -2907,8 +2931,9 @@ kbd {
   margin: 0 0 16px;
 }
 .muted-thread-banner .icon {
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.4;
   flex-shrink: 0;
 }
 .unsubscribe-sender-hint {

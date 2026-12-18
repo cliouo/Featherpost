@@ -13,8 +13,9 @@
   visibility: hidden;
 }
 .sync-count .sync-count-spinner {
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.4;
   color: var(--studio-mark);
   animation: studio-sync-spin 1.25s linear infinite;
 }

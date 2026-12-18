@@ -87,7 +87,7 @@ body[data-studio-settings],
 .studio-settings-nav-footer { margin-top: auto; padding: 19px 14px 0; border-top: 1px solid var(--studio-border); display: flex; flex-direction: column; gap: 9px; font-size: 11px; color: var(--studio-muted); }
 .studio-settings-nav-footer strong { font-size: 12px; font-weight: 500; color: var(--studio-secondary); }
 .studio-settings-nav-footer > span { display: flex; align-items: center; gap: 6px; }
-.studio-settings .status-dot { width: 5px; height: 5px; background: var(--studio-mark); flex: 0 0 auto; border-radius: 50%; display: inline-block; }
+.studio-settings .status-dot { width: 6px; height: 6px; background: var(--studio-mark); flex: 0 0 auto; border-radius: 50%; display: inline-block; }
 .studio-settings .status-dot.warn { background: var(--studio-danger); }
 .studio-settings .settings-content { background: var(--studio-canvas); overscroll-behavior: contain; }
 .studio-settings .settings-content .page-column { padding: 35px calc(44px - var(--scrollbar-size, 10px)) 28px 44px; max-width: 1440px; width: 100%; margin: 0; }
@@ -101,7 +101,7 @@ body[data-studio-settings],
 .studio-settings .primary { background: var(--studio-primary); color: var(--studio-on-primary); border: 0; }
 .studio-settings .secondary { background: var(--studio-surface); border: 0; box-shadow: inset 0 0 0 1px var(--studio-border); color: var(--studio-text); }
 .studio-settings .text-button { display: inline-flex; align-items: center; gap: 5px; color: var(--studio-secondary); padding: 5px 8px; border: 0; border-radius: 5px; font-size: 12px; }
-.studio-settings .text-button .icon { width: 13px; height: 13px; }
+.studio-settings .text-button .icon { width: 14px; height: 14px; stroke-width: 1.4; }
 .studio-settings .danger { color: var(--studio-danger); }
 @media (hover: hover) {
   .studio-settings .primary:hover:not(:disabled) { background: var(--hover-accent); }
@@ -203,14 +203,15 @@ body[data-studio-settings],
 .studio-account-state { font-size: 11px; color: var(--studio-secondary); display: flex; align-items: center; gap: 6px; white-space: nowrap; margin-right: 24px; }
 .studio-settings .account-row .settings-actions { gap: 15px; margin: 0; }
 .studio-settings .studio-account-manage { font-size: 12px; gap: 5px; white-space: nowrap; }
-.studio-account-manage .icon { transform: rotate(180deg); width: 12px; height: 12px; transition: transform var(--motion-fast) var(--ease-standard); }
+.studio-account-manage .icon { transform: rotate(180deg); width: 12px; height: 12px; stroke-width: 1.25; transition: transform var(--motion-fast) var(--ease-standard); }
 .studio-account-manage[aria-expanded=true] .icon { transform: rotate(90deg); }
 .studio-settings .account-more { position: relative; }
-.studio-settings .account-more > button { font-size: 12px; color: var(--studio-muted); display: flex; align-items: center; gap: 6px; cursor: pointer; padding: 5px 6px; border-radius: 5px; }
+.studio-settings .account-more > button { font-size: 12px; color: var(--studio-secondary); display: flex; align-items: center; gap: 6px; cursor: pointer; padding: 5px 6px; border-radius: 5px; }
 .studio-settings .account-more > button[aria-expanded="true"],
 .studio-settings .account-more > button[data-open] { background: var(--studio-tint); color: var(--studio-text); }
 .studio-settings summary::-webkit-details-marker { display: none; }
-.studio-settings .account-more > button .icon { width: 13px; height: 13px; }
+.studio-settings .account-more > button .icon { width: 14px; height: 14px; }
+.studio-settings .account-more > button .icon:not([data-icon="more"]) { stroke-width: 1.4; }
 .studio-settings .account-row .account-more > button { font-size: 0; gap: 0; padding: 4px; }
 @media (hover: hover) {
   .studio-settings .account-more > button:hover:not(:disabled) { background: var(--hover-bg); color: var(--studio-text); }
@@ -236,7 +237,7 @@ body[data-studio-settings],
 .studio-connection > summary > span { color: var(--studio-muted); width: 50px; flex-shrink: 0; }
 .studio-connection > summary strong { font-size: 12px; font-weight: 500; overflow-wrap: anywhere; flex: 1; min-width: 0; }
 .studio-connection > summary small { color: var(--studio-muted); font-size: 11px; white-space: nowrap; }
-.studio-connection > summary .icon { width: 12px; height: 12px; transform: rotate(180deg); transition: transform var(--motion-fast) var(--ease-standard); }
+.studio-connection > summary .icon { width: 12px; height: 12px; stroke-width: 1.25; transform: rotate(180deg); transition: transform var(--motion-fast) var(--ease-standard); }
 .studio-connection[open] > summary .icon { transform: rotate(-90deg); }
 @media (hover: hover) {
   .studio-settings .credential-guide summary:hover { background: var(--hover-bg); color: var(--studio-text); }
