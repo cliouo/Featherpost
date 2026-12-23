@@ -148,7 +148,13 @@ fn v9_migrates_without_reinterpreting_existing_drafts() {
     drop(s);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP TRIGGER IF EXISTS messages_unsubscribe_delete;
+        "DROP TRIGGER IF EXISTS messages_folder_stats_insert;
+         DROP TRIGGER IF EXISTS messages_folder_stats_delete;
+         DROP TRIGGER IF EXISTS messages_folder_stats_update;
+         DROP TRIGGER IF EXISTS messages_contacts_delete;
+         DROP TABLE IF EXISTS folder_stats;
+         DROP TABLE IF EXISTS message_contacts;
+         DROP TRIGGER IF EXISTS messages_unsubscribe_delete;
          DROP TABLE IF EXISTS message_unsubscribe;
          DROP TABLE IF EXISTS unsubscribe_history;
          DROP TABLE IF EXISTS muted_thread_refs;
@@ -180,6 +186,7 @@ CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
   DELETE FROM messages_fts WHERE rowid = OLD.id;
   DELETE FROM thread_refs WHERE message_row_id = OLD.id;
 END;
+         ALTER TABLE drafts DROP COLUMN snippet;
          ALTER TABLE drafts DROP COLUMN send_state;
          ALTER TABLE drafts DROP COLUMN sent_archive;
          PRAGMA user_version=9;",

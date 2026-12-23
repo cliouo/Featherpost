@@ -258,6 +258,12 @@ fn v8_migration_preserves_draft_and_rejects_reserved_index() {
     draft(&store, "d");
     drop(store);
     let downgrade_to_v8_sql = "
+        DROP TRIGGER IF EXISTS messages_folder_stats_insert;
+        DROP TRIGGER IF EXISTS messages_folder_stats_delete;
+        DROP TRIGGER IF EXISTS messages_folder_stats_update;
+        DROP TRIGGER IF EXISTS messages_contacts_delete;
+        DROP TABLE IF EXISTS folder_stats;
+        DROP TABLE IF EXISTS message_contacts;
         DROP TRIGGER IF EXISTS messages_unsubscribe_delete;
         DROP TABLE IF EXISTS message_unsubscribe;
         DROP TABLE IF EXISTS unsubscribe_history;
@@ -294,6 +300,7 @@ END;
          ALTER TABLE draft_attachments DROP COLUMN upload_id;
          ALTER TABLE draft_attachments DROP COLUMN upload_owner;
          ALTER TABLE draft_attachments DROP COLUMN content;
+         ALTER TABLE drafts DROP COLUMN snippet;
          ALTER TABLE drafts DROP COLUMN send_state;
          ALTER TABLE drafts DROP COLUMN sent_archive;
          PRAGMA user_version=8;";

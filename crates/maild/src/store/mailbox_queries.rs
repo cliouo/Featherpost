@@ -153,11 +153,181 @@ struct MergePlan {
 const MAX_MERGE_FOLDERS: usize = 16;
 const MAX_MERGE_OFFSET: usize = 500;
 
+struct SummaryCountSql {
+    sql: String,
+    values: Vec<rusqlite::types::Value>,
+    cacheable: bool,
+}
+
+fn folder_stats_count_expr(query: &SummaryFilter, prefix: &str) -> Option<String> {
+    if query.has_attachments.is_some() {
+        return None;
+    }
+    match (query.seen, query.flagged) {
+        (None, None) => Some(format!("{prefix}visible_count")),
+        (Some(false), None) => Some(format!("{prefix}unread_count")),
+        (Some(true), None) => Some(format!("{prefix}visible_count - {prefix}unread_count")),
+        (None, Some(true)) => Some(format!("{prefix}flagged_count")),
+        (None, Some(false)) => Some(format!("{prefix}visible_count - {prefix}flagged_count")),
+        (Some(_), Some(_)) => None,
+    }
+}
+
+fn build_folder_stats_count_sql(
+    query: &SummaryFilter,
+    accounts: Option<&[&str]>,
+    folder_filter: &FolderFilter,
+) -> Option<SummaryCountSql> {
+    let bare_expr = folder_stats_count_expr(query, "")?;
+    let fs_expr = folder_stats_count_expr(query, "folder_stats.")?;
+    let built = match folder_filter {
+        FolderFilter::One(id) => SummaryCountSql {
+            sql: format!(
+                "SELECT COALESCE(SUM({bare_expr}), 0) FROM folder_stats WHERE folder_id = ?1"
+            ),
+            values: vec![(*id).into()],
+            cacheable: true,
+        },
+        FolderFilter::Many(ids) => {
+            let mut values = Vec::with_capacity(ids.len());
+            let mut placeholders = Vec::with_capacity(ids.len());
+            for id in ids {
+                values.push((*id).into());
+                placeholders.push(format!("?{}", values.len()));
+            }
+            SummaryCountSql {
+                sql: format!(
+                    "SELECT COALESCE(SUM({bare_expr}), 0) FROM folder_stats WHERE folder_id IN ({})",
+                    placeholders.join(", ")
+                ),
+                values,
+                cacheable: false,
+            }
+        }
+        FolderFilter::Any => match accounts {
+            None | Some([]) => SummaryCountSql {
+                sql: format!("SELECT COALESCE(SUM({bare_expr}), 0) FROM folder_stats"),
+                values: Vec::new(),
+                cacheable: true,
+            },
+            Some([single]) => SummaryCountSql {
+                sql: format!(
+                    "SELECT COALESCE(SUM({fs_expr}), 0) \
+                     FROM folders f JOIN folder_stats ON folder_stats.folder_id = f.id \
+                     WHERE f.account = ?1"
+                ),
+                values: vec![(*single).to_owned().into()],
+                cacheable: true,
+            },
+            Some(list) => {
+                let mut values = Vec::with_capacity(list.len());
+                let mut placeholders = Vec::with_capacity(list.len());
+                for acc in list {
+                    values.push((*acc).to_owned().into());
+                    placeholders.push(format!("?{}", values.len()));
+                }
+                SummaryCountSql {
+                    sql: format!(
+                        "SELECT COALESCE(SUM({fs_expr}), 0) \
+                         FROM folders f JOIN folder_stats ON folder_stats.folder_id = f.id \
+                         WHERE f.account IN ({})",
+                        placeholders.join(", ")
+                    ),
+                    values,
+                    cacheable: false,
+                }
+            }
+        },
+        FolderFilter::Exclude(excluded_ids) => match accounts {
+            None | Some([]) => {
+                if let [single] = excluded_ids.as_slice() {
+                    SummaryCountSql {
+                        sql: format!(
+                            "SELECT COALESCE(SUM({bare_expr}), 0) FROM folder_stats WHERE folder_id != ?1"
+                        ),
+                        values: vec![(*single).into()],
+                        cacheable: true,
+                    }
+                } else {
+                    let mut values = Vec::with_capacity(excluded_ids.len());
+                    let mut placeholders = Vec::with_capacity(excluded_ids.len());
+                    for id in excluded_ids {
+                        values.push((*id).into());
+                        placeholders.push(format!("?{}", values.len()));
+                    }
+                    SummaryCountSql {
+                        sql: format!(
+                            "SELECT COALESCE(SUM({bare_expr}), 0) FROM folder_stats \
+                             WHERE folder_id NOT IN ({})",
+                            placeholders.join(", ")
+                        ),
+                        values,
+                        cacheable: false,
+                    }
+                }
+            }
+            Some([single]) => {
+                let mut values: Vec<rusqlite::types::Value> = vec![(*single).to_owned().into()];
+                let (excl_clause, cacheable) = if let [excl] = excluded_ids.as_slice() {
+                    values.push((*excl).into());
+                    ("folder_stats.folder_id != ?2".to_string(), true)
+                } else {
+                    let mut placeholders = Vec::with_capacity(excluded_ids.len());
+                    for id in excluded_ids {
+                        values.push((*id).into());
+                        placeholders.push(format!("?{}", values.len()));
+                    }
+                    (
+                        format!("folder_stats.folder_id NOT IN ({})", placeholders.join(", ")),
+                        false,
+                    )
+                };
+                SummaryCountSql {
+                    sql: format!(
+                        "SELECT COALESCE(SUM({fs_expr}), 0) \
+                         FROM folders f JOIN folder_stats ON folder_stats.folder_id = f.id \
+                         WHERE f.account = ?1 AND {excl_clause}"
+                    ),
+                    values,
+                    cacheable,
+                }
+            }
+            Some(list) => {
+                let mut values = Vec::with_capacity(list.len() + excluded_ids.len());
+                let mut acc_placeholders = Vec::with_capacity(list.len());
+                for acc in list {
+                    values.push((*acc).to_owned().into());
+                    acc_placeholders.push(format!("?{}", values.len()));
+                }
+                let mut excl_placeholders = Vec::with_capacity(excluded_ids.len());
+                for id in excluded_ids {
+                    values.push((*id).into());
+                    excl_placeholders.push(format!("?{}", values.len()));
+                }
+                SummaryCountSql {
+                    sql: format!(
+                        "SELECT COALESCE(SUM({fs_expr}), 0) \
+                         FROM folders f JOIN folder_stats ON folder_stats.folder_id = f.id \
+                         WHERE f.account IN ({}) AND folder_stats.folder_id NOT IN ({})",
+                        acc_placeholders.join(", "),
+                        excl_placeholders.join(", ")
+                    ),
+                    values,
+                    cacheable: false,
+                }
+            }
+        },
+        FolderFilter::Empty => return None,
+    };
+    Some(built)
+}
+
 struct PreparedSummaryFilter {
     clauses: Vec<String>,
     values: Vec<rusqlite::types::Value>,
     cacheable: bool,
     merge_plan: Option<MergePlan>,
+    count_sql: SummaryCountSql,
 }
 
 fn prepare_summary_base_filter(
@@ -234,11 +404,21 @@ fn prepare_summary_base_filter(
     let cacheable = !matches!(folder_filter, FolderFilter::Many(_))
         && !matches!(&folder_filter, FolderFilter::Exclude(ids) if ids.len() > 1)
         && !matches!(accounts.as_deref(), Some(list) if list.len() > 1);
+    let count_sql = build_folder_stats_count_sql(query, accounts.as_deref(), &folder_filter)
+        .unwrap_or_else(|| {
+            let base_where = format!("WHERE {}", clauses.join(" AND "));
+            SummaryCountSql {
+                sql: format!("SELECT COUNT(*) FROM messages m {base_where}"),
+                values: values.clone(),
+                cacheable,
+            }
+        });
     Ok(Some(PreparedSummaryFilter {
         clauses,
         values,
         cacheable,
         merge_plan,
+        count_sql,
     }))
 }
 
@@ -583,8 +763,7 @@ fn resolve_present_archive_folders(
 fn build_menu_inbox_count_sql(folder_ids: &[i64]) -> (String, Vec<rusqlite::types::Value>) {
     match folder_ids {
         [single] => (
-            "SELECT COUNT(*) FROM messages m \
-             WHERE m.pending_removal = 0 AND m.folder_id = ?1 AND m.seen = 0"
+            "SELECT COALESCE(SUM(unread_count), 0) FROM folder_stats WHERE folder_id = ?1"
                 .to_string(),
             vec![(*single).into()],
         ),
@@ -597,8 +776,8 @@ fn build_menu_inbox_count_sql(folder_ids: &[i64]) -> (String, Vec<rusqlite::type
             }
             (
                 format!(
-                    "SELECT COUNT(*) FROM messages m \
-                     WHERE m.pending_removal = 0 AND m.folder_id IN ({}) AND m.seen = 0",
+                    "SELECT COALESCE(SUM(unread_count), 0) FROM folder_stats \
+                     WHERE folder_id IN ({})",
                     placeholders.join(", ")
                 ),
                 values,
@@ -637,18 +816,16 @@ fn summary_page_on_conn(
     let Some(prepared) = prepare_summary_base_filter(conn, query)? else {
         return Ok(SummaryPage::default());
     };
-    let base_where = format!("WHERE {}", prepared.clauses.join(" AND "));
-    // `COUNT(*)` 不做 `LEFT JOIN folders`，直接命中 `WHERE pending_removal = 0` 部分覆盖索引。
-    let count_sql = format!("SELECT COUNT(*) FROM messages m {base_where}");
-    let total: i64 = if prepared.cacheable {
-        conn.prepare_cached(&count_sql)?
-            .query_row(rusqlite::params_from_iter(prepared.values.iter()), |r| {
-                r.get(0)
-            })?
+    // 简单计数优先走 Schema v13 O(1) `folder_stats` 物化计数；复合/附件过滤回退部分覆盖索引。
+    let total: i64 = if prepared.count_sql.cacheable {
+        conn.prepare_cached(&prepared.count_sql.sql)?.query_row(
+            rusqlite::params_from_iter(prepared.count_sql.values.iter()),
+            |r| r.get(0),
+        )?
     } else {
         conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(prepared.values.iter()),
+            &prepared.count_sql.sql,
+            rusqlite::params_from_iter(prepared.count_sql.values.iter()),
             |r| r.get(0),
         )?
     };
@@ -898,19 +1075,19 @@ impl Store {
         self.summary_page_with_cursors(query, limit, 0, before, after)
     }
 
-    /// 返回 `summary_page_with_cursors` 计数查询的 SQLite `EXPLAIN QUERY PLAN` 明细（供回归测试断言覆盖索引）。
+    /// 返回 `summary_page_with_cursors` 计数查询的 SQLite `EXPLAIN QUERY PLAN` 明细（供回归测试断言覆盖索引或 `folder_stats`）。
     pub fn explain_summary_count_plan(&self, query: &SummaryFilter) -> rusqlite::Result<Vec<String>> {
         self.with_read_conn(|conn| {
             let Some(prepared) = prepare_summary_base_filter(conn, query)? else {
                 return Ok(Vec::new());
             };
-            let base_where = format!("WHERE {}", prepared.clauses.join(" AND "));
-            let sql = format!("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM messages m {base_where}");
+            let sql = format!("EXPLAIN QUERY PLAN {}", prepared.count_sql.sql);
             let mut stmt = conn.prepare(&sql)?;
             let plan = stmt
-                .query_map(rusqlite::params_from_iter(prepared.values.iter()), |row| {
-                    row.get::<_, String>(3)
-                })?
+                .query_map(
+                    rusqlite::params_from_iter(prepared.count_sql.values.iter()),
+                    |row| row.get::<_, String>(3),
+                )?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(plan)
         })

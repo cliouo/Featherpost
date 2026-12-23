@@ -372,14 +372,14 @@ fn explain_query_plan_optional_partial_indexes_cover_flagged_and_attachments() {
     let store = Store::open(db_path.to_str().unwrap()).unwrap();
     assert!(store.run_startup_optimize());
 
-    for (label, filter, expected_idx) in [
+    for (label, filter, expected_plan) in [
         (
             "global flagged",
             SummaryFilter {
                 flagged: Some(true),
                 ..Default::default()
             },
-            "COVERING INDEX idx_messages_flagged_sort",
+            "folder_stats",
         ),
         (
             "global flagged + exclude_trash_spam",
@@ -388,7 +388,7 @@ fn explain_query_plan_optional_partial_indexes_cover_flagged_and_attachments() {
                 exclude_trash_spam: true,
                 ..Default::default()
             },
-            "COVERING INDEX idx_messages_flagged_sort",
+            "folder_stats",
         ),
         (
             "single-account flagged",
@@ -397,7 +397,7 @@ fn explain_query_plan_optional_partial_indexes_cover_flagged_and_attachments() {
                 flagged: Some(true),
                 ..Default::default()
             },
-            "COVERING INDEX idx_messages_flagged_sort",
+            "folder_stats",
         ),
         (
             "single-account flagged + unread + exclude_trash_spam",
@@ -450,8 +450,8 @@ fn explain_query_plan_optional_partial_indexes_cover_flagged_and_attachments() {
     ] {
         let plan = store.explain_summary_count_plan(&filter).unwrap().join(" | ");
         assert!(
-            plan.contains(expected_idx),
-            "{label} COUNT(*) 必须命中 {expected_idx}，实际: {plan}"
+            plan.contains(expected_plan),
+            "{label} COUNT(*) 必须命中 {expected_plan}，实际: {plan}"
         );
         assert!(
             !plan.contains("TEMP B-TREE"),
@@ -663,7 +663,13 @@ fn create_v10_database_with_messages(path: &Path, count: u32) {
     }
     let mut conn = Connection::open(path).unwrap();
     conn.execute_batch(
-        "DROP TRIGGER IF EXISTS messages_unsubscribe_delete;
+        "DROP TRIGGER IF EXISTS messages_folder_stats_insert;
+         DROP TRIGGER IF EXISTS messages_folder_stats_delete;
+         DROP TRIGGER IF EXISTS messages_folder_stats_update;
+         DROP TRIGGER IF EXISTS messages_contacts_delete;
+         DROP TABLE IF EXISTS folder_stats;
+         DROP TABLE IF EXISTS message_contacts;
+         DROP TRIGGER IF EXISTS messages_unsubscribe_delete;
          DROP TABLE IF EXISTS message_unsubscribe;
          DROP TABLE IF EXISTS unsubscribe_history;
          DROP TABLE IF EXISTS muted_thread_refs;
@@ -695,6 +701,7 @@ CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
   DELETE FROM messages_fts WHERE rowid = OLD.id;
   DELETE FROM thread_refs WHERE message_row_id = OLD.id;
 END;
+         ALTER TABLE drafts DROP COLUMN snippet;
          PRAGMA user_version = 10;",
     )
     .unwrap();
@@ -1072,13 +1079,41 @@ END;",
         )
         .unwrap();
     }
+    if target_version >= 12 {
+        conn.execute_batch(
+            "CREATE TABLE message_unsubscribe (
+               message_id INTEGER PRIMARY KEY,
+               https_url TEXT NOT NULL DEFAULT '',
+               mailto_uri TEXT NOT NULL DEFAULT '',
+               one_click INTEGER NOT NULL DEFAULT 0 CHECK(one_click IN (0, 1)),
+               unsubscribed_at INTEGER CHECK(unsubscribed_at IS NULL OR unsubscribed_at >= 0)
+             );
+             CREATE TABLE unsubscribe_history (
+               account TEXT NOT NULL,
+               sender_addr TEXT NOT NULL,
+               target_host TEXT NOT NULL DEFAULT '',
+               unsubscribed_at INTEGER NOT NULL CHECK(unsubscribed_at >= 0),
+               PRIMARY KEY (account, sender_addr)
+             );
+             CREATE TABLE muted_thread_refs (
+               account TEXT NOT NULL,
+               ref_id TEXT NOT NULL,
+               muted_at INTEGER NOT NULL CHECK(muted_at >= 0),
+               PRIMARY KEY (account, ref_id)
+             );
+CREATE TRIGGER messages_unsubscribe_delete AFTER DELETE ON messages BEGIN
+  DELETE FROM message_unsubscribe WHERE message_id = OLD.id;
+END;",
+        )
+        .unwrap();
+    }
     conn.pragma_update(None, "user_version", target_version)
         .unwrap();
 }
 
 #[test]
-fn all_v1_through_v11_backups_restore_to_v12_with_integrity_check() {
-    for version in 1..=11 {
+fn all_v1_through_v12_backups_restore_to_v13_with_integrity_check() {
+    for version in 1..=12 {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("live.sqlite3");
         let input = dir.path().join(format!("backup-v{version}.sqlite3"));

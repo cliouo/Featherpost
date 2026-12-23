@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::DatabaseLockError;
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// 恢复输入接受的最低历史版本：v1 备份可进新库，发布后迁移到当前版本。
 pub const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 1;
@@ -447,6 +447,134 @@ fn schema_v12() -> String {
     format!("{SCHEMA_V12_TABLES}{UNSUBSCRIBE_DELETE_TRIGGER_SQL};\n")
 }
 
+/// v13：每文件夹物化计数表（`folder_stats`），由原子 SQLite 触发器维护。
+/// 语义与 `VISIBLE`（`pending_removal = 0`）严格对齐。
+const FOLDER_STATS_TABLE_SQL: &str = "CREATE TABLE folder_stats (
+  folder_id INTEGER PRIMARY KEY,
+  visible_count INTEGER NOT NULL DEFAULT 0 CHECK(visible_count >= 0),
+  unread_count INTEGER NOT NULL DEFAULT 0 CHECK(unread_count >= 0),
+  flagged_count INTEGER NOT NULL DEFAULT 0 CHECK(flagged_count >= 0)
+)";
+
+const FOLDER_STATS_INSERT_TRIGGER_SQL: &str = "CREATE TRIGGER messages_folder_stats_insert \
+AFTER INSERT ON messages WHEN NEW.pending_removal = 0 BEGIN
+  INSERT INTO folder_stats (folder_id, visible_count, unread_count, flagged_count)
+  VALUES (
+    NEW.folder_id,
+    1,
+    CASE WHEN NEW.seen = 0 THEN 1 ELSE 0 END,
+    CASE WHEN NEW.flagged = 1 THEN 1 ELSE 0 END
+  )
+  ON CONFLICT(folder_id) DO UPDATE SET
+    visible_count = visible_count + 1,
+    unread_count = unread_count + excluded.unread_count,
+    flagged_count = flagged_count + excluded.flagged_count;
+END";
+
+const FOLDER_STATS_DELETE_TRIGGER_SQL: &str = "CREATE TRIGGER messages_folder_stats_delete \
+AFTER DELETE ON messages WHEN OLD.pending_removal = 0 BEGIN
+  UPDATE folder_stats SET
+    visible_count = visible_count - 1,
+    unread_count = unread_count - CASE WHEN OLD.seen = 0 THEN 1 ELSE 0 END,
+    flagged_count = flagged_count - CASE WHEN OLD.flagged = 1 THEN 1 ELSE 0 END
+  WHERE folder_id = OLD.folder_id;
+END";
+
+/// 仅在 `folder_id, seen, flagged, pending_removal` 列发生变化时触发，
+/// `thread_id` / `answered` / `deleted` / `flags_local_at` 等写入绝不触碰热计数页。
+const FOLDER_STATS_UPDATE_TRIGGER_SQL: &str = "CREATE TRIGGER messages_folder_stats_update \
+AFTER UPDATE OF folder_id, seen, flagged, pending_removal ON messages
+WHEN OLD.folder_id != NEW.folder_id
+  OR OLD.seen != NEW.seen
+  OR OLD.flagged != NEW.flagged
+  OR OLD.pending_removal != NEW.pending_removal
+BEGIN
+  UPDATE folder_stats SET
+    visible_count = visible_count - 1,
+    unread_count = unread_count - CASE WHEN OLD.seen = 0 THEN 1 ELSE 0 END,
+    flagged_count = flagged_count - CASE WHEN OLD.flagged = 1 THEN 1 ELSE 0 END
+  WHERE OLD.pending_removal = 0 AND folder_id = OLD.folder_id;
+  INSERT INTO folder_stats (folder_id, visible_count, unread_count, flagged_count)
+  SELECT
+    NEW.folder_id,
+    1,
+    CASE WHEN NEW.seen = 0 THEN 1 ELSE 0 END,
+    CASE WHEN NEW.flagged = 1 THEN 1 ELSE 0 END
+  WHERE NEW.pending_removal = 0
+  ON CONFLICT(folder_id) DO UPDATE SET
+    visible_count = visible_count + 1,
+    unread_count = unread_count + excluded.unread_count,
+    flagged_count = flagged_count + excluded.flagged_count;
+END";
+
+/// v13：每消息预解析联系人缓存（按 `message_row_id` 主键索引，严格保留 800 近期 + 200 Sent 窗口语义）。
+const MESSAGE_CONTACTS_TABLE_SQL: &str = "CREATE TABLE message_contacts (
+  message_row_id INTEGER PRIMARY KEY,
+  entries TEXT NOT NULL DEFAULT ''
+)";
+
+const MESSAGE_CONTACTS_DELETE_TRIGGER_SQL: &str = "CREATE TRIGGER messages_contacts_delete \
+AFTER DELETE ON messages BEGIN
+  DELETE FROM message_contacts WHERE message_row_id = OLD.id;
+END";
+
+/// 全量重算 `folder_stats`（迁移基线与离线/运维重算共用）。
+pub(super) fn recompute_folder_stats_in_tx(tx: &Connection) -> Result<(), rusqlite::Error> {
+    tx.execute("DELETE FROM folder_stats", [])?;
+    tx.execute(
+        "INSERT INTO folder_stats (folder_id, visible_count, unread_count, flagged_count)
+         SELECT folder_id,
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN flagged = 1 THEN 1 ELSE 0 END), 0)
+         FROM messages
+         WHERE pending_removal = 0
+         GROUP BY folder_id",
+        [],
+    )?;
+    Ok(())
+}
+
+/// v12 → v13（最小增量 schema，零 `messages` 重建、零 FTS5 改动、零 `attachments` 触发器）：
+/// - `folder_stats` + 3 个精准触发器 + 基线聚合回填；
+/// - `drafts.snippet` 列 + Rust `drafts::snippet_of_body` 精确回填；
+/// - `message_contacts` 按消息缓存表 + 级联删除触发器（历史行惰性回退，不阻塞迁移）。
+fn migrate_to_v13(tx: &Connection) -> Result<(), rusqlite::Error> {
+    let ddl = format!(
+        "{FOLDER_STATS_TABLE_SQL};\n\
+         {MESSAGE_CONTACTS_TABLE_SQL};\n\
+         ALTER TABLE drafts ADD COLUMN snippet TEXT NOT NULL DEFAULT '';\n"
+    );
+    tx.execute_batch(&ddl)?;
+    recompute_folder_stats_in_tx(tx)?;
+    let triggers = format!(
+        "{FOLDER_STATS_INSERT_TRIGGER_SQL};\n\
+         {FOLDER_STATS_DELETE_TRIGGER_SQL};\n\
+         {FOLDER_STATS_UPDATE_TRIGGER_SQL};\n\
+         {MESSAGE_CONTACTS_DELETE_TRIGGER_SQL};\n"
+    );
+    tx.execute_batch(&triggers)?;
+
+    // 用与写路径完全一致的 Rust `snippet_of_body` 回填既有草稿摘要（Unicode / 多行 / 空白折叠 100% 等价）。
+    let draft_bodies: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT id, body FROM drafts WHERE body != ''")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if !draft_bodies.is_empty() {
+        let mut upd = tx.prepare("UPDATE drafts SET snippet = ?2 WHERE id = ?1")?;
+        for (id, body) in draft_bodies {
+            let snippet = crate::drafts::snippet_of_body(&body);
+            if !snippet.is_empty() {
+                upd.execute(rusqlite::params![id, snippet])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum StoreOpenError {
     Lock(DatabaseLockError),
@@ -521,7 +649,7 @@ pub(super) fn prepare_with_space_probe(
     space_probe: &dyn Fn(&Path) -> std::io::Result<u64>,
 ) -> Result<(), StoreOpenError> {
     let pre_version = {
-        // 稳态 v12 快路径放进单个 `Deferred` 只读事务：60 余条 schema 校验查询共享 1 次 WAL 读锁，
+        // 稳态 v13 快路径放进单个 `Deferred` 只读事务：全部 schema 校验查询共享 1 次 WAL 读锁，
         // 零写事务、零锁抖动，且保留完整 `validate_schema`。
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let pre_version = schema_version(&tx)?;
@@ -545,9 +673,9 @@ pub(super) fn prepare_with_space_probe(
         tx.finish()?;
         pre_version
     };
-    if pre_version > 0 && pre_version < 11 {
+    if pre_version > 0 && pre_version < SCHEMA_VERSION {
         if let Some(path) = db_path {
-            check_v11_migration_disk_space(path, space_probe)?;
+            check_migration_disk_space(path, pre_version, space_probe)?;
         }
     }
 
@@ -609,6 +737,10 @@ pub(super) fn prepare_with_space_probe(
         validate_schema_v11(&tx)?;
         tx.execute_batch(&schema_v12())?;
     }
+    if version < 13 {
+        validate_schema_v12(&tx)?;
+        migrate_to_v13(&tx)?;
+    }
     validate_schema(&tx)?;
     ensure_optional_indexes(&tx)?;
     if version < SCHEMA_VERSION {
@@ -657,9 +789,13 @@ fn ensure_wal_mode(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
-/// v11 拆表重建会在同一卷上产生近 DB 体积的新页与 WAL；迁移前确认所在卷剩余空间 >= 2× DB 总大小。
-fn check_v11_migration_disk_space(
+/// 升级前磁盘可用空间预检（覆盖所有 `0 < pre_version < SCHEMA_VERSION`，含 v12 → v13）：
+/// - `pre_version < 11` 包含 `messages` 拆表重建，要求至少 `2× (DB + WAL)` 可用空间；
+/// - `11 <= pre_version < SCHEMA_VERSION` 为增量元数据迁移（不重建 `messages`），要求至少
+///   `clamp(total / 4, 1 MiB, 256 MiB)` 可用空间以覆盖 WAL 与元数据页重写。
+fn check_migration_disk_space(
     db_path: &Path,
+    pre_version: i64,
     space_probe: &dyn Fn(&Path) -> std::io::Result<u64>,
 ) -> Result<(), StoreOpenError> {
     let db_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
@@ -669,10 +805,14 @@ fn check_v11_migration_disk_space(
         .map(|m| m.len())
         .unwrap_or(0);
     let total_bytes = db_bytes.saturating_add(wal_bytes);
-    let required_bytes = total_bytes.saturating_mul(2);
-    if required_bytes == 0 {
+    if total_bytes == 0 {
         return Ok(());
     }
+    let required_bytes = if pre_version < 11 {
+        total_bytes.saturating_mul(2)
+    } else {
+        (total_bytes / 4).clamp(1024 * 1024, 256 * 1024 * 1024)
+    };
     let parent = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1044,6 +1184,22 @@ fn muted_thread_refs_columns_v12() -> Vec<Column> {
     ]
 }
 
+fn folder_stats_columns_v13() -> Vec<Column> {
+    vec![
+        Column::new("folder_id", "INTEGER", false, 1),
+        Column::new("visible_count", "INTEGER", true, 0),
+        Column::new("unread_count", "INTEGER", true, 0),
+        Column::new("flagged_count", "INTEGER", true, 0),
+    ]
+}
+
+fn message_contacts_columns_v13() -> Vec<Column> {
+    vec![
+        Column::new("message_row_id", "INTEGER", false, 1),
+        Column::new("entries", "TEXT", true, 0),
+    ]
+}
+
 fn thread_refs_columns() -> Vec<Column> {
     vec![
         Column::new("id", "INTEGER", false, 1),
@@ -1309,7 +1465,8 @@ fn validate_schema_v3(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
 fn validate_schema_v4(conn: &Connection) -> Result<(), StoreOpenError> {
@@ -1329,7 +1486,8 @@ fn validate_schema_v4(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
 fn validate_schema_v5(conn: &Connection) -> Result<(), StoreOpenError> {
@@ -1350,7 +1508,8 @@ fn validate_schema_v5(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
 fn validate_pending_ops_indexes(conn: &Connection) -> Result<(), StoreOpenError> {
@@ -1388,7 +1547,8 @@ fn validate_schema_v6(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
 /// v7 的完整结构。v8 在它之上只加两张表，因此两条路径共用这一段。
@@ -1452,7 +1612,8 @@ fn validate_schema_v7(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
 /// v8（ADR-0034）：草稿两张表。
@@ -1492,7 +1653,8 @@ fn validate_schema_v8(conn: &Connection) -> Result<(), StoreOpenError> {
     validate_schema_core_v8(conn, &draft_attachments_columns(), &drafts_columns())?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
 fn draft_attachments_columns_v9() -> Vec<Column> {
@@ -1514,6 +1676,12 @@ fn drafts_columns_v10() -> Vec<Column> {
     columns
 }
 
+fn drafts_columns_v13() -> Vec<Column> {
+    let mut columns = drafts_columns_v10();
+    columns.push(Column::new("snippet", "TEXT", true, 0));
+    columns
+}
+
 fn validate_schema_core_v9(
     conn: &Connection,
     draft_columns: &[Column],
@@ -1531,16 +1699,21 @@ fn validate_schema_core_v9(
 fn validate_schema_v9(conn: &Connection) -> Result<(), StoreOpenError> {
     validate_schema_core_v9(conn, &drafts_columns())?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
 fn validate_schema_v10(conn: &Connection) -> Result<(), StoreOpenError> {
     validate_schema_core_v9(conn, &drafts_columns_v10())?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
-fn validate_schema_core_v11(conn: &Connection) -> Result<(), StoreOpenError> {
+fn validate_schema_core_v11(
+    conn: &Connection,
+    draft_columns: &[Column],
+) -> Result<(), StoreOpenError> {
     validate_table(conn, "messages", &messages_columns_v11())?;
     validate_table(conn, "message_bodies", &message_bodies_columns_v11())?;
     validate_table(conn, "otp_notifications", &otp_notifications_columns())?;
@@ -1657,7 +1830,7 @@ fn validate_schema_core_v11(conn: &Connection) -> Result<(), StoreOpenError> {
             )));
         }
     }
-    validate_draft_tables_v8(conn, &draft_attachments_columns_v9(), &drafts_columns_v10())?;
+    validate_draft_tables_v8(conn, &draft_attachments_columns_v9(), draft_columns)?;
     validate_index(
         conn,
         "draft_attachments",
@@ -1668,12 +1841,16 @@ fn validate_schema_core_v11(conn: &Connection) -> Result<(), StoreOpenError> {
 }
 
 fn validate_schema_v11(conn: &Connection) -> Result<(), StoreOpenError> {
-    validate_schema_core_v11(conn)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    validate_schema_core_v11(conn, &drafts_columns_v10())?;
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
-fn validate_schema(conn: &Connection) -> Result<(), StoreOpenError> {
-    validate_schema_core_v11(conn)?;
+fn validate_schema_core_v12(
+    conn: &Connection,
+    draft_columns: &[Column],
+) -> Result<(), StoreOpenError> {
+    validate_schema_core_v11(conn, draft_columns)?;
     validate_table(conn, "message_unsubscribe", &message_unsubscribe_columns_v12())?;
     validate_table(conn, "unsubscribe_history", &unsubscribe_history_columns_v12())?;
     validate_table(conn, "muted_thread_refs", &muted_thread_refs_columns_v12())?;
@@ -1681,6 +1858,37 @@ fn validate_schema(conn: &Connection) -> Result<(), StoreOpenError> {
         conn,
         "messages_unsubscribe_delete",
         UNSUBSCRIBE_DELETE_TRIGGER_SQL,
+    )
+}
+
+fn validate_schema_v12(conn: &Connection) -> Result<(), StoreOpenError> {
+    validate_schema_core_v12(conn, &drafts_columns_v10())?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
+}
+
+fn validate_schema(conn: &Connection) -> Result<(), StoreOpenError> {
+    validate_schema_core_v12(conn, &drafts_columns_v13())?;
+    validate_table(conn, "folder_stats", &folder_stats_columns_v13())?;
+    validate_table(conn, "message_contacts", &message_contacts_columns_v13())?;
+    validate_object_sql(
+        conn,
+        "messages_folder_stats_insert",
+        FOLDER_STATS_INSERT_TRIGGER_SQL,
+    )?;
+    validate_object_sql(
+        conn,
+        "messages_folder_stats_delete",
+        FOLDER_STATS_DELETE_TRIGGER_SQL,
+    )?;
+    validate_object_sql(
+        conn,
+        "messages_folder_stats_update",
+        FOLDER_STATS_UPDATE_TRIGGER_SQL,
+    )?;
+    validate_object_sql(
+        conn,
+        "messages_contacts_delete",
+        MESSAGE_CONTACTS_DELETE_TRIGGER_SQL,
     )
 }
 
@@ -1695,6 +1903,14 @@ const RESERVED_V12_OBJECTS: &[&str] = &[
     "messages_unsubscribe_delete",
     "unsubscribe_history",
     "muted_thread_refs",
+];
+const RESERVED_V13_OBJECTS: &[&str] = &[
+    "folder_stats",
+    "messages_folder_stats_insert",
+    "messages_folder_stats_delete",
+    "messages_folder_stats_update",
+    "message_contacts",
+    "messages_contacts_delete",
 ];
 
 /// FTS5 自建的影子表。它们不是我们写的，但缺一个就说明虚表被外部改过。
@@ -1773,6 +1989,7 @@ pub(super) fn validate_restore_input(conn: &Connection) -> Result<(), StoreOpenE
         9 => validate_schema_v9(conn),
         10 => validate_schema_v10(conn),
         11 => validate_schema_v11(conn),
+        12 => validate_schema_v12(conn),
         SCHEMA_VERSION => validate_schema(conn),
         _ => Err(StoreOpenError::InvalidSchema(format!(
             "备份 schema 版本 {version} 不在可恢复集合中"
@@ -1862,7 +2079,8 @@ fn validate_schema_v2(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
 fn validate_schema_v1(conn: &Connection) -> Result<(), StoreOpenError> {
@@ -1877,7 +2095,8 @@ fn validate_schema_v1(conn: &Connection) -> Result<(), StoreOpenError> {
     reject_reserved_objects(conn, RESERVED_V8_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V9_OBJECTS)?;
     reject_reserved_objects(conn, RESERVED_V11_OBJECTS)?;
-    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)
+    reject_reserved_objects(conn, RESERVED_V12_OBJECTS)?;
+    reject_reserved_objects(conn, RESERVED_V13_OBJECTS)
 }
 
 fn validate_table(

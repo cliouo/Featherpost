@@ -37,8 +37,8 @@ const RECIPIENT_COLUMN_CAP: usize = 512;
 /// 显示名纯文本字节上限。
 const MAX_DISPLAY_NAME_BYTES: usize = 128;
 
-/// 锁内拉取的原始消息行：仅含地址头、排序时间与文件夹角色，不含正文或草稿。
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// 锁内拉取的消息行：含地址头（仅未命中 `message_contacts` 缓存时填充）、排序时间、文件夹角色与可选预解析缓存。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContactMessageRow {
     pub id: i64,
     pub sender: String,
@@ -46,6 +46,11 @@ pub struct ContactMessageRow {
     pub cc: String,
     pub sort_at: u64,
     pub folder_role: String,
+    /// Schema v13 `message_contacts.entries` 预解析缓存：
+    /// - `Some("")`：已解析且 0 条有效联系人（跳过 `mailparse`）；
+    /// - `Some(non_empty)`：按行 `<role>\t<address>[\t<name>]` 编码的已校验联系人；
+    /// - `None`：升级前历史未缓存行，无缝回退到 `extract_contacts_from_header`。
+    pub cached_contacts: Option<String>,
 }
 
 /// 单条联系人建议：裸 ASCII `addr-spec` + 可选纯文本显示名。
@@ -276,7 +281,38 @@ pub fn extract_contacts_from_header(raw: &str, column_cap: Option<usize>) -> Vec
     out
 }
 
-/// 构造严格限定在 `{sender recipients}` 列的转义 FTS5 前缀查询表达式。
+/// 预解析单封消息的 `(To, Cc, From)` 联系人并编码为紧凑按行文本，供 Schema v13 `message_contacts` 缓存。
+///
+/// 行格式：`<role>\t<address>[\t<name>]`，`role ∈ {'t', 'c', 'f'}`，严格按 `(To, Cc, From)` 顺序输出，
+/// 与 [`rank_contacts`] 原始解析路径逐字节等价。空串表示「已解析且 0 条有效联系人」。
+pub fn encode_message_contacts(sender: &str, recipient: &str, cc: &str) -> String {
+    let mut out = String::new();
+    for (role, raw, cap) in [
+        ('t', recipient, Some(RECIPIENT_COLUMN_CAP)),
+        ('c', cc, Some(mime::MAX_ADDRESS_LIST_BYTES)),
+        ('f', sender, None),
+    ] {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        for parsed in extract_contacts_from_header(raw, cap) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push(role);
+            out.push('\t');
+            out.push_str(&parsed.address);
+            if let Some(name) = parsed.name {
+                // `clean_display_name` 已剔除全部控制字符，此处再做一次防御性检查确保分隔符永不冲突。
+                if !name.contains(['\t', '\r', '\n']) {
+                    out.push('\t');
+                    out.push_str(&name);
+                }
+            }
+        }
+    }
+    out
+}
 ///
 /// 所有 FTS5 运算符与标点均被剥离或包进引号，只保留字母/数字/表意文字 token；
 /// 词数与字节数双重有界。无有效 token 时返回 `None`。
@@ -419,29 +455,64 @@ pub fn rank_contacts(
         let recency = 1.0 / (1.0 + age_days / 30.0);
 
         // 单封消息内先按地址合并，取最高权重与非空显示名。
+        // 命中 Schema v13 `message_contacts` 缓存时直接按行解码（零 `mailparse::addrparse` 开销），
+        // 历史未缓存行透明回退原始解析路径，保证 100% 语义等价。
         let mut per_message: HashMap<String, (f64, Option<String>)> = HashMap::new();
-        let headers: [(&str, Option<usize>, f64); 3] = [
-            (&row.recipient, Some(RECIPIENT_COLUMN_CAP), to_w),
-            (&row.cc, Some(mime::MAX_ADDRESS_LIST_BYTES), cc_w),
-            (&row.sender, None, sender_w),
-        ];
-
-        for (raw, cap, weight) in headers {
-            if raw.trim().is_empty() {
-                continue;
+        if let Some(encoded) = row.cached_contacts.as_deref() {
+            for line in encoded.split('\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                let mut parts = line.splitn(3, '\t');
+                let Some(role) = parts.next() else { continue };
+                let Some(address) = parts.next() else { continue };
+                if address.is_empty() {
+                    continue;
+                }
+                let weight = match role {
+                    "t" => to_w,
+                    "c" => cc_w,
+                    "f" => sender_w,
+                    _ => continue,
+                };
+                let name = parts.next().filter(|s| !s.is_empty());
+                if let Some((best_w, best_name)) = per_message.get_mut(address) {
+                    if weight > *best_w {
+                        *best_w = weight;
+                    }
+                    if best_name.is_none() {
+                        if let Some(n) = name {
+                            *best_name = Some(n.to_owned());
+                        }
+                    }
+                } else {
+                    per_message.insert(address.to_owned(), (weight, name.map(ToOwned::to_owned)));
+                }
             }
-            for parsed in extract_contacts_from_header(raw, cap) {
-                per_message
-                    .entry(parsed.address)
-                    .and_modify(|(best_w, best_name)| {
-                        if weight > *best_w {
-                            *best_w = weight;
-                        }
-                        if best_name.is_none() && parsed.name.is_some() {
-                            *best_name = parsed.name.clone();
-                        }
-                    })
-                    .or_insert((weight, parsed.name));
+        } else {
+            let headers: [(&str, Option<usize>, f64); 3] = [
+                (&row.recipient, Some(RECIPIENT_COLUMN_CAP), to_w),
+                (&row.cc, Some(mime::MAX_ADDRESS_LIST_BYTES), cc_w),
+                (&row.sender, None, sender_w),
+            ];
+
+            for (raw, cap, weight) in headers {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                for parsed in extract_contacts_from_header(raw, cap) {
+                    per_message
+                        .entry(parsed.address)
+                        .and_modify(|(best_w, best_name)| {
+                            if weight > *best_w {
+                                *best_w = weight;
+                            }
+                            if best_name.is_none() && parsed.name.is_some() {
+                                *best_name = parsed.name.clone();
+                            }
+                        })
+                        .or_insert((weight, parsed.name));
+                }
             }
         }
 
@@ -624,6 +695,7 @@ mod tests {
                 cc: "alias@example.com".into(),
                 sort_at: base,
                 folder_role: "inbox".into(),
+                cached_contacts: None,
             },
             ContactMessageRow {
                 id: 2,
@@ -632,6 +704,7 @@ mod tests {
                 cc: String::new(),
                 sort_at: base,
                 folder_role: "inbox".into(),
+                cached_contacts: None,
             },
             // 已发送 1 封给 sent_target（权重 3.0 > 2.0）
             ContactMessageRow {
@@ -641,6 +714,7 @@ mod tests {
                 cc: String::new(),
                 sort_at: base,
                 folder_role: "sent".into(),
+                cached_contacts: None,
             },
             // 重复的己方高权重记录：仍须被降权到所有非己方之后
             ContactMessageRow {
@@ -650,6 +724,7 @@ mod tests {
                 cc: String::new(),
                 sort_at: base,
                 folder_role: "sent".into(),
+                cached_contacts: None,
             },
         ];
 
@@ -665,6 +740,21 @@ mod tests {
                 "me@example.com",
             ]
         );
+
+        // 编码缓存路径必须与原始 `addrparse` 路径输出 100% 一致（含清零原始头列）。
+        let cached_rows: Vec<ContactMessageRow> = rows
+            .iter()
+            .map(|r| ContactMessageRow {
+                id: r.id,
+                sender: String::new(),
+                recipient: String::new(),
+                cc: String::new(),
+                sort_at: r.sort_at,
+                folder_role: r.folder_role.clone(),
+                cached_contacts: Some(encode_message_contacts(&r.sender, &r.recipient, &r.cc)),
+            })
+            .collect();
+        assert_eq!(rank_contacts(&cached_rows, "", &own, 8, Some(base)), ranked);
     }
 
     #[test]

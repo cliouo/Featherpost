@@ -617,19 +617,28 @@ const MESSAGE_ORDER: &str = "ORDER BY m.sort_at DESC, m.id DESC";
 /// 乐观移动/删除期间的行对列表与计数不可见（ADR-0027 决策 5）。
 const VISIBLE: &str = "m.pending_removal = 0";
 
-/// 单条 `GROUP BY` 聚合指定账户全部文件夹的可见总数与未读数，消除 `listFolders` N+1。
-const SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT: &str =
-    "SELECT folder_id, COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
-     FROM messages
-     WHERE account = ?1 AND pending_removal = 0
-     GROUP BY folder_id";
+/// 单次 `LEFT JOIN folder_stats` 读取指定账户全部文件夹及 O(1) 物化计数，零扫描 `messages`。
+const SQL_LIST_FOLDERS_WITH_COUNTS_ACCOUNT: &str =
+    "SELECT f.id, f.account, f.name, f.display_name, f.role, f.uid_validity, \
+            f.last_seen_uid, f.synced_at, f.present, \
+            COALESCE(fs.visible_count, 0), COALESCE(fs.unread_count, 0)
+     FROM folders f
+     LEFT JOIN folder_stats fs ON fs.folder_id = f.id
+     WHERE f.account = ?1
+     ORDER BY f.account, f.display_name, f.id";
 
-/// 单条 `GROUP BY` 聚合全库全部文件夹的可见总数与未读数，消除 `listFolders` N+1。
-const SQL_FOLDER_COUNTS_GROUP_BY_ALL: &str =
-    "SELECT folder_id, COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
-     FROM messages
-     WHERE pending_removal = 0
-     GROUP BY folder_id";
+/// 单次 `LEFT JOIN folder_stats` 读取全库全部文件夹及 O(1) 物化计数，零扫描 `messages`。
+const SQL_LIST_FOLDERS_WITH_COUNTS_ALL: &str =
+    "SELECT f.id, f.account, f.name, f.display_name, f.role, f.uid_validity, \
+            f.last_seen_uid, f.synced_at, f.present, \
+            COALESCE(fs.visible_count, 0), COALESCE(fs.unread_count, 0)
+     FROM folders f
+     LEFT JOIN folder_stats fs ON fs.folder_id = f.id
+     ORDER BY f.account, f.display_name, f.id";
+
+/// O(1) 读取单文件夹可见总数与未读数（命中 `folder_stats` 整数主键）。
+const SQL_FOLDER_COUNTS_BY_ID: &str =
+    "SELECT visible_count, unread_count FROM folder_stats WHERE folder_id = ?1";
 
 /// 按 `(account, folder_id, uid)` 点删附件，命中 `idx_attachments_folder_part`。
 const SQL_DELETE_ATTACHMENTS_BY_UID: &str =
@@ -760,10 +769,14 @@ pub enum AttachmentChunkLookup {
 
 // —— 草稿的行编解码与附件引用（ADR-0034）——
 
-/// `drafts` 的读取列。列序即 [`decode_draft_row`] 的下标。
+/// `drafts` 的完整读取列。列序即 [`decode_draft_row`] 的下标。
 const DRAFT_COLUMNS: &str = "d.id, d.account, d.from_address, d.to_addrs, d.cc_addrs, \
      d.bcc_addrs, d.subject, d.body, d.body_html, d.in_reply_to, d.reference_ids, d.version, \
      d.created_at, d.updated_at, d.send_state, d.sent_archive";
+
+/// `drafts` 列表摘要读取列（Schema v13：跳过 `body`/`body_html` 大字段，直读预计算的 `d.snippet`）。
+const DRAFT_SUMMARY_COLUMNS: &str = "d.id, d.account, d.from_address, d.to_addrs, \
+     d.subject, d.snippet, d.version, d.created_at, d.updated_at";
 
 /// 一次草稿写入的结果（ADR-0034 决策 3/5/6）。
 #[derive(Debug)]
@@ -825,6 +838,21 @@ fn decode_draft_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Draft> {
         updated_at: row.get::<_, i64>(13)? as u64,
         send_state: row.get(14)?,
         sent_archive: row.get(15)?,
+    })
+}
+
+fn decode_draft_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftSummary> {
+    Ok(DraftSummary {
+        id: row.get(0)?,
+        account: row.get(1)?,
+        from: row.get(2)?,
+        to: decode_addresses(3, &row.get::<_, String>(3)?)?,
+        subject: row.get(4)?,
+        snippet: row.get(5)?,
+        version: row.get::<_, i64>(6)? as u64,
+        created_at: row.get::<_, i64>(7)? as u64,
+        updated_at: row.get::<_, i64>(8)? as u64,
+        attachment_count: row.get::<_, i64>(9)? as u32,
     })
 }
 
@@ -1642,6 +1670,13 @@ fn insert_message_in_tx(
          VALUES (?1, ?2, ?3)",
     )?
     .execute(params![row_id, msg.body, msg.body_html])?;
+    let cached_contacts =
+        crate::contacts::encode_message_contacts(&msg.sender, &msg.recipient, &msg.cc);
+    tx.prepare_cached(
+        "INSERT INTO message_contacts (message_row_id, entries)
+         VALUES (?1, ?2)",
+    )?
+    .execute(params![row_id, cached_contacts])?;
     index_message(tx, row_id, msg)?;
     let refs = thread_ref_ids(&msg.message_id, &msg.in_reply_to, &msg.references);
     let thread_id = assign_thread_with_refs(tx, &msg.account, row_id, &refs)?;
@@ -2100,6 +2135,8 @@ impl Store {
         }
         let conn = self.conn.lock().unwrap();
         let updated_stats = migrations::run_optimize(&conn, false);
+        // 清空写连接预编译语句缓存后再调用 `PRAGMA shrink_memory`，彻底释放稳态常驻尾部内存。
+        conn.flush_prepared_statement_cache();
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
         // 先做不阻塞读写的 PASSIVE checkpoint；若全部帧已落盘（busy == 0 && checkpointed == log > 0），
         // 再以零等待（busy_timeout = 0）尝试非阻塞 TRUNCATE：无活跃读者时立即截断 -wal 回收磁盘，
@@ -2955,10 +2992,11 @@ impl Store {
         })
     }
 
-    /// 联系人检索阶段 1（锁内只取原始头行）：从指定账户拉取有界近期样本与近期已发送样本。
+    /// 联系人检索阶段 1（锁内只取有界样本）：从指定账户拉取近期样本与近期已发送样本。
     ///
     /// ADR-0034：绝不查询 `drafts` 表；仅读取存在且非 spam/trash/drafts 文件夹下的可见未删消息
     /// （`pending_removal = 0 AND deleted = 0`），严格绑定单个 `account`。
+    /// Schema v13 通过主键 `LEFT JOIN message_contacts` 直读预解析缓存；仅对未缓存历史行拉取原始地址头。
     pub fn recent_contact_rows(
         &self,
         account: &str,
@@ -2973,6 +3011,7 @@ impl Store {
                 cc: row.get(3)?,
                 sort_at: row.get::<_, i64>(4)?.max(0) as u64,
                 folder_role: row.get(5)?,
+                cached_contacts: row.get(6)?,
             })
         };
 
@@ -2980,9 +3019,14 @@ impl Store {
             let mut out = Vec::new();
             if recent_limit > 0 {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT m.id, m.sender, m.recipient, m.cc, m.sort_at, f.role
+                    "SELECT m.id,
+                            CASE WHEN mc.entries IS NULL THEN m.sender ELSE '' END,
+                            CASE WHEN mc.entries IS NULL THEN m.recipient ELSE '' END,
+                            CASE WHEN mc.entries IS NULL THEN m.cc ELSE '' END,
+                            m.sort_at, f.role, mc.entries
                      FROM messages m
                      JOIN folders f ON f.id = m.folder_id AND f.account = m.account
+                     LEFT JOIN message_contacts mc ON mc.message_row_id = m.id
                      WHERE m.account = ?1
                        AND m.pending_removal = 0
                        AND m.deleted = 0
@@ -3007,8 +3051,13 @@ impl Store {
                 };
                 if !sent_folder_ids.is_empty() {
                     let mut stmt = conn.prepare_cached(
-                        "SELECT m.id, m.sender, m.recipient, m.cc, m.sort_at, 'sent'
+                        "SELECT m.id,
+                                CASE WHEN mc.entries IS NULL THEN m.sender ELSE '' END,
+                                CASE WHEN mc.entries IS NULL THEN m.recipient ELSE '' END,
+                                CASE WHEN mc.entries IS NULL THEN m.cc ELSE '' END,
+                                m.sort_at, 'sent', mc.entries
                          FROM messages m
+                         LEFT JOIN message_contacts mc ON mc.message_row_id = m.id
                          WHERE m.folder_id = ?1
                            AND m.account = ?2
                            AND m.pending_removal = 0
@@ -3032,7 +3081,7 @@ impl Store {
         })
     }
 
-    /// 联系人检索阶段 2（锁内只取原始头行）：仅在近期样本不足时执行有界转义 FTS5 前缀回退。
+    /// 联系人检索阶段 2（锁内只取有界样本）：仅在近期样本不足时执行有界转义 FTS5 前缀回退。
     ///
     /// `fts_match` 必须已限定 `{sender recipients}` 列并经转义，且 SQL 层再次强约束账户、可见性与文件夹角色。
     pub fn prefix_contact_rows(
@@ -3046,10 +3095,15 @@ impl Store {
         }
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT m.id, m.sender, m.recipient, m.cc, m.sort_at, f.role
+                "SELECT m.id,
+                        CASE WHEN mc.entries IS NULL THEN m.sender ELSE '' END,
+                        CASE WHEN mc.entries IS NULL THEN m.recipient ELSE '' END,
+                        CASE WHEN mc.entries IS NULL THEN m.cc ELSE '' END,
+                        m.sort_at, f.role, mc.entries
                  FROM messages_fts
                  JOIN messages m ON m.id = messages_fts.rowid
                  JOIN folders f ON f.id = m.folder_id AND f.account = m.account
+                 LEFT JOIN message_contacts mc ON mc.message_row_id = m.id
                  WHERE messages_fts MATCH ?1
                    AND m.account = ?2
                    AND m.pending_removal = 0
@@ -3066,14 +3120,58 @@ impl Store {
                     cc: row.get(3)?,
                     sort_at: row.get::<_, i64>(4)?.max(0) as u64,
                     folder_role: row.get(5)?,
+                    cached_contacts: row.get(6)?,
                 })
             })?;
             rows.collect()
         })
     }
 
-    /// 按发件账户检索联系人建议：SQLite 锁仅覆盖有界原始行读取，所有 `mailparse` 解析、
-    /// `validate_send_field` 校验、去重与加权排名均在锁外完成。
+    /// 尽力而为惰性回填未缓存历史行的 `message_contacts`（非阻塞 `try_lock`，并发删行时
+    /// 由 `WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1)` 严防产生任何孤儿行）。
+    fn hydrate_and_cache_contact_rows(&self, rows: &mut [crate::contacts::ContactMessageRow]) {
+        let mut newly_encoded: Vec<(i64, String)> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for row in rows.iter_mut() {
+            if row.cached_contacts.is_none() {
+                let encoded = crate::contacts::encode_message_contacts(
+                    &row.sender,
+                    &row.recipient,
+                    &row.cc,
+                );
+                if seen_ids.insert(row.id) {
+                    newly_encoded.push((row.id, encoded.clone()));
+                }
+                row.cached_contacts = Some(encoded);
+            }
+        }
+        if newly_encoded.is_empty() {
+            return;
+        }
+        let Ok(mut conn) = self.conn.try_lock() else {
+            return;
+        };
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return;
+        };
+        {
+            let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT OR IGNORE INTO message_contacts (message_row_id, entries)
+                 SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1)",
+            ) else {
+                return;
+            };
+            for (row_id, encoded) in &newly_encoded {
+                if stmt.execute(params![row_id, encoded]).is_err() {
+                    return;
+                }
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    /// 按发件账户检索联系人建议：SQLite 锁仅覆盖有界样本读取，所有解析、校验、去重与加权排名
+    /// 均在锁外完成；已缓存消息零 `mailparse` 解析，升级前未缓存行透明回退并惰性回填。
     pub fn search_contacts(
         &self,
         account: &str,
@@ -3087,15 +3185,17 @@ impl Store {
             crate::contacts::RECENT_CONTACT_SAMPLE_LIMIT,
             crate::contacts::SENT_CONTACT_SAMPLE_LIMIT,
         )?;
+        self.hydrate_and_cache_contact_rows(&mut rows);
         let first_pass = crate::contacts::rank_contacts(&rows, query, own_addresses, limit, None);
         if !query.trim().is_empty() && first_pass.len() < limit {
             if let Some(fts_expr) = crate::contacts::build_contact_fts_prefix_expression(query) {
-                let extra = self.prefix_contact_rows(
+                let mut extra = self.prefix_contact_rows(
                     account,
                     &fts_expr,
                     crate::contacts::FALLBACK_PREFIX_ROW_LIMIT,
                 )?;
                 if !extra.is_empty() {
+                    self.hydrate_and_cache_contact_rows(&mut extra);
                     rows.extend(extra);
                     return Ok(crate::contacts::rank_contacts(
                         &rows,
@@ -3539,8 +3639,8 @@ impl Store {
         })
     }
 
-    /// 列出文件夹及其可见消息总数/未读数（单次 `GROUP BY` 聚合，消除 N+1 查询，并与列表
-    /// `pending_removal = 0` 可见性口径对齐）。
+    /// 列出文件夹及其可见消息总数/未读数（Schema v13：单次 `LEFT JOIN folder_stats` O(N_folders)，
+    /// 零扫描 `messages`，并与列表 `pending_removal = 0` 可见性口径严格对齐）。
     pub fn list_folders_with_counts(
         &self,
         account: Option<&str>,
@@ -3548,15 +3648,24 @@ impl Store {
         self.with_read_conn(|conn| list_folders_with_counts_on_conn(conn, account))
     }
 
-    /// 文件夹内的可见消息总数与未读数（排除 `pending_removal = 1`，命中部分覆盖索引）。
+    /// 文件夹内的可见消息总数与未读数（Schema v13：O(1) 主键点查 `folder_stats`）。
     pub fn folder_counts(&self, folder_id: i64) -> Result<(i64, i64), rusqlite::Error> {
         self.with_read_conn(|conn| {
-            conn.prepare_cached(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
-                 FROM messages WHERE folder_id = ?1 AND pending_removal = 0",
-            )?
-            .query_row(params![folder_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            let row = conn
+                .prepare_cached(SQL_FOLDER_COUNTS_BY_ID)?
+                .query_row(params![folder_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            Ok(row.unwrap_or((0, 0)))
         })
+    }
+
+    /// 从 `messages` 离线/显式全量重算 `folder_stats`（原子 `IMMEDIATE` 事务）。
+    pub fn recompute_folder_stats(&self) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        migrations::recompute_folder_stats_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// 推进增量游标。`uid_validity` 一并写入，使「已同步过」这件事有据可查。
@@ -3600,6 +3709,7 @@ impl Store {
             params![folder_id],
         )?;
         let removed = tx.execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?;
+        tx.execute("DELETE FROM folder_stats WHERE folder_id = ?1", params![folder_id])?;
         tx.execute(
             "UPDATE folders SET uid_validity = ?2, last_seen_uid = NULL WHERE id = ?1",
             params![folder_id, uid_validity as i64],
@@ -4589,11 +4699,12 @@ impl Store {
             ..Draft::default()
         };
         patch.apply_fields(&mut draft);
+        let snippet = crate::drafts::snippet_of(&draft);
         tx.execute(
             "INSERT INTO drafts (id, account, from_address, to_addrs, cc_addrs, bcc_addrs,
                                  subject, body, body_html, in_reply_to, reference_ids,
-                                 version, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12)",
+                                 version, created_at, updated_at, snippet)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13)",
             params![
                 draft.id,
                 draft.account,
@@ -4607,6 +4718,7 @@ impl Store {
                 draft.in_reply_to,
                 draft.references,
                 now as i64,
+                snippet,
             ],
         )?;
         match write_draft_attachments(&tx, &draft.id, account, patch.attachments.as_deref())? {
@@ -4654,10 +4766,12 @@ impl Store {
         patch.apply_fields(&mut draft);
         draft.version += 1;
         draft.updated_at = now;
+        let snippet = crate::drafts::snippet_of(&draft);
         tx.execute(
             "UPDATE drafts SET from_address = ?2, to_addrs = ?3, cc_addrs = ?4, bcc_addrs = ?5,
                                subject = ?6, body = ?7, body_html = ?8, in_reply_to = ?9,
-                               reference_ids = ?10, version = ?11, updated_at = ?12, account = ?14
+                               reference_ids = ?10, version = ?11, updated_at = ?12, account = ?14,
+                               snippet = ?15
              WHERE id = ?1 AND version = ?13",
             params![
                 draft.id,
@@ -4674,6 +4788,7 @@ impl Store {
                 now as i64,
                 base_version as i64,
                 draft.account,
+                snippet,
             ],
         )?;
         if patch.attachments.is_some() {
@@ -4704,50 +4819,55 @@ impl Store {
         })
     }
 
-    /// 列出草稿摘要，最近更新在前。正文不进列表，只给单行摘要。
+    /// 列出草稿摘要，最近更新在前。Schema v13 直读预计算的 `drafts.snippet`（跳过最高 512 KiB 的
+    /// `body`/`body_html` 列）并走 `prepare_cached` 绑定参数分页。
     pub fn list_drafts(
         &self,
         account: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<DraftSummary>, i64), rusqlite::Error> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
         self.with_read_conn(|conn| {
-            let clause = if account.is_some() { "WHERE d.account = ?1" } else { "" };
-            let binding: Vec<&dyn rusqlite::ToSql> = match &account {
-                Some(account) => vec![account],
-                None => Vec::new(),
+            let total: i64 = match account {
+                Some(account) => conn
+                    .prepare_cached("SELECT COUNT(*) FROM drafts WHERE account = ?1")?
+                    .query_row(params![account], |row| row.get(0))?,
+                None => conn
+                    .prepare_cached("SELECT COUNT(*) FROM drafts")?
+                    .query_row([], |row| row.get(0))?,
             };
-            let total: i64 = conn.query_row(
-                &format!("SELECT COUNT(*) FROM drafts d {clause}"),
-                binding.as_slice(),
-                |row| row.get(0),
-            )?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {DRAFT_COLUMNS},
-                        (SELECT COUNT(*) FROM draft_attachments a WHERE a.draft_id = d.id)
-                 FROM drafts d {clause}
-                 ORDER BY d.updated_at DESC, d.id
-                 LIMIT {limit} OFFSET {offset}"
-            ))?;
-            let rows = stmt.query_map(binding.as_slice(), |row| {
-                let draft = decode_draft_row(row)?;
-                Ok(DraftSummary {
-                    snippet: crate::drafts::snippet_of(&draft),
-                    attachment_count: row.get::<_, i64>(16)? as u32,
-                    id: draft.id,
-                    account: draft.account,
-                    from: draft.from,
-                    to: draft.to,
-                    subject: draft.subject,
-                    version: draft.version,
-                    created_at: draft.created_at,
-                    updated_at: draft.updated_at,
-                })
-            })?;
-            let mut summaries = Vec::new();
-            for row in rows {
-                summaries.push(row?);
+            if total == 0 || limit == 0 {
+                return Ok((Vec::new(), total));
             }
+            let summaries = match account {
+                Some(account) => {
+                    let mut stmt = conn.prepare_cached(&format!(
+                        "SELECT {DRAFT_SUMMARY_COLUMNS},
+                                (SELECT COUNT(*) FROM draft_attachments a WHERE a.draft_id = d.id)
+                         FROM drafts d
+                         WHERE d.account = ?1
+                         ORDER BY d.updated_at DESC, d.id
+                         LIMIT ?2 OFFSET ?3"
+                    ))?;
+                    let rows =
+                        stmt.query_map(params![account, limit_i64, offset_i64], decode_draft_summary_row)?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let mut stmt = conn.prepare_cached(&format!(
+                        "SELECT {DRAFT_SUMMARY_COLUMNS},
+                                (SELECT COUNT(*) FROM draft_attachments a WHERE a.draft_id = d.id)
+                         FROM drafts d
+                         ORDER BY d.updated_at DESC, d.id
+                         LIMIT ?1 OFFSET ?2"
+                    ))?;
+                    let rows =
+                        stmt.query_map(params![limit_i64, offset_i64], decode_draft_summary_row)?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                }
+            };
             Ok((summaries, total))
         })
     }
@@ -4791,62 +4911,24 @@ pub(super) fn list_folders_with_counts_on_conn(
     conn: &Connection,
     account: Option<&str>,
 ) -> Result<Vec<(FolderRecord, i64, i64)>, rusqlite::Error> {
-    let records = match account {
-        Some(account) => {
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {FOLDER_COLUMNS} FROM folders WHERE account = ?1
-                 ORDER BY account, display_name, id"
-            ))?;
-            let rows = stmt.query_map(params![account], decode_folder_row)?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        }
-        None => {
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {FOLDER_COLUMNS} FROM folders ORDER BY account, display_name, id"
-            ))?;
-            let rows = stmt.query_map([], decode_folder_row)?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        }
+    let decode = |row: &rusqlite::Row<'_>| {
+        let record = decode_folder_row(row)?;
+        let total: i64 = row.get(9)?;
+        let unseen: i64 = row.get(10)?;
+        Ok((record, total, unseen))
     };
-    if records.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut counts: HashMap<i64, (i64, i64)> = HashMap::with_capacity(records.len());
     match account {
         Some(account) => {
-            let mut stmt = conn.prepare_cached(SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT)?;
-            let rows = stmt.query_map(params![account], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
-                ))
-            })?;
-            for row in rows {
-                let (folder_id, pair) = row?;
-                counts.insert(folder_id, pair);
-            }
+            let mut stmt = conn.prepare_cached(SQL_LIST_FOLDERS_WITH_COUNTS_ACCOUNT)?;
+            let rows = stmt.query_map(params![account], decode)?;
+            rows.collect()
         }
         None => {
-            let mut stmt = conn.prepare_cached(SQL_FOLDER_COUNTS_GROUP_BY_ALL)?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
-                ))
-            })?;
-            for row in rows {
-                let (folder_id, pair) = row?;
-                counts.insert(folder_id, pair);
-            }
+            let mut stmt = conn.prepare_cached(SQL_LIST_FOLDERS_WITH_COUNTS_ALL)?;
+            let rows = stmt.query_map([], decode)?;
+            rows.collect()
         }
     }
-    Ok(records
-        .into_iter()
-        .map(|record| {
-            let (total, unseen) = counts.get(&record.id).copied().unwrap_or((0, 0));
-            (record, total, unseen)
-        })
-        .collect())
 }
 
 pub(super) fn count_drafts_on_conn(
@@ -5174,9 +5256,14 @@ mod tests {
         let mut stmt = conn
             .prepare(
                 "EXPLAIN QUERY PLAN
-                 SELECT m.id, m.sender, m.recipient, m.cc, m.sort_at, f.role
+                 SELECT m.id,
+                        CASE WHEN mc.entries IS NULL THEN m.sender ELSE '' END,
+                        CASE WHEN mc.entries IS NULL THEN m.recipient ELSE '' END,
+                        CASE WHEN mc.entries IS NULL THEN m.cc ELSE '' END,
+                        m.sort_at, f.role, mc.entries
                  FROM messages m
                  JOIN folders f ON f.id = m.folder_id AND f.account = m.account
+                 LEFT JOIN message_contacts mc ON mc.message_row_id = m.id
                  WHERE m.account = ?1
                    AND m.pending_removal = 0
                    AND m.deleted = 0
@@ -5194,6 +5281,10 @@ mod tests {
         assert!(
             joined.contains("idx_messages_account_sort"),
             "近期样本查询必须走 idx_messages_account_sort: {joined}"
+        );
+        assert!(
+            joined.contains("SEARCH mc USING INTEGER PRIMARY KEY"),
+            "近期样本查询必须通过主键 LEFT JOIN message_contacts: {joined}"
         );
         assert!(
             !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
@@ -5277,24 +5368,33 @@ mod tests {
             "reconcile_flags UPDATE 必须命中 idx_messages_account_folder_uid: {reconcile_upd}"
         );
 
-        // listFolders 单条 GROUP BY 查询走部分覆盖索引且不产生 TEMP B-TREE
-        let group_acc = explain(SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT, params!["acc"]);
+        // Schema v13：listFolders 与 folder_counts 直接走 folder_stats 主键点查，零扫描 messages。
+        let fc_by_id = explain(SQL_FOLDER_COUNTS_BY_ID, params![inbox]);
         assert!(
-            group_acc.contains("COVERING INDEX idx_messages_account_folder_sort"),
-            "listFolders(account) 应走覆盖索引 idx_messages_account_folder_sort: {group_acc}"
+            fc_by_id.contains("SEARCH folder_stats USING INTEGER PRIMARY KEY"),
+            "folder_counts 应走 folder_stats 主键点查: {fc_by_id}"
         );
         assert!(
-            !group_acc.contains("TEMP B-TREE"),
-            "listFolders(account) 不得使用 TEMP B-TREE: {group_acc}"
+            !fc_by_id.contains("messages"),
+            "folder_counts 不得扫描 messages: {fc_by_id}"
         );
-        let group_all = explain(SQL_FOLDER_COUNTS_GROUP_BY_ALL, &[]);
+        let list_acc = explain(SQL_LIST_FOLDERS_WITH_COUNTS_ACCOUNT, params!["acc"]);
         assert!(
-            group_all.contains("COVERING INDEX idx_messages_folder_sort"),
-            "listFolders(all) 应走覆盖索引 idx_messages_folder_sort: {group_all}"
+            list_acc.contains("SEARCH fs USING INTEGER PRIMARY KEY"),
+            "listFolders(account) 应走 folder_stats 主键关联: {list_acc}"
         );
         assert!(
-            !group_all.contains("TEMP B-TREE"),
-            "listFolders(all) 不得使用 TEMP B-TREE: {group_all}"
+            !list_acc.contains("messages"),
+            "listFolders(account) 不得扫描 messages: {list_acc}"
+        );
+        let list_all = explain(SQL_LIST_FOLDERS_WITH_COUNTS_ALL, &[]);
+        assert!(
+            list_all.contains("SEARCH fs USING INTEGER PRIMARY KEY"),
+            "listFolders(all) 应走 folder_stats 主键关联: {list_all}"
+        );
+        assert!(
+            !list_all.contains("messages"),
+            "listFolders(all) 不得扫描 messages: {list_all}"
         );
     }
 
@@ -5529,7 +5629,7 @@ mod tests {
         assert_eq!(store.lookup_unread_inbox_sender("acct-a", "Sent", "a_sent").unwrap(), None);
         assert_eq!(store.lookup_unread_inbox_sender("acct-a", "OldInbox", "a_gone").unwrap(), None);
 
-        // EXPLAIN QUERY PLAN 门禁：单账户与多账户 COUNT(*) 均必须命中覆盖索引且零 TEMP B-TREE。
+        // EXPLAIN QUERY PLAN 门禁：Schema v13 单账户与多账户未读总数均走 O(1) `folder_stats` 主键查找，零扫描 messages、零 TEMP B-TREE。
         for (label, query_accounts) in [
             ("single-account", vec!["acct-a".to_string()]),
             ("multi-account", active),
@@ -5537,12 +5637,16 @@ mod tests {
             let plan = store.explain_menu_inbox_count_plan(&query_accounts).unwrap();
             let joined = plan.join(" | ");
             assert!(
-                joined.contains("COVERING INDEX"),
-                "{label} COUNT(*) must use a covering index, got: {joined}"
+                joined.contains("SEARCH folder_stats USING INTEGER PRIMARY KEY"),
+                "{label} unread count must use folder_stats INTEGER PRIMARY KEY, got: {joined}"
+            );
+            assert!(
+                !joined.contains("messages"),
+                "{label} unread count must not scan messages, got: {joined}"
             );
             assert!(
                 !joined.contains("TEMP B-TREE"),
-                "{label} COUNT(*) must not use TEMP B-TREE, got: {joined}"
+                "{label} unread count must not use TEMP B-TREE, got: {joined}"
             );
         }
     }
