@@ -168,6 +168,7 @@ export class ComposeController {
     touchedFields: Set<keyof Fields>;
   } | null = null;
   private initSeq = 0;
+  private sendersInFlight: Promise<Sender[]> | null = null;
   private contactSource: ContactSearchSource = {};
   private dropScope = () => true;
   private beforeClose = async () => true;
@@ -233,18 +234,52 @@ export class ComposeController {
     if (this.timer) clearTimeout(this.timer);
     if (this.polling) clearInterval(this.polling);
   }
-  setOnline(online: boolean) {
+  hydrateDraftCount(total: number) {
+    if (!Number.isFinite(total) || total < 0) return;
+    if (this.store.getSnapshot().drafts.length > 0) return;
+    this.store.patch({ draftTotal: Math.trunc(total) });
+  }
+  setOnline(online: boolean, options?: { deferDrafts?: boolean }) {
     const before = this.store.getSnapshot().online;
     this.store.patch({ online });
     if (online && !before) {
-      void this.refresh();
+      void (options?.deferDrafts ? this.refreshSenders() : this.refresh());
       void this.reconcile();
+    }
+  }
+  private loadSenders(): Promise<Sender[]> {
+    if (this.sendersInFlight) return this.sendersInFlight;
+    const task = this.bridge.senders().finally(() => {
+      if (this.sendersInFlight === task) {
+        this.sendersInFlight = null;
+      }
+    });
+    this.sendersInFlight = task;
+    return task;
+  }
+  async refreshSenders() {
+    try {
+      const senders = await this.loadSenders();
+      this.store.patch({ senders });
+    } catch (e) {
+      this.store.patch({ error: failure(e) });
+    }
+  }
+  async refreshDrafts() {
+    try {
+      const drafts = await this.bridge.drafts();
+      this.store.patch({
+        drafts: drafts.drafts,
+        draftTotal: drafts.total,
+      });
+    } catch (e) {
+      this.store.patch({ error: failure(e) });
     }
   }
   async refresh() {
     try {
       const [senders, drafts] = await Promise.all([
-        this.bridge.senders(),
+        this.loadSenders(),
         this.bridge.drafts(),
       ]);
       this.store.patch({
@@ -976,7 +1011,7 @@ export class ComposeController {
           await this.prepareSwitch();
         }
         if (!this.store.getSnapshot().senders.length) {
-          const senders = await this.bridge.senders();
+          const senders = await this.loadSenders();
           if (initToken?.cancelled) return false;
           this.store.patch({ senders });
         }
@@ -1004,7 +1039,7 @@ export class ComposeController {
           this.load(draft);
           this.navigate(COMPOSE_VIEW);
         }
-        void this.refresh();
+        void this.refreshDrafts();
         return true;
       } catch (e) {
         if (initToken && this.pendingInit?.seq === initToken.seq) {

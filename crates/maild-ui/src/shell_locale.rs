@@ -312,25 +312,51 @@ pub(crate) fn spawn_refresh(app: AppHandle, bridge: Arc<Bridge>, daemon: Option<
             Some(daemon) if shell.already_fetched_daemon(&daemon) => {
                 resolve(shell.mode().as_deref(), Some(&daemon), process_languages)
             }
-            Some(daemon) => match bridge.locale_preference().await {
-                Ok(preference) => {
-                    shell.set_mode(Some(preference.mode.clone()));
-                    shell.set_last_fetched_daemon(Some(daemon));
-                    settle(Ok(preference), mirror, process_languages)
-                        .ok()
-                        .map(|preference| preference.effective)
-                }
-                // 取偏好失败不动镜像（桥已记日志）。老 daemon 没有模式；其他失败沿用上次的模式。
-                Err(error) => {
-                    if error.reason == "locale_unsupported" {
-                        shell.set_mode(None);
+            Some(daemon) => {
+                let pref_result = match bridge
+                    .prefetched_locale_preference_for_daemon(&daemon)
+                    .await
+                {
+                    Some(pref) => Ok(pref),
+                    None => bridge.locale_preference().await,
+                };
+                match pref_result {
+                    Ok(preference) => {
+                        shell.set_mode(Some(preference.mode.clone()));
+                        shell.set_last_fetched_daemon(Some(daemon));
+                        settle(Ok(preference), mirror, process_languages)
+                            .ok()
+                            .map(|preference| preference.effective)
                     }
-                    resolve(shell.mode().as_deref(), Some(&daemon), process_languages)
+                    // 取偏好失败不动镜像（桥已记日志）。老 daemon 没有模式；其他失败沿用上次的模式。
+                    Err(error) => {
+                        if error.reason == "locale_unsupported" {
+                            shell.set_mode(None);
+                        }
+                        resolve(shell.mode().as_deref(), Some(&daemon), process_languages)
+                    }
                 }
-            },
+            }
         };
         publish(&app, shell, effective);
     });
+}
+
+/// `ui_bootstrap` 成功后：直接按预取快照中的完整偏好完成 M1 镜像、M2 本进程语言解析与壳态更新，
+/// 避免启动阶段再多发一次 `getLocalePreference`。
+pub(crate) async fn after_bootstrap(
+    app: &AppHandle,
+    preference: UiLocalePreference,
+) -> UiLocalePreference {
+    let _serial = serial().lock().await;
+    let raw_daemon_effective = preference.effective.clone();
+    let settled = settle(Ok(preference), mirror, process_languages)
+        .expect("settle on Ok preference cannot fail");
+    let shell = &app.state::<AppState>().locale;
+    shell.set_mode(Some(settled.mode.clone()));
+    shell.set_last_fetched_daemon(Some(raw_daemon_effective));
+    publish(app, shell, Some(settled.effective.clone()));
+    settled
 }
 
 /// `ui_set_locale_preference` 成功后：按应答镜像（`effective` 不变时 daemon 不推送，只能靠这一次）、

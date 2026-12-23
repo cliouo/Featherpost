@@ -52,62 +52,138 @@ pub struct Sender {
     pub available: bool,
     pub simple: bool,
 }
+/// Concurrently poll a small batch of futures on the current task, preserving order and
+/// short-circuiting on the first error (dropping all remaining in-flight futures immediately).
+async fn try_join_all<F, T, E>(futures: Vec<F>) -> Result<Vec<T>, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let mut slots: Vec<Option<std::pin::Pin<Box<F>>>> =
+        futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut outputs: Vec<Option<T>> = (0..slots.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let Some(fut) = slot.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(Ok(val)) => {
+                        outputs[idx] = Some(val);
+                        *slot = None;
+                    }
+                    std::task::Poll::Ready(Err(err)) => {
+                        slots.clear();
+                        return std::task::Poll::Ready(Err(err));
+                    }
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            let done = std::mem::take(&mut outputs)
+                .into_iter()
+                .map(|item| item.expect("all futures completed"))
+                .collect();
+            std::task::Poll::Ready(Ok(done))
+        }
+    })
+    .await
+}
+
+const MAX_CONCURRENT_ADDRESS_FETCHES: usize = 8;
+
 impl Bridge {
+    async fn active_alias_senders_for_account(
+        &self,
+        account_id: &str,
+        primary_address: &str,
+        available: bool,
+        simple: bool,
+    ) -> Result<Vec<Sender>, UiError> {
+        let mut aliases = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page: AddressesResult = self
+                .compose_call(
+                    "listAddresses",
+                    json!({"account": account_id, "limit": 500, "offset": offset}),
+                )
+                .await?;
+            let count = page.addresses.len();
+            for a in page
+                .addresses
+                .into_iter()
+                .filter(|a| a.state == "active" && a.address != primary_address)
+            {
+                aliases.push(Sender {
+                    account: account_id.to_owned(),
+                    label: if a.label.is_empty() {
+                        "别名".into()
+                    } else {
+                        a.label
+                    },
+                    address: a.address,
+                    available,
+                    simple,
+                });
+            }
+            offset += count;
+            if count == 0 || offset >= page.total {
+                break;
+            }
+        }
+        Ok(aliases)
+    }
+
     pub async fn senders(&self) -> Result<Vec<Sender>, UiError> {
         let profiles: ProfilesResult = self.compose_call("listAccountProfiles", json!({})).await?;
-        let mut senders = Vec::new();
-        for p in profiles
+        let active_profiles: Vec<_> = profiles
             .profiles
             .into_iter()
             .filter(|p| p.archived_at.is_none())
-        {
+            .collect();
+
+        // Parallelize `listAddresses` across all non-legacy accounts in bounded batches
+        // while preserving exact deterministic profile order.
+        let mut aliases_by_index: Vec<Vec<Sender>> = vec![Vec::new(); active_profiles.len()];
+        let non_legacy_indices: Vec<usize> = active_profiles
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| (p.source != maild_client::AccountSource::Legacy).then_some(idx))
+            .collect();
+        for batch in non_legacy_indices.chunks(MAX_CONCURRENT_ADDRESS_FETCHES) {
+            let futs: Vec<_> = batch
+                .iter()
+                .map(|&idx| {
+                    let p = &active_profiles[idx];
+                    let available = p.enabled && p.outgoing.is_some();
+                    let simple = p.outgoing.as_ref().is_some_and(|o| o.kind == "plugin");
+                    self.active_alias_senders_for_account(&p.id, &p.address, available, simple)
+                })
+                .collect();
+            let resolved = try_join_all(futs).await?;
+            for (&idx, aliases) in batch.iter().zip(resolved) {
+                aliases_by_index[idx] = aliases;
+            }
+        }
+
+        let mut senders = Vec::with_capacity(active_profiles.len());
+        for (p, aliases) in active_profiles.into_iter().zip(aliases_by_index) {
             let available = p.enabled && p.outgoing.is_some();
             let simple = p.outgoing.as_ref().is_some_and(|o| o.kind == "plugin");
             senders.push(Sender {
-                account: p.id.clone(),
+                account: p.id,
                 address: p.address.clone(),
                 label: if p.display_name.is_empty() {
-                    p.address.clone()
+                    p.address
                 } else {
-                    p.display_name.clone()
+                    p.display_name
                 },
                 available,
                 simple,
             });
-            if p.source == maild_client::AccountSource::Legacy {
-                continue;
-            }
-            let mut offset = 0;
-            loop {
-                let page: AddressesResult = self
-                    .compose_call(
-                        "listAddresses",
-                        json!({"account":p.id,"limit":500,"offset":offset}),
-                    )
-                    .await?;
-                let count = page.addresses.len();
-                for a in page
-                    .addresses
-                    .into_iter()
-                    .filter(|a| a.state == "active" && a.address != p.address)
-                {
-                    senders.push(Sender {
-                        account: p.id.clone(),
-                        label: if a.label.is_empty() {
-                            "别名".into()
-                        } else {
-                            a.label
-                        },
-                        address: a.address,
-                        available,
-                        simple,
-                    });
-                }
-                offset += count;
-                if count == 0 || offset >= page.total {
-                    break;
-                }
-            }
+            senders.extend(aliases);
         }
         Ok(senders)
     }

@@ -206,8 +206,14 @@ export function lazySettingsModule(
   handle: LazySettingsHandle,
   language: LanguageController,
 ): Bundle {
-  // ADR-0048: Keep push locale subscription live for ⌘K language switcher.
-  language.start();
+  // ADR-0048: Keep push locale subscription live for ⌘K language switcher;
+  // await subscription BEFORE ui_bootstrap and hydrate preference directly from snapshot.
+  host.registerStartupBarrier(language.start());
+  const stopBootstrap = host.registerBootstrapConsumer((boot) => {
+    if (boot.locale_preference) {
+      language.hydrate(boot.locale_preference);
+    }
+  });
 
   const stopContext = host.registerContextProvider("settings", () => ({
     section: handle.getCurrentSection(),
@@ -344,6 +350,7 @@ export function lazySettingsModule(
       render: makeLazySection(spec.id),
     })),
     dispose: () => {
+      stopBootstrap();
       stopContext();
       stopIntent();
       stopGuard();

@@ -34,6 +34,7 @@ export class FakeMailbox implements MailboxBridge {
     | null = null;
   profileRows: Profile[] = [];
   // 可选能力默认缺席（= 旧后台）；测试按需挂上。
+  onInvalidated?: MailboxBridge["onInvalidated"];
   syncNow?: MailboxBridge["syncNow"];
   syncScope?: MailboxBridge["syncScope"];
   syncStatus?: MailboxBridge["syncStatus"];

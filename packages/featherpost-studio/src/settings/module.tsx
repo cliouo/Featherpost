@@ -105,6 +105,11 @@ export function settingsModule(
     const { snapshot, frontendInfo, frontendInfoError } = useStore(host.state);
     const [opening, setOpening] = useState(false);
     const [recoveryError, setRecoveryError] = useState<string | null>(null);
+    useEffect(() => {
+      if (snapshot.phase === "online") {
+        void host.ensureFrontendInfo();
+      }
+    }, [snapshot.phase, snapshot.connection_epoch]);
     const canOpenRecovery =
       snapshot.phase === "online" || Boolean(host.bridge.settings.openRecovery);
     async function openRecovery() {

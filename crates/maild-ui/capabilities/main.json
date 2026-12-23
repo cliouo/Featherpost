@@ -28,6 +28,7 @@
     "core:default",
     "core:window:allow-start-dragging",
     "allow-ui-snapshot",
+    "allow-ui-bootstrap",
     "allow-ui-list-folders",
     "allow-ui-list-messages",
     "allow-ui-get-message",

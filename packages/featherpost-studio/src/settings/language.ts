@@ -53,6 +53,7 @@ export class LanguageController {
   private stop: (() => void) | null = null;
   private disposed = false;
   private sequence = 0;
+  private hydratedEffectiveKey: string | null = null;
 
   constructor(private readonly bridge: LocaleBridge | undefined) {}
 
@@ -61,12 +62,30 @@ export class LanguageController {
     return this.bridge !== undefined;
   }
 
-  /** 订阅偏好推送（幂等）。 */
-  start() {
-    if (!this.bridge || this.stop || this.disposed) return;
+  /** 用启动快照里的完整偏好直接注水（零多余 `getLocalePreference` RPC）。 */
+  hydrate(preference: UiLocalePreference) {
+    this.sequence++;
+    this.hydratedEffectiveKey = JSON.stringify(preference.effective);
+    this.store.patch({ preference, unsupported: false, error: null });
+  }
+
+  /** 订阅偏好推送（幂等），返回订阅建立完成的 Promise 供启动屏障等待。 */
+  start(): Promise<void> {
+    if (!this.bridge || this.stop || this.disposed) return Promise.resolve();
     this.stop = () => {};
-    void this.bridge
-      .subscribe(() => void this.load())
+    return this.bridge
+      .subscribe((next) => {
+        const key = next.effective ? JSON.stringify(next.effective) : null;
+        if (
+          key !== null &&
+          key === this.hydratedEffectiveKey &&
+          this.store.getSnapshot().preference !== null
+        ) {
+          return;
+        }
+        this.hydratedEffectiveKey = null;
+        void this.load();
+      })
       .then((stop) => {
         if (this.disposed) stop();
         else this.stop = stop;
@@ -81,7 +100,10 @@ export class LanguageController {
     const sequence = ++this.sequence;
     try {
       const preference = await this.bridge.preference();
-      if (sequence === this.sequence) this.store.patch({ preference, unsupported: false, error: null });
+      if (sequence === this.sequence) {
+        this.hydratedEffectiveKey = JSON.stringify(preference.effective);
+        this.store.patch({ preference, unsupported: false, error: null });
+      }
     } catch (error) {
       if (sequence !== this.sequence) return;
       if (error instanceof BridgeError && error.detail.reason === "locale_unsupported") {
@@ -100,8 +122,12 @@ export class LanguageController {
     try {
       const preference = await this.bridge.setPreference(languageUpdate(choice));
       applyEffectiveLocales(preference.effective);
-      if (sequence === this.sequence) this.store.patch({ preference, busy: false });
-      else this.store.patch({ busy: false });
+      if (sequence === this.sequence) {
+        this.hydratedEffectiveKey = JSON.stringify(preference.effective);
+        this.store.patch({ preference, busy: false });
+      } else {
+        this.store.patch({ busy: false });
+      }
     } catch (error) {
       this.store.patch({ busy: false, error: failure(error) });
     }

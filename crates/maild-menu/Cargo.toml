@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 maild-brand = { path = "../maild-brand" }
-maild-client = { path = "../maild-client" }
+maild-client = { path = "../maild-client", default-features = false }
 maild-l10n = { path = "../maild-l10n" }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 

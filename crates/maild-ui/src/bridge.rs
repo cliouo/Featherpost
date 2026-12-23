@@ -16,11 +16,12 @@ use maild_app::{
     IdentityFailure, ViewState,
 };
 use maild_client::{
-    assemble_attachment, AttachmentBytes, AttachmentChunk, ClientError, ContactSuggestion,
-    Endpoint, ErrorKind, FrontendsResult, LocalePreferenceResult, LocalePreferenceUpdate,
-    MailAttachment, MailFolder, MailMessage, MessageResult, MessageSummariesResult, MessageSummary,
-    OpenIntent, PackageL10n, ReadingPolicyPatch, ReadingPolicyResult, SearchContactsResult,
-    UnsubscribeInfo, UnsubscribeMailto,
+    assemble_attachment, AttachmentBytes, AttachmentChunk, BootstrapSnapshotRequest,
+    BootstrapSnapshotResult, ClientError, ContactSuggestion, Endpoint, ErrorKind, FrontendsResult,
+    LocalePreferenceResult, LocalePreferenceUpdate, MailAttachment, MailFolder, MailMessage,
+    MessageResult, MessageSummariesResult, MessageSummary, OpenIntent, PackageL10n,
+    ReadingPolicyPatch, ReadingPolicyResult, SearchContactsResult, UnsubscribeInfo,
+    UnsubscribeMailto,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -51,6 +52,7 @@ pub const MAILBOX_CHANGED_EVENT: &str = "maild://mailbox-changed";
 
 const MAX_PAGE: u64 = 200;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+const BOOTSTRAP_PREFETCH_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -875,8 +877,237 @@ fn message_html_fingerprint(message: &MailMessage) -> u64 {
     u64::from_le_bytes(digest[..8].try_into().expect("sha256 has 32 bytes"))
 }
 
+/// 后台版本与协议代的安全投影（绝不把 `executable_path` 或进程 PID 暴露给 webview）。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiAgentInfo {
+    pub version: String,
+    pub protocol_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_rev: Option<String>,
+}
+
+impl From<maild_client::AgentInfo> for UiAgentInfo {
+    fn from(info: maild_client::AgentInfo) -> Self {
+        Self {
+            version: info.version,
+            protocol_version: info.protocol_version,
+            build_rev: info.build_rev,
+        }
+    }
+}
+
+/// 单次只读启动快照（`ui_bootstrap` 命令的投影 DTO）。
+///
+/// 安全不变量：
+/// - 绝不包含代理密码、明文凭据、socket/可执行文件路径、`body_html` 或 `OpenIntent`；
+/// - 受保护分段沿用 daemon 按绑定主体 capability 过滤的结果（未授权为 `None`）；
+/// - 同一连接 epoch 的预取槽至多消费一次；WebContent 崩溃/重载后的再次调用必须现拉新快照。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UiBootstrapSnapshot {
+    pub snapshot: UiSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_info: Option<UiAgentInfo>,
+    pub locale: UiLocale,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale_preference: Option<UiLocalePreference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading_policy: Option<UiReadingPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<crate::mailbox::UiProfile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<UiFolder>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<UiPage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_count: Option<i64>,
+    pub supported: bool,
+}
+
+impl UiBootstrapSnapshot {
+    fn empty(snapshot: UiSnapshot, locale: UiLocale, supported: bool) -> Self {
+        Self {
+            snapshot,
+            agent_info: None,
+            locale,
+            locale_preference: None,
+            reading_policy: None,
+            profiles: None,
+            folders: None,
+            inbox: None,
+            draft_count: None,
+            supported,
+        }
+    }
+}
+
+fn is_legacy_bootstrap_unsupported(error: &ClientError) -> bool {
+    error.rpc_code == Some(-32601)
+        || (error.rpc_code == Some(-32016) && error.message.contains("仅限用户主体"))
+}
+
+#[derive(Clone, Debug)]
+enum BootstrapFetchOutcome {
+    Ready(Box<BootstrapSnapshotResult>),
+    Unsupported,
+    Failed,
+}
+
+#[derive(Default)]
+struct BootstrapPrefetchState {
+    epoch: u64,
+    in_flight: bool,
+    pending: Option<BootstrapFetchOutcome>,
+    consumed: bool,
+    generation: u64,
+    agent_info: Option<maild_client::AgentInfo>,
+    locale_preference: Option<UiLocalePreference>,
+    unsupported_epoch: Option<u64>,
+}
+
+#[derive(Default)]
+struct BootstrapPrefetch {
+    state: std::sync::Mutex<BootstrapPrefetchState>,
+    notify: tokio::sync::Notify,
+    rpc_count: AtomicU64,
+}
+
+impl BootstrapPrefetch {
+    /// Atomically claim prefetch ownership for `epoch`. Returns `Some(generation)` only once per
+    /// epoch so the background watcher and an early `ui_bootstrap` / `check_compat` call never
+    /// issue duplicate `getBootstrapSnapshot` RPCs.
+    fn try_claim_epoch(&self, epoch: u64) -> Option<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.epoch == epoch {
+            return None;
+        }
+        state.epoch = epoch;
+        state.in_flight = true;
+        state.pending = None;
+        state.consumed = false;
+        state.agent_info = None;
+        state.locale_preference = None;
+        Some(state.generation)
+    }
+
+    fn finish_epoch(
+        &self,
+        epoch: u64,
+        generation: u64,
+        result: Result<BootstrapSnapshotResult, ClientError>,
+    ) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.epoch == epoch {
+                state.in_flight = false;
+                if state.generation == generation {
+                    match result {
+                        Ok(snapshot) => {
+                            state.agent_info = Some(snapshot.agent_info.clone());
+                            state.locale_preference =
+                                snapshot.locale.clone().map(UiLocalePreference::from);
+                            if !state.consumed {
+                                state.pending =
+                                    Some(BootstrapFetchOutcome::Ready(Box::new(snapshot)));
+                            }
+                        }
+                        Err(err) if is_legacy_bootstrap_unsupported(&err) => {
+                            state.unsupported_epoch = Some(epoch);
+                            if !state.consumed {
+                                state.pending = Some(BootstrapFetchOutcome::Unsupported);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[maild-ui] getBootstrapSnapshot 预取失败: {err}");
+                            if !state.consumed {
+                                state.pending = Some(BootstrapFetchOutcome::Failed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn clear_pending_on_offline(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending = None;
+    }
+
+    /// Invalidate any cached or in-flight prefetch (called on WebContent crash/terminate so
+    /// post-crash `ui_bootstrap` ALWAYS fetches fresh mail data from daemon).
+    fn invalidate(&self) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.generation = state.generation.wrapping_add(1);
+            state.pending = None;
+            state.consumed = true;
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+async fn execute_claimed_prefetch(
+    handle: Arc<ConnectionHandle>,
+    prefetch: Arc<BootstrapPrefetch>,
+    epoch: u64,
+    generation: u64,
+) {
+    prefetch.rpc_count.fetch_add(1, Ordering::SeqCst);
+    let params =
+        serde_json::to_value(BootstrapSnapshotRequest::default()).unwrap_or_else(|_| json!({}));
+    let result = handle
+        .request_typed::<BootstrapSnapshotResult>("getBootstrapSnapshot", params)
+        .await;
+    prefetch.finish_epoch(epoch, generation, result);
+}
+
+fn spawn_bootstrap_prefetch_watcher(
+    handle: Arc<ConnectionHandle>,
+    prefetch: Arc<BootstrapPrefetch>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut rx = handle.subscribe_state();
+        loop {
+            let (online, epoch) = {
+                let current = rx.borrow_and_update();
+                (
+                    matches!(current.phase, ConnectionPhase::Online),
+                    current.connection_epoch,
+                )
+            };
+            if online && epoch > 0 {
+                if let Some(generation) = prefetch.try_claim_epoch(epoch) {
+                    let h = Arc::clone(&handle);
+                    let p = Arc::clone(&prefetch);
+                    tokio::spawn(async move {
+                        execute_claimed_prefetch(h, p, epoch, generation).await;
+                    });
+                }
+            } else if !online {
+                prefetch.clear_pending_on_offline();
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
 pub struct Bridge {
-    handle: ConnectionHandle,
+    handle: Arc<ConnectionHandle>,
     frontend_id: String,
     compat: std::sync::Mutex<CompatRecord>,
     /// 握手结论变化的信号。快照只由状态泵一个任务推送，保证 webview 看到的顺序单调。
@@ -886,6 +1117,22 @@ pub struct Bridge {
     recent_messages: std::sync::Mutex<RecentMessageCache>,
     /// 本进程发出的实际 `getMessage` daemon RPC 计数（诊断与单测用）。
     get_message_rpc_count: AtomicU64,
+    /// `Online` 沿立即并发预取的只读启动快照槽（每连接 epoch 仅消费一次；崩溃即作废）。
+    bootstrap_prefetch: Arc<BootstrapPrefetch>,
+    prefetch_watcher: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .prefetch_watcher
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 impl Bridge {
@@ -907,7 +1154,12 @@ impl Bridge {
             fetch_initial_messages: false,
             ..options
         };
-        let handle = ConnectionHandle::spawn(endpoint, options)?;
+        let handle = Arc::new(ConnectionHandle::spawn(endpoint, options)?);
+        let bootstrap_prefetch = Arc::new(BootstrapPrefetch::default());
+        let watcher = spawn_bootstrap_prefetch_watcher(
+            Arc::clone(&handle),
+            Arc::clone(&bootstrap_prefetch),
+        );
         Ok(Self {
             handle,
             frontend_id: FRONTEND_ID.into(),
@@ -915,6 +1167,8 @@ impl Bridge {
             compat_changed: tokio::sync::Notify::new(),
             recent_messages: std::sync::Mutex::new(RecentMessageCache::default()),
             get_message_rpc_count: AtomicU64::new(0),
+            bootstrap_prefetch,
+            prefetch_watcher: std::sync::Mutex::new(Some(watcher)),
         })
     }
 
@@ -923,12 +1177,290 @@ impl Bridge {
         self.get_message_rpc_count.load(Ordering::SeqCst)
     }
 
+    /// 本 `Bridge` 实例实际发往 daemon 的 `getBootstrapSnapshot` RPC 次数（诊断与单测用）。
+    pub fn bootstrap_snapshot_rpc_count(&self) -> u64 {
+        self.bootstrap_prefetch.rpc_count.load(Ordering::SeqCst)
+    }
+
     /// 清空短时 `MessageResult` 交接缓存（例如 WebContent 崩溃恢复时）。
     pub fn clear_recent_messages(&self) {
         self.recent_messages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    /// 作废内存中的启动预取快照（例如 WebContent 崩溃终止时调用，确保重载后现拉新快照）。
+    pub fn invalidate_bootstrap_prefetch(&self) {
+        self.bootstrap_prefetch.invalidate();
+    }
+
+    /// 若 `epoch` 的预取尚未触发则以 single-flight 方式启动，并等待其落定（受 `timeout` 有界约束）。
+    async fn wait_prefetch_settled(&self, epoch: u64, timeout: Duration) -> bool {
+        if let Some(generation) = self.bootstrap_prefetch.try_claim_epoch(epoch) {
+            let h = Arc::clone(&self.handle);
+            let p = Arc::clone(&self.bootstrap_prefetch);
+            tokio::spawn(async move {
+                execute_claimed_prefetch(h, p, epoch, generation).await;
+            });
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.bootstrap_prefetch.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let in_flight = {
+                let state = self
+                    .bootstrap_prefetch
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.epoch == epoch && state.in_flight
+            };
+            if !in_flight {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    async fn prefetched_agent_info_for_epoch(&self, epoch: u64) -> Option<maild_client::AgentInfo> {
+        if epoch == 0 {
+            return None;
+        }
+        let _ = self
+            .wait_prefetch_settled(epoch, BOOTSTRAP_PREFETCH_WAIT)
+            .await;
+        let state = self
+            .bootstrap_prefetch
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.epoch == epoch)
+            .then(|| state.agent_info.clone())
+            .flatten()
+    }
+
+    /// 供 `shell_locale::spawn_refresh` 复用同 epoch 已预取的完整语言偏好（含 `mode`），
+    /// 避免启动阶段再发第二次 `getLocalePreference` RPC。
+    pub(crate) async fn prefetched_locale_preference_for_daemon(
+        &self,
+        daemon_effective: &[String],
+    ) -> Option<UiLocalePreference> {
+        let epoch = {
+            let state = self.handle.state();
+            if !matches!(state.phase, ConnectionPhase::Online) || state.connection_epoch == 0 {
+                return None;
+            }
+            state.connection_epoch
+        };
+        let _ = self
+            .wait_prefetch_settled(epoch, BOOTSTRAP_PREFETCH_WAIT)
+            .await;
+        let state = self
+            .bootstrap_prefetch
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.epoch != epoch {
+            return None;
+        }
+        state
+            .locale_preference
+            .as_ref()
+            .filter(|pref| pref.effective == daemon_effective)
+            .cloned()
+    }
+
+    fn settle_compat_from_agent_info(&self, epoch: u64, info: &maild_client::AgentInfo) {
+        let verdict = UiCompat::from(maild_client::compat_verdict(
+            maild_client::PROTOCOL_VERSION,
+            info,
+        ));
+        let mut record = self.compat_record();
+        if record.checked_epoch == Some(epoch) || record.in_flight {
+            return;
+        }
+        record.checked_epoch = Some(epoch);
+        if verdict != UiCompat::Compatible {
+            eprintln!("[maild-ui] 版本握手不一致: {verdict:?}；写入已暂停");
+        }
+        if record.verdict != verdict {
+            record.verdict = verdict;
+            self.compat_changed.notify_one();
+        }
+    }
+
+    fn project_bootstrap_result(
+        &self,
+        epoch: u64,
+        result: BootstrapSnapshotResult,
+    ) -> UiBootstrapSnapshot {
+        self.settle_compat_from_agent_info(epoch, &result.agent_info);
+        let locale_preference = result.locale.map(UiLocalePreference::from);
+        let locale = UiLocale {
+            effective: locale_preference
+                .as_ref()
+                .map(|pref| pref.effective.clone())
+                .or_else(|| self.locale().effective),
+        };
+        let profiles = result.profiles.map(|list| {
+            list.into_iter()
+                .filter(|p| p.archived_at.is_none())
+                .map(|p| crate::mailbox::UiProfile {
+                    id: p.id,
+                    display_name: p.display_name,
+                    address: p.address,
+                    enabled: p.enabled,
+                })
+                .collect()
+        });
+        let folders = result
+            .folders
+            .map(|list| list.into_iter().map(UiFolder::from).collect());
+        let inbox = result.inbox.map(|page| {
+            let messages: Vec<UiSummary> = page.messages.into_iter().map(UiSummary::from).collect();
+            let has_more = page.has_more
+                || (page.next_cursor.is_none()
+                    && (messages.len() as u64) < page.total.max(0) as u64);
+            UiPage {
+                messages,
+                total: page.total,
+                next_cursor: page.next_cursor.map(UiSummaryCursor::from),
+                prev_cursor: page.prev_cursor.map(UiSummaryCursor::from),
+                has_more,
+            }
+        });
+        UiBootstrapSnapshot {
+            snapshot: self.snapshot(),
+            agent_info: Some(UiAgentInfo::from(result.agent_info)),
+            locale,
+            locale_preference,
+            reading_policy: result.reading_policy.map(UiReadingPolicy::from),
+            profiles,
+            folders,
+            inbox,
+            draft_count: result.draft_count,
+            supported: true,
+        }
+    }
+
+    /// 供 `ui_bootstrap` 调用：
+    /// - 首次上线后消费当前连接 epoch 并发预取的只读快照（至多一次）；
+    /// - WebContent 崩溃/重载或同 epoch 二次调用时绕过预取槽现拉新快照（绝不重放旧数据）；
+    /// - 后台离线时立刻返回当前离线快照而不消费未来 epoch；
+    /// - 老后台返回 `-32601` 时返回 `supported: false`，前端无损回退既有按需接口。
+    pub async fn bootstrap(&self) -> UiBootstrapSnapshot {
+        let (online, epoch) = {
+            let state = self.handle.state();
+            (
+                matches!(state.phase, ConnectionPhase::Online),
+                state.connection_epoch,
+            )
+        };
+        if !online || epoch == 0 {
+            return UiBootstrapSnapshot::empty(self.snapshot(), self.locale(), true);
+        }
+
+        let skip_prefetch = {
+            let state = self
+                .bootstrap_prefetch
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.epoch == epoch && state.consumed
+        };
+        if !skip_prefetch {
+            let _ = self
+                .wait_prefetch_settled(epoch, BOOTSTRAP_PREFETCH_WAIT)
+                .await;
+        }
+
+        let prefetched_action = {
+            let mut state = self
+                .bootstrap_prefetch
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.epoch == epoch && !state.consumed {
+                state.consumed = true;
+                Some(state.pending.take())
+            } else if state.unsupported_epoch == Some(epoch) {
+                Some(Some(BootstrapFetchOutcome::Unsupported))
+            } else {
+                None
+            }
+        };
+
+        match prefetched_action {
+            Some(Some(BootstrapFetchOutcome::Ready(result))) => {
+                return self.project_bootstrap_result(epoch, *result);
+            }
+            Some(Some(BootstrapFetchOutcome::Unsupported)) => {
+                return UiBootstrapSnapshot::empty(self.snapshot(), self.locale(), false);
+            }
+            Some(Some(BootstrapFetchOutcome::Failed)) | Some(None) | None => {
+                // Either already consumed (WebContent reload / crash recovery) or initial prefetch
+                // failed/timed out: fetch a brand-new `getBootstrapSnapshot` directly from daemon.
+            }
+        }
+
+        let (still_online, latest_epoch) = {
+            let state = self.handle.state();
+            (
+                matches!(state.phase, ConnectionPhase::Online),
+                state.connection_epoch,
+            )
+        };
+        if !still_online || latest_epoch == 0 {
+            return UiBootstrapSnapshot::empty(self.snapshot(), self.locale(), true);
+        }
+
+        self.bootstrap_prefetch
+            .rpc_count
+            .fetch_add(1, Ordering::SeqCst);
+        let params =
+            serde_json::to_value(BootstrapSnapshotRequest::default()).unwrap_or_else(|_| json!({}));
+        match self
+            .handle
+            .request_typed::<BootstrapSnapshotResult>("getBootstrapSnapshot", params)
+            .await
+        {
+            Ok(result) => {
+                {
+                    let mut state = self
+                        .bootstrap_prefetch
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.epoch == latest_epoch {
+                        state.consumed = true;
+                        state.pending = None;
+                        state.agent_info = Some(result.agent_info.clone());
+                        state.locale_preference =
+                            result.locale.clone().map(UiLocalePreference::from);
+                    }
+                }
+                self.project_bootstrap_result(latest_epoch, result)
+            }
+            Err(err) if is_legacy_bootstrap_unsupported(&err) => {
+                {
+                    let mut state = self
+                        .bootstrap_prefetch
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.unsupported_epoch = Some(latest_epoch);
+                }
+                UiBootstrapSnapshot::empty(self.snapshot(), self.locale(), false)
+            }
+            Err(err) => {
+                eprintln!("[maild-ui] getBootstrapSnapshot 失败: {err}");
+                UiBootstrapSnapshot::empty(self.snapshot(), self.locale(), false)
+            }
+        }
     }
 
     /// 诊断与测试用；壳的命令层不用它。
@@ -983,7 +1515,13 @@ impl Bridge {
                 }
                 record.in_flight = true;
             }
-            let result = self.handle.agent_compat(required_protocol_version).await;
+            let result = match self.prefetched_agent_info_for_epoch(epoch).await {
+                Some(info) => Ok(maild_client::compat_verdict(
+                    required_protocol_version,
+                    &info,
+                )),
+                None => self.handle.agent_compat(required_protocol_version).await,
+            };
             let current_online_epoch = {
                 let state = self.handle.state();
                 matches!(state.phase, ConnectionPhase::Online).then_some(state.connection_epoch)
@@ -1624,6 +2162,14 @@ impl Bridge {
 
     /// 关掉连接 actor。daemon 不受影响——壳没有任何停止后台的调用面（ADR-0031 决策 9）。
     pub async fn shutdown(&self) {
+        if let Some(task) = self
+            .prefetch_watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
         if let Err(error) = tokio::time::timeout(SHUTDOWN_GRACE, self.handle.shutdown()).await {
             eprintln!("[maild-ui] 连接 actor 未在 {SHUTDOWN_GRACE:?} 内退出: {error}");
         }

@@ -179,7 +179,7 @@ export function studioMailbox(
     documents.store,
     host.state,
   );
-  void documents.start();
+  host.registerStartupBarrier(documents.start());
   const openTranslationSettings = () => {
     if (openSettingsSection) {
       openSettingsSection("maild.settings.translation");
@@ -217,10 +217,20 @@ export function studioMailbox(
     controller.acceptSnapshot(s.snapshot);
   };
   const stopState = host.state.subscribe(sync);
+  if (host.bridge.bootstrap) {
+    controller.setAwaitingBootstrap(true);
+  }
+  const stopBootstrap = host.registerBootstrapConsumer((boot, snap) => {
+    seen = {
+      revision: snap.revision,
+      epoch: snap.connection_epoch,
+    };
+    controller.hydrateFromBootstrap(boot, snap);
+  });
   let invalidationDisposed = false;
   let stopInvalidation: (() => void) | null = null;
   if (host.bridge.mailbox.onInvalidated) {
-    void host.bridge.mailbox
+    const invalidationReady = host.bridge.mailbox
       .onInvalidated((event) => {
         if (!invalidationDisposed) controller.acceptInvalidation(event);
       })
@@ -229,6 +239,7 @@ export function studioMailbox(
         else stopInvalidation = unsub;
       })
       .catch(() => {});
+    host.registerStartupBarrier(invalidationReady);
   }
   controller.enableReconcileFallback();
   const stopIntent = host.onIntent((intent) => {
@@ -753,6 +764,7 @@ export function studioMailbox(
       invalidationDisposed = true;
       stopInvalidation?.();
       stopInvalidation = null;
+      stopBootstrap();
       stopContext();
       stopState();
       stopIntent();

@@ -127,6 +127,8 @@ export class LazyComposeHandle implements ComposeHandle {
   };
   private dropScopeCheck: () => boolean = () => false;
   private online = false;
+  private hydratedDraftCount: number | null = null;
+  private draftsLoaded = false;
 
   constructor(
     readonly bridge: ComposeBridge,
@@ -140,6 +142,18 @@ export class LazyComposeHandle implements ComposeHandle {
 
   getRuntimeModule(): ComposeRuntimeModule | null {
     return this.runtimeMod;
+  }
+
+  /** 用启动快照的 `draft_count` 直接更新导航角标（零 `listDrafts` RPC，不加载 compose 分块）。 */
+  hydrateDraftCount(total: number): void {
+    if (!Number.isFinite(total) || total < 0) return;
+    const count = Math.trunc(total);
+    this.hydratedDraftCount = count;
+    if (this.loaded) {
+      this.loaded.hydrateDraftCount(count);
+    } else {
+      this.store.patch({ draftTotal: count });
+    }
   }
 
   setOnline(online: boolean): void {
@@ -173,15 +187,27 @@ export class LazyComposeHandle implements ComposeHandle {
     this.loaded?.setDropScope(check);
   }
 
-  async ensureLoaded(): Promise<{
+  async ensureLoaded(options?: { loadDrafts?: boolean }): Promise<{
     mod: ComposeRuntimeModule;
     controller: ComposeController;
   } | null> {
     if (this.disposed) return null;
     if (this.loaded && this.runtimeMod) {
+      if (options?.loadDrafts && !this.draftsLoaded) {
+        this.draftsLoaded = true;
+        void this.loaded.refresh();
+      }
       return { mod: this.runtimeMod, controller: this.loaded };
     }
-    if (this.loading) return this.loading;
+    if (this.loading) {
+      const result = await this.loading;
+      if (result && options?.loadDrafts && !this.draftsLoaded) {
+        this.draftsLoaded = true;
+        void result.controller.refresh();
+      }
+      return result;
+    }
+    const wantDrafts = Boolean(options?.loadDrafts);
     this.loading = import("./runtime")
       .then(async (mod) => {
         if (this.disposed) return null;
@@ -190,6 +216,9 @@ export class LazyComposeHandle implements ComposeHandle {
           this.navigate,
           this.notify,
         );
+        if (this.hydratedDraftCount !== null) {
+          controller.hydrateDraftCount(this.hydratedDraftCount);
+        }
         controller.setContactSource(this.contactSource);
         controller.setBeforeClose(this.beforeCloseGuard);
         controller.setBeforeNavigate(this.leaveGuard);
@@ -203,7 +232,8 @@ export class LazyComposeHandle implements ComposeHandle {
         controller.setBeforeClose(this.beforeCloseGuard);
         controller.setBeforeNavigate(this.leaveGuard);
         controller.setDropScope(this.dropScopeCheck);
-        controller.setOnline(this.online);
+        this.draftsLoaded = wantDrafts;
+        controller.setOnline(this.online, { deferDrafts: !wantDrafts });
         this.runtimeMod = mod;
         this.loaded = controller;
         this.stopMirror = controller.store.subscribe(() => {
@@ -248,7 +278,7 @@ export class LazyComposeHandle implements ComposeHandle {
   }
 
   async refresh(): Promise<void> {
-    const ready = await this.ensureLoaded();
+    const ready = await this.ensureLoaded({ loadDrafts: true });
     if (ready) await ready.controller.refresh();
   }
 
@@ -351,9 +381,15 @@ export function lazyComposeModule(
     );
   });
 
+  const stopBootstrap = host.registerBootstrapConsumer((boot) => {
+    if (typeof boot.draft_count === "number") {
+      handle.hydrateDraftCount(boot.draft_count);
+    }
+  });
+
   let listenersDisposed = false;
   const windowStops: Array<() => void> = [];
-  void Promise.all([
+  const listenersReady = Promise.all([
     host.bridge.compose.onPicked((files) => {
       if (!listenersDisposed) handle.handlePicked(files);
     }),
@@ -369,6 +405,7 @@ export function lazyComposeModule(
       }
     })
     .catch(() => {});
+  host.registerStartupBarrier(listenersReady);
 
   const resolveReadingTarget = () => {
     const ui = host.state.getSnapshot();
@@ -416,15 +453,14 @@ export function lazyComposeModule(
       return mod && ctrl ? { mod, controller: ctrl } : null;
     });
     useEffect(() => {
-      if (ready) return;
       let alive = true;
-      void handle.ensureLoaded().then((res) => {
+      void handle.ensureLoaded({ loadDrafts: true }).then((res) => {
         if (alive && res) setReady(res);
       });
       return () => {
         alive = false;
       };
-    }, [ready]);
+    }, []);
     if (!ready) return null;
     const { DraftsView } = ready.mod;
     return <DraftsView controller={ready.controller} />;
@@ -555,6 +591,7 @@ export function lazyComposeModule(
     dispose: () => {
       listenersDisposed = true;
       windowStops.splice(0).forEach((s) => s());
+      stopBootstrap();
       handle.setBeforeNavigate((_id, next) => {
         next();
         return true;

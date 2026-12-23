@@ -7,9 +7,9 @@
 use tauri::State;
 
 use crate::bridge::{
-    UiContactSuggestion, UiDocument, UiError, UiFolder, UiFrontendInfo, UiLocale,
-    UiLocalePreference, UiLocaleUpdate, UiMessage, UiPage, UiReadingPolicy, UiReadingPolicyPatch,
-    UiSnapshot,
+    UiBootstrapSnapshot, UiContactSuggestion, UiDocument, UiError, UiFolder, UiFrontendInfo,
+    UiLocale, UiLocalePreference, UiLocaleUpdate, UiMessage, UiPage, UiReadingPolicy,
+    UiReadingPolicyPatch, UiSnapshot,
 };
 use crate::html::LinkKind;
 use crate::mailbox::UiMailboxSyncOutcome;
@@ -18,6 +18,26 @@ use crate::{system, AppState};
 #[tauri::command]
 pub(crate) fn ui_snapshot(state: State<'_, AppState>) -> UiSnapshot {
     state.bridge.snapshot()
+}
+
+/// 单次只读启动快照（Phase 2b）：等待并至多消费一次 `Bridge` 上线预取的 `getBootstrapSnapshot`；
+/// WebContent 崩溃/重载后的再次调用会现拉最新快照，绝不重放旧邮件、绝不暴露代理密码、绝不消费 `OpenIntent`。
+#[tauri::command]
+pub(crate) async fn ui_bootstrap(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UiBootstrapSnapshot, UiError> {
+    let mut snapshot = state.bridge.bootstrap().await;
+    if let Some(pref) = snapshot.locale_preference.take() {
+        let settled = crate::shell_locale::after_bootstrap(&app, pref).await;
+        snapshot.locale = UiLocale {
+            effective: Some(settled.effective.clone()),
+        };
+        snapshot.locale_preference = Some(settled);
+    } else {
+        snapshot.locale = state.locale.current();
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -869,6 +889,7 @@ pub(crate) fn ui_translation_save_preference(
 pub(crate) async fn ui_translation_list_providers(
     state: State<'_, AppState>,
 ) -> Result<crate::translation::UiTranslationProvidersResponse, UiError> {
+    state.ensure_proxy_synced().await;
     state.translation.sync_external_providers_from_daemon().await
 }
 
@@ -877,6 +898,7 @@ pub(crate) async fn ui_translation_test_provider(
     state: State<'_, AppState>,
     request: crate::translation::UiTestTranslationProviderRequest,
 ) -> Result<maild_translate::ProbeResult, UiError> {
+    state.ensure_proxy_synced().await;
     state.translation.test_provider(request).await
 }
 
@@ -913,6 +935,7 @@ pub(crate) async fn ui_translation_translate_html(
     request: crate::translation::UiTranslateHtmlRequest,
 ) -> Result<crate::translation::UiHtmlTranslationResult, UiError> {
     use tauri::Emitter;
+    state.ensure_proxy_synced().await;
     state
         .translation
         .translate_html_document(&state.documents, &state.base, request, |progress| {
@@ -928,6 +951,7 @@ pub(crate) async fn ui_translation_translate_plain(
     request: crate::translation::UiTranslatePlainRequest,
 ) -> Result<crate::translation::UiPlainTranslationResult, UiError> {
     use tauri::Emitter;
+    state.ensure_proxy_synced().await;
     let msg = state
         .bridge
         .get_message(&request.account, &request.folder, &request.uid)

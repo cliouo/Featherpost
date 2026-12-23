@@ -101,13 +101,15 @@ describe('Host：坏模块不拖垮邮箱，命令只拿受限上下文', () => 
     expect(host.state.getSnapshot().toast).toBe('操作未完成。');
   });
 
-  it('start 先订阅再读快照，并在上线时读前端清单', async () => {
+  it('start 先订阅再读快照，前端清单延迟到按需加载', async () => {
     const bridge = new FakeBridge();
     const host = new Host(bridge);
     core(host);
     await host.start();
     expect(host.state.getSnapshot().snapshot.phase).toBe('online');
     await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(host.state.getSnapshot().frontendInfo).toBeNull();
+    await host.ensureFrontendInfo();
     expect(host.state.getSnapshot().frontendInfo?.permissions).toEqual(['mailbox_write']);
     // 旧 revision 的推送被忽略。
     bridge.snapshotHandler?.({ ...online, revision: 0, accounts: [] });

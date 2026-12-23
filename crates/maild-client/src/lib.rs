@@ -3097,6 +3097,7 @@ fn normalize_url(url: &str) -> Result<String, ClientError> {
     Ok(url)
 }
 
+#[cfg(feature = "http")]
 fn validate_http_url(url: &str) -> Result<(), ClientError> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|error| ClientError::connection(format!("无效 API URL: {error}")))?;
@@ -3117,6 +3118,54 @@ fn validate_http_url(url: &str) -> Result<(), ClientError> {
         return Err(ClientError::connection(
             "API URL 不允许包含 query 或 fragment",
         ));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "http"))]
+fn validate_http_url(url: &str) -> Result<(), ClientError> {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Err(ClientError::connection("API URL 只允许 http:// 回环地址"));
+    };
+    if rest.contains('?') || rest.contains('#') {
+        return Err(ClientError::connection(
+            "API URL 不允许包含 query 或 fragment",
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(ClientError::connection("无效 API URL: 缺少 host"));
+    }
+    if authority.contains('@') {
+        return Err(ClientError::connection("API URL 不允许包含 userinfo"));
+    }
+    let (host_str, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(ClientError::connection("无效 API URL: IPv6 host 缺少 ]"));
+        };
+        let port = match tail {
+            "" => None,
+            tail => Some(
+                tail.strip_prefix(':')
+                    .ok_or_else(|| ClientError::connection("无效 API URL: 端口分隔无效"))?,
+            ),
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if let Some(port) = port_str {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return Err(ClientError::connection("无效 API URL: 端口无效"));
+        }
+    }
+    let host = host_str
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| ClientError::connection("API URL host 必须是回环 IP 字面量"))?;
+    if !host.is_loopback() {
+        return Err(ClientError::connection("API URL 只允许回环地址"));
     }
     Ok(())
 }
@@ -3219,6 +3268,7 @@ pub fn generate_token() -> Result<String, ClientError> {
 
 pub struct RpcClient {
     endpoint: Endpoint,
+    #[cfg(feature = "http")]
     http: Option<reqwest::Client>,
     next_id: AtomicU64,
 }
@@ -3226,6 +3276,7 @@ pub struct RpcClient {
 impl RpcClient {
     pub fn new(endpoint: Endpoint) -> Result<Self, ClientError> {
         validate_endpoint(&endpoint)?;
+        #[cfg(feature = "http")]
         let http = if matches!(endpoint, Endpoint::Http { .. }) {
             Some(
                 reqwest::Client::builder()
@@ -3240,8 +3291,15 @@ impl RpcClient {
         } else {
             None
         };
+        #[cfg(not(feature = "http"))]
+        if matches!(endpoint, Endpoint::Http { .. }) {
+            return Err(ClientError::connection(
+                "当前构建未启用 HTTP 传输（请使用本地 Unix socket 或 named pipe）",
+            ));
+        }
         Ok(Self {
             endpoint,
+            #[cfg(feature = "http")]
             http,
             next_id: AtomicU64::new(1),
         })
@@ -3256,14 +3314,24 @@ impl RpcClient {
         let request = request(method, params, id)?;
         match &self.endpoint {
             Endpoint::Http { url, token } => {
-                rpc_http(
-                    self.http.as_ref().expect("HTTP endpoint has a client"),
-                    url,
-                    token,
-                    &request,
-                    &json!(id),
-                )
-                .await
+                #[cfg(feature = "http")]
+                {
+                    rpc_http(
+                        self.http.as_ref().expect("HTTP endpoint has a client"),
+                        url,
+                        token,
+                        &request,
+                        &json!(id),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "http"))]
+                {
+                    let _ = (url, token);
+                    Err(ClientError::connection(
+                        "当前构建未启用 HTTP 传输（请使用本地 Unix socket 或 named pipe）",
+                    ))
+                }
             }
             Endpoint::Unix { .. } | Endpoint::NamedPipe { .. } => {
                 let mut connection = connect_stream(&self.endpoint).await?;
@@ -4118,6 +4186,7 @@ fn request(method: &str, params: Value, id: u64) -> Result<Value, ClientError> {
     Ok(request)
 }
 
+#[cfg(feature = "http")]
 async fn rpc_http(
     client: &reqwest::Client,
     url: &str,
@@ -7182,6 +7251,20 @@ mod tests {
         assert_eq!(status.authorization, NotificationAuthorization::Unknown);
     }
 
+    #[cfg(not(feature = "http"))]
+    #[test]
+    fn rpc_client_rejects_http_endpoint_when_http_feature_disabled() {
+        let error = RpcClient::new(Endpoint::Http {
+            url: "http://127.0.0.1:7394/rpc".into(),
+            token: "t".repeat(32),
+        })
+        .err()
+        .expect("HTTP endpoint must be rejected without http feature");
+        assert_eq!(error.kind, ErrorKind::Connection);
+        assert!(error.message.contains("未启用 HTTP 传输"));
+    }
+
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn http_rejects_oversized_response_before_body() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7211,6 +7294,7 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn typed_status_decodes_http_response() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7255,6 +7339,7 @@ mod tests {
     }
 
     /// 起一个只应答一次的 HTTP 端点，返回它收到的 JSON-RPC `params`。
+    #[cfg(feature = "http")]
     async fn capture_params_once(
         response_result: &'static str,
     ) -> (String, tokio::task::JoinHandle<Value>) {
@@ -7302,6 +7387,7 @@ mod tests {
     }
 
     /// ADR-0048 决策 7：`locale` 只在给出时上线，旧 daemon（拒绝未知参数）不受影响。
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn prepare_reply_sends_locale_only_when_given() {
         const DRAFT: &str = r#"{"draft":{"subject":"Re: x","body":"\n\nOn D, A wrote:\n> x"}}"#;
@@ -7331,6 +7417,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "http")]
     async fn serve_agent_info_once(response_body: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -7368,6 +7455,7 @@ mod tests {
         assert_eq!(compat_verdict(2, &info(3)), CompatVerdict::AppOutdated);
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn agent_compat_accepts_matching_generation() {
         let url = serve_agent_info_once(
@@ -7385,6 +7473,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn method_not_found_means_legacy_kernel() {
         let url = serve_agent_info_once(
@@ -7402,6 +7491,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn transport_errors_do_not_produce_verdicts() {
         // 绑定后立即释放端口，连接必然被拒：握手必须上抛而不是给出版本结论。

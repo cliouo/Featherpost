@@ -1446,6 +1446,14 @@ impl TranslationManager {
         }
     }
 
+    /// Returns whether external translation providers have been synced at least once.
+    pub fn has_synced_external_providers(&self) -> bool {
+        self.external_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .synced
+    }
+
     /// Merge an incoming `translation/providers` push or `listTranslationProviders` snapshot by
     /// monotonic `generation` and sync [`TranslationRegistry`].
     ///

@@ -41,6 +41,7 @@ fn main() {
             "ui_cancel_close",
             "ui_finish_close",
             "ui_snapshot",
+            "ui_bootstrap",
             "ui_mailbox_profiles",
             "ui_mailbox_query",
             "ui_mailbox_thread",
