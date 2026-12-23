@@ -368,8 +368,9 @@ fn explain_query_plan_optional_partial_indexes_cover_flagged_and_attachments() {
         }
         store.insert_messages_batch(&batch).unwrap();
     }
-    // 重新打开以触发 `PRAGMA optimize(0x10002)` 刷新统计信息。
+    // 重新打开后显式触发启动期后台 `PRAGMA optimize(0x10002)` 刷新统计信息（冷启动热路径已异步延后）。
     let store = Store::open(db_path.to_str().unwrap()).unwrap();
+    assert!(store.run_startup_optimize());
 
     for (label, filter, expected_idx) in [
         (

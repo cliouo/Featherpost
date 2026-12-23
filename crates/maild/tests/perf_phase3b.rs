@@ -536,8 +536,9 @@ fn keyset_cursor_pagination_has_attachments_and_exclude_trash_spam_zero_dups_zer
             store.insert_messages_batch(&batch).unwrap();
         }
     }
-    // 重新打开以触发生产启动期的 `PRAGMA optimize(0x10002)` 刷新 `sqlite_stat1`。
+    // 重新打开后显式触发启动期后台 `PRAGMA optimize(0x10002)` 刷新 `sqlite_stat1`（冷启动热路径已异步延后）。
     let store = Store::open(db_path.to_str().unwrap()).unwrap();
+    assert!(store.run_startup_optimize());
     assert!(expected_att_all > expected_att_visible && expected_att_visible > 100);
 
     // 1. EXPLAIN QUERY PLAN：全局/单账户 `has_attachments=true + exclude_trash_spam=true` 与 `flagged=true + exclude_trash_spam=true`

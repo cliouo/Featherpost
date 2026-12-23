@@ -527,6 +527,12 @@ pub(super) fn prepare_with_space_probe(
             supported: SCHEMA_VERSION,
         });
     }
+    if pre_version == SCHEMA_VERSION && has_optional_indexes_v11(conn)? {
+        // 稳态 v12 路径保持只读校验（完整 `validate_schema` 仍执行），避免打开时无谓获取写锁或起写事务。
+        validate_schema(conn)?;
+        ensure_wal_mode(conn)?;
+        return Ok(());
+    }
     if pre_version > 0 && pre_version < 11 {
         if let Some(path) = db_path {
             check_v11_migration_disk_space(path, space_probe)?;
@@ -597,9 +603,7 @@ pub(super) fn prepare_with_space_probe(
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
-    // `PRAGMA journal_mode` 会返回一行；用 `query_row` 读完它，语句才被完全重置。
-    // 内存库返回 "memory" 而不是 "wal"，因此这里不断言取值。
-    let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    ensure_wal_mode(conn)?;
     if migrated {
         // 迁移（尤其是 v6 的 pending_ops 与 v11 的 messages 拆表重建）会把整张表写进 WAL。
         // 就地 checkpoint 一次，让 `prepare` 的后置条件是「WAL 已排空」——否则紧接着做 TRUNCATE
@@ -618,6 +622,27 @@ pub(super) fn prepare(conn: &mut Connection, db_path: Option<&Path>) -> Result<(
 
 fn ensure_optional_indexes(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(OPTIONAL_INDEXES_V11_SQL)
+}
+
+fn has_optional_indexes_v11(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'index'
+           AND name IN ('idx_messages_flagged_sort', 'idx_messages_attachments_sort')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count == 2)
+}
+
+fn ensure_wal_mode(conn: &Connection) -> Result<(), rusqlite::Error> {
+    // `PRAGMA journal_mode` 会返回一行；用 `query_row` 读完它，语句才被完全重置。
+    // 内存库返回 "memory" 而不是 "wal"，因此这里不断言取值。
+    let current: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if !current.eq_ignore_ascii_case("wal") {
+        let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    }
+    Ok(())
 }
 
 /// v11 拆表重建会在同一卷上产生近 DB 体积的新页与 WAL；迁移前确认所在卷剩余空间 >= 2× DB 总大小。
@@ -732,17 +757,35 @@ pub(super) fn apply_reader_pragmas(conn: &Connection, cache_kib: i64) -> Result<
 }
 
 /// 尽力而为刷新 SQLite 统计信息（`sqlite_stat1`），保持查询计划稳定。
-pub(super) fn run_optimize(conn: &Connection, on_open: bool) {
-    let sql = if on_open {
-        "PRAGMA optimize(0x10002)"
+/// 先用只读试运行位（`0x0001`）探测是否有表需要 `ANALYZE`，无变更时直接返回 `false`；
+/// 仅在确实执行了 `ANALYZE` 后返回 `true`，供调用方按需刷新只读连接池的统计缓存。
+pub(super) fn run_optimize(conn: &Connection, on_open: bool) -> bool {
+    let (probe_sql, exec_sql) = if on_open {
+        ("PRAGMA optimize(0x10003)", "PRAGMA optimize(0x10002)")
     } else {
-        "PRAGMA optimize"
+        ("PRAGMA optimize(0x0003)", "PRAGMA optimize")
     };
-    let _ = conn.prepare(sql).and_then(|mut statement| {
-        let mut rows = statement.query([])?;
-        while rows.next()?.is_some() {}
-        Ok(())
-    });
+    let needs_analyze = conn
+        .prepare(probe_sql)
+        .and_then(|mut statement| {
+            let mut rows = statement.query([])?;
+            let mut has_work = false;
+            while rows.next()?.is_some() {
+                has_work = true;
+            }
+            Ok(has_work)
+        })
+        .unwrap_or(false);
+    if !needs_analyze {
+        return false;
+    }
+    conn.prepare(exec_sql)
+        .and_then(|mut statement| {
+            let mut rows = statement.query([])?;
+            while rows.next()?.is_some() {}
+            Ok(())
+        })
+        .is_ok()
 }
 
 fn schema_version(conn: &Connection) -> Result<i64, rusqlite::Error> {

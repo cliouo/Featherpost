@@ -925,7 +925,7 @@ pub async fn dispatch_with_session(
         }
         "whoami" => whoami_session(session, &request.params).await,
         "revealPluginToken" => reveal_plugin_token(ctx, origin, &request.params).await,
-        "status" => status(ctx).await,
+        "status" => status(ctx, &request.params).await,
         "menuSubscribe" => menu_subscribe(ctx, session, &request.params).await,
         "getMenuOtpCode" => get_menu_otp_code(ctx, &request.params).await,
         "syncMessages" => sync_messages(ctx, &request.params).await,
@@ -1090,8 +1090,37 @@ fn parse_request(frame: &[u8]) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
 /// `status`：守护进程版本 + 账户状态 + 落库消息数。
 ///
 /// ADR-0041 决策 6 的观测面以 additive `runtime` 对象附加：既有三个字段逐字不变。
-/// 平台拿不到的口径给 `null`（例如 Linux 没有 `phys_footprint`、未装配 store）。
-async fn status(ctx: &Context) -> HandlerResult {
+/// 默认 `include_runtime = true`（兼容 `maildctl` 与既有调用方）；显式传
+/// `{"include_runtime": false}` 时跳过 `store.storage_metrics()`（避免冷启动全扫
+/// `attachments` BLOB 列及重复计数）并省略 `runtime`。
+async fn status(ctx: &Context, params: &Value) -> HandlerResult {
+    let include_runtime = match params {
+        Value::Null => true,
+        Value::Object(object) => {
+            if object.keys().any(|key| key != "include_runtime") {
+                return Err(invalid_params("未知 status 参数"));
+            }
+            match object.get("include_runtime") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err(invalid_params("`include_runtime` 必须是布尔值")),
+            }
+        }
+        _ => return Err(invalid_params("status 参数必须是对象")),
+    };
+    if !include_runtime {
+        let message_count = match ctx.get::<Store>() {
+            Some(store) => tokio::task::spawn_blocking(move || store.count().unwrap_or(0))
+                .await
+                .unwrap_or(0),
+            None => 0,
+        };
+        return Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "accounts": account_states(ctx),
+            "message_count": message_count,
+        }));
+    }
     let (message_count, metrics) = match ctx.get::<Store>() {
         Some(store) => tokio::task::spawn_blocking(move || {
             (store.count().unwrap_or(0), Some(store.storage_metrics()))
@@ -8339,6 +8368,94 @@ mod tests {
         assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(r["message_count"], 0);
         assert_eq!(r["accounts"].as_array().unwrap().len(), 0);
+        assert!(r["runtime"].is_object());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn status_include_runtime_false_skips_storage_metrics_and_default_preserves_runtime() {
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        let mut msg = MailMessage {
+            account: "acc1".into(),
+            folder: "INBOX".into(),
+            uid: "1".into(),
+            sender: "alice@example.test".into(),
+            recipient: "me@example.test".into(),
+            subject: "with attachment".into(),
+            body: "hello".into(),
+            received_at: 100,
+            has_attachments: true,
+            attachments: vec![crate::events::MailAttachment {
+                part_index: 0,
+                filename: "report.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                content_id: String::new(),
+                inline: false,
+                size: 4096,
+                stored: true,
+                content: Some(vec![0xAB; 4096]),
+            }],
+            ..Default::default()
+        };
+        store.insert_message(&msg).unwrap();
+        msg.uid = "2".into();
+        msg.has_attachments = false;
+        msg.attachments.clear();
+        store.insert_message(&msg).unwrap();
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        // 1. `include_runtime: false` 不调用 `storage_metrics()`（零 `SCAN attachments`），省略 `runtime`。
+        let light_resp = dispatch(
+            &ctx,
+            &request("status", json!({ "include_runtime": false }), json!(10)),
+        )
+        .await;
+        let light = light_resp.result.expect("include_runtime=false 应成功");
+        assert_eq!(store.storage_metrics_call_count(), 0);
+        assert_eq!(light["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(light["message_count"], 2);
+        assert_eq!(light["accounts"].as_array().unwrap().len(), 0);
+        assert!(light.get("runtime").is_none());
+        let typed_light: maild_client::StatusResult =
+            serde_json::from_value(light).expect("反序列化为 StatusResult");
+        assert_eq!(typed_light.message_count, 2);
+        assert_eq!(typed_light.runtime, None);
+
+        // 2. 缺省 `{}`、`null`、`{"include_runtime": null}` 与 `{"include_runtime": true}` 保持完整 `runtime`。
+        for (idx, params) in [
+            json!({}),
+            Value::Null,
+            json!({ "include_runtime": null }),
+            json!({ "include_runtime": true }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = dispatch(&ctx, &request("status", params, json!(20 + idx))).await;
+            let full = resp.result.expect("默认/true status 应成功");
+            assert_eq!(full["message_count"], 2);
+            assert_eq!(full["runtime"]["stored_messages"], 2);
+            assert_eq!(full["runtime"]["stored_attachment_bytes"], 4096);
+            let typed_full: maild_client::StatusResult =
+                serde_json::from_value(full).expect("反序列化完整 StatusResult");
+            let runtime = typed_full.runtime.expect("runtime 必须存在");
+            assert_eq!(runtime.stored_messages, Some(2));
+            assert_eq!(runtime.stored_attachment_bytes, Some(4096));
+        }
+        assert_eq!(store.storage_metrics_call_count(), 4);
+
+        // 3. 非法参数返回 INVALID_PARAMS。
+        for bad in [
+            json!({ "include_runtime": "false" }),
+            json!({ "unknown_key": true }),
+            json!([]),
+        ] {
+            let err = dispatch(&ctx, &request("status", bad, json!(99)))
+                .await
+                .error
+                .expect("非法参数应报错");
+            assert_eq!(err.code, INVALID_PARAMS);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

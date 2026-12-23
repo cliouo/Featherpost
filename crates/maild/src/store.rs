@@ -6,6 +6,7 @@
 
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use cordis::{Context, Plugin, PluginError, Service};
@@ -115,48 +116,81 @@ const RO_READER_COUNT: usize = 2;
 const WRITER_CACHE_KIB: i64 = 512;
 const READER_CACHE_KIB: i64 = 256;
 
+struct ReadConn {
+    conn: Connection,
+    generation: u64,
+}
+
 /// 有界只读 WAL 连接池：与写连接的 `Mutex<Connection>` 解耦，使写入期间读不阻塞。
 struct ReadPool {
-    idle: Mutex<Vec<Connection>>,
+    path: std::path::PathBuf,
+    generation: AtomicU64,
+    idle: Mutex<Vec<ReadConn>>,
     available: Condvar,
 }
 
 impl ReadPool {
-    fn open(path: &std::path::Path) -> Result<Self, rusqlite::Error> {
+    fn open_one(path: &std::path::Path) -> Result<Connection, rusqlite::Error> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        migrations::apply_reader_pragmas(&conn, READER_CACHE_KIB)?;
+        assert!(conn.is_autocommit(), "RO WAL 连接打开后必须处于 autocommit");
+        Ok(conn)
+    }
+
+    fn open(path: &std::path::Path) -> Result<Self, rusqlite::Error> {
         let mut readers = Vec::with_capacity(RO_READER_COUNT);
         for _ in 0..RO_READER_COUNT {
-            let conn = Connection::open_with_flags(path, flags)?;
-            migrations::apply_reader_pragmas(&conn, READER_CACHE_KIB)?;
-            assert!(conn.is_autocommit(), "RO WAL 连接打开后必须处于 autocommit");
-            readers.push(conn);
+            readers.push(ReadConn {
+                conn: Self::open_one(path)?,
+                generation: 0,
+            });
         }
         Ok(Self {
+            path: path.to_path_buf(),
+            generation: AtomicU64::new(0),
             idle: Mutex::new(readers),
             available: Condvar::new(),
         })
     }
 
+    /// `PRAGMA optimize` 写入新版 `sqlite_stat1` 后递增代次：SQLite 不会自动向既有只读连接
+    /// 重载 `sqlite_stat1`，在下次借出时按代次懒重开即可同步最新统计且不阻塞在途读。
+    fn invalidate_stats(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn checkout(&self) -> ReadLease<'_> {
-        let mut guard = self.idle.lock().unwrap();
-        let conn = loop {
-            if let Some(conn) = guard.pop() {
-                break conn;
+        let mut entry = {
+            let mut guard = self.idle.lock().unwrap();
+            loop {
+                if let Some(entry) = guard.pop() {
+                    break entry;
+                }
+                guard = self.available.wait(guard).unwrap();
             }
-            guard = self.available.wait(guard).unwrap();
         };
+        let target_gen = self.generation.load(Ordering::Acquire);
+        if entry.generation != target_gen {
+            if let Ok(fresh) = Self::open_one(&self.path) {
+                entry = ReadConn {
+                    conn: fresh,
+                    generation: target_gen,
+                };
+            }
+        }
         ReadLease {
             pool: self,
-            conn: Some(conn),
+            entry: Some(entry),
         }
     }
 
     fn shrink_all(&self) {
         let guard = self.idle.lock().unwrap();
-        for conn in guard.iter() {
-            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        for entry in guard.iter() {
+            let _ = entry.conn.execute_batch("PRAGMA shrink_memory;");
             assert!(
-                conn.is_autocommit(),
+                entry.conn.is_autocommit(),
                 "RO WAL 连接在 shrink_memory 后必须保持 autocommit"
             );
         }
@@ -170,20 +204,20 @@ impl ReadPool {
 
 struct ReadLease<'a> {
     pool: &'a ReadPool,
-    conn: Option<Connection>,
+    entry: Option<ReadConn>,
 }
 
 impl Drop for ReadLease<'_> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
+        if let Some(entry) = self.entry.take() {
             if !std::thread::panicking() {
                 assert!(
-                    conn.is_autocommit(),
+                    entry.conn.is_autocommit(),
                     "RO WAL 连接归还池前必须处于 autocommit，严禁泄露读事务导致 WAL checkpoint 饥饿"
                 );
             }
             let mut guard = self.pool.idle.lock().unwrap();
-            guard.push(conn);
+            guard.push(entry);
             self.pool.available.notify_one();
         }
     }
@@ -196,9 +230,22 @@ impl Drop for ReadLease<'_> {
 pub struct Store {
     readers: Option<ReadPool>,
     conn: Mutex<Connection>,
-    uploads: Arc<Mutex<crate::uploads::Uploads>>,
+    uploads: Arc<Mutex<uploads::UploadRegistry>>,
+    search_backfill_wake: Arc<tokio::sync::Notify>,
+    startup_optimize_done: AtomicBool,
+    #[cfg(test)]
+    shrink_memory_calls: AtomicU64,
+    #[cfg(test)]
+    storage_metrics_calls: AtomicU64,
     _database_lock: Option<DatabaseLock>,
     pub db_path: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StartupOptimizeOutcome {
+    Ran,
+    AlreadyRan,
+    Busy,
 }
 
 impl Drop for Store {
@@ -1489,11 +1536,19 @@ impl Store {
             // 写连接 512 KiB + 2 个只读连接各 256 KiB = 严格 1,024 KiB 总缓存预算。
             migrations::apply_writer_pragmas(&conn, WRITER_CACHE_KIB);
         }
-        migrations::run_optimize(&conn, true);
-        conn.execute(
-            "UPDATE drafts SET send_state='unknown', version=version+1 WHERE send_state='sending'",
+        // ADR-0036：崩溃中断的 `sending` 草稿必须在返回前同步降级为 `unknown`，防止重复投递；
+        // 先走只读 `EXISTS` 快检，稳态（0 条 `sending`）零写事务、零 WAL 写。
+        let has_sending_drafts: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM drafts WHERE send_state = 'sending')",
             [],
+            |row| row.get(0),
         )?;
+        if has_sending_drafts {
+            conn.execute(
+                "UPDATE drafts SET send_state='unknown', version=version+1 WHERE send_state='sending'",
+                [],
+            )?;
+        }
         let readers = match database_lock.as_ref() {
             Some(lock) => Some(ReadPool::open(lock.database_path())?),
             None => None,
@@ -1501,10 +1556,74 @@ impl Store {
         Ok(Store {
             readers,
             conn: Mutex::new(conn),
-            uploads: Arc::new(Mutex::new(crate::uploads::Uploads::default())),
+            uploads: Arc::new(Mutex::new(uploads::UploadRegistry::default())),
+            search_backfill_wake: Arc::new(tokio::sync::Notify::new()),
+            startup_optimize_done: AtomicBool::new(false),
+            #[cfg(test)]
+            shrink_memory_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            storage_metrics_calls: AtomicU64::new(0),
             _database_lock: database_lock,
             db_path,
         })
+    }
+
+    /// 单飞执行启动期 `PRAGMA optimize(0x10002)`（默认由后台低优先级任务延后触发，不阻塞冷启动）。
+    /// 返回 `true` 表示本次实际执行，`false` 表示此前已执行。
+    pub fn run_startup_optimize(&self) -> bool {
+        if self.startup_optimize_done.load(Ordering::Acquire) {
+            return false;
+        }
+        let conn = self.conn.lock().unwrap();
+        if self
+            .startup_optimize_done
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let updated = migrations::run_optimize(&conn, true);
+        drop(conn);
+        if updated {
+            if let Some(readers) = &self.readers {
+                readers.invalidate_stats();
+            }
+        }
+        true
+    }
+
+    fn try_run_startup_optimize(&self) -> StartupOptimizeOutcome {
+        if self.startup_optimize_done.load(Ordering::Acquire) {
+            return StartupOptimizeOutcome::AlreadyRan;
+        }
+        let Ok(conn) = self.conn.try_lock() else {
+            return StartupOptimizeOutcome::Busy;
+        };
+        if self
+            .startup_optimize_done
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return StartupOptimizeOutcome::AlreadyRan;
+        }
+        let updated = migrations::run_optimize(&conn, true);
+        drop(conn);
+        if updated {
+            if let Some(readers) = &self.readers {
+                readers.invalidate_stats();
+            }
+        }
+        StartupOptimizeOutcome::Ran
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shrink_memory_call_count(&self) -> u64 {
+        self.shrink_memory_calls.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_metrics_call_count(&self) -> u64 {
+        self.storage_metrics_calls.load(Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -1523,7 +1642,7 @@ impl Store {
     ) -> rusqlite::Result<T> {
         if let Some(pool) = &self.readers {
             let lease = pool.checkout();
-            let conn = lease.conn.as_ref().expect("lease holds RO connection");
+            let conn = &lease.entry.as_ref().expect("lease holds RO connection").conn;
             let result = f(conn);
             assert!(
                 conn.is_autocommit(),
@@ -1545,11 +1664,13 @@ impl Store {
     ///
     /// 在大批写入（冷启动同步、检索索引回填）结束后调用。尽力而为，失败静默。
     pub fn shrink_memory(&self) {
+        #[cfg(test)]
+        self.shrink_memory_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(readers) = &self.readers {
             readers.shrink_all();
         }
         let conn = self.conn.lock().unwrap();
-        migrations::run_optimize(&conn, false);
+        let updated_stats = migrations::run_optimize(&conn, false);
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
         // 先做不阻塞读写的 PASSIVE checkpoint；若全部帧已落盘（busy == 0 && checkpointed == log > 0），
         // 再以零等待（busy_timeout = 0）尝试非阻塞 TRUNCATE：无活跃读者时立即截断 -wal 回收磁盘，
@@ -1576,10 +1697,18 @@ impl Store {
                 }
             }
         }
+        drop(conn);
+        if updated_stats {
+            if let Some(readers) = &self.readers {
+                readers.invalidate_stats();
+            }
+        }
     }
 
     /// 当前数据库的磁盘与内容占用快照。读失败的分量按 0 计（观测接口不该报错）。
     pub fn storage_metrics(&self) -> StoreMetrics {
+        #[cfg(test)]
+        self.storage_metrics_calls.fetch_add(1, Ordering::Relaxed);
         let file_len = |path: &str| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         self.with_read_conn(|conn| {
             let count = |sql: &str| -> u64 {
@@ -2675,18 +2804,46 @@ impl Store {
         self.with_read_conn(read_index_progress)
     }
 
+    /// 只读快检 `index_state.done`，不抢占写连接互斥锁，也不开启 `IMMEDIATE` 事务。
+    pub(crate) fn is_search_index_done(&self) -> Result<bool, rusqlite::Error> {
+        self.with_read_conn(|conn| Ok(read_index_state(conn)?.1))
+    }
+
     /// 推进一批索引回填（ADR-0029 决策 9）。
     ///
     /// **游标与索引写入在同一个事务里提交**，所以崩溃后从上次提交处续跑，不重复也不遗漏。
     /// 游标从 `MAX(id)` 向下走：最近的邮件最先可搜。
     pub fn backfill_search_index(&self, batch: usize) -> Result<IndexProgress, rusqlite::Error> {
+        self.backfill_search_index_counted(batch)
+            .map(|(progress, _)| progress)
+    }
+
+    fn backfill_search_index_counted(
+        &self,
+        batch: usize,
+    ) -> Result<(IndexProgress, usize), rusqlite::Error> {
+        if self.is_search_index_done()? {
+            return Ok((
+                IndexProgress {
+                    pending: 0,
+                    done: true,
+                },
+                0,
+            ));
+        }
         let batch = batch.max(1);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (cursor, done) = read_index_state(&tx)?;
         if done {
             tx.commit()?;
-            return Ok(IndexProgress { pending: 0, done: true });
+            return Ok((
+                IndexProgress {
+                    pending: 0,
+                    done: true,
+                },
+                0,
+            ));
         }
         let rows: Vec<(i64, MailMessage)> = {
             let mut stmt = tx.prepare_cached(
@@ -2715,6 +2872,7 @@ impl Store {
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
+        let indexed_count = rows.len();
         let mut lowest = cursor;
         for (row_id, message) in &rows {
             index_message(&tx, *row_id, message)?;
@@ -2722,7 +2880,7 @@ impl Store {
             lowest = *row_id;
         }
         // 取不满一批 = 下面已经没有行了，直接收尾；否则继续从这批最小 id 之下走。
-        let next_cursor = if rows.len() < batch { 0 } else { lowest - 1 };
+        let next_cursor = if indexed_count < batch { 0 } else { lowest - 1 };
         let finished = next_cursor <= 0;
         tx.execute(
             "UPDATE index_state SET cursor = ?1, done = ?2 WHERE name = 'search'",
@@ -2730,7 +2888,7 @@ impl Store {
         )?;
         let progress = read_index_progress(&tx)?;
         tx.commit()?;
-        Ok(progress)
+        Ok((progress, indexed_count))
     }
 
     /// 丢弃并重建整个检索索引与线程图。回填游标重置到 `MAX(id)`，由后台任务重新推进。
@@ -2747,7 +2905,9 @@ impl Store {
                FROM messages",
             [],
         )?;
-        tx.commit()
+        tx.commit()?;
+        self.search_backfill_wake.notify_one();
+        Ok(())
     }
 
     /// 最后落库的一条消息（插入序，非排序序；测试断言用）。
@@ -4196,6 +4356,7 @@ impl Plugin for StorePlugin {
         let cfg = ctx.get::<StoreConfig>().expect("inject 就绪");
         let store = Arc::new(Store::open(&cfg.db_path)?);
         ctx.provide::<Store>(Arc::clone(&store));
+        spawn_startup_optimize(ctx, &store);
         spawn_search_backfill(ctx, &store);
         uploads::spawn_cleanup(ctx, &store);
         let s = store;
@@ -4206,6 +4367,83 @@ impl Plugin for StorePlugin {
         });
         Ok(())
     }
+}
+
+/// 启动后后台低优先级执行 `PRAGMA optimize(0x10002)` 的初始退让与重试退避。
+const STARTUP_OPTIMIZE_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+const STARTUP_OPTIMIZE_RETRY_BACKOFF: [std::time::Duration; 4] = [
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
+const STARTUP_OPTIMIZE_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 在冷启动热路径之外单飞执行 `PRAGMA optimize(0x10002)`：
+/// - 仅持有 `Weak<Store>`，严禁跨 `.await` 持有 `Arc<Store>`（ADR-0026 决策 11）；
+/// - 遇写锁竞争时通过 `try_lock` 立即退让并异步指数退避，不抢占首屏/同步写路径；
+/// - 卸载时通过 `ctx.effect_async` 有界排干在途 `spawn_blocking`。
+fn spawn_startup_optimize(ctx: &Context, store: &Arc<Store>) {
+    spawn_startup_optimize_with_schedule(
+        ctx,
+        store,
+        STARTUP_OPTIMIZE_INITIAL_DELAY,
+        &STARTUP_OPTIMIZE_RETRY_BACKOFF,
+    );
+}
+
+fn spawn_startup_optimize_with_schedule(
+    ctx: &Context,
+    store: &Arc<Store>,
+    initial_delay: std::time::Duration,
+    retry_backoff: &'static [std::time::Duration],
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let weak = Arc::downgrade(store);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let task = handle.spawn(async move {
+        tokio::select! {
+            _ = tokio::time::sleep(initial_delay) => {}
+            _ = stop_rx.changed() => return,
+        }
+        for attempt in 0..=retry_backoff.len() {
+            if *stop_rx.borrow() {
+                return;
+            }
+            let Some(store) = weak.upgrade() else {
+                return;
+            };
+            let outcome =
+                tokio::task::spawn_blocking(move || store.try_run_startup_optimize()).await;
+            match outcome {
+                Ok(StartupOptimizeOutcome::Ran | StartupOptimizeOutcome::AlreadyRan) | Err(_) => {
+                    return;
+                }
+                Ok(StartupOptimizeOutcome::Busy) => {
+                    let Some(&backoff) = retry_backoff.get(attempt) else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = stop_rx.changed() => return,
+                    }
+                }
+            }
+        }
+    });
+    ctx.effect_async(async move {
+        let _ = stop_tx.send_replace(true);
+        let mut task = task;
+        if tokio::time::timeout(STARTUP_OPTIMIZE_STOP_TIMEOUT, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            eprintln!("[maild/store] 后台 PRAGMA optimize 未在期限内停止，已放弃等待");
+        }
+    });
 }
 
 /// 一批回填的条数与批间停顿。约 1000 封/秒——足够快到升级当天就搜得到，
@@ -4227,32 +4465,70 @@ const SEARCH_BACKFILL_STOP_TIMEOUT: std::time::Duration = std::time::Duration::f
 ///
 /// 没有 Tokio runtime 时（直接 `Store::open` 的单元测试）不启动，回填只在显式调用时推进。
 fn spawn_search_backfill(ctx: &Context, store: &Arc<Store>) {
+    spawn_search_backfill_with_params(ctx, store, SEARCH_BACKFILL_BATCH, SEARCH_BACKFILL_PAUSE);
+}
+
+fn spawn_search_backfill_with_params(
+    ctx: &Context,
+    store: &Arc<Store>,
+    batch: usize,
+    pause: std::time::Duration,
+) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
     let weak = Arc::downgrade(store);
+    let wake = Arc::clone(&store.search_backfill_wake);
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let task = handle.spawn(async move {
+        let mut total_indexed: usize = 0;
         loop {
             if *stop_rx.borrow() {
                 return;
             }
+            // 在 RO 读 `index_state.done` 前先注册通知，防止与运行时 `rebuild_search_index` 交错丢唤醒。
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let Some(store) = weak.upgrade() else {
                 return;
             };
-            let outcome =
-                tokio::task::spawn_blocking(move || store.backfill_search_index(SEARCH_BACKFILL_BATCH))
-                    .await;
-            match outcome {
-                Ok(Ok(progress)) if progress.done => {
-                    // 回填是启动后最大的一段写入：结束时收紧页缓存 / WAL，并把空闲堆页还给内核。
-                    if let Some(store) = weak.upgrade() {
-                        let _ = tokio::task::spawn_blocking(move || store.shrink_memory()).await;
-                    }
-                    crate::daemon::release_unused_memory();
-                    return;
+            let outcome = tokio::task::spawn_blocking(move || {
+                if store.is_search_index_done()? {
+                    return Ok((
+                        IndexProgress {
+                            pending: 0,
+                            done: true,
+                        },
+                        0usize,
+                    ));
                 }
-                Ok(Ok(_)) => {}
+                store.backfill_search_index_counted(batch)
+            })
+            .await;
+            match outcome {
+                Ok(Ok((progress, indexed))) => {
+                    total_indexed = total_indexed.saturating_add(indexed);
+                    if progress.done {
+                        if total_indexed > 0 {
+                            total_indexed = 0;
+                            // 仅在确实写入了索引行时收紧页缓存 / WAL 并归还空闲堆页，
+                            // 稳态 `done=1` 启动绝不破坏刚预热的只读页缓存或触发写事务。
+                            if let Some(store) = weak.upgrade() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || store.shrink_memory())
+                                        .await;
+                            }
+                            crate::daemon::release_unused_memory();
+                        }
+                        // 空闲期零轮询休眠，仅等待运行时 `rebuild_search_index` 唤醒或关闭信号。
+                        tokio::select! {
+                            _ = &mut notified => continue,
+                            _ = stop_rx.changed() => return,
+                        }
+                    }
+                }
                 Ok(Err(error)) => {
                     // 持续性的库错误重试也是同一个结果，停下并留下痕迹。
                     eprintln!("[maild/store] 检索索引回填失败: {error}");
@@ -4261,7 +4537,7 @@ fn spawn_search_backfill(ctx: &Context, store: &Arc<Store>) {
                 Err(_) => return,
             }
             tokio::select! {
-                _ = tokio::time::sleep(SEARCH_BACKFILL_PAUSE) => {}
+                _ = tokio::time::sleep(pause) => {}
                 _ = stop_rx.changed() => return,
             }
         }
@@ -5100,5 +5376,223 @@ mod tests {
                 .unwrap(),
             Some(1_700_000_555)
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_search_backfill_skips_shrink_and_write_tx_when_done_and_wakes_on_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("backfill-idle.sqlite3");
+        {
+            let seed = Store::open(db_path.to_str().unwrap()).unwrap();
+            seed.upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+                .unwrap();
+            for i in 1..=5usize {
+                seed.insert_message(&threaded_msg(
+                    "acc",
+                    "INBOX",
+                    &format!("u{i}"),
+                    &format!("bf-{i}@example.test"),
+                    "",
+                    "",
+                    100 + i as u64,
+                ))
+                .unwrap();
+            }
+            assert!(seed.search_index_status().unwrap().done);
+        }
+
+        // 用独立 RO 连接观测 `PRAGMA data_version`，确认后台回填在 `done=1` 时零写事务。
+        let observer = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        let dv_before: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        spawn_search_backfill_with_params(&ctx, &store, 2, std::time::Duration::from_millis(5));
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            store.shrink_memory_call_count(),
+            0,
+            "稳态 done=1 启动不得调用 shrink_memory()"
+        );
+        let dv_after_idle: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after_idle, dv_before,
+            "稳态 done=1 的 Store::open + spawn_search_backfill 不得产生写事务"
+        );
+
+        // 运行时触发 `rebuild_search_index()`：后台任务必须被唤醒，分 3 批（2+2+1）完成回填并恰好调用一次 shrink_memory()。
+        store.rebuild_search_index().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let status = store.search_index_status().unwrap();
+            if status.done && store.shrink_memory_call_count() >= 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rebuild_search_index 应唤醒后台回填并在完成后执行 shrink_memory"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(store.shrink_memory_call_count(), 1);
+        let (found, total) = store
+            .search_messages(&SearchQuery {
+                text: "body".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(found.len(), 5);
+
+        // 完成后重新休眠，不再重复 shrink_memory()。
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(store.shrink_memory_call_count(), 1);
+
+        // 跨批累计计数回归：删除低位 id 的前 3 条（仅留 id=4,5）并按 batch=2 重建，
+        // 第 1 批索引 2 行（next_cursor=3, done=false），末批查 `id <= 3` 索引 0 行并翻转为 done=1，
+        // 累计 `total_indexed == 2 > 0`，仍必须执行一次 `shrink_memory()`。
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM messages WHERE id <= 3", [])
+                .unwrap();
+        }
+        store.rebuild_search_index().unwrap();
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while store.shrink_memory_call_count() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline2,
+                "末批索引 0 行但前批已索引行时仍应触发 shrink_memory()"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(store.search_index_status().unwrap().done);
+        assert_eq!(store.shrink_memory_call_count(), 2);
+
+        ctx.dispose().await;
+        assert_eq!(Arc::strong_count(&store), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn store_open_defers_optimize_avoids_clean_write_tx_and_recovers_sending_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("open-optimize.sqlite3");
+        {
+            let seed = Store::open(db_path.to_str().unwrap()).unwrap();
+            seed.upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+                .unwrap();
+            for i in 1..=20usize {
+                seed.insert_message(&threaded_msg(
+                    "acc",
+                    "INBOX",
+                    &format!("m{i}"),
+                    &format!("opt-{i}@example.test"),
+                    "",
+                    "",
+                    1_700_000_000 + i as u64,
+                ))
+                .unwrap();
+            }
+        }
+
+        let observer = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        let has_stat1 = |conn: &Connection| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(
+            !has_stat1(&observer),
+            "Store::open 阶段尚未跑 optimize，sqlite_stat1 不应存在"
+        );
+        let dv_before: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+
+        // 1. 稳态重开（0 条 sending 草稿）：不跑同步 optimize，且零写事务。
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        assert!(!has_stat1(&observer));
+        let dv_after_clean_open: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after_clean_open, dv_before,
+            "0 条 sending 草稿的稳态 Store::open 不得产生写事务"
+        );
+
+        // 2. 后台单飞 optimize：写锁被占用时优雅退避，释放后填充 sqlite_stat1，且再次调用单飞跳过。
+        let ctx = Context::new();
+        static TEST_BACKOFF: [std::time::Duration; 4] = [
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+        ];
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_store = Arc::clone(&store);
+        let holder = std::thread::spawn(move || {
+            let _busy_guard = holder_store.conn.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        spawn_startup_optimize_with_schedule(
+            &ctx,
+            &store,
+            std::time::Duration::from_millis(5),
+            &TEST_BACKOFF,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!has_stat1(&observer), "写锁被占用时应退让而不阻塞");
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !has_stat1(&observer) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "写锁释放后后台 PRAGMA optimize(0x10002) 应填充 sqlite_stat1"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !store.run_startup_optimize(),
+            "单飞保护：后台执行过后不应重复执行"
+        );
+        ctx.dispose().await;
+        assert_eq!(Arc::strong_count(&store), 1);
+
+        // 3. ADR-0036：存在 `send_state='sending'` 草稿时，Store::open 必须同步降级为 `unknown` 并递增 version。
+        assert!(matches!(
+            store
+                .create_draft("sending-1", "acc", &DraftPatch::default(), 100)
+                .unwrap(),
+            DraftWrite::Saved(_)
+        ));
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE drafts SET send_state = 'sending' WHERE id = 'sending-1'",
+                [],
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let reopened = Store::open(db_path.to_str().unwrap()).unwrap();
+        let recovered = reopened.get_draft("sending-1").unwrap().unwrap();
+        assert_eq!(recovered.send_state, "unknown");
+        assert_eq!(recovered.version, 2);
     }
 }
