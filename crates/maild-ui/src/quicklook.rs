@@ -452,7 +452,7 @@ fn preview_failed(detail: impl std::fmt::Display) -> UiError {
 /// 校验块 0 元数据后按块流式解码写入随机 `0o700` 子目录中的 `O_CREAT | O_EXCL | O_NOFOLLOW` 文件。
 ///
 /// - 体积超限或不在双白名单内：在块 0 立即拒绝，**绝不创建任何临时目录或文件**。
-/// - 写完后 `flush` + `sync_all`，施加 `com.apple.quarantine`（macOS）并设只读权限 `0o400`（Unix）。
+/// - 写完后 `flush` 落入页缓存并关闭句柄（临时预览文件随面板关闭/切信即删，省略昂贵的 `sync_all` / APFS `F_FULLFSYNC`），施加 `com.apple.quarantine`（macOS）并设只读权限 `0o400`（Unix）。
 /// - 中途取消或任意 I/O / 协议错误：立即删除随机子目录，不留孤儿文件。
 pub async fn stream_chunks_to_preview_file<F, Fut, C>(
     store: &QuickLookStore,
@@ -599,12 +599,12 @@ where
         return Ok(StreamOutcome::Cancelled);
     }
 
-    // 4. 刷盘、fsync、写入 `com.apple.quarantine`（macOS）并设为只读 `0o400`（Unix）。
+    // 4. 刷出缓冲、关闭句柄（临时预览文件可随时从 daemon 重建且随会话清理，不做 APFS `F_FULLFSYNC`）、
+    //    写入 `com.apple.quarantine`（macOS）并设为只读 `0o400`（Unix）。
     let finalize_path = file_path.clone();
     let finalize_result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         writer.flush()?;
         let file = writer.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
         drop(file);
         #[cfg(target_os = "macos")]
         apply_macos_quarantine(&finalize_path)?;

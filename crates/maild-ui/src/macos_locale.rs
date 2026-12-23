@@ -7,12 +7,9 @@ use maild_l10n::Locale;
 use tauri::menu::{Menu, MenuItemKind};
 use tauri::{AppHandle, Runtime};
 
-/// 启动时的菜单：还没拿到偏好，与 webview 一样先用基础语言（今天的行为）。
-pub(super) fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
-    menu_for(app, Locale::default())
-}
-
-fn menu_for<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Result<Menu<R>> {
+/// 按指定语言构建原生菜单：启动时按 `initial_startup_effective` 直接构建，避免英文用户
+/// 先建中文菜单再在主线程整份重建。
+pub(super) fn menu_for<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Result<Menu<R>> {
     // Keep Tauri's IDs, native selectors, accelerators, Window/Help roles and About metadata.
     // Only the visible labels change; in particular, Quit still follows the normal save guard.
     let menu = Menu::default(app)?;

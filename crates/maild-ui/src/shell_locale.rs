@@ -75,6 +75,9 @@ pub struct ShellLocale {
 struct Inner {
     /// 最近一次转发给 webview 的列表；启动时 `None`，与 webview、原生菜单的基础语言一致。
     effective: Option<Vec<String>>,
+    /// 原生菜单当前已构建的语言；启动时按 `initial_startup_effective` 同步初始化，避免英文用户
+    /// 先建中文菜单再在主线程整份重建。
+    menu_locale: maild_l10n::Locale,
     /// 最近一次得知的模式。取偏好偶尔失败（超时、断线）时沿用它，不在两种列表之间来回跳。
     mode: Option<String>,
     /// 最近一次已向 daemon 拉取过完整偏好的 `daemon` 列表，避免相同列表重复发 `getLocalePreference`。
@@ -90,6 +93,16 @@ pub(crate) struct Change {
 }
 
 impl ShellLocale {
+    /// 按启动时已知的原生菜单语言创建壳语言状态；后续仅在协商结果真正变化时才重建菜单。
+    pub fn with_initial_menu_locale(menu_locale: maild_l10n::Locale) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                menu_locale,
+                ..Inner::default()
+            }),
+        }
+    }
+
     /// `ui_locale` 的结果：webview 启动时取一次，之后跟 [`LOCALE_EVENT`]。不发请求。
     pub fn current(&self) -> UiLocale {
         UiLocale {
@@ -99,7 +112,8 @@ impl ShellLocale {
 
     /// 供主窗口 `initialization_script` 同步注入的初始语言列表，消除首帧前 300ms 白屏等待：
     /// 优先用已结算的壳列表，其次用 actor 快照里已到达的 daemon 列表，再次在 macOS 上读取本进程
-    /// 首选语言（已含上次运行 M1 镜像的 `AppleLanguages` 或系统按 app 设置）。
+    /// 首选语言（已含上次运行 M1 镜像的 `AppleLanguages` 或系统按 app 设置），其他平台按 POSIX
+    /// 环境回落；daemon 上线后 `maild://locale` 仍会立即覆盖（ADR-0048）。
     pub fn initial_startup_effective(&self, daemon: Option<Vec<String>>) -> Option<Vec<String>> {
         if let Some(effective) = self.lock().effective.clone() {
             return Some(effective);
@@ -107,17 +121,17 @@ impl ShellLocale {
         if let Some(daemon) = daemon {
             return Some(daemon);
         }
-        if READS_OWN_LANGUAGES {
-            let own: Vec<String> = process_languages()
-                .into_iter()
-                .filter(|tag| !tag.is_empty())
-                .take(MAX_LANGUAGES)
-                .collect();
-            if !own.is_empty() {
-                return Some(own);
-            }
-        }
-        None
+        let fallback = if READS_OWN_LANGUAGES {
+            process_languages()
+        } else {
+            startup_system_fallback_languages()
+        };
+        let bounded: Vec<String> = fallback
+            .into_iter()
+            .filter(|tag| !tag.is_empty())
+            .take(MAX_LANGUAGES)
+            .collect();
+        (!bounded.is_empty()).then_some(bounded)
     }
 
     fn mode(&self) -> Option<String> {
@@ -142,14 +156,15 @@ impl ShellLocale {
         if inner.effective == effective {
             return None;
         }
-        let before = maild_l10n::negotiate(inner.effective.as_deref().unwrap_or_default());
         let after = maild_l10n::negotiate(effective.as_deref().unwrap_or_default());
+        let menu = (inner.menu_locale != after).then_some(after);
         inner.effective = effective;
+        inner.menu_locale = after;
         Some(Change {
             locale: UiLocale {
                 effective: inner.effective.clone(),
             },
-            menu: (before != after).then_some(after),
+            menu,
         })
     }
 
@@ -201,13 +216,80 @@ fn publish(app: &AppHandle, shell: &ShellLocale, effective: Option<Vec<String>>)
     }
 }
 
+/// 非 macOS 平台启动首帧前的系统语言回落：仅用于尚未收到 daemon 偏好前的初始渲染，
+/// 绝不影响上线后 daemon `locale_preference.toml` / `maild://locale` 的权威覆盖（ADR-0048）。
+fn startup_system_fallback_languages() -> Vec<String> {
+    parse_posix_locale_env(
+        std::env::var("LANGUAGE").ok().as_deref(),
+        std::env::var("LC_ALL").ok().as_deref(),
+        std::env::var("LC_MESSAGES").ok().as_deref(),
+        std::env::var("LANG").ok().as_deref(),
+    )
+}
+
+fn parse_posix_locale_env(
+    language: Option<&str>,
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(list) = language {
+        for entry in list.split(':') {
+            if let Some(tag) = normalize_posix_locale_tag(entry) {
+                if !out.contains(&tag) {
+                    out.push(tag);
+                }
+            }
+        }
+    }
+    for candidate in [lc_all, lc_messages, lang].into_iter().flatten() {
+        if let Some(tag) = normalize_posix_locale_tag(candidate) {
+            if !out.contains(&tag) {
+                out.push(tag);
+            }
+        }
+    }
+    out.truncate(MAX_LANGUAGES);
+    out
+}
+
+fn normalize_posix_locale_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_modifier = trimmed.split('@').next().unwrap_or("");
+    let base = without_modifier.split('.').next().unwrap_or("").trim();
+    if base.is_empty()
+        || base.eq_ignore_ascii_case("C")
+        || base.eq_ignore_ascii_case("POSIX")
+    {
+        return None;
+    }
+    Some(base.replace('_', "-"))
+}
+
 /// 生成注入主窗口的同步初始语言脚本（严格经 `serde_json` 编码，无注入面）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn startup_locale_init_script(effective: Option<&[String]>) -> String {
+    startup_init_script(effective, false)
+}
+
+/// 生成主窗口同步初始化脚本：始终注入初始语言；仅当 `FEATHERPOST_TRACE_FILE` 开启时追加
+/// `__FEATHERPOST_TRACE_ENABLED__` 标志（关闭时零额外 JS 开销）。
+pub(crate) fn startup_init_script(effective: Option<&[String]>, trace_enabled: bool) -> String {
     let payload = UiLocale {
         effective: effective.map(|list| list.iter().take(MAX_LANGUAGES).cloned().collect()),
     };
     let json = serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"effective":null}"#.into());
-    format!("window.__FEATHERPOST_INITIAL_LOCALE__ = {json};")
+    if trace_enabled {
+        format!(
+            "window.__FEATHERPOST_INITIAL_LOCALE__ = {json};window.__FEATHERPOST_TRACE_ENABLED__ = true;"
+        )
+    } else {
+        format!("window.__FEATHERPOST_INITIAL_LOCALE__ = {json};")
+    }
 }
 
 /// 状态泵看到 daemon 的 `effective` 变了（含启动后首次取到）：推送只带 `effective`，所以经桥再取
@@ -446,5 +528,40 @@ mod tests {
             none_script,
             r#"window.__FEATHERPOST_INITIAL_LOCALE__ = {"effective":null};"#
         );
+
+        let traced = startup_init_script(Some(&["en".into()]), true);
+        assert_eq!(
+            traced,
+            r#"window.__FEATHERPOST_INITIAL_LOCALE__ = {"effective":["en"]};window.__FEATHERPOST_TRACE_ENABLED__ = true;"#
+        );
+    }
+
+    #[test]
+    fn initial_menu_locale_skips_redundant_rebuild_when_daemon_matches_and_rebuilds_on_mismatch() {
+        let shell = ShellLocale::with_initial_menu_locale(Locale::En);
+
+        // Daemon confirms English -> webview still receives locale event, but native menu does NOT rebuild!
+        let matching = shell.publish(Some(strings(&["en-US"]))).expect("publish");
+        assert_eq!(matching.locale.effective, Some(strings(&["en-US"])));
+        assert_eq!(matching.menu, None);
+
+        // Daemon later switches to Chinese -> native menu rebuilds cleanly to ZhHans!
+        let switched = shell
+            .publish(Some(strings(&["zh-Hans-CN"])))
+            .expect("publish");
+        assert_eq!(switched.menu, Some(Locale::ZhHans));
+    }
+
+    #[test]
+    fn posix_locale_fallback_parses_standard_vars_and_skips_c_posix() {
+        assert_eq!(
+            parse_posix_locale_env(Some("en_US:zh_CN.UTF-8"), None, None, Some("C.UTF-8")),
+            strings(&["en-US", "zh-CN"])
+        );
+        assert_eq!(
+            parse_posix_locale_env(None, Some("POSIX"), Some("en_GB.UTF-8@euro"), Some("zh_CN")),
+            strings(&["en-GB", "zh-CN"])
+        );
+        assert!(parse_posix_locale_env(None, Some("C"), None, Some("POSIX")).is_empty());
     }
 }

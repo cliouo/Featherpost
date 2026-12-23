@@ -28,6 +28,17 @@ pub fn claim(custom_connection: bool) -> InstanceClaim {
     let Ok(paths) = maild_paths::AppPaths::discover() else {
         return InstanceClaim::Owner(None);
     };
+    claim_with_paths(custom_connection, &paths)
+}
+
+/// 同 [`claim`]，复用调用方已发现的 [`maild_paths::AppPaths`]，避免启动时重复扫描路径。
+pub fn claim_with_paths(
+    custom_connection: bool,
+    paths: &maild_paths::AppPaths,
+) -> InstanceClaim {
+    if custom_connection || maild_client::NativeAppLayout::has_custom_connection() {
+        return InstanceClaim::Owner(None);
+    }
     // Both legacy UI and Studio use the unified platform runtime `.main-ui.lock` (ADR-0044)
     // so launcher minimized-window wake, `--repair` Accessory policy, menu-bar offline cleanup,
     // and duplicate standalone-bundle launches all converge on the single main window.

@@ -98,6 +98,7 @@
     "allow-ui-get-inbox-rules",
     "allow-ui-set-inbox-rules",
     "allow-ui-preview-inbox-rule-backfill",
-    "allow-ui-apply-inbox-rule-backfill"
+    "allow-ui-apply-inbox-rule-backfill",
+    "allow-ui-trace-milestone"
   ]
 }

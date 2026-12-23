@@ -65,6 +65,7 @@ import {
   isImeEvent,
   isShortcutBlockedTarget,
 } from "./shortcuts";
+import { isTraceEnabled, traceMilestone } from "./bridge/trace";
 
 export { isShortcutBlockedTarget } from "./shortcuts";
 
@@ -222,6 +223,16 @@ export const Workspace = memo(function Workspace({
       day,
     ],
   );
+
+  const hasRenderedRows = layout.items.length > 0;
+  useEffect(() => {
+    if (!hasRenderedRows || !isTraceEnabled()) return;
+    if (typeof requestAnimationFrame === "function") {
+      const id = requestAnimationFrame(() => traceMilestone("first_inbox_row"));
+      return () => cancelAnimationFrame(id);
+    }
+    traceMilestone("first_inbox_row");
+  }, [hasRenderedRows]);
 
   const prevGeometryRef = useRef({
     scopeKey,

@@ -562,6 +562,30 @@ describe("Phase 1'B Studio Performance & Resilience Regressions", () => {
     expect(indexHtml).toBeDefined();
     expect(indexHtml).not.toMatch(/https?:\/\//);
 
+    // Inline static 3-pane skeleton & CSP compliance: zero inline <script> or on*= handlers,
+    // light/dark color-scheme + dark media query, and external stylesheet relocated into <body>
+    // after #root so skeleton FCP is never render-blocked.
+    const headMatch = indexHtml!.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
+    const bodyMatch = indexHtml!.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+    expect(headMatch).not.toBeNull();
+    expect(bodyMatch).not.toBeNull();
+    const headHtml = headMatch![1]!;
+    const bodyHtml = bodyMatch![1]!;
+
+    expect(headHtml).toContain('name="color-scheme" content="light dark"');
+    expect(headHtml).toContain("color-scheme: light dark");
+    expect(headHtml).toContain("@media (prefers-color-scheme: dark)");
+    expect(headHtml).not.toMatch(/<link\b[^>]*rel=["']stylesheet["']/i);
+    expect(indexHtml).not.toMatch(/<script\b(?![^>]*\bsrc=)[^>]*>/i);
+    expect(indexHtml).not.toMatch(/\son[a-z]+\s*=/i);
+
+    const skeletonStartIdx = bodyHtml.indexOf('<div class="fp-boot"');
+    const skeletonTailIdx = bodyHtml.indexOf('<div class="fp-boot-read"></div>');
+    const sheetIdx = bodyHtml.search(/<link\b[^>]*rel=["']stylesheet["']/i);
+    expect(skeletonStartIdx).toBeGreaterThan(-1);
+    expect(skeletonTailIdx).toBeGreaterThan(skeletonStartIdx);
+    expect(sheetIdx).toBeGreaterThan(skeletonTailIdx);
+
     const files = Object.keys(assetModules).map((p) => p.split("/").pop() ?? p);
     for (const prefix of [
       "Accounts-",

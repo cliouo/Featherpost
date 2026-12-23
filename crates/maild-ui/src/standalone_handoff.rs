@@ -237,21 +237,25 @@ pub(crate) fn check_and_arm_cooldown(
         Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
         Err(_) => return Err("防重入守卫锁不可用"),
     }
-    let mut raw = String::new();
-    let _ = file.rewind();
-    let _ = std::io::Read::by_ref(&mut file)
-        .take(64)
-        .read_to_string(&mut raw);
-    if let Ok(last_ms) = raw.trim().parse::<u128>() {
-        if now_ms >= last_ms && now_ms - last_ms < cooldown.as_millis() {
-            return Ok(false);
+    let result = (|| {
+        let mut raw = String::new();
+        let _ = file.rewind();
+        let _ = std::io::Read::by_ref(&mut file)
+            .take(64)
+            .read_to_string(&mut raw);
+        if let Ok(last_ms) = raw.trim().parse::<u128>() {
+            if now_ms >= last_ms && now_ms - last_ms < cooldown.as_millis() {
+                return Ok(false);
+            }
         }
-    }
-    file.set_len(0).map_err(|_| "防重入守卫不可写")?;
-    file.rewind().map_err(|_| "防重入守卫不可写")?;
-    write!(file, "{now_ms}").map_err(|_| "防重入守卫不可写")?;
-    file.flush().map_err(|_| "防重入守卫不可写")?;
-    Ok(true)
+        file.set_len(0).map_err(|_| "防重入守卫不可写")?;
+        file.rewind().map_err(|_| "防重入守卫不可写")?;
+        write!(file, "{now_ms}").map_err(|_| "防重入守卫不可写")?;
+        file.flush().map_err(|_| "防重入守卫不可写")?;
+        Ok(true)
+    })();
+    let _ = file.unlock();
+    result
 }
 
 #[cfg(target_os = "macos")]
@@ -282,7 +286,6 @@ struct HandoffContext<'a> {
     system_home: bool,
     in_place_layout: bool,
     current_exe: Option<&'a Path>,
-    socket_online: bool,
     configured_default: Option<&'a str>,
     self_frontend_id: &'a str,
     env_guard_set: bool,
@@ -293,6 +296,7 @@ struct HandoffContext<'a> {
 #[cfg(any(target_os = "macos", all(unix, test)))]
 fn run_handoff_decision(
     ctx: &HandoffContext<'_>,
+    is_socket_online: impl FnOnce() -> bool,
     lookup_host: impl FnOnce() -> Option<PathBuf>,
     open_host: impl FnOnce(&Path) -> Result<(), &'static str>,
 ) -> bool {
@@ -300,7 +304,6 @@ fn run_handoff_decision(
         || ctx.has_env_override
         || !ctx.system_home
         || ctx.in_place_layout
-        || ctx.socket_online
         || ctx.env_guard_set
     {
         return false;
@@ -312,6 +315,11 @@ fn run_handoff_decision(
         return false;
     }
     if !should_handoff_for_default(ctx.configured_default, ctx.self_frontend_id) {
+        return false;
+    }
+    // Probe the daemon socket ONLY for genuine standalone `.app` bundle launches so normal
+    // in-place and dev launches never open a throwaway UDS connection on startup.
+    if is_socket_online() {
         return false;
     }
     let Some(host_app) = lookup_host() else {
@@ -353,40 +361,94 @@ pub fn maybe_handoff_to_host_app(
     custom_connection: bool,
     endpoint: &maild_client::Endpoint,
 ) -> bool {
+    maybe_handoff_to_host_app_inner(custom_connection, endpoint, None)
+}
+
+/// Same as [`maybe_handoff_to_host_app`], reusing caller-discovered [`maild_paths::AppPaths`].
+#[cfg(target_os = "macos")]
+pub fn maybe_handoff_to_host_app_with_paths(
+    custom_connection: bool,
+    endpoint: &maild_client::Endpoint,
+    paths: &maild_paths::AppPaths,
+) -> bool {
+    maybe_handoff_to_host_app_inner(custom_connection, endpoint, Some(paths))
+}
+
+#[cfg(target_os = "macos")]
+fn maybe_handoff_to_host_app_inner(
+    custom_connection: bool,
+    endpoint: &maild_client::Endpoint,
+    shared_paths: Option<&maild_paths::AppPaths>,
+) -> bool {
     let maild_client::Endpoint::Unix { path: socket_path } = endpoint else {
         return false;
     };
+    let has_env_override = maild_client::NativeAppLayout::has_custom_connection();
+    let system_home = maild_client::system_home();
+    let env_guard_set = std::env::var_os(handoff_guard_env()).is_some_and(|v| !v.is_empty());
+    if custom_connection || has_env_override || !system_home || env_guard_set {
+        return false;
+    }
     let in_place_layout = match maild_client::NativeAppLayout::discover() {
         Ok(Some(_)) => true,
         Ok(None) => false,
         Err(_) => return false,
     };
-    let current_exe = std::env::current_exe().ok();
-    let Ok(paths) = maild_paths::AppPaths::discover() else {
+    if in_place_layout {
+        return false;
+    }
+    let Some(current_exe) = std::env::current_exe().ok() else {
         return false;
     };
-    let configured_default = maild_client::configured_default_frontend(&paths);
-    let guard_dir = pick_guard_dir(&paths);
+    if !is_standalone_app_bundle(&current_exe) {
+        return false;
+    }
+    let owned_paths;
+    let paths = match shared_paths {
+        Some(paths) => paths,
+        None => {
+            let Ok(discovered) = maild_paths::AppPaths::discover() else {
+                return false;
+            };
+            owned_paths = discovered;
+            &owned_paths
+        }
+    };
+    let configured_default = maild_client::configured_default_frontend(paths);
+    let guard_dir = pick_guard_dir(paths);
     let ctx = HandoffContext {
         custom_connection,
-        has_env_override: maild_client::NativeAppLayout::has_custom_connection(),
-        system_home: maild_client::system_home(),
+        has_env_override,
+        system_home,
         in_place_layout,
-        current_exe: current_exe.as_deref(),
-        socket_online: is_unix_socket_online(socket_path),
+        current_exe: Some(&current_exe),
         configured_default: configured_default.as_deref(),
         self_frontend_id: crate::FRONTEND_ID,
-        env_guard_set: std::env::var_os(handoff_guard_env()).is_some_and(|v| !v.is_empty()),
+        env_guard_set,
         guard_dir: guard_dir.as_deref(),
         now_ms: now_millis(),
     };
-    run_handoff_decision(&ctx, macos::lookup_host_app_bundle, macos::open_host_app)
+    run_handoff_decision(
+        &ctx,
+        || is_unix_socket_online(socket_path),
+        macos::lookup_host_app_bundle,
+        macos::open_host_app,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn maybe_handoff_to_host_app(
     _custom_connection: bool,
     _endpoint: &maild_client::Endpoint,
+) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn maybe_handoff_to_host_app_with_paths(
+    _custom_connection: bool,
+    _endpoint: &maild_client::Endpoint,
+    _paths: &maild_paths::AppPaths,
 ) -> bool {
     false
 }
@@ -664,7 +726,6 @@ mod tests {
             system_home: true,
             in_place_layout: false,
             current_exe: Some(&standalone_exe),
-            socket_online: false,
             configured_default: Some(maild_brand::BUNDLED_FRONTEND_ID),
             self_frontend_id: maild_brand::BUNDLED_FRONTEND_ID,
             env_guard_set: false,
@@ -672,36 +733,72 @@ mod tests {
             now_ms: 5_000_000,
         };
 
-        // Online socket -> no handoff.
-        let mut ctx = base_ctx();
-        ctx.socket_online = true;
-        assert!(!run_handoff_decision(&ctx, || panic!("should not lookup"), |_| Ok(())));
+        // Online socket -> no handoff (only probed when standalone & eligible).
+        let ctx = base_ctx();
+        assert!(!run_handoff_decision(
+            &ctx,
+            || true,
+            || panic!("should not lookup"),
+            |_| Ok(())
+        ));
 
-        // In-place layout -> no handoff.
+        // In-place layout -> must NOT even probe the UDS socket!
         let mut ctx = base_ctx();
         ctx.in_place_layout = true;
-        assert!(!run_handoff_decision(&ctx, || panic!("should not lookup"), |_| Ok(())));
+        assert!(!run_handoff_decision(
+            &ctx,
+            || panic!("in-place launch must not open throwaway UDS connection"),
+            || panic!("should not lookup"),
+            |_| Ok(())
+        ));
 
-        // Custom connection -> no handoff.
+        // Non-standalone dev binary -> must NOT probe the UDS socket!
+        let dev_exe = root.path().join("target/release/featherpost-studio");
+        let mut ctx = base_ctx();
+        ctx.current_exe = Some(&dev_exe);
+        assert!(!run_handoff_decision(
+            &ctx,
+            || panic!("non-standalone launch must not open throwaway UDS connection"),
+            || panic!("should not lookup"),
+            |_| Ok(())
+        ));
+
+        // Custom connection -> must NOT probe the UDS socket!
         let mut ctx = base_ctx();
         ctx.custom_connection = true;
-        assert!(!run_handoff_decision(&ctx, || panic!("should not lookup"), |_| Ok(())));
+        assert!(!run_handoff_decision(
+            &ctx,
+            || panic!("custom connection must not open throwaway UDS connection"),
+            || panic!("should not lookup"),
+            |_| Ok(())
+        ));
 
-        // Different default frontend -> no handoff.
+        // Different default frontend -> must NOT probe the UDS socket!
         let mut ctx = base_ctx();
         ctx.configured_default = Some("org.example.other");
-        assert!(!run_handoff_decision(&ctx, || panic!("should not lookup"), |_| Ok(())));
+        assert!(!run_handoff_decision(
+            &ctx,
+            || panic!("non-default frontend must not open throwaway UDS connection"),
+            || panic!("should not lookup"),
+            |_| Ok(())
+        ));
 
-        // Env guard set -> no handoff.
+        // Env guard set -> must NOT probe the UDS socket!
         let mut ctx = base_ctx();
         ctx.env_guard_set = true;
-        assert!(!run_handoff_decision(&ctx, || panic!("should not lookup"), |_| Ok(())));
+        assert!(!run_handoff_decision(
+            &ctx,
+            || panic!("guarded launch must not open throwaway UDS connection"),
+            || panic!("should not lookup"),
+            |_| Ok(())
+        ));
 
         // Valid standalone offline launch -> opens host app and arms cooldown.
         let opened = std::cell::RefCell::new(Vec::new());
         let ctx = base_ctx();
         assert!(run_handoff_decision(
             &ctx,
+            || false,
             || Some(host.clone()),
             |path| {
                 opened.borrow_mut().push(path.to_path_buf());
@@ -715,6 +812,7 @@ mod tests {
         retry.now_ms = 5_001_000;
         assert!(!run_handoff_decision(
             &retry,
+            || false,
             || Some(host.clone()),
             |_| panic!("cooldown must block re-entry")
         ));
@@ -725,6 +823,7 @@ mod tests {
         after.now_ms = 5_020_000;
         assert!(!run_handoff_decision(
             &after,
+            || false,
             || Some(host.clone()),
             |_| Err("workspace failed")
         ));

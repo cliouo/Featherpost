@@ -27,6 +27,7 @@ pub mod settings;
 pub mod settings_packages;
 mod shell_locale;
 pub mod standalone_handoff;
+pub mod trace;
 pub mod translation;
 
 /// Packaging contract (ADR-0039): only the `embedded` form serves its assets from the binary.
@@ -114,13 +115,18 @@ pub fn run_with_launch_options(
     launch: LaunchOptions,
 ) -> Result<(), tauri::Error> {
     let documents = Arc::new(DocumentStore::new());
-    let remote_images = Arc::new(remote_image::RemoteImageFetcher::new());
-    let translation = Arc::new(
-        TranslationManager::new(launch.translation_paths, bridge.clone())
-            .map_err(|err| tauri::Error::Io(std::io::Error::other(err.to_string())))?,
-    );
+    let remote_images = Arc::new(remote_image::RemoteImageFetcher::new_lazy());
+    let translation = Arc::new(TranslationManager::new_lazy(
+        launch.translation_paths,
+        bridge.clone(),
+    ));
     let quicklook = Arc::new(quicklook::QuickLookStore::new());
     let base = ProtocolBase::for_platform();
+    let initial_effective = shell_locale::ShellLocale::default()
+        .initial_startup_effective(bridge.locale().effective);
+    let initial_menu_locale =
+        maild_l10n::negotiate(initial_effective.as_deref().unwrap_or_default());
+    let locale = shell_locale::ShellLocale::with_initial_menu_locale(initial_menu_locale);
     let for_setup = bridge.clone();
     let for_proxy = bridge.clone();
     let for_focus = bridge.clone();
@@ -133,7 +139,7 @@ pub fn run_with_launch_options(
     let base_for_window = base.clone();
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(macos_locale::menu);
+    let builder = builder.menu(move |app| macos_locale::menu_for(app, initial_menu_locale));
     // P1-15：使用 Tauri 2.11.5 原生 `Builder::on_web_content_process_terminate` 处理
     // WKWebView WebContent 进程异常终止（仅 macOS/iOS WKWebView 支持），不触碰 wry 0.55.1 的 `WryNavigationDelegate`。
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -155,7 +161,7 @@ pub fn run_with_launch_options(
             close_pending: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             crash_recovery: WebContentCrashRecovery::new(),
-            locale: shell_locale::ShellLocale::default(),
+            locale,
             custom_connection: launch.custom_connection,
         })
         // ADR-0033 决策 4：文档与 part 只经令牌可达。处理器在 tokio 上异步跑——part 要经认证连接
@@ -295,6 +301,7 @@ pub fn run_with_launch_options(
             commands::ui_set_inbox_rules,
             commands::ui_preview_inbox_rule_backfill,
             commands::ui_apply_inbox_rule_backfill,
+            commands::ui_trace_milestone,
         ])
         .setup(move |app| {
             // ADR-0045：`LSUIElement` 包以 `Accessory` 起步；窗口可见期间是 `Regular`
@@ -778,8 +785,29 @@ pub(crate) fn retire_and_exit(app: tauri::AppHandle) {
     });
 }
 
+/// 与 Studio `--studio-canvas` token 严格一致的原生窗口背景色（避免深/浅色首帧闪烁）。
+pub(crate) fn initial_window_background_color(system_dark: bool) -> tauri::utils::config::Color {
+    if system_dark {
+        tauri::utils::config::Color(0x16, 0x17, 0x1d, 0xff)
+    } else {
+        tauri::utils::config::Color(0xf6, 0xf7, 0xf9, 0xff)
+    }
+}
+
+fn platform_prefers_dark() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_window::system_prefers_dark()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// 主窗口参数（原 `tauri.conf.json` 的 `app.windows[0]`）。改成程序化创建是为了挂导航否决与
-/// 弹窗拒绝（ADR-0033 决策 10）；参数不变。
+/// 弹窗拒绝（ADR-0033 决策 10）；始终立即可见（绝不用 `visible: false` 等 `rAF`，杜绝隐藏
+/// `WKWebView` 节流死锁与 JS 抛错致永久不可见），并预设匹配画布的原生 `background_color`。
 fn main_window_config() -> tauri::utils::config::WindowConfig {
     tauri::utils::config::WindowConfig {
         label: "main".into(),
@@ -789,6 +817,8 @@ fn main_window_config() -> tauri::utils::config::WindowConfig {
         min_width: Some(900.0),
         min_height: Some(640.0),
         center: true,
+        visible: true,
+        background_color: Some(initial_window_background_color(platform_prefers_dark())),
         title_bar_style: tauri::TitleBarStyle::Overlay,
         hidden_title: true,
         ..Default::default()
@@ -830,7 +860,8 @@ fn create_main_window(
             .locale
             .initial_startup_effective(state.bridge.locale().effective)
     };
-    let locale_init_script = shell_locale::startup_locale_init_script(initial_effective.as_deref());
+    let locale_init_script =
+        shell_locale::startup_init_script(initial_effective.as_deref(), trace::is_enabled());
     tauri::WebviewWindowBuilder::from_config(app, &main_window_config())?
         .initialization_script(&locale_init_script)
         // ADR-0033 决策 2/6：wry 对每一个导航动作（含 iframe 子框架）回调。除应用自身与 `/doc/`
@@ -861,6 +892,7 @@ fn create_main_window(
         // sandbox 已经挡了弹窗；这是第二道。
         .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
         .build()?;
+    trace::record("window_created");
     Ok(())
 }
 
@@ -899,7 +931,9 @@ async fn sync_proxy_config_once(
             Some(result)
         }
         Err(error) if error.reason == "proxy_unsupported" => {
-            let system = maild_proxy::detect_system_proxy();
+            let system = tokio::task::spawn_blocking(maild_proxy::detect_system_proxy)
+                .await
+                .unwrap_or_default();
             remote_images.apply_proxy_config(
                 maild_proxy::ProxyConfig::default(),
                 system.clone(),
@@ -913,6 +947,7 @@ async fn sync_proxy_config_once(
             None
         }
         Err(error) => {
+            translation.record_proxy_fetch_failure();
             eprintln!(
                 "[maild-ui] 同步代理配置失败: code={:?}, reason={}",
                 error.code, error.reason
@@ -934,6 +969,7 @@ fn spawn_state_pump(
     tauri::async_runtime::spawn(async move {
         let mut state = bridge.subscribe();
         let mut was_online = false;
+        let mut traced_first_online = false;
         let mut seen_intent_epoch = 0;
         let mut shutdown_seen = false;
         // 与 actor 初值一致：启动时还没有偏好，webview 与菜单都在基础语言。
@@ -949,6 +985,10 @@ fn spawn_state_pump(
                 )
             };
             let online = snapshot.phase == "online";
+            if online && !traced_first_online {
+                traced_first_online = true;
+                trace::record("first_online");
+            }
             if let Err(error) = app.emit(STATE_EVENT, &snapshot) {
                 eprintln!("[maild-ui] 推送连接快照失败: {error}");
             }
@@ -1491,5 +1531,23 @@ mod intent_tests {
             ),
             CloseDecision::ExitNow
         );
+    }
+
+    #[test]
+    fn main_window_is_immediately_visible_with_canvas_background_color() {
+        let cfg = main_window_config();
+        assert!(
+            cfg.visible,
+            "main window MUST remain immediately visible (never visible:false waiting on rAF)"
+        );
+        assert_eq!(
+            initial_window_background_color(false),
+            tauri::utils::config::Color(0xf6, 0xf7, 0xf9, 0xff)
+        );
+        assert_eq!(
+            initial_window_background_color(true),
+            tauri::utils::config::Color(0x16, 0x17, 0x1d, 0xff)
+        );
+        assert!(cfg.background_color.is_some());
     }
 }

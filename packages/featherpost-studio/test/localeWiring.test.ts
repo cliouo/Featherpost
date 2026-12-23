@@ -82,6 +82,34 @@ describe("界面语言跟随 daemon 偏好（ADR-0048 决策 8）", () => {
     locale.push(["en-GB"]);
     expect(getUiLocale()).toBe("en");
   });
+
+  it("非 macOS 壳注入空初始态且后台尚未上线时，立即回落系统语言并在 daemon 推送到达后即时覆盖", async () => {
+    vi.stubGlobal("window", {
+      __FEATHERPOST_INITIAL_LOCALE__: { effective: null },
+    });
+    vi.stubGlobal("navigator", {
+      languages: ["en-US", "zh-CN"],
+      language: "en-US",
+    });
+
+    const pending = new FakeLocale(); // 后台尚未推送，current() 返回 { effective: null }
+    const started = Date.now();
+    const follower = followDaemonLocale(pending);
+    await startupLocale(follower, 300);
+    const elapsed = Date.now() - started;
+
+    expect(elapsed).toBeLessThan(80);
+    expect(getUiLocale()).toBe("en");
+
+    // daemon 上线后推送 locale_preference.toml（显式简体中文）：立即覆盖系统回落。
+    pending.push(["zh-Hans"]);
+    expect(getUiLocale()).toBe("zh-CN");
+
+    // 切回英文后再次跟随。
+    pending.push(["en"]);
+    expect(getUiLocale()).toBe("en");
+    follower.stop();
+  });
 });
 
 describe("桥错误按 reason 成文（ADR-0048 决策 3）", () => {

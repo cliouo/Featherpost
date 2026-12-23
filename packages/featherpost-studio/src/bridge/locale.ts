@@ -15,20 +15,50 @@ export interface LocaleFollower {
   stop(): void;
 }
 
-function readInjectedInitialLocale(): string[] | null {
+interface InjectedInitialLocale {
+  present: boolean;
+  effective: string[] | null;
+}
+
+function readInjectedInitialLocale(): InjectedInitialLocale {
   const globalWindow = (globalThis as { window?: Window }).window;
-  const injected = globalWindow?.__FEATHERPOST_INITIAL_LOCALE__;
-  if (injected && Array.isArray(injected.effective)) {
-    return injected.effective;
+  if (!globalWindow || !('__FEATHERPOST_INITIAL_LOCALE__' in globalWindow)) {
+    return { present: false, effective: null };
   }
-  return null;
+  const injected = globalWindow.__FEATHERPOST_INITIAL_LOCALE__;
+  if (injected && Array.isArray(injected.effective)) {
+    return { present: true, effective: injected.effective };
+  }
+  return { present: true, effective: null };
+}
+
+function readSystemFallbackLocales(): string[] {
+  const nav = (
+    globalThis as {
+      navigator?: { languages?: readonly string[]; language?: string };
+    }
+  ).navigator;
+  if (!nav) return [];
+  if (Array.isArray(nav.languages)) {
+    const tags = nav.languages.filter(
+      (tag): tag is string => typeof tag === 'string' && tag.trim().length > 0,
+    );
+    if (tags.length > 0) return tags;
+  }
+  if (typeof nav.language === 'string' && nav.language.trim().length > 0) {
+    return [nav.language];
+  }
+  return [];
 }
 
 /**
  * 界面语言跟随 daemon 的语言偏好（ADR-0048 决策 8）：
- * 1. 若 Tauri `initialization_script` 已同步注入 `window.__FEATHERPOST_INITIAL_LOCALE__`，
- *    首帧同步套用并立即 resolve `ready`（消除 300ms 白屏等待）；
- * 2. 仍异步订阅 `maild://locale` 并向壳核对一次 `locale.current()`，确保偏好变更实时生效。
+ * 1. 若 Tauri `initialization_script` 已同步注入 `window.__FEATHERPOST_INITIAL_LOCALE__`
+ *    且带有效列表，首帧同步套用并立即 resolve `ready`（消除 300ms 白屏等待）；
+ * 2. 非 macOS 壳在后台尚未上线时可能注入 `{ effective: null }`：先做一次本地 `locale.current()`
+ *    核对，若仍为 `null`，以系统语言（`navigator.languages` / `navigator.language`）安全回落并
+ *    立即放行首帧，同时保持订阅 `maild://locale`，后台上线后 `locale_preference.toml` 立即覆盖；
+ * 3. 始终异步订阅 `maild://locale` 并向壳核对一次 `locale.current()`，确保偏好变更实时生效。
  */
 export function followDaemonLocale(locale: LocaleBridge): LocaleFollower {
   let pushed = false;
@@ -43,8 +73,8 @@ export function followDaemonLocale(locale: LocaleBridge): LocaleFollower {
     if (effective !== null) markReady();
   };
   const injected = readInjectedInitialLocale();
-  if (injected !== null) {
-    apply(injected);
+  if (injected.effective !== null) {
+    apply(injected.effective);
   }
   void (async () => {
     const stop = await locale.subscribe((next) => {
@@ -55,11 +85,23 @@ export function followDaemonLocale(locale: LocaleBridge): LocaleFollower {
     unsubscribe = stop;
     try {
       const current = await locale.current();
-      if (!pushed && (current.effective !== null || injected === null)) {
-        apply(current.effective);
+      if (!pushed) {
+        if (current.effective !== null) {
+          apply(current.effective);
+        } else if (injected.present && injected.effective === null) {
+          applyEffectiveLocales(readSystemFallbackLocales());
+          markReady();
+        } else if (injected.effective === null) {
+          apply(current.effective);
+        }
       }
     } catch {
-      // 拿不到启动值就停在基础语言或同步注入值，等推送。
+      // 拿不到启动值时：若壳已显式注入空初始态（非 macOS 冷启离线），回落系统语言立即放行首帧，
+      // 仍保留推送订阅等 daemon 上线后即时覆盖。
+      if (!pushed && injected.present && injected.effective === null) {
+        applyEffectiveLocales(readSystemFallbackLocales());
+        markReady();
+      }
     }
   })().catch(() => {});
   return {

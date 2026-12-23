@@ -1,6 +1,7 @@
 import { m } from "@featherpost/i18n/messages";
 import { createRoot } from "react-dom/client";
 import { startupLocaleReady, tauriBridge } from "./bridge/tauri";
+import { initStartupTrace } from "./bridge/trace";
 import { Host } from "./host/host";
 import { ComposeController } from "./compose/controller";
 import { composeModule } from "./compose/module";
@@ -26,6 +27,8 @@ import "./command-palette.css";
 import "./search-filters.css";
 import "./shortcut-help.css";
 import "./tooltip.css";
+
+initStartupTrace();
 
 const webContentRecovery =
   typeof window !== "undefined" &&

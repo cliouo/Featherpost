@@ -1018,6 +1018,13 @@ pub(crate) async fn ui_apply_inbox_rule_backfill(
     state.bridge.apply_inbox_rule_backfill(request).await
 }
 
+/// 可选跨进程冷启动跟踪桩（仅在环境变量 `FEATHERPOST_TRACE_FILE` 开启时写入单调时钟 JSONL；
+/// 未设置时立即无操作，且只接受白名单阶段名 `dom_start` / `fcp` / `first_inbox_row`）。
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) fn ui_trace_milestone(stage: String, backdate_ms: Option<f64>) {
+    crate::trace::record_webview(&stage, backdate_ms);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{package_folder_title, save_attachment_to_path};

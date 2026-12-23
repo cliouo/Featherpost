@@ -208,13 +208,18 @@ struct FetcherState {
     config: ProxyConfig,
     system: SystemProxySnapshot,
     resolver: Option<Arc<dyn ProxyResolver>>,
-    client: Arc<reqwest::Client>,
+    client: Option<Arc<reqwest::Client>>,
     generation: u64,
+    last_event_generation: u64,
+    proxy_ready: bool,
+    state_version: u64,
     resolve_options: ResolveOptions,
     #[cfg(any(test, debug_assertions))]
     accept_invalid_certs: bool,
     #[cfg(any(test, debug_assertions))]
     custom_dns_lookup: Option<TestDnsLookupFn>,
+    #[cfg(any(test, debug_assertions))]
+    fail_next_client_build: bool,
 }
 
 /// Thread-safe, hot-reloadable remote image fetcher backed by `maild-proxy`.
@@ -223,8 +228,13 @@ struct FetcherState {
 /// with a connect-time `SafeDnsResolver`, bounded concurrency (`Semaphore(8)`), total in-flight
 /// byte budget (`32 MiB`), and per-document `CancelToken` cancellation. Intentionally holds NO
 /// resident in-memory image LRU cache.
+///
+/// Use [`RemoteImageFetcher::new_lazy`] on app startup so neither `detect_system_proxy()` nor
+/// `reqwest::Client::build()` runs on the pre-window main thread; the client is built lazily on
+/// the first authorized fetch after a validated daemon proxy snapshot has been applied.
 pub struct RemoteImageFetcher {
     state: RwLock<FetcherState>,
+    proxy_ready_notify: tokio::sync::Notify,
     budget: Arc<ResourceBudget>,
     request_timeout: Duration,
 }
@@ -236,6 +246,34 @@ impl Default for RemoteImageFetcher {
 }
 
 impl RemoteImageFetcher {
+    /// Construct lazily with ZERO pre-window main-thread syscalls (`detect_system_proxy` /
+    /// `reqwest::Client::build` are deferred until the first remote fetch AFTER daemon proxy
+    /// configuration arrives via [`Self::apply_proxy_config`]).
+    pub fn new_lazy() -> Self {
+        Self {
+            state: RwLock::new(FetcherState {
+                config: ProxyConfig::default(),
+                system: SystemProxySnapshot::default(),
+                resolver: None,
+                client: None,
+                generation: 0,
+                last_event_generation: 0,
+                proxy_ready: false,
+                state_version: 0,
+                resolve_options: ResolveOptions::default(),
+                #[cfg(any(test, debug_assertions))]
+                accept_invalid_certs: false,
+                #[cfg(any(test, debug_assertions))]
+                custom_dns_lookup: None,
+                #[cfg(any(test, debug_assertions))]
+                fail_next_client_build: false,
+            }),
+            proxy_ready_notify: tokio::sync::Notify::new(),
+            budget: Arc::new(ResourceBudget::new()),
+            request_timeout: REQUEST_TIMEOUT,
+        }
+    }
+
     /// Construct with default `ProxyMode::System` + current OS system proxy snapshot.
     pub fn new() -> Self {
         Self::with_proxy_config(ProxyConfig::default(), detect_system_proxy())
@@ -269,17 +307,40 @@ impl RemoteImageFetcher {
                 config,
                 system,
                 resolver: None,
-                client: Arc::new(client),
+                client: Some(Arc::new(client)),
                 generation: 0,
+                last_event_generation: 0,
+                proxy_ready: true,
+                state_version: 1,
                 resolve_options,
                 #[cfg(any(test, debug_assertions))]
                 accept_invalid_certs: false,
                 #[cfg(any(test, debug_assertions))]
                 custom_dns_lookup: None,
+                #[cfg(any(test, debug_assertions))]
+                fail_next_client_build: false,
             }),
+            proxy_ready_notify: tokio::sync::Notify::new(),
             budget,
             request_timeout: REQUEST_TIMEOUT,
         }
+    }
+
+    /// Returns whether at least one validated proxy policy has been applied.
+    pub fn is_proxy_ready(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .proxy_ready
+    }
+
+    /// Returns whether the underlying `reqwest::Client` has been lazily instantiated.
+    pub fn has_client(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client
+            .is_some()
     }
 
     /// Shared concurrency + in-flight byte budget used by both `Route::Remote` and `Route::Part`.
@@ -288,24 +349,28 @@ impl RemoteImageFetcher {
     }
 
     /// Attach an optional [`ProxyResolver`] (e.g. conditional per-URL rules) evaluated before the
-    /// global proxy config, atomically rebuilding the `reqwest::Client`.
+    /// global proxy config, atomically refreshing or invalidating the `reqwest::Client`.
     pub fn set_resolver(&self, resolver: Option<Arc<dyn ProxyResolver>>) {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Ok(client) = build_http_client(
-            guard.config.clone(),
-            guard.system.clone(),
-            resolver.clone(),
-            guard.resolve_options,
-            #[cfg(any(test, debug_assertions))]
-            guard.accept_invalid_certs,
-            #[cfg(any(test, debug_assertions))]
-            guard.custom_dns_lookup.clone(),
-        ) {
-            guard.resolver = resolver;
-            guard.client = Arc::new(client);
+        guard.resolver = resolver;
+        guard.state_version = guard.state_version.wrapping_add(1);
+        if guard.client.is_some() {
+            match build_http_client(
+                guard.config.clone(),
+                guard.system.clone(),
+                guard.resolver.clone(),
+                guard.resolve_options,
+                #[cfg(any(test, debug_assertions))]
+                guard.accept_invalid_certs,
+                #[cfg(any(test, debug_assertions))]
+                guard.custom_dns_lookup.clone(),
+            ) {
+                Ok(client) => guard.client = Some(Arc::new(client)),
+                Err(_) => guard.client = None,
+            }
         }
     }
 
@@ -316,15 +381,19 @@ impl RemoteImageFetcher {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.accept_invalid_certs = accept;
-        if let Ok(client) = build_http_client(
-            guard.config.clone(),
-            guard.system.clone(),
-            guard.resolver.clone(),
-            guard.resolve_options,
-            guard.accept_invalid_certs,
-            guard.custom_dns_lookup.clone(),
-        ) {
-            guard.client = Arc::new(client);
+        guard.state_version = guard.state_version.wrapping_add(1);
+        if guard.client.is_some() {
+            match build_http_client(
+                guard.config.clone(),
+                guard.system.clone(),
+                guard.resolver.clone(),
+                guard.resolve_options,
+                guard.accept_invalid_certs,
+                guard.custom_dns_lookup.clone(),
+            ) {
+                Ok(client) => guard.client = Some(Arc::new(client)),
+                Err(_) => guard.client = None,
+            }
         }
     }
 
@@ -335,16 +404,29 @@ impl RemoteImageFetcher {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.custom_dns_lookup = lookup;
-        if let Ok(client) = build_http_client(
-            guard.config.clone(),
-            guard.system.clone(),
-            guard.resolver.clone(),
-            guard.resolve_options,
-            guard.accept_invalid_certs,
-            guard.custom_dns_lookup.clone(),
-        ) {
-            guard.client = Arc::new(client);
+        guard.state_version = guard.state_version.wrapping_add(1);
+        if guard.client.is_some() {
+            match build_http_client(
+                guard.config.clone(),
+                guard.system.clone(),
+                guard.resolver.clone(),
+                guard.resolve_options,
+                guard.accept_invalid_certs,
+                guard.custom_dns_lookup.clone(),
+            ) {
+                Ok(client) => guard.client = Some(Arc::new(client)),
+                Err(_) => guard.client = None,
+            }
         }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn fail_next_client_build_for_test(&self) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.fail_next_client_build = true;
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -353,7 +435,10 @@ impl RemoteImageFetcher {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::as_ptr(&guard.client) as usize
+        guard
+            .client
+            .as_ref()
+            .map_or(0, |client| Arc::as_ptr(client) as usize)
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -371,43 +456,44 @@ impl RemoteImageFetcher {
         (guard.config.without_secret(), guard.generation)
     }
 
-    /// Atomically swap the active proxy config + system snapshot and rebuild `reqwest::Client`
-    /// so stale pooled connections to a previous proxy are dropped immediately.
+    /// Atomically swap the active proxy config + system snapshot and drop any pooled
+    /// `reqwest::Client` so stale connections to a previous proxy are closed immediately.
+    /// The next authorized fetch lazily builds a fresh client matching this exact generation.
+    ///
+    /// Stale push generations (`generation > 0 && generation < last_event_generation`) are
+    /// ignored; full resyncs (`generation == 0`) always refresh.
     pub fn apply_proxy_config(
         &self,
         config: ProxyConfig,
         system: SystemProxySnapshot,
         generation: u64,
     ) {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match build_http_client(
-            config.clone(),
-            system.clone(),
-            guard.resolver.clone(),
-            guard.resolve_options,
-            #[cfg(any(test, debug_assertions))]
-            guard.accept_invalid_certs,
-            #[cfg(any(test, debug_assertions))]
-            guard.custom_dns_lookup.clone(),
-        ) {
-            Ok(client) => {
-                guard.config = config;
-                guard.system = system;
-                guard.client = Arc::new(client);
-                guard.generation = generation;
+        {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if generation > 0 {
+                if generation < guard.last_event_generation {
+                    return;
+                }
+                guard.last_event_generation = generation;
             }
-            Err(_) => {
-                eprintln!("[maild-ui/remote-image] 重建 HTTP 客户端失败，保留旧代理配置");
-            }
+            guard.config = config;
+            guard.system = system;
+            guard.generation = generation;
+            guard.proxy_ready = true;
+            guard.state_version = guard.state_version.wrapping_add(1);
+            // Drop any pooled client immediately; rebuild lazily on the next remote image fetch
+            // so unused sessions never build a `reqwest::Client` or load TLS roots.
+            guard.client = None;
         }
+        self.proxy_ready_notify.notify_waiters();
     }
 
     /// Fetch the latest global proxy config (including optional auth secrets) from `maild` over
     /// local stream IPC (`getProxyConfig { include_secret: true }`) and atomically refresh the
-    /// active `reqwest::Client`. Never touches OS Keychain and never logs credentials.
+    /// active proxy policy. Never touches OS Keychain and never logs credentials.
     pub async fn refresh_from_bridge(&self, bridge: &Bridge, generation: u64) {
         match bridge.proxy_config_with_secret().await {
             Ok(result) => {
@@ -415,7 +501,10 @@ impl RemoteImageFetcher {
                 self.apply_proxy_config(config, system, generation);
             }
             Err(error) if error.reason == "proxy_unsupported" => {
-                self.apply_proxy_config(ProxyConfig::default(), detect_system_proxy(), generation);
+                let system = tokio::task::spawn_blocking(detect_system_proxy)
+                    .await
+                    .unwrap_or_default();
+                self.apply_proxy_config(ProxyConfig::default(), system, generation);
             }
             Err(error) => {
                 eprintln!(
@@ -502,25 +591,143 @@ impl RemoteImageFetcher {
         self.fetch_url_inner(raw_url, cancel).await
     }
 
+    async fn ensure_ready_and_client(
+        &self,
+        cancel: Option<&CancelToken>,
+    ) -> Result<
+        (
+            Arc<reqwest::Client>,
+            ProxyConfig,
+            SystemProxySnapshot,
+            Option<Arc<dyn ProxyResolver>>,
+            ResolveOptions,
+        ),
+        RemoteImageError,
+    > {
+        struct BuildSnapshot {
+            config: ProxyConfig,
+            system: SystemProxySnapshot,
+            resolver: Option<Arc<dyn ProxyResolver>>,
+            resolve_options: ResolveOptions,
+            captured_version: u64,
+            #[cfg(any(test, debug_assertions))]
+            accept_invalid_certs: bool,
+            #[cfg(any(test, debug_assertions))]
+            custom_dns_lookup: Option<TestDnsLookupFn>,
+        }
+
+        loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(RemoteImageError::Cancelled);
+            }
+            // Register waiter BEFORE inspecting `proxy_ready` to prevent lost wakeups.
+            let notified = self.proxy_ready_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let build_snapshot = {
+                let guard = self
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !guard.proxy_ready {
+                    None
+                } else if let Some(client) = &guard.client {
+                    return Ok((
+                        Arc::clone(client),
+                        guard.config.clone(),
+                        guard.system.clone(),
+                        guard.resolver.clone(),
+                        guard.resolve_options,
+                    ));
+                } else {
+                    Some(BuildSnapshot {
+                        config: guard.config.clone(),
+                        system: guard.system.clone(),
+                        resolver: guard.resolver.clone(),
+                        resolve_options: guard.resolve_options,
+                        captured_version: guard.state_version,
+                        #[cfg(any(test, debug_assertions))]
+                        accept_invalid_certs: guard.accept_invalid_certs,
+                        #[cfg(any(test, debug_assertions))]
+                        custom_dns_lookup: guard.custom_dns_lookup.clone(),
+                    })
+                }
+            };
+
+            let Some(snap) = build_snapshot else {
+                // Fail-closed until daemon proxy snapshot arrives (never sends unproxied requests).
+                if let Some(token) = cancel {
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => return Err(RemoteImageError::Cancelled),
+                        () = notified => {}
+                    }
+                } else {
+                    notified.await;
+                }
+                continue;
+            };
+
+            #[cfg(any(test, debug_assertions))]
+            {
+                let mut guard = self
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.fail_next_client_build {
+                    guard.fail_next_client_build = false;
+                    return Err(RemoteImageError::Network);
+                }
+            }
+
+            let captured_version = snap.captured_version;
+            let built = tokio::task::spawn_blocking(move || {
+                build_http_client(
+                    snap.config,
+                    snap.system,
+                    snap.resolver,
+                    snap.resolve_options,
+                    #[cfg(any(test, debug_assertions))]
+                    snap.accept_invalid_certs,
+                    #[cfg(any(test, debug_assertions))]
+                    snap.custom_dns_lookup,
+                )
+            })
+            .await
+            .map_err(|_| RemoteImageError::Network)?
+            .map_err(|_| {
+                eprintln!("[maild-ui/remote-image] 懒初始化 HTTP 客户端失败，下次请求将重试");
+                RemoteImageError::Network
+            })?;
+
+            let client = Arc::new(built);
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.proxy_ready && guard.state_version == captured_version {
+                guard.client = Some(Arc::clone(&client));
+                return Ok((
+                    client,
+                    guard.config.clone(),
+                    guard.system.clone(),
+                    guard.resolver.clone(),
+                    guard.resolve_options,
+                ));
+            }
+            // A newer proxy generation arrived while building; drop stale client and retry.
+        }
+    }
+
     async fn fetch_url_inner(
         &self,
         raw_url: &str,
         cancel: Option<&CancelToken>,
     ) -> Result<FetchedImage, RemoteImageError> {
         let mut current = parse_and_validate_url(raw_url)?;
-        let (client, config, system, resolver, resolve_options) = {
-            let guard = self
-                .state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                Arc::clone(&guard.client),
-                guard.config.clone(),
-                guard.system.clone(),
-                guard.resolver.clone(),
-                guard.resolve_options,
-            )
-        };
+        let (client, config, system, resolver, resolve_options) =
+            self.ensure_ready_and_client(cancel).await?;
 
         let mut redirects = 0usize;
         loop {
@@ -931,5 +1138,71 @@ mod tests {
         assert!(check_ssrf_target("93.184.216.34", 443, &via_proxy)
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn lazy_fetcher_defers_client_init_blocks_until_proxy_ready_and_retries_build_failures() {
+        let fetcher = Arc::new(
+            RemoteImageFetcher::new_lazy().with_request_timeout(Duration::from_millis(80)),
+        );
+        assert!(!fetcher.is_proxy_ready());
+        assert!(!fetcher.has_client());
+
+        // Before proxy policy arrives, remote fetches MUST NOT make unproxied requests.
+        let err = fetcher
+            .fetch_url("https://cdn.example.test/pixel.png")
+            .await
+            .expect_err("must not fetch before proxy policy is ready");
+        assert_eq!(err, RemoteImageError::Timeout);
+        assert!(!fetcher.has_client());
+
+        // Applying generation 5 unlocks proxy readiness lazily (still no client until first fetch),
+        // and stale generation 3 is ignored.
+        let gen5 = ProxyConfig {
+            mode: ProxyMode::Custom,
+            custom: Some(CustomProxyConfig {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".into(),
+                port: 18080,
+                username: None,
+                password: None,
+                bypass: vec![],
+            }),
+        };
+        fetcher.apply_proxy_config(gen5.clone(), SystemProxySnapshot::default(), 5);
+        assert!(fetcher.is_proxy_ready());
+        assert!(!fetcher.has_client());
+        fetcher.apply_proxy_config(ProxyConfig::default(), SystemProxySnapshot::default(), 3);
+        let (cfg, generation) = fetcher.current_config_redacted();
+        assert_eq!(generation, 5);
+        assert_eq!(cfg.mode, ProxyMode::Custom);
+
+        // Transient client-build failure is retryable and does NOT permanently poison the fetcher.
+        fetcher.fail_next_client_build_for_test();
+        let err = fetcher
+            .fetch_url("https://cdn.example.test/pixel.png")
+            .await
+            .expect_err("injected transient client build error");
+        assert_eq!(err, RemoteImageError::Network);
+        assert!(!fetcher.has_client());
+
+        // Subsequent request builds the client cleanly (and honors SSRF/DNS policy).
+        fetcher.apply_proxy_config(
+            ProxyConfig {
+                mode: ProxyMode::Direct,
+                custom: None,
+            },
+            SystemProxySnapshot::default(),
+            6,
+        );
+        fetcher.set_custom_dns_lookup(Some(Arc::new(|_| {
+            Ok(vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)])
+        })));
+        let err = fetcher
+            .fetch_url("http://rebind.example.test/pixel.png")
+            .await
+            .expect_err("DNS rebind blocked after retryable lazy client build");
+        assert!(matches!(err, RemoteImageError::SsrfBlocked(_)));
+        assert!(fetcher.has_client());
     }
 }
