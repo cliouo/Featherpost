@@ -1457,6 +1457,8 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                         out.extend_from_slice(b"+ idling\r\n");
                         idling = true;
                         idle_tag = tag.clone();
+                        // RFC 2177：在非 IDLE 间隙新投递且尚未被后续快照看到的邮件，进入 IDLE 后立刻推送 EXISTS。
+                        flush_exists(&mut out, &mut pending_exists);
                     }
                     // `UID SEARCH [CHARSET UTF-8] TEXT "..."`：整封报文的子串匹配。
                     // 服务器侧检索的验收只关心「客户端发对了命令、把命中取回来了」。
@@ -1580,6 +1582,12 @@ async fn imap_run<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<State
                             .and_then(|value| value.parse().ok())
                             .unwrap_or(1);
                         let all = state.mailbox_snapshot(&selected);
+                        if is_open_star_range
+                            && !changedsince_empty
+                            && pending_exists.is_some_and(|n| n <= all.len())
+                        {
+                            pending_exists = None;
+                        }
                         let highest = all.iter().map(|(uid, _, _, _)| *uid).max();
                         let burst = state
                             .unsolicited_burst_on_next_fetch

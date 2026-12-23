@@ -16,6 +16,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -73,6 +74,10 @@ const MAX_COALESCED_MAILBOX_SCOPES: usize = 16;
 const MAX_QUERY_ACCOUNTS: usize = 256;
 /// 单条流式连接允许并发在途的白名单慢网络 RPC 上限。
 const MAX_INFLIGHT_LONG_TASKS: usize = 32;
+/// 单条流式连接允许并发在途的纯只读 RPC 上限（Phase 1b，严格受双向 RYOW 屏障约束）。
+const MAX_INFLIGHT_READ_TASKS: usize = 4;
+/// 跨全部流式会话允许并发在途的纯只读 RPC 全局上限（与 `MAX_RESPONSE_BYTES` 共同封顶并发读响应内存）。
+const MAX_GLOBAL_INFLIGHT_READ_TASKS: usize = 16;
 const OUTPUT_QUEUE_CAPACITY: usize = 32;
 /// 写端单帧写出超时：防止永久挂起的慢连接无限占用 writer_task。
 const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1143,7 +1148,9 @@ async fn dispatch_response_with_session(
             };
         }
         "getBootstrapSnapshot" => {
-            return match get_bootstrap_snapshot_typed(ctx, session, &request.params).await {
+            return match get_bootstrap_snapshot_typed(ctx, session.principal(), &request.params)
+                .await
+            {
                 Ok(payload) => DispatchResponse::ok_direct(
                     request.id.clone(),
                     DirectResult::BootstrapSnapshot(Box::new(payload)),
@@ -2013,7 +2020,7 @@ async fn list_message_summaries_typed(
 ///   单个 `TransactionBehavior::Deferred` 只读事务内读取，并在序列化 JSON 之前释放读连接。
 async fn get_bootstrap_snapshot_typed(
     ctx: &Context,
-    session: &SessionAuth,
+    principal: Principal,
     params: &Value,
 ) -> Result<BootstrapSnapshotPayload, JsonRpcError> {
     let object = match params {
@@ -2092,7 +2099,6 @@ async fn get_bootstrap_snapshot_typed(
     let include_archived_profiles = opt_bool("includeArchivedProfiles")?.unwrap_or(false);
     let include_translation_providers = opt_bool("includeTranslationProviders")?.unwrap_or(false);
 
-    let principal = session.principal();
     let can_read_messages = principal_has_capability(ctx, &principal, "messages_read");
     let can_read_settings = principal_has_capability(ctx, &principal, "settings_read");
     let can_manage_accounts = principal_has_capability(ctx, &principal, "accounts_manage");
@@ -7085,6 +7091,142 @@ fn mailbox_changed_notification(event: MailboxChangedEvent) -> String {
     )
 }
 
+fn global_read_rpc_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_INFLIGHT_READ_TASKS)))
+}
+
+fn validate_request_shape(request: &JsonRpcRequest) -> bool {
+    request.jsonrpc == "2.0"
+        && !request.method.is_empty()
+        && matches!(
+            request.params,
+            Value::Null | Value::Array(_) | Value::Object(_)
+        )
+        && valid_request_id(&request.id)
+}
+
+/// Phase 1b 严格正白名单纯只读 RPC：
+/// - 绝不修改 `&mut SessionAuth`、绝不写 SQLite、绝不消费 `OpenIntent`、绝不依赖反向 provider 应答；
+/// - 在读循环同步完成请求形态校验与 `ensure_principal_allowed` 后，派发到有界 `read_tasks`
+///   在 `ReadPool` 上并发执行；
+/// - 认证（`authenticate` / `revealPluginToken` / `whoami`）、订阅（`menuSubscribe`）、
+///   消费/写操作（`claimNextOpenIntent` / 写库 / OAuth / `openFrontend`）及反向调用注册
+///   一律走串行路径，且到达时先排干全部在途 `read_tasks`（双向 RYOW 屏障）。
+fn is_pure_read_rpc(request: &JsonRpcRequest) -> bool {
+    match request.method.as_str() {
+        "getAgentInfo"
+        | "status"
+        | "listAccounts"
+        | "listAccountProfiles"
+        | "listFolders"
+        | "listMessageSummaries"
+        | "getMessage"
+        | "getThread"
+        | "searchContacts"
+        | "listDrafts"
+        | "getSettings"
+        | "getReadingPolicy"
+        | "getLocalePreference"
+        | "getInboxRules"
+        | "getBootstrapSnapshot"
+        | "listFrontends"
+        | "listTranslationProviders"
+        | "getProxyConfig" => true,
+        "searchMessages" => {
+            request
+                .params
+                .get("scope")
+                .and_then(Value::as_str)
+                != Some("server")
+        }
+        _ => false,
+    }
+}
+
+async fn execute_pure_read_rpc(
+    ctx: &Context,
+    origin: RequestOrigin,
+    principal: Principal,
+    id: Value,
+    method: &str,
+    params: &Value,
+) -> DispatchResponse {
+    match method {
+        "getMessage" => match get_message_typed(ctx, params).await {
+            Ok(payload) => {
+                DispatchResponse::ok_direct(id, DirectResult::MessageDetail(Box::new(payload)))
+            }
+            Err(error) => DispatchResponse::err(id, error),
+        },
+        "listMessageSummaries" => match list_message_summaries_typed(ctx, params).await {
+            Ok(payload) => DispatchResponse::ok_direct(id, DirectResult::SummaryPage(payload)),
+            Err(error) => DispatchResponse::err(id, error),
+        },
+        "getBootstrapSnapshot" => {
+            match get_bootstrap_snapshot_typed(ctx, principal, params).await {
+                Ok(payload) => DispatchResponse::ok_direct(
+                    id,
+                    DirectResult::BootstrapSnapshot(Box::new(payload)),
+                ),
+                Err(error) => DispatchResponse::err(id, error),
+            }
+        }
+        _ => {
+            let result = match method {
+                "getAgentInfo" => get_agent_info(params).await,
+                "status" => status(ctx, params).await,
+                "listAccounts" => list_accounts(ctx).await,
+                "listAccountProfiles" => list_account_profiles(ctx, params).await,
+                "listFolders" => list_folders(ctx, params).await,
+                "getThread" => get_thread(ctx, params).await,
+                "searchMessages" => search_messages(ctx, params).await,
+                "searchContacts" => search_contacts(ctx, params).await,
+                "listDrafts" => list_drafts(ctx, params).await,
+                "getSettings" => get_settings(ctx).await,
+                "getReadingPolicy" => get_reading_policy(ctx).await,
+                "getLocalePreference" => get_locale_preference(ctx, params).await,
+                "getInboxRules" => get_inbox_rules(ctx, params).await,
+                "listFrontends" => list_frontends(ctx, params).await,
+                "listTranslationProviders" => list_translation_providers(ctx, params).await,
+                "getProxyConfig" => get_proxy_config(ctx, origin, params).await,
+                _ => Err(JsonRpcError {
+                    code: METHOD_NOT_FOUND,
+                    message: format!("method not found: {method}"),
+                    data: None,
+                }),
+            };
+            DispatchResponse::Value(match result {
+                Ok(v) => JsonRpcResponse::ok(id, v),
+                Err(e) => JsonRpcResponse::err(id, e),
+            })
+        }
+    }
+}
+
+/// 双向 RYOW 屏障（Codex B3）：
+/// 在任何非纯只读 RPC 执行之前，排干本会话全部在途 `read_tasks`（`R_before`），
+/// 随后由单读循环同步执行 `W` 直至 SQLite `COMMIT` 才继续读取后续帧（`R_after`），
+/// 严格保证 `W` 不超车 `R_before` 且 `R_after` 必见 `W` 的已提交状态。
+/// 纯只读任务绝不依赖反向 provider 应答，因此排干不会与反向调用死锁。
+async fn drain_read_tasks<F>(
+    read_tasks: &mut tokio::task::JoinSet<()>,
+    writer_done_rx: &mut oneshot::Receiver<()>,
+    shutdown: &mut Pin<&mut F>,
+) -> bool
+where
+    F: Future<Output = ()>,
+{
+    while !read_tasks.is_empty() {
+        tokio::select! {
+            _ = read_tasks.join_next() => {}
+            _ = &mut *writer_done_rx => return false,
+            _ = shutdown.as_mut() => return false,
+        }
+    }
+    true
+}
+
 /// P1-9 白名单慢网络 RPC：不触碰 `&mut session`、不改变本地 Store 串行 RYOW 语义，
 /// 在读循环内先完成请求校验与 `ensure_principal_allowed` 后，派发到 `long_tasks` 并发执行。
 fn is_whitelisted_network_rpc(request: &JsonRpcRequest) -> bool {
@@ -7461,15 +7603,17 @@ async fn serve_with_shutdown<R, W, F>(
         let _ = writer_done_tx.send(());
     }));
 
-    // 已鉴权的翻译长任务（invokeTranslation / testTranslationProvider）脱离读循环并发执行，
-    // 确保慢翻译期间同一条连接仍可立即处理 cancelTranslation、getMessage 等后续请求。
+    // 已鉴权的翻译长任务（invokeTranslation / testTranslationProvider）与慢网络白名单任务脱离读循环并发执行；
+    // 纯只读白名单任务走独立有界 `read_tasks`（<= MAX_INFLIGHT_READ_TASKS），受双向 RYOW 屏障保护。
     let mut long_tasks = tokio::task::JoinSet::<()>::new();
+    let mut read_tasks = tokio::task::JoinSet::<()>::new();
 
     // 读端：逐行解析 → 分发 → 响应。会话状态（ADR-0017 主体绑定）随连接存续。
     let mut reader = reader;
     tokio::pin!(shutdown);
-    loop {
+    'read_loop: loop {
         while long_tasks.try_join_next().is_some() {}
+        while read_tasks.try_join_next().is_some() {}
         let next_frame = tokio::select! {
             result = read_frame(&mut reader) => result,
             _ = &mut writer_done_rx => break,
@@ -7512,6 +7656,66 @@ async fn serve_with_shutdown<R, W, F>(
                 continue;
             }
         };
+        // Phase 1b：严格正白名单纯只读 RPC（并发走 `ReadPool`，单会话 <= 4、全局 <= 16）。
+        if !request.id.is_null() && is_pure_read_rpc(&request) {
+            if !validate_request_shape(&request) {
+                let resp = JsonRpcResponse::err(
+                    Value::Null,
+                    JsonRpcError {
+                        code: INVALID_REQUEST,
+                        message: "invalid JSON-RPC 2.0 request".into(),
+                        data: None,
+                    },
+                );
+                if tx.send(response_line(resp)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            if let Err(error) = ensure_principal_allowed(&ctx, &session, &request.method) {
+                let resp = JsonRpcResponse::err(request.id.clone(), error);
+                if tx.send(response_line(resp)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            while read_tasks.len() >= MAX_INFLIGHT_READ_TASKS {
+                tokio::select! {
+                    _ = read_tasks.join_next() => {}
+                    _ = &mut writer_done_rx => break 'read_loop,
+                    _ = &mut shutdown => break 'read_loop,
+                }
+            }
+            let global_permit = tokio::select! {
+                permit = Arc::clone(global_read_rpc_semaphore()).acquire_owned() => {
+                    match permit {
+                        Ok(permit) => permit,
+                        Err(_) => break 'read_loop,
+                    }
+                }
+                _ = &mut writer_done_rx => break 'read_loop,
+                _ = &mut shutdown => break 'read_loop,
+            };
+            let req_id = request.id.clone();
+            let method = request.method.clone();
+            let params = request.params.clone();
+            let tx_reply = tx.clone();
+            let task_ctx = ctx.clone();
+            let principal = session.principal();
+            read_tasks.spawn(async move {
+                let _permit = global_permit;
+                let resp =
+                    execute_pure_read_rpc(&task_ctx, origin, principal, req_id, &method, &params)
+                        .await;
+                let _ = tx_reply.send(resp.into_line()).await;
+            });
+            continue;
+        }
+        // 双向 RYOW 屏障（Codex B3）：任意非纯只读请求执行前，先排干全部在途 `read_tasks`（`R_before`），
+        // 且后续帧（`R_after`）在当前串行写/认证/订阅完成前不会进入读循环。
+        if !drain_read_tasks(&mut read_tasks, &mut writer_done_rx, &mut shutdown).await {
+            break;
+        }
         if request.id.is_null() {
             let _ = dispatch_response_with_session(&ctx, origin, &mut session, &request).await;
             continue; // JSON-RPC 通知：执行，但不响应。
@@ -7579,14 +7783,7 @@ async fn serve_with_shutdown<R, W, F>(
         }
         // P1-9：白名单慢网络 RPC（不碰 `&mut session`，本地 Store 读写保持严格串行 RYOW）。
         if is_whitelisted_network_rpc(&request) {
-            if request.jsonrpc != "2.0"
-                || request.method.is_empty()
-                || !matches!(
-                    request.params,
-                    Value::Null | Value::Array(_) | Value::Object(_)
-                )
-                || !valid_request_id(&request.id)
-            {
+            if !validate_request_shape(&request) {
                 let resp = JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError {
@@ -7680,6 +7877,15 @@ async fn serve_with_shutdown<R, W, F>(
     // OAuth2（PR 2）：IPC 会话断开 → 立即取消该会话活跃授权流程、关闭回环监听并丢弃未消费句柄。
     if let Some(manager) = ctx.get::<crate::accounts::AccountManager>() {
         manager.oauth_flows().cancel_session(session.session_id());
+    }
+    if tokio::time::timeout(Duration::from_millis(200), async {
+        while read_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        read_tasks.abort_all();
+        while read_tasks.join_next().await.is_some() {}
     }
     if tokio::time::timeout(Duration::from_millis(500), async {
         while long_tasks.join_next().await.is_some() {}
@@ -13613,6 +13819,428 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("response too large"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_pure_read_allowlist_and_concurrent_read_pool_overlap() {
+        // 1. 验证严格正白名单：19 个纯只读方法允许并发（含 local searchMessages），
+        //    其余认证、订阅、写操作、意图消费、server search 与反向注册一律串行/非纯读。
+        for method in [
+            "getAgentInfo",
+            "status",
+            "listAccounts",
+            "listAccountProfiles",
+            "listFolders",
+            "listMessageSummaries",
+            "getMessage",
+            "getThread",
+            "searchContacts",
+            "listDrafts",
+            "getSettings",
+            "getReadingPolicy",
+            "getLocalePreference",
+            "getInboxRules",
+            "getBootstrapSnapshot",
+            "listFrontends",
+            "listTranslationProviders",
+            "getProxyConfig",
+        ] {
+            assert!(
+                is_pure_read_rpc(&request(method, json!({}), json!(1))),
+                "{method} must be in pure-read allowlist"
+            );
+        }
+        assert!(is_pure_read_rpc(&request(
+            "searchMessages",
+            json!({ "query": "hi", "scope": "local" }),
+            json!(1)
+        )));
+        assert!(is_pure_read_rpc(&request(
+            "searchMessages",
+            json!({ "query": "hi" }),
+            json!(1)
+        )));
+        assert!(!is_pure_read_rpc(&request(
+            "searchMessages",
+            json!({ "query": "hi", "scope": "server" }),
+            json!(1)
+        )));
+        for non_read in [
+            "authenticate",
+            "revealPluginToken",
+            "whoami",
+            "menuSubscribe",
+            "claimNextOpenIntent",
+            "markMessages",
+            "moveMessages",
+            "deleteMessages",
+            "createDraft",
+            "updateDraft",
+            "setSettings",
+            "oauthStart",
+            "openFrontend",
+            "providerRegister",
+            "translationProviderRegister",
+        ] {
+            assert!(
+                !is_pure_read_rpc(&request(non_read, json!({}), json!(1))),
+                "{non_read} must NEVER be in pure-read allowlist"
+            );
+        }
+
+        // 2. 确定性并发重叠证明：在 ReadPool 借出钩子上放 2 线程 Barrier；
+        //    两条纯只读 RPC（getMessage + listMessageSummaries）经单条流式连接管线化发送，
+        //    若串行执行必然死锁，只有同时占用 RO#1 与懒打开 RO#2 才能双双通过 Barrier。
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("concurrent-reads.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        assert_eq!(store.opened_reader_count(), 0);
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+        store
+            .insert_message(&MailMessage {
+                account: "acc".into(),
+                folder: "INBOX".into(),
+                uid: "1".into(),
+                sender: "alice@example.test".into(),
+                subject: "Overlap".into(),
+                body: "hello".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_hook = Arc::clone(&barrier);
+        store.set_read_checkout_hook(Some(Arc::new(move || {
+            barrier_hook.wait();
+        })));
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_shutdown(
+            ctx.clone(),
+            RequestOrigin::Stdio,
+            BufReader::new(server_read),
+            server_write,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut lines = BufReader::new(client_read).lines();
+        let r1 = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "getMessage",
+            "params": { "account": "acc", "folder": "INBOX", "uid": "1" }
+        });
+        let r2 = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "listMessageSummaries",
+            "params": { "account": "acc", "folder": "INBOX", "limit": 10 }
+        });
+        client_write
+            .write_all(format!("{r1}\n{r2}\n").as_bytes())
+            .await
+            .unwrap();
+
+        let resp_a: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("two pure reads must overlap on 2 ReadPool connections without deadlock")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let resp_b: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("second concurrent read must finish")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let mut ids = vec![
+            resp_a["id"].as_i64().unwrap(),
+            resp_b["id"].as_i64().unwrap(),
+        ];
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 11]);
+        assert!(resp_a.get("error").is_none(), "{resp_a}");
+        assert!(resp_b.get("error").is_none(), "{resp_b}");
+        assert_eq!(
+            store.opened_reader_count(),
+            2,
+            "lazy RO#2 must have opened on demand for concurrent pure reads"
+        );
+
+        store.set_read_checkout_hook(None);
+        let _ = stop_tx.send(());
+        drop(client_write);
+        drop(lines);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_bidirectional_ryow_barrier_orders_r1_w_r2_strictly() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ryow-barrier.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+        store
+            .insert_message(&MailMessage {
+                account: "acc".into(),
+                folder: "INBOX".into(),
+                uid: "1".into(),
+                sender: "alice@example.test".into(),
+                subject: "RYOW".into(),
+                seen: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 钩子精确卡住第 1 次 ReadPool 借出（R1），直到测试主动放行。
+        let checkout_count = Arc::new(AtomicUsize::new(0));
+        let (r1_entered_tx, r1_entered_rx) = oneshot::channel::<()>();
+        let r1_entered_slot = Arc::new(std::sync::Mutex::new(Some(r1_entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let hook_count = Arc::clone(&checkout_count);
+        let hook_entered = Arc::clone(&r1_entered_slot);
+        let hook_release = Arc::clone(&release_rx);
+        store.set_read_checkout_hook(Some(Arc::new(move || {
+            let idx = hook_count.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                if let Some(tx) = hook_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = hook_release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }
+        })));
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_shutdown(
+            ctx.clone(),
+            RequestOrigin::Stdio,
+            BufReader::new(server_read),
+            server_write,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut lines = BufReader::new(client_read).lines();
+
+        // 连续管线化发送 R1 → W(markMessages seen=true) → R2。
+        let r1 = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getMessage",
+            "params": { "account": "acc", "folder": "INBOX", "uid": "1" }
+        });
+        let w = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "markMessages",
+            "params": {
+                "account": "acc",
+                "folder": "INBOX",
+                "uids": ["1"],
+                "flag": "seen",
+                "value": true
+            }
+        });
+        let r2 = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "getMessage",
+            "params": { "account": "acc", "folder": "INBOX", "uid": "1" }
+        });
+        client_write
+            .write_all(format!("{r1}\n{w}\n{r2}\n").as_bytes())
+            .await
+            .unwrap();
+
+        // 确认 R1 已进入 ReadPool。
+        tokio::time::timeout(Duration::from_secs(2), r1_entered_rx)
+            .await
+            .expect("R1 must enter ReadPool")
+            .unwrap();
+
+        // 停顿 50ms 核验：在 R1 完成前，W 绝不得超车执行、R2 也不得进入 ReadPool！
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            checkout_count.load(Ordering::SeqCst),
+            1,
+            "R2 must NOT enter ReadPool before W commits"
+        );
+        {
+            let direct = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let seen_val: i64 = direct
+                .query_row("SELECT seen FROM messages WHERE uid = '1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                seen_val, 0,
+                "W must wait for in-flight R1 to drain before mutating SQLite"
+            );
+        }
+
+        // 放行 R1 → 应依次完成 R1(seen=false) → W(commit) → R2(seen=true)。
+        release_tx.send(()).unwrap();
+
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                .await
+                .expect("RYOW response must arrive")
+                .unwrap()
+                .unwrap();
+            let val: Value = serde_json::from_str(&line).unwrap();
+            // 跳过 markMessages 附带的 mailbox/changed 通知帧（若有）。
+            if val.get("id").is_some() {
+                replies.push(val);
+            } else {
+                let extra = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                replies.push(serde_json::from_str(&extra).unwrap());
+            }
+        }
+        // 严格顺序：R1 (id=1) 先完成，再 W (id=2)，最后 R2 (id=3)。
+        assert_eq!(replies[0]["id"], 1);
+        assert_eq!(replies[0]["result"]["message"]["seen"], json!(false));
+        assert_eq!(replies[1]["id"], 2);
+        assert!(replies[1].get("error").is_none(), "{:?}", replies[1]);
+        assert_eq!(replies[2]["id"], 3);
+        assert_eq!(
+            replies[2]["result"]["message"]["seen"],
+            json!(true),
+            "R2 after W MUST observe W's committed state (RYOW)"
+        );
+
+        store.set_read_checkout_hook(None);
+        let _ = stop_tx.send(());
+        drop(client_write);
+        drop(lines);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_shutdown_and_disconnect_drain_inflight_reads_without_leaking_tasks_or_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("read-drain.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (both_entered_tx, both_entered_rx) = oneshot::channel::<()>();
+        let both_slot = Arc::new(std::sync::Mutex::new(Some(both_entered_tx)));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+        let entered_hook = Arc::clone(&entered);
+        let both_hook = Arc::clone(&both_slot);
+        let release_hook = release_rx.clone();
+        store.set_read_checkout_hook(Some(Arc::new(move || {
+            if entered_hook.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                if let Some(tx) = both_hook.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !*release_hook.borrow() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+        let baseline_refs = Arc::strong_count(&store);
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_shutdown(
+            ctx.clone(),
+            RequestOrigin::Stdio,
+            BufReader::new(server_read),
+            server_write,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let (_client_read, mut client_write) = tokio::io::split(client);
+        let r1 = json!({ "jsonrpc": "2.0", "id": 1, "method": "listFolders", "params": {} });
+        let r2 = json!({ "jsonrpc": "2.0", "id": 2, "method": "listDrafts", "params": {} });
+        client_write
+            .write_all(format!("{r1}\n{r2}\n").as_bytes())
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), both_entered_rx)
+            .await
+            .expect("both reads must enter ReadPool")
+            .unwrap();
+
+        // 触发断连与关断，同时放行阻塞读：服务端必须迅速排干全部在途读任务并归还 Store 引用。
+        drop(client_write);
+        drop(_client_read);
+        let _ = stop_tx.send(());
+        let _ = release_tx.send(true);
+
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("serve_with_shutdown must exit cleanly on disconnect/shutdown")
+            .unwrap();
+
+        // 等待阻塞线程池释放最后一帧 closure 中的 Arc<Store>。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&store) > baseline_refs {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Arc<Store> leaked after read_tasks teardown: refs={} baseline={}",
+                Arc::strong_count(&store),
+                baseline_refs
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        store.set_read_checkout_hook(None);
     }
 
     #[cfg(windows)]

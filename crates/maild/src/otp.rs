@@ -161,7 +161,17 @@ impl Plugin for OtpPlugin {
             if !otp_eligible(&msg, at_unix_secs) {
                 return;
             }
-            // 持久化去重：先查（emit 同步，「查→提取→标记」在单个监听器内无竞态）
+            // 先做零分配关键词/提取判断：非验证码邮件（>95%）无需查询 SQLite `otp_notifications`。
+            let code = if smart {
+                extract_smart_otp(&msg.body, &msg.subject)
+            } else {
+                let haystack = format!("{}\n{}", msg.body, msg.subject);
+                re.find(&haystack).map(|m| m.as_str().to_string())
+            };
+            let Some(code) = code else {
+                return;
+            };
+            // 持久化去重：仅命中候选验证码后查/标 store（emit 同步，「查→标记」无竞态）
             let store = match ctx2.get::<Store>() {
                 Some(s) => s,
                 None => return,
@@ -175,16 +185,6 @@ impl Plugin for OtpPlugin {
             if already {
                 return;
             }
-            // 验证码通常在正文，其次主题
-            let code = if smart {
-                extract_smart_otp(&msg.body, &msg.subject)
-            } else {
-                let haystack = format!("{}\n{}", msg.body, msg.subject);
-                re.find(&haystack).map(|m| m.as_str().to_string())
-            };
-            let Some(code) = code else {
-                return;
-            };
             if let Err(e) = store.mark_notified(&msg.account, &msg.uid) {
                 eprintln!("[maild/otp] 标记通知失败: {e}");
                 return;
@@ -339,6 +339,10 @@ struct Candidate {
 ///
 /// 正文在前、主题在后拼接，与 [`extract_code`] 的扫描顺序一致。
 pub fn extract_smart_otp(body: &str, subject: &str) -> Option<String> {
+    // 零分配快检：绝大多数常规邮件不含任何验证码语境关键词，直接跳过 `Vec<char>` 构造与全量扫描。
+    if !contains_any_otp_keyword_hint(body, subject) {
+        return None;
+    }
     let text: Vec<char> = format!("{body}\n{subject}").chars().collect();
     let lowered: Vec<char> = text.iter().map(|ch| ch.to_ascii_lowercase()).collect();
     let keywords = keyword_spans(&lowered);
@@ -378,6 +382,37 @@ pub fn extract_smart_otp(body: &str, subject: &str) -> Option<String> {
         return Some(six.digits.clone());
     }
     (candidates.len() == 1).then(|| candidates[0].digits.clone())
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// 严格超集预检：仅当 `body` 或 `subject` 至少包含一个中/英文验证码语境关键词时才返回 `true`。
+/// 无任何关键词包含换行符，因此分别检查 `body` 与 `subject` 与拼接 `format!("{body}\n{subject}")`
+/// 的关键词匹配结果等价（零假阴性）。
+fn contains_any_otp_keyword_hint(body: &str, subject: &str) -> bool {
+    for keyword in OTP_KEYWORDS_ZH {
+        if body.contains(keyword) || subject.contains(keyword) {
+            return true;
+        }
+    }
+    let body_bytes = body.as_bytes();
+    let subject_bytes = subject.as_bytes();
+    for &(keyword, _) in OTP_KEYWORDS_EN {
+        let needle = keyword.as_bytes();
+        if contains_ascii_case_insensitive(body_bytes, needle)
+            || contains_ascii_case_insensitive(subject_bytes, needle)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_like_compact_date(digits: &str) -> bool {
@@ -749,5 +784,27 @@ mod tests {
             },
             now
         ));
+    }
+
+    #[test]
+    fn fast_keyword_precheck_preserves_exact_smart_otp_semantics() {
+        assert_eq!(extract_smart_otp("Order #123456 shipped today", "Receipt"), None);
+        assert_eq!(
+            extract_smart_otp("Please use 987654", "Your 2FA code"),
+            Some("987654".into())
+        );
+        assert_eq!(
+            extract_smart_otp("One-Time Passcode: 445566", ""),
+            Some("445566".into())
+        );
+        assert_eq!(
+            extract_smart_otp("hotpot receipt 123456", "dinner"),
+            None,
+            "word boundary inside hotpot must still be rejected"
+        );
+        assert_eq!(
+            extract_smart_otp("您的登录验证码为 314159，5分钟有效", ""),
+            Some("314159".into())
+        );
     }
 }

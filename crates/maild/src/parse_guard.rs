@@ -253,4 +253,49 @@ mod tests {
             assert!(!name.contains("INBOX"), "filename leaked folder: {name}");
         }
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn atomic_replace_preserves_quarantined_set_across_offloaded_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ParseGuard::new(dir.path().join(".parse-guard"));
+
+        // 模拟 UID 5 解析崩溃并隔离。
+        assert_eq!(
+            guard.begin_parse("acct", "INBOX", 5),
+            ParseDisposition::Proceed
+        );
+        assert_eq!(
+            guard.begin_parse("acct", "INBOX", 5),
+            ParseDisposition::Quarantined
+        );
+        assert!(guard.is_quarantined("acct", "INBOX", 5));
+
+        // 连续通过 `spawn_blocking` 顺序执行多封正常报文解析：每轮原子替换都必须完整保留 quarantined 集，
+        // 且稳态不留 `.tmp` 临时文件。
+        for uid in 6..=10 {
+            let g = guard.clone();
+            let disp = tokio::task::spawn_blocking(move || {
+                let d = g.begin_parse("acct", "INBOX", uid);
+                g.finish_parse("acct", "INBOX", uid);
+                d
+            })
+            .await
+            .unwrap();
+            assert_eq!(disp, ParseDisposition::Proceed);
+            assert!(
+                guard.is_quarantined("acct", "INBOX", 5),
+                "quarantined UID 5 must never be lost after UID {uid}"
+            );
+        }
+
+        let entries: Vec<String> = fs::read_dir(dir.path().join(".parse-guard"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            !entries[0].ends_with(".tmp"),
+            "no leftover temp files: {entries:?}"
+        );
+    }
 }

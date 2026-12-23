@@ -152,17 +152,18 @@ fn handle(ctx: &Context, cfg: &RulesConfig, state: &Mutex<NotifyState>, msg: &Ma
     if !eligible(cfg, msg, unix_now_secs()) {
         return;
     }
-    // 验证码信交给 OtpPlugin（专属通知）；无论监听器先后，两道检查都能挡住重复。
+    // 验证码信交给 OtpPlugin（专属通知）；无论监听器先后，两道检查都能挡住重复：
+    // 若 OtpPlugin 已先执行并写入 `otp_notifications`，先查 `is_notified` 可直接短路跳过二次正则/词法提取。
+    if let Some(store) = ctx.get::<Store>() {
+        if store.is_notified(&msg.account, &msg.uid).unwrap_or(false) {
+            return;
+        }
+    }
     if ctx
         .get::<OtpConfig>()
         .is_some_and(|otp| otp.detect(&msg.body, &msg.subject).is_some())
     {
         return;
-    }
-    if let Some(store) = ctx.get::<Store>() {
-        if store.is_notified(&msg.account, &msg.uid).unwrap_or(false) {
-            return;
-        }
     }
     let quiet = ctx
         .bail::<QuietHoursQuery>(QuietHoursRequest {
