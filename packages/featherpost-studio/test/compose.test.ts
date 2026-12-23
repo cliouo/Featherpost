@@ -462,3 +462,78 @@ it("blocks autosave and keeps unsaved status when an individual recipient exceed
     c.store.getSnapshot().revision,
   );
 });
+
+it("opens optimistic compose shell immediately, locks send until draft resolves, preserves early typing, and cleans up orphan draft on cancel", async () => {
+  const bridge = new FakeCompose();
+  const navigated: string[] = [];
+  const c = new ComposeController(
+    bridge,
+    (id) => navigated.push(id),
+    () => {},
+  );
+  controllers.push(c);
+  c.setOnline(true);
+  await c.refresh();
+
+  // 1. Optimistic create: navigates immediately while bridge.create is still pending.
+  const pendingDraft = deferred<Draft>();
+  const origCreate = bridge.create.bind(bridge);
+  bridge.create = () => pendingDraft.promise;
+
+  const creating = c.create("alice@example.test");
+  expect(navigated).toEqual(["maild.compose.workspace"]);
+  expect(c.store.getSnapshot().initializing).toBe(true);
+  expect(c.store.getSnapshot().draft).toBeNull();
+  expect(c.store.getSnapshot().fields?.to).toBe("alice@example.test");
+
+  // User can type immediately while creation RPC is in flight, and send() stays locked.
+  c.change("subject", "Typed early");
+  c.change("body", "First paragraph before server id");
+  await c.send();
+  expect(bridge.sends).toBe(0);
+
+  // Resolve creation -> typed text is preserved and flushed cleanly.
+  const realDraft = await origCreate("demo", {
+    from: "me@example.test",
+    to: ["alice@example.test"],
+  });
+  pendingDraft.resolve(realDraft);
+  await creating;
+  expect(c.store.getSnapshot().initializing).toBe(false);
+  expect(c.store.getSnapshot().draft?.id).toBe(realDraft.id);
+  expect(c.store.getSnapshot().fields?.subject).toBe("Typed early");
+  expect(c.store.getSnapshot().fields?.body).toBe(
+    "First paragraph before server id",
+  );
+  await c.flush();
+  expect(bridge.saves.at(-1)?.patch.subject).toBe("Typed early");
+  expect(bridge.saves.at(-1)?.patch.body).toBe(
+    "First paragraph before server id",
+  );
+
+  // 2. Cancelling via leave() while bridge.create is in flight discards the orphan server draft.
+  const pendingOrphan = deferred<Draft>();
+  const discarded: string[] = [];
+  let inFlightCreates = 0;
+  const origDiscard = bridge.discard.bind(bridge);
+  bridge.discard = async (id, version) => {
+    discarded.push(id);
+    return origDiscard(id, version);
+  };
+  bridge.create = () => {
+    inFlightCreates += 1;
+    return pendingOrphan.promise;
+  };
+
+  const creatingOrphan = c.create();
+  expect(c.store.getSnapshot().initializing).toBe(true);
+  await vi.waitFor(() => expect(inFlightCreates).toBe(1));
+  await c.leave();
+  expect(c.store.getSnapshot().initializing).toBe(false);
+  expect(navigated.at(-1)).toBe("maild.mailbox.workspace");
+
+  const orphanDraft = await origCreate("demo", { from: "me@example.test" });
+  pendingOrphan.resolve(orphanDraft);
+  await creatingOrphan;
+  expect(discarded).toEqual([orphanDraft.id]);
+});

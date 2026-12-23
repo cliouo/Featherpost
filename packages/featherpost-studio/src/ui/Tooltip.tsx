@@ -251,28 +251,36 @@ function detachSingleRef(
 /**
  * Maintains a stable callback ref across renders so React never tears down
  * underlying `@ui-sdk` bindings on re-renders, while still cleanly attaching
- * or detaching individual refs when `disabled` toggles or outer refs change.
+ * or detaching individual refs ONLY when the ref set actually changes (never
+ * running an unbounded `useLayoutEffect` on steady-state renders).
  */
-function useStableMultiRef() {
+function useStableMultiRef(
+  r0: ElementRef,
+  r1: ElementRef,
+  r2: ElementRef,
+  r3: ElementRef,
+) {
   const nodeRef = useRef<HTMLElement | null>(null);
   const activeRefsRef = useRef<Array<NonNullable<ElementRef>>>([]);
   const cleanupsRef = useRef(
     new Map<NonNullable<ElementRef>, (() => void) | void>(),
   );
 
-  const setRefs = (refs: readonly ElementRef[]) => {
-    activeRefsRef.current = refs.filter(
-      (entry): entry is NonNullable<ElementRef> => Boolean(entry),
-    );
-  };
+  // Keep latest active ref list synchronously visible for `mergedRef` mount callbacks.
+  const nextRefs: Array<NonNullable<ElementRef>> = [];
+  if (r0) nextRefs.push(r0);
+  if (r1) nextRefs.push(r1);
+  if (r2) nextRefs.push(r2);
+  if (r3) nextRefs.push(r3);
+  activeRefsRef.current = nextRefs;
 
   useLayoutEffect(() => {
     const node = nodeRef.current;
     if (!node) return;
 
     const cleanups = cleanupsRef.current;
-    const nextRefs = activeRefsRef.current;
-    const nextSet = new Set(nextRefs);
+    const refs = activeRefsRef.current;
+    const nextSet = new Set(refs);
 
     for (const [ref, cleanup] of [...cleanups.entries()]) {
       if (!nextSet.has(ref)) {
@@ -280,12 +288,12 @@ function useStableMultiRef() {
         detachSingleRef(ref, cleanup);
       }
     }
-    for (const ref of nextRefs) {
+    for (const ref of refs) {
       if (!cleanups.has(ref)) {
         cleanups.set(ref, attachSingleRef(ref, node));
       }
     }
-  });
+  }, [r0, r1, r2, r3]);
 
   const mergedRef = useCallback((node: HTMLElement | null) => {
     const cleanups = cleanupsRef.current;
@@ -309,7 +317,45 @@ function useStableMultiRef() {
     }
   }, []);
 
-  return { mergedRef, setRefs };
+  return mergedRef;
+}
+
+interface TooltipTriggerSlotProps {
+  triggerProps: AnyProps;
+  outerProps: AnyProps;
+  childElement: ReactElement;
+  childProps: AnyProps;
+  isDisabled: boolean;
+  armTriggerRef: ElementRef;
+  forwardedRef: ElementRef;
+  childRef: ElementRef;
+  shortcut?: string;
+}
+
+function TooltipTriggerSlot({
+  triggerProps,
+  outerProps,
+  childElement,
+  childProps,
+  isDisabled,
+  armTriggerRef,
+  forwardedRef,
+  childRef,
+  shortcut,
+}: TooltipTriggerSlotProps) {
+  const sdkRef = isDisabled ? undefined : (triggerProps.ref as ElementRef);
+  const armRef = isDisabled ? undefined : armTriggerRef;
+  const mergedRef = useStableMultiRef(armRef, sdkRef, forwardedRef, childRef);
+
+  const merged = mergeTriggerProps(
+    isDisabled ? null : triggerProps,
+    outerProps,
+    childProps,
+    childElement.type,
+    isDisabled ? undefined : shortcut,
+  );
+  merged.ref = mergedRef;
+  return cloneElement(childElement, merged);
 }
 
 function mergeIdTokens(
@@ -588,8 +634,6 @@ export const StudioTooltip = /* @__PURE__ */ forwardRef<
 
   const fallbackZIndex = useFallbackTooltipZIndex(effectiveOpen);
 
-  const { mergedRef, setRefs } = useStableMultiRef();
-
   return (
     <UiSdkTooltip
       open={effectiveOpen}
@@ -601,24 +645,19 @@ export const StudioTooltip = /* @__PURE__ */ forwardRef<
       container={container ?? undefined}
     >
       <TooltipTrigger
-        render={(triggerProps) => {
-          const tp = triggerProps as AnyProps;
-          setRefs(
-            isDisabled
-              ? [forwardedRef, childRef]
-              : [armTriggerRef, tp.ref as ElementRef, forwardedRef, childRef],
-          );
-
-          const merged = mergeTriggerProps(
-            isDisabled ? null : tp,
-            rest as AnyProps,
-            childProps,
-            children.type,
-            isDisabled ? undefined : shortcut,
-          );
-          merged.ref = mergedRef;
-          return cloneElement(children, merged);
-        }}
+        render={(triggerProps) => (
+          <TooltipTriggerSlot
+            triggerProps={triggerProps as AnyProps}
+            outerProps={rest as AnyProps}
+            childElement={children}
+            childProps={childProps}
+            isDisabled={isDisabled}
+            armTriggerRef={armTriggerRef}
+            forwardedRef={forwardedRef}
+            childRef={childRef}
+            shortcut={shortcut}
+          />
+        )}
       />
       {!isDisabled && (
         <TooltipContent

@@ -1,5 +1,5 @@
 import { m } from "@featherpost/i18n/messages";
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   StudioDropdownMenu,
   StudioDropdownMenuItem,
@@ -23,10 +23,8 @@ import {
   presentation,
   type DocumentController,
 } from "./mailbox/document";
-import {
-  type TranslationController,
-  type TranslationState,
-} from "./mailbox/translationController";
+import type { TranslationState } from "./mailbox/translationController";
+import type { TranslationHandle } from "./mailbox/lazyTranslation";
 import {
   displayName,
   addressOnly,
@@ -38,7 +36,6 @@ import {
   MutedThreadBanner,
   OtpBar,
   RemoteBanner,
-  TranslationBanner,
   UnsubscribeBanner,
   UnsubscribeSheet,
 } from "./mailbox/ReaderParts";
@@ -47,23 +44,33 @@ import {
   toggleThreadMute,
   type RuleEditorPreset,
 } from "./declutter";
-import { RuleEditorDialog } from "./settings/RuleEditorDialog";
 import { Thread } from "./mailbox/Thread";
 import { detectOtpCode } from "./mailbox/otp";
 import {
-  sourceKey,
-  type ComposeController,
-} from "./compose/controller";
+  unwrapComposeController,
+  type ComposeHandle,
+} from "./compose/lazyModule";
+import { sourceKey } from "./compose/types";
 import { useContextMenu } from "./ContextMenu";
 import { addressMenu, messageMenu } from "./menus";
 import { useStudioActions } from "./studioActions";
 import { useMailMenu } from "./Workspace";
 import { ShortcutKeys } from "./ShortcutKeys";
 import { formatAriaKeyShortcuts, STUDIO_SHORTCUT_KEYS } from "./shortcuts";
-import { StudioTooltip } from "./ui";
+import { StudioTooltip } from "./ui/Tooltip";
 
 const LazyEditor = lazy(() =>
   import("./compose/Editor").then((mod) => ({ default: mod.Editor })),
+);
+const LazyRuleEditorDialog = lazy(() =>
+  import("./settings/RuleEditorDialog").then((mod) => ({
+    default: mod.RuleEditorDialog,
+  })),
+);
+const LazyTranslationBanner = lazy(() =>
+  import("./mailbox/TranslationBanner").then((mod) => ({
+    default: mod.TranslationBanner,
+  })),
 );
 
 const EMPTY_TRANSLATION_STORE = new Store<TranslationState>({
@@ -182,7 +189,7 @@ export function ReaderMoreMenu({
   );
 }
 
-export function ReadingPane({
+export const ReadingPane = memo(function ReadingPane({
   host,
   controller,
   documents,
@@ -193,12 +200,45 @@ export function ReadingPane({
   host: Host;
   controller: MailboxController;
   documents: DocumentController;
-  composer: ComposeController;
-  translation?: TranslationController;
+  composer: ComposeHandle;
+  translation?: TranslationHandle;
   onOpenRuleEditor?: (preset: RuleEditorPreset) => void;
 }) {
   useUiLocale();
-  const s = useStore(controller.store),
+  // Granular selector: ignores checked/checkedKeys/loadingRows/loadingMore/syncNotice/foldersVersion
+  // so list checkboxes and background pagination never re-render the reading pane.
+  const s = useStore(
+    controller.store,
+    (state) => {
+      const selectedRow = state.selectedRow;
+      const remote = Boolean(selectedRow && controller.isRemote(selectedRow));
+      const navRows = remote ? state.remote.rows : state.rows;
+      const navigationTotal = remote ? navRows.length : state.total;
+      const selectedKey = selectedRow ? messageKey(selectedRow) : null;
+      const index = selectedKey
+        ? navRows.findIndex((r) => messageKey(r) === selectedKey)
+        : -1;
+      const canStepNext =
+        Boolean(selectedRow) &&
+        (index < navRows.length - 1 || (!remote && controller.canLoadMore));
+      return {
+        selectedRow,
+        detail: state.detail,
+        loadingDetail: state.loadingDetail,
+        detailError: state.detailError,
+        threadOpen: state.threadOpen,
+        busy: state.busy,
+        snapshotPhase: state.snapshot.phase,
+        snapshotCompat: state.snapshot.compat,
+        accounts: state.snapshot.accounts,
+        profiles: state.profiles,
+        index,
+        navigationTotal,
+        canStepNext,
+      };
+    },
+    shallowEqual,
+  ),
     d = useStore(documents.store),
     inlineCompose = useStore(
       composer.store,
@@ -218,6 +258,11 @@ export function ReadingPane({
   const originalColors = !!row && originalFor === messageKey(row);
   const activeMessageKey = row ? messageKey(row) : null;
   const previewTriggeredRef = useRef(false);
+  useEffect(() => {
+    if (detail && translation?.available) {
+      void import("./mailbox/TranslationBanner");
+    }
+  }, [detail !== null, translation?.available]);
   useEffect(() => {
     setUnsubscribeOpen(false);
     return () => {
@@ -247,21 +292,24 @@ export function ReadingPane({
     typeof host.bridge.getInboxRules === "function" &&
     typeof host.bridge.setInboxRules === "function";
   const writable =
-    s.snapshot.phase === "online" && !compatBlocksWrites(s.snapshot) && !s.busy;
-  const otp = row
-    ? detectOtpCode(row.subject, detail?.body || row.snippet)
-    : null;
-  const remote = !!row && controller.isRemote(row);
-  const navigationRows = remote ? s.remote.rows : s.rows;
-  const navigationTotal = remote ? navigationRows.length : s.total;
-  const index = row
-    ? navigationRows.findIndex((r) => messageKey(r) === messageKey(row))
-    : -1;
+    s.snapshotPhase === "online" &&
+    !compatBlocksWrites({ compat: s.snapshotCompat }) &&
+    !s.busy;
+  const hasRow = row !== null;
+  const otpSubject = row?.subject ?? "";
+  const otpBody = detail?.body || row?.snippet || "";
+  const otp = useMemo(
+    () => (hasRow ? detectOtpCode(otpSubject, otpBody) : null),
+    [hasRow, otpSubject, otpBody],
+  );
+  const index = s.index;
+  const navigationTotal = s.navigationTotal;
   const profile = row
     ? s.profiles.find((p) => p.id === row.account)
     : undefined;
   const inline =
     !!row && inlineCompose.inline && inlineCompose.source === sourceKey(row);
+  const loadedComposer = inline ? unwrapComposeController(composer) : null;
   const menu = useContextMenu(),
     actions = useStudioActions(),
     menuDeps = useMailMenu(controller, composer, {
@@ -406,7 +454,7 @@ export function ReadingPane({
           threadOpen={s.threadOpen}
           threadMuted={currentMuted}
           canToggleSeen={!!row && writable}
-          canOpenThread={!!row && s.snapshot.phase === "online"}
+          canOpenThread={!!row && s.snapshotPhase === "online"}
           canToggleMute={!!row && writable && canMuteBridge && !muting}
           canAutoArchiveSender={!!row && writable && canRulesBridge && !!senderAddress}
           onToggleSeen={() => void controller.toggleSelected("seen")}
@@ -477,11 +525,7 @@ export function ReadingPane({
           <button
             className="icon-button next-mail"
             aria-label={m.studio_reader_next()}
-            disabled={
-              !row ||
-              (index >= navigationRows.length - 1 &&
-                (remote || !controller.canLoadMore))
-            }
+            disabled={!s.canStepNext}
             onClick={() => controller.step(1)}
           >
             <Icon name="back" />
@@ -630,13 +674,18 @@ export function ReadingPane({
                   onPolicyChanged={() => controller.reloadSelected()}
                 />
               )}
-              {detail && translation && (
-                <TranslationBanner
-                  state={t}
-                  controller={translation}
-                  openTranslationSettings={openTranslationSettings}
-                />
-              )}
+              {detail &&
+                translation &&
+                t.available &&
+                (t.phase !== "idle" || t.detection !== null) && (
+                  <Suspense fallback={null}>
+                    <LazyTranslationBanner
+                      state={t}
+                      controller={translation}
+                      openTranslationSettings={openTranslationSettings}
+                    />
+                  </Suspense>
+                )}
             </header>
             {s.loadingDetail || body.mode === "loading" ? (
               <div className="body-loading" role="status">
@@ -742,9 +791,9 @@ export function ReadingPane({
                   </button>
                 </div>
               )}
-              {inline && (
+              {inline && loadedComposer && (
                 <Suspense fallback={null}>
-                  <LazyEditor controller={composer} inline />
+                  <LazyEditor controller={loadedComposer} inline />
                 </Suspense>
               )}
             </section>
@@ -762,31 +811,33 @@ export function ReadingPane({
         />
       )}
       {!onOpenRuleEditor && localRulePreset && (
-        <RuleEditorDialog
-          host={host}
-          accounts={
-            s.profiles.length > 0
-              ? s.profiles.map((p) => ({
-                  id: p.id,
-                  label: controller.label(p.id),
-                }))
-              : s.snapshot.accounts.map((a) => ({
-                  id: a.account,
-                  label: controller.label(a.account),
-                }))
-          }
-          preset={localRulePreset}
-          foldersByAccount={
-            localRulePreset.account
-              ? {
-                  [localRulePreset.account]: controller.foldersOf(
-                    localRulePreset.account,
-                  ),
-                }
-              : undefined
-          }
-          onClose={() => setLocalRulePreset(null)}
-        />
+        <Suspense fallback={null}>
+          <LazyRuleEditorDialog
+            host={host}
+            accounts={
+              s.profiles.length > 0
+                ? s.profiles.map((p) => ({
+                    id: p.id,
+                    label: controller.label(p.id),
+                  }))
+                : s.accounts.map((a) => ({
+                    id: a.account,
+                    label: controller.label(a.account),
+                  }))
+            }
+            preset={localRulePreset}
+            foldersByAccount={
+              localRulePreset.account
+                ? {
+                    [localRulePreset.account]: controller.foldersOf(
+                      localRulePreset.account,
+                    ),
+                  }
+                : undefined
+            }
+            onClose={() => setLocalRulePreset(null)}
+          />
+        </Suspense>
       )}
       {d.pendingLink && (
         <LinkSheet
@@ -801,4 +852,4 @@ export function ReadingPane({
       )}
     </section>
   );
-}
+});

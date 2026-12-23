@@ -116,7 +116,7 @@ describe("Shared scrollbar styling and layout stability (#29)", () => {
       ["studio .command-palette-list", studioCommandPaletteCss, ".command-palette-list"],
       ["studio .shortcut-help-body", studioShortcutHelpCss, ".shortcut-help-body"],
       ["studio .search-filter-popover", studioSearchFiltersCss, ".studio-popover.search-filter-popover"],
-      ["studio .search-filter-chips", studioSearchFiltersCss, ".search-filter-chips"],
+      ["studio .search-filter-chips", studioCss, ".search-filter-chips"],
       ["studio .settings-field textarea", studioFormsCss, ".settings-field textarea"],
       // Shared compose
       ["compose .compose-scroll", composeCss, ".compose-scroll"],

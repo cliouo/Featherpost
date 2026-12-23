@@ -6,7 +6,7 @@ import {
   buildCommandPaletteCatalog,
   type PaletteGroup,
 } from "./commandPaletteCatalog";
-import type { ComposeController } from "./compose/controller";
+import type { ComposeHandle } from "./compose/lazyModule";
 import { useExternal } from "./host/hooks";
 import type { Host } from "./host/host";
 import { useUiLocale } from "./i18n";
@@ -18,14 +18,15 @@ import {
   StudioCommandDialog,
   type StudioCommandAnnouncement,
   type StudioCommandGroup,
-} from "./ui";
+} from "./ui/Command";
+import "./command-palette.css";
 
 export interface CommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   host: Host;
   mailbox: MailboxController;
-  composer: ComposeController;
+  composer: ComposeHandle;
   view: StudioView;
   language?: LanguageController;
   focusSearch: () => void;
@@ -155,9 +156,12 @@ export function CommandPalette({
   );
   const online = hostState.snapshot.phase === "online";
   useEffect(() => {
-    if (open && online && language.available) {
-      void language.load();
+    if (!open || !online || !language.available) return;
+    const current = language.store.getSnapshot();
+    if (current.preference !== null || current.unsupported || current.busy) {
+      return;
     }
+    void language.load();
   }, [open, online, language]);
 
   const catalog = useMemo(() => {

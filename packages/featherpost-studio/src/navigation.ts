@@ -68,24 +68,42 @@ const order: Record<string, number> = {
   archive: 3,
   trash: 9,
 };
+const folderTreeCache = new WeakMap<
+  readonly UiFolder[],
+  { locale: string; len: number; tree: FolderNode[] }
+>();
+
 /** Nest only under folders the server actually returned, not invented path segments. */
 export function folderTree(folders: UiFolder[]): FolderNode[] {
+  const locale = uiLocale();
+  const cached = folderTreeCache.get(folders);
+  if (cached && cached.locale === locale && cached.len === folders.length) {
+    return cached.tree;
+  }
+
   const nodes = folders.map((folder) => ({
     folder,
     children: [] as FolderNode[],
   }));
+  const byKey = new Map<string, FolderNode>();
+  for (const node of nodes) {
+    const key = `${node.folder.account}\0${node.folder.name}`;
+    if (!byKey.has(key)) byKey.set(key, node);
+  }
   const roots: FolderNode[] = [];
   for (const node of nodes) {
-    const parent = nodes
-      .filter(
-        (n) =>
-          n !== node &&
-          n.folder.account === node.folder.account &&
-          ["/", "."].some((separator) =>
-            node.folder.name.startsWith(n.folder.name + separator),
-          ),
-      )
-      .sort((a, b) => b.folder.name.length - a.folder.name.length)[0];
+    let parent: FolderNode | undefined;
+    const name = node.folder.name;
+    for (let i = name.length - 1; i >= 0; i--) {
+      const ch = name[i];
+      if (ch === "/" || ch === ".") {
+        const candidate = byKey.get(`${node.folder.account}\0${name.slice(0, i)}`);
+        if (candidate && candidate !== node) {
+          parent = candidate;
+          break;
+        }
+      }
+    }
     (parent ? parent.children : roots).push(node);
   }
   const prune = (items: FolderNode[]): FolderNode[] =>
@@ -95,9 +113,11 @@ export function folderTree(folders: UiFolder[]): FolderNode[] {
       .sort(
         (a, b) =>
           (order[a.folder.role] ?? 4) - (order[b.folder.role] ?? 4) ||
-          folderLabel(a.folder).localeCompare(folderLabel(b.folder), uiLocale()),
+          folderLabel(a.folder).localeCompare(folderLabel(b.folder), locale),
       );
-  return prune(roots);
+  const tree = prune(roots);
+  folderTreeCache.set(folders, { locale, len: folders.length, tree });
+  return tree;
 }
 export function folderIcon(folder: UiFolder): IconName {
   return (

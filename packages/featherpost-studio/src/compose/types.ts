@@ -106,6 +106,9 @@ export interface ComposeBridge {
   cancelClose?(): Promise<void>;
   ready(): Promise<void>;
 }
+export const sourceKey = (i: MessageIdentity) =>
+  JSON.stringify([i.account, i.folder, i.uid]);
+
 export const attachmentInput = (a: DraftAttachment): AttachmentInput =>
   a.upload_id
     ? { upload_id: a.upload_id }

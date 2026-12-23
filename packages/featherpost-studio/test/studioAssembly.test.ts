@@ -5,13 +5,17 @@ import { afterEach, expect, it, vi } from "vitest";
 import { Host } from "../src/host/host";
 import { ComposeController, COMPOSE_VIEW } from "../src/compose/controller";
 import { composeModule } from "../src/compose/module";
+import { LazyComposeHandle, lazyComposeModule } from "../src/compose/lazyModule";
 import { SettingsController } from "../src/settings/controller";
+import { LanguageController } from "../src/settings/language";
+import { LazySettingsHandle, lazySettingsModule } from "../src/settings/lazyModule";
 import { settingsModule } from "../src/settings/module";
 import {
   studioMailbox,
   MAIL,
   ACTIVITY,
 } from "../src/mailbox";
+import { SETTINGS_VIEW } from "../src/views";
 import { FakeBridge, flush } from "./fakeBridge";
 
 afterEach(() => {
@@ -76,6 +80,53 @@ it("assembles Studio with real namespace validation and shared compose/settings 
       expect(page).toContain(text);
     expect(page).not.toContain("阅读与隐私");
     await flush();
+  } finally {
+    bundles.forEach((bundle) => bundle.dispose?.());
+    host.stop();
+  }
+});
+
+it("assembles lazy production modules preserving all roles, 9 settings sections, shortcuts, openIntent, and zero-load close guard", async () => {
+  vi.stubGlobal("window", {
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  });
+  const bridge = new FakeBridge();
+  const host = new Host(bridge);
+  const composer = new LazyComposeHandle(
+    bridge.compose,
+    (id) => host.openView(id),
+    (text) => host.notify(text),
+  );
+  const language = new LanguageController(bridge.locale);
+  const settings = new LazySettingsHandle(host, language, () => {});
+  const mailbox = studioMailbox(host, composer, () => {});
+  const bundles = [
+    mailbox.bundle,
+    lazyComposeModule(host, composer),
+    lazySettingsModule(host, settings, language),
+  ];
+  composer.setBeforeClose(() => settings.beforeClose());
+  try {
+    bundles.forEach((bundle) => host.registerBuiltin(bundle));
+    host.finishAssembly();
+
+    expect(host.registry.resolveRole("mailbox").id).toBe(MAIL);
+    expect(host.registry.resolveRole("compose").id).toBe(COMPOSE_VIEW);
+    expect(host.registry.resolveRole("settings").id).toBe(SETTINGS_VIEW);
+    expect(host.registry.findCommand("maild.compose.new")).toBeDefined();
+    expect(host.registry.findCommand("maild.settings.open")).toBeDefined();
+    expect(host.registry.getSnapshot().settings).toHaveLength(10);
+
+    // Neither Compose nor Settings heavy controllers have been loaded yet.
+    expect(composer.resolveController()).toBeNull();
+    expect(settings.getController()).toBeNull();
+
+    // Window close guard completes cleanly without loading Compose or Settings chunks.
+    await composer.handleCloseRequested();
+    expect(bridge.compose.closed).toBe(true);
+    expect(composer.resolveController()).toBeNull();
+    expect(settings.getController()).toBeNull();
   } finally {
     bundles.forEach((bundle) => bundle.dispose?.());
     host.stop();

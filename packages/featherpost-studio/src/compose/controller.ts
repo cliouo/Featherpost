@@ -27,6 +27,7 @@ import {
 } from "./recipients";
 import {
   attachmentInput,
+  sourceKey,
   type ComposeBridge,
   type ContactSearchSource,
   type Draft,
@@ -37,8 +38,9 @@ import {
   type ReplyMode,
   type Sender,
 } from "./types";
-export const COMPOSE_VIEW = "maild.compose.workspace";
-export const DRAFTS_VIEW = "maild.compose.drafts";
+export { sourceKey };
+import { COMPOSE_VIEW, DRAFTS_VIEW, MAIL } from "../views";
+export { COMPOSE_VIEW, DRAFTS_VIEW };
 export type Fields = {
   account: string;
   from: string;
@@ -62,6 +64,7 @@ export interface ComposeState {
   revision: number;
   savedRevision: number;
   saving: boolean;
+  initializing: boolean;
   busy: boolean;
   closing: boolean;
   uncertain: boolean;
@@ -121,8 +124,6 @@ const patchOf = (f: Fields, recipients: RecipientMap | null): Patch => {
 };
 const isRecipientField = (field: keyof Fields): field is RecipientFieldName =>
   field === "to" || field === "cc" || field === "bcc";
-export const sourceKey = (i: MessageIdentity) =>
-  JSON.stringify([i.account, i.folder, i.uid]);
 const failure = (e: unknown) =>
   e instanceof Error ? e.message : m.compose_error_generic();
 /** 正文提到附件却没有附件时提醒；按正文内容识别，中英文关键词都认，与界面语言无关。 */
@@ -137,6 +138,7 @@ export class ComposeController {
     revision: 0,
     savedRevision: 0,
     saving: false,
+    initializing: false,
     busy: false,
     closing: false,
     uncertain: false,
@@ -159,6 +161,12 @@ export class ComposeController {
   private replies = new Map<string, string>();
   private stops: Array<() => void> = [];
   private sending = false;
+  private pendingInit: {
+    seq: number;
+    kind: "create" | "reply";
+    cancelled: boolean;
+  } | null = null;
+  private initSeq = 0;
   private contactSource: ContactSearchSource = {};
   private dropScope = () => true;
   private beforeClose = async () => true;
@@ -192,23 +200,32 @@ export class ComposeController {
     this.serial = p;
     return p;
   }
-  async start() {
-    this.stops = await Promise.all([
+  async start(options?: { attachWindowListeners?: boolean }) {
+    const attachWindow = options?.attachWindowListeners ?? true;
+    const listeners: Array<Promise<() => void>> = [
       this.bridge.onProgress((p) =>
         this.uploadPatch(p.token, { offset: p.offset }),
       ),
-      this.bridge.onPicked((files) => {
-        if (this.dropScope()) void this.attach(files);
-        else {
-          for (const f of files)
-            if ("Ok" in f) void this.bridge.release(f.Ok.token);
-          this.notify(m.compose_attach_no_draft());
-        }
-      }),
-      this.bridge.onClose(() => {
-        void this.closeWindow();
-      }),
-    ]);
+    ];
+    if (attachWindow) {
+      listeners.push(
+        this.bridge.onPicked((files) => {
+          this.handlePicked(files);
+        }),
+        this.bridge.onClose(() => {
+          void this.closeWindow();
+        }),
+      );
+    }
+    this.stops = await Promise.all(listeners);
+  }
+  handlePicked(files: PickResult[]) {
+    if (this.dropScope()) void this.attach(files);
+    else {
+      for (const f of files)
+        if ("Ok" in f) void this.bridge.release(f.Ok.token);
+      this.notify(m.compose_attach_no_draft());
+    }
   }
   stop() {
     this.stops.forEach((stop) => stop());
@@ -265,16 +282,12 @@ export class ComposeController {
   }
   private canEdit() {
     const s = this.store.getSnapshot();
-    return (
-      !!s.fields &&
-      !!s.recipients &&
-      !s.busy &&
-      !s.closing &&
-      this.editable() &&
-      !s.draft?.has_html
-    );
+    if (!s.fields || !s.recipients || s.closing) return false;
+    if (s.initializing) return true;
+    return !s.busy && this.editable() && !s.draft?.has_html;
   }
   private scheduleAutosave() {
+    if (this.store.getSnapshot().initializing) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       void this.flush().catch(() => {});
@@ -568,14 +581,7 @@ export class ComposeController {
   }
   change(field: keyof Fields, value: string) {
     const s = this.store.getSnapshot();
-    if (
-      !s.fields ||
-      s.busy ||
-      s.closing ||
-      !this.editable() ||
-      s.draft?.has_html
-    )
-      return;
+    if (!this.canEdit() || !s.fields) return;
     if (isRecipientField(field) && s.recipients) {
       const parsed = parseRecipientList(value);
       const names: Record<string, string> = {};
@@ -683,6 +689,7 @@ export class ComposeController {
       recipientNames: keepNames,
       revision: 0,
       savedRevision: 0,
+      initializing: false,
       error: null,
       conflict: false,
       errors: {},
@@ -694,14 +701,131 @@ export class ComposeController {
     });
     this.watchSend();
   }
+  private beginOptimisticInit(
+    kind: "create" | "reply",
+    initial: {
+      account: string;
+      from: string;
+      to?: string;
+      subject?: string;
+      body?: string;
+      source?: string | null;
+      inline?: boolean;
+    },
+  ) {
+    const token = { seq: ++this.initSeq, kind, cancelled: false };
+    this.pendingInit = token;
+    const toList = initial.to?.trim() ? [initial.to.trim()] : [];
+    const { recipients, names } = createRecipientMap({
+      to: toList,
+      cc: [],
+      bcc: [],
+    });
+    const fields: Fields = {
+      account: initial.account,
+      from: initial.from,
+      to: recipients.to.chips.join(", "),
+      cc: "",
+      bcc: "",
+      subject: initial.subject ?? "",
+      body: initial.body ?? "",
+    };
+    this.store.patch({
+      draft: null,
+      fields,
+      recipients,
+      recipientNames: names,
+      revision: 0,
+      savedRevision: 0,
+      initializing: true,
+      error: null,
+      conflict: false,
+      errors: {},
+      uncertain: false,
+      source: initial.source ?? null,
+      inline: initial.inline ?? false,
+      collapsed: false,
+      confirm: null,
+    });
+    return token;
+  }
+  private cancelPendingInit() {
+    if (!this.pendingInit) return false;
+    this.pendingInit.cancelled = true;
+    this.pendingInit = null;
+    this.store.patch({
+      draft: null,
+      fields: null,
+      recipients: null,
+      recipientNames: {},
+      revision: 0,
+      savedRevision: 0,
+      initializing: false,
+      inline: false,
+      source: null,
+      collapsed: false,
+      confirm: null,
+      error: null,
+      errors: {},
+    });
+    return true;
+  }
+  private finishOptimisticCreate(
+    token: { seq: number; kind: "create" | "reply"; cancelled: boolean },
+    draft: Draft,
+    source: string | null = null,
+    inline = false,
+  ) {
+    const cur = this.store.getSnapshot();
+    const hadLocalEdits =
+      cur.initializing && cur.revision > 0 && cur.fields !== null;
+    if (this.pendingInit?.seq === token.seq) {
+      this.pendingInit = null;
+    }
+    if (!hadLocalEdits) {
+      this.load(draft, source, inline);
+      return;
+    }
+    const localFields = cur.fields!;
+    const mergedFields: Fields = {
+      account: localFields.account || draft.account,
+      from: localFields.from || draft.from,
+      to: localFields.to || draft.to.join(", "),
+      cc: localFields.cc || draft.cc.join(", "),
+      bcc: localFields.bcc || draft.bcc.join(", "),
+      subject: localFields.subject || draft.subject,
+      body:
+        token.kind === "reply" && draft.body && localFields.body
+          ? `${localFields.body}\n\n${draft.body}`
+          : localFields.body || draft.body,
+    };
+    const mergedRecipients =
+      cur.recipients ?? createRecipientMap(draft).recipients;
+    this.store.patch({
+      draft,
+      fields: mergedFields,
+      recipients: mergedRecipients,
+      savedRevision: 0,
+      initializing: false,
+      error: null,
+      conflict: false,
+      uncertain: false,
+      source,
+      inline,
+      collapsed: false,
+      confirm: null,
+    });
+    this.watchSend();
+    this.scheduleAutosave();
+  }
   private async prepareSwitch() {
     if (this.store.getSnapshot().uploads.length)
       throw new Error(m.compose_error_uploads_pending());
     await this.saveLoop();
   }
   create(to = ""): Promise<void> {
-    if (this.store.getSnapshot().busy || this.store.getSnapshot().closing)
-      return Promise.resolve();
+    const s = this.store.getSnapshot();
+    if (s.busy || s.closing || s.initializing) return Promise.resolve();
     return new Promise<void>((resolve) => {
       this.leaveGuard(
         COMPOSE_VIEW,
@@ -718,8 +842,8 @@ export class ComposeController {
     subject?: string;
     body?: string;
   }): Promise<boolean> {
-    if (this.store.getSnapshot().busy || this.store.getSnapshot().closing)
-      return Promise.resolve(false);
+    const s = this.store.getSnapshot();
+    if (s.busy || s.closing || s.initializing) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
       this.leaveGuard(
         COMPOSE_VIEW,
@@ -741,14 +865,45 @@ export class ComposeController {
     subject?: string;
     body?: string;
   }): Promise<boolean> {
-    if (this.store.getSnapshot().busy || this.store.getSnapshot().closing)
-      return false;
-    this.store.patch({ busy: true });
+    const before = this.store.getSnapshot();
+    if (before.busy || before.closing || before.initializing) return false;
+    const canOptimistic =
+      before.uploads.length === 0 &&
+      (!before.draft || before.revision === before.savedRevision);
+    let initToken: {
+      seq: number;
+      kind: "create" | "reply";
+      cancelled: boolean;
+    } | null = null;
+    if (canOptimistic) {
+      const cachedSender = prefill.account
+        ? before.senders.find(
+            (v) => v.account === prefill.account && v.available,
+          )
+        : (before.senders.find((v) => v.available) ?? before.senders[0]);
+      initToken = this.beginOptimisticInit("create", {
+        account: cachedSender?.account ?? prefill.account ?? "",
+        from: cachedSender?.address ?? "",
+        to: prefill.to,
+        subject: prefill.subject,
+        body: prefill.body,
+      });
+      this.navigate(COMPOSE_VIEW);
+    } else {
+      this.store.patch({ busy: true });
+    }
     return this.queue(async () => {
       try {
-        if (this.store.getSnapshot().closing) return false;
-        await this.prepareSwitch();
-        if (!this.store.getSnapshot().senders.length) await this.refresh();
+        if (this.store.getSnapshot().closing || initToken?.cancelled)
+          return false;
+        if (!canOptimistic) {
+          await this.prepareSwitch();
+        }
+        if (!this.store.getSnapshot().senders.length) {
+          const senders = await this.bridge.senders();
+          if (initToken?.cancelled) return false;
+          this.store.patch({ senders });
+        }
         const s = this.store.getSnapshot();
         const sender = prefill.account
           ? s.senders.find((v) => v.account === prefill.account && v.available)
@@ -762,16 +917,42 @@ export class ComposeController {
           ...(prefill.body !== undefined ? { body: prefill.body } : {}),
         };
         const draft = await this.bridge.create(sender.account, patch);
-        this.load(draft);
-        this.navigate(COMPOSE_VIEW);
+        if (initToken?.cancelled || this.store.getSnapshot().closing) {
+          // User cancelled or closed before creation resolved — discard orphan draft cleanly.
+          await this.bridge.discard(draft.id, draft.version).catch(() => {});
+          return false;
+        }
+        if (initToken) {
+          this.finishOptimisticCreate(initToken, draft);
+        } else {
+          this.load(draft);
+          this.navigate(COMPOSE_VIEW);
+        }
         void this.refresh();
         return true;
       } catch (e) {
-        this.store.patch({ error: failure(e) });
-        this.notify(failure(e));
+        if (initToken && this.pendingInit?.seq === initToken.seq) {
+          this.pendingInit = null;
+        }
+        if (!initToken?.cancelled) {
+          this.store.patch({
+            ...(initToken
+              ? {
+                  initializing: false,
+                  draft: null,
+                  fields: null,
+                  recipients: null,
+                }
+              : {}),
+            error: failure(e),
+          });
+          this.notify(failure(e));
+        }
         return false;
       } finally {
-        this.store.patch({ busy: false });
+        if (!canOptimistic) {
+          this.store.patch({ busy: false });
+        }
       }
     });
   }
@@ -822,10 +1003,9 @@ export class ComposeController {
     });
   }
   reply(identity: MessageIdentity, mode: ReplyMode): Promise<void> {
-    if (this.store.getSnapshot().busy || this.store.getSnapshot().closing)
-      return Promise.resolve();
-    const targetView =
-      mode === "forward" ? COMPOSE_VIEW : "maild.mailbox.workspace";
+    const s = this.store.getSnapshot();
+    if (s.busy || s.closing || s.initializing) return Promise.resolve();
+    const targetView = mode === "forward" ? COMPOSE_VIEW : MAIL;
     return new Promise<void>((resolve) => {
       this.leaveGuard(
         targetView,
@@ -837,15 +1017,40 @@ export class ComposeController {
     });
   }
   private async replyApproved(identity: MessageIdentity, mode: ReplyMode) {
-    if (this.store.getSnapshot().busy || this.store.getSnapshot().closing)
-      return;
-    this.store.patch({ busy: true });
-    return this.queue(async () => {
+    const before = this.store.getSnapshot();
+    if (before.busy || before.closing || before.initializing) return;
+    const canOptimistic =
+      before.uploads.length === 0 &&
+      (!before.draft || before.revision === before.savedRevision);
+    const inline = mode !== "forward";
+    const srcKey = sourceKey(identity);
+    let initToken: {
+      seq: number;
+      kind: "create" | "reply";
+      cancelled: boolean;
+    } | null = null;
+    if (canOptimistic) {
+      const cachedSender =
+        before.senders.find((v) => v.account === identity.account) ??
+        before.senders[0];
+      initToken = this.beginOptimisticInit("reply", {
+        account: identity.account,
+        from: cachedSender?.address ?? "",
+        source: srcKey,
+        inline,
+      });
+      if (!inline) this.navigate(COMPOSE_VIEW);
+    } else {
       this.store.patch({ busy: true });
+    }
+    return this.queue(async () => {
+      if (!canOptimistic) this.store.patch({ busy: true });
       try {
-        await this.prepareSwitch();
-        const key = sourceKey(identity) + mode;
+        if (this.store.getSnapshot().closing || initToken?.cancelled) return;
+        if (!canOptimistic) await this.prepareSwitch();
+        const key = srcKey + mode;
         const id = this.replies.get(key);
+        let createdNew = false;
         let draft = id
           ? await this.bridge.draft(id).catch((e) => {
               if (errorCode(e) === "not_found") return null;
@@ -854,15 +1059,45 @@ export class ComposeController {
           : null;
         if (!draft || draft.send_state === "sent") {
           draft = await this.bridge.reply(identity, mode, uiLocale());
-          this.replies.set(key, draft.id);
+          createdNew = true;
+          if (!initToken?.cancelled && !this.store.getSnapshot().closing) {
+            this.replies.set(key, draft.id);
+          }
         }
-        this.load(draft, sourceKey(identity), mode !== "forward");
-        if (mode === "forward") this.navigate(COMPOSE_VIEW);
+        if (initToken?.cancelled || this.store.getSnapshot().closing) {
+          if (createdNew) {
+            await this.bridge.discard(draft.id, draft.version).catch(() => {});
+          }
+          return;
+        }
+        if (initToken) {
+          this.finishOptimisticCreate(initToken, draft, srcKey, inline);
+        } else {
+          this.load(draft, srcKey, inline);
+          if (!inline) this.navigate(COMPOSE_VIEW);
+        }
       } catch (e) {
-        this.store.patch({ error: failure(e) });
-        this.notify(failure(e));
+        if (initToken && this.pendingInit?.seq === initToken.seq) {
+          this.pendingInit = null;
+        }
+        if (!initToken?.cancelled) {
+          this.store.patch({
+            ...(initToken
+              ? {
+                  initializing: false,
+                  draft: null,
+                  fields: null,
+                  recipients: null,
+                  inline: false,
+                  source: null,
+                }
+              : {}),
+            error: failure(e),
+          });
+          this.notify(failure(e));
+        }
       } finally {
-        this.store.patch({ busy: false });
+        if (!canOptimistic) this.store.patch({ busy: false });
       }
     });
   }
@@ -874,9 +1109,13 @@ export class ComposeController {
     this.navigate(COMPOSE_VIEW);
   }
   async leave() {
+    if (this.cancelPendingInit()) {
+      this.navigate(MAIL);
+      return;
+    }
     try {
       await this.flush();
-      this.navigate("maild.mailbox.workspace");
+      this.navigate(MAIL);
     } catch {
       this.notify(m.compose_error_not_saved());
     }
@@ -922,7 +1161,12 @@ export class ComposeController {
   async send(confirmed = false) {
     if (this.sending) return;
     const before = this.store.getSnapshot();
-    if (before.busy || before.conflict || (before.confirm && !confirmed))
+    if (
+      before.busy ||
+      before.initializing ||
+      before.conflict ||
+      (before.confirm && !confirmed)
+    )
       return;
     const targetId = before.draft?.id;
     if (
@@ -1080,7 +1324,8 @@ export class ComposeController {
     });
   }
   async discard() {
-    if (this.store.getSnapshot().busy) return;
+    const s = this.store.getSnapshot();
+    if (s.busy || s.initializing) return;
     this.store.patch({ busy: true });
     return this.queue(async () => {
       const s = this.store.getSnapshot();
@@ -1242,6 +1487,11 @@ export class ComposeController {
         this.store.patch({ closing: false });
         void this.bridge.cancelClose?.().catch(() => {});
         return;
+      }
+      if (this.pendingInit) {
+        this.pendingInit.cancelled = true;
+        this.pendingInit = null;
+        await this.serial.catch(() => {});
       }
       if (
         this.sending ||

@@ -5,12 +5,12 @@ import {
   lifecycleLabel,
   packageText,
   permissionLabel,
-  uiLocale,
   useUiLocale,
 } from "../i18n";
 import { Suspense, lazy, useEffect, useState } from "react";
 import { SettingsController } from "./controller";
 import { Dialog } from "../mailbox/Dialog";
+import { pluralRules } from "../mailbox/format";
 
 import type { Host } from "../host/host";
 import { useExternal, useStore } from "../host/hooks";
@@ -20,7 +20,13 @@ import { LanguageController } from "./language";
 import { Icon } from "../app/Icon";
 import { BRAND } from "../brand";
 import { STUDIO_SHORTCUT_KEYS } from "../shortcuts";
-import { StudioTooltip, Switch } from "../ui";
+import { Switch } from "../ui/Switch";
+import { StudioTooltip } from "../ui/Tooltip";
+import { SETTINGS_VIEW } from "../views";
+import "./forms.css";
+import "./settings.css";
+
+export { SETTINGS_VIEW };
 
 const LazyAccounts = lazy(() =>
   import("./Accounts").then((mod) => ({ default: mod.Accounts })),
@@ -44,15 +50,11 @@ const LazyManagedExtensions = lazy(() =>
   import("./Extensions").then((mod) => ({ default: mod.Extensions })),
 );
 
-export const SETTINGS_VIEW = "maild.settings.page";
-
 // i18n-lint-allow-cjk: 全角加号是按钮的装饰图标（aria-hidden），不是文案
 const PLUS = "＋";
 
 function plural(count: number, one: () => string, other: () => string) {
-  return new Intl.PluralRules(uiLocale()).select(count) === "one"
-    ? one()
-    : other();
+  return pluralRules().select(count) === "one" ? one() : other();
 }
 
 /** 各设置分区的说明；存消息函数，渲染时按当前语言取值。 */
@@ -92,7 +94,9 @@ export function settingsModule(
   host: Host,
   controller = new SettingsController(host.bridge.settings),
   language = new LanguageController(host.bridge.locale),
+  options?: { attachHostListeners?: boolean },
 ): Bundle {
+  const attachHostListeners = options?.attachHostListeners ?? true;
   // ADR-0048：语言选择与默认前端共用一个控制器；偏好归 daemon。
   language.start();
 
@@ -414,21 +418,27 @@ export function settingsModule(
     controller.connection(host.state.getSnapshot().snapshot),
   );
   controller.connection(host.state.getSnapshot().snapshot);
-  const stopContext = host.registerContextProvider("settings", () => {
-    const s = controller.store.getSnapshot();
-    return {
-      section: s.section,
-      dirty: controller.dirty,
-    };
-  });
-  const stopGuard = host.beforeNavigate((_id, next, cancel) =>
-    host.state.getSnapshot().activeViewId === SETTINGS_VIEW
-      ? controller.requestLeave(next, cancel)
-      : true,
-  );
-  const stopIntent = host.onIntent((intent) => {
-    if (intent.route === "settings") host.openView(SETTINGS_VIEW);
-  });
+  const stopContext = attachHostListeners
+    ? host.registerContextProvider("settings", () => {
+        const s = controller.store.getSnapshot();
+        return {
+          section: s.section,
+          dirty: controller.dirty,
+        };
+      })
+    : () => {};
+  const stopGuard = attachHostListeners
+    ? host.beforeNavigate((_id, next, cancel) =>
+        host.state.getSnapshot().activeViewId === SETTINGS_VIEW
+          ? controller.requestLeave(next, cancel)
+          : true,
+      )
+    : () => {};
+  const stopIntent = attachHostListeners
+    ? host.onIntent((intent) => {
+        if (intent.route === "settings") host.openView(SETTINGS_VIEW);
+      })
+    : () => {};
 
   // 标题写成 getter：注册表保留访问器（copyContribution），切换界面语言后按当前语言重新成文。
   return {

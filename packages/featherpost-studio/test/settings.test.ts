@@ -494,4 +494,62 @@ describe("08-C management workflows", () => {
     await c.saveRules();
     expect(bridge.savedRules.at(-1)?.follow_system_timezone).toBe(false);
   });
+  it("fetches section RPCs in parallel across accounts, notifications, network, and extensions", async () => {
+    const { bridge, c } = setup();
+
+    // Notifications: rules, notification, and profiles all start before any resolves.
+    const dRules = deferred<Awaited<ReturnType<typeof bridge.rules>>>();
+    const dNotif = deferred<Awaited<ReturnType<typeof bridge.notification>>>();
+    const dProf = deferred<AccountProfile[]>();
+    const started: string[] = [];
+    bridge.rules = () => {
+      started.push("rules");
+      return dRules.promise;
+    };
+    bridge.notification = () => {
+      started.push("notification");
+      return dNotif.promise;
+    };
+    bridge.profiles = () => {
+      started.push("profiles");
+      return dProf.promise;
+    };
+    c.store.patch({ section: "maild.settings.notifications" });
+    const loadingNotif = c.load();
+    expect(started).toEqual(["rules", "notification", "profiles"]);
+    dRules.resolve({ rules: modernRules(), persisted: true });
+    dNotif.resolve({
+      provider: "macos",
+      availability: "available",
+      authorization: "authorized",
+      request_in_flight: false,
+      fresh: true,
+    });
+    dProf.resolve([account()]);
+    await loadingNotif;
+    expect(c.store.getSnapshot().rules).not.toBeNull();
+    expect(c.store.getSnapshot().notification?.authorization).toBe("authorized");
+    expect(c.store.getSnapshot().profiles).toHaveLength(1);
+
+    // Accounts: profiles and packages start in parallel.
+    const dProf2 = deferred<AccountProfile[]>();
+    const dPkg = deferred<Packages>();
+    const accStarted: string[] = [];
+    bridge.profiles = () => {
+      accStarted.push("profiles");
+      return dProf2.promise;
+    };
+    bridge.packages = () => {
+      accStarted.push("packages");
+      return dPkg.promise;
+    };
+    c.store.patch({ section: "maild.settings.accounts" });
+    const loadingAcc = c.load();
+    expect(accStarted).toEqual(["profiles", "packages"]);
+    dProf2.resolve([account()]);
+    dPkg.resolve(bridge.catalog);
+    await loadingAcc;
+    expect(c.store.getSnapshot().profiles).toHaveLength(1);
+    expect(c.store.getSnapshot().packages).toEqual(bridge.catalog);
+  });
 });

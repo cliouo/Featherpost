@@ -21,8 +21,8 @@ import {
   StudioDropdownMenuItem,
   StudioDropdownMenuMeta,
   StudioDropdownMenuSeparator,
-  StudioTooltip,
-} from "../ui";
+} from "../ui/Menu";
+import { StudioTooltip } from "../ui/Tooltip";
 import { Dialog } from "./Dialog";
 import { messageKey, type MailboxController } from "./controller";
 import { plural } from "./format";

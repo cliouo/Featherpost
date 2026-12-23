@@ -1394,7 +1394,10 @@ impl Bridge {
                 translation: Arc::new(std::sync::RwLock::new(None)),
                 translation_rev: Arc::new(AtomicU64::new(0)),
                 active_job: Arc::new(std::sync::Mutex::new(None)),
-                runtime: DocumentRuntime::with_meta(meta),
+                runtime: DocumentRuntime::with_meta_and_text_sample(
+                    meta,
+                    Some(prepared.text_sample),
+                ),
             },
         );
         Ok(document)

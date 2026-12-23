@@ -1698,6 +1698,10 @@ impl TranslationManager {
     }
 
     /// Detect language for a controlled sanitized HTML document in [`DocumentStore`].
+    ///
+    /// Fast-paths directly from the bounded visible-text sample collected during `html::prepare`
+    /// so opening an HTML email never triggers a redundant full `lol_html` parse. Falls back to
+    /// `extract_html_blocks` only for synthetic documents constructed without `html::prepare`.
     pub fn detect_language_for_document(
         &self,
         store: &DocumentStore,
@@ -1707,11 +1711,14 @@ impl TranslationManager {
         let doc = store.get(token).ok_or_else(|| {
             UiError::not_found("document_released", "文档已释放或不存在。")
         })?;
+        let subj = (!doc.subject.trim().is_empty()).then_some(doc.subject.as_str());
+        if let Some(sample) = doc.text_sample() {
+            return Ok(self.evaluate_detection(sample, subj));
+        }
         let link_prefix = base.link_prefix(token);
         let extracted = extract_html_blocks(&doc.html, Some(&doc.subject), &link_prefix)
             .map_err(translate_error_to_ui)?;
         let body_sample = extracted.body_text_for_detection();
-        let subj = (!doc.subject.trim().is_empty()).then_some(doc.subject.as_str());
         Ok(self.evaluate_detection(&body_sample, subj))
     }
 
@@ -2538,5 +2545,67 @@ mod tests {
         assert!(mgr.is_cache_initialized());
         assert!(cache_dir.join(maild_translate::TRANSLATION_CACHE_FILE).exists());
         assert_eq!(cache.stats().unwrap().entry_count, 0);
+    }
+
+    #[test]
+    fn detect_language_for_prepared_document_uses_single_pass_sample() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = TranslationStoragePaths {
+            config_dir: tmp.path().join("cfg"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let mgr = TranslationManager::new_lazy(paths, Arc::new(DummyDaemon));
+        let base = ProtocolBase::unix();
+        let token = crate::documents::new_token();
+        let raw_html = concat!(
+            "<html><head><style>/* 大量中文样式注释不应该干扰英文正文检测 */ body { color: #222; }</style></head>",
+            "<body>",
+            "<p>Hello team, please review the attached quarterly engineering roadmap and release checklist before tomorrow morning.</p>",
+            "<blockquote><p>这是一大段中文历史引用邮件，如果被错误计入检测样本，会导致本封英文邮件被误判为中文。</p></blockquote>",
+            "</body></html>",
+        );
+        let prepared = crate::html::prepare(crate::html::PrepareInput {
+            html: raw_html,
+            token: &token,
+            part_url_prefix: &base.url_prefix,
+            csp_source: &base.csp_source,
+            cid_parts: &HashMap::new(),
+            allow_remote: false,
+        })
+        .expect("prepare html");
+        assert!(!prepared.text_sample.is_empty());
+
+        let store = DocumentStore::new();
+        let meta = crate::documents::DocumentMeta::default();
+        store.insert(
+            token.clone(),
+            crate::documents::Document {
+                identity: crate::documents::DocumentIdentity {
+                    account: "acc".into(),
+                    folder: "INBOX".into(),
+                    uid: "1".into(),
+                },
+                subject: "Quarterly roadmap".into(),
+                html: prepared.html,
+                csp: prepared.csp,
+                links: prepared.links,
+                parts: HashMap::new(),
+                remote_urls: prepared.remote_urls,
+                allow_remote: false,
+                translation: Arc::new(std::sync::RwLock::new(None)),
+                translation_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                active_job: Arc::new(std::sync::Mutex::new(None)),
+                runtime: crate::documents::DocumentRuntime::with_meta_and_text_sample(
+                    meta,
+                    Some(prepared.text_sample),
+                ),
+            },
+        );
+
+        let det = mgr
+            .detect_language_for_document(&store, &base, &token)
+            .expect("detect language from prepared sample");
+        assert_eq!(det.language, DetectedLanguage::En);
+        assert!(det.effective_chars >= 16);
     }
 }

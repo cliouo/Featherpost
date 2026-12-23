@@ -565,8 +565,7 @@ describe("PR 2: Narrow-window accessible labels & Studio CSS hard-floor/layout i
     );
     expect(studioCss).toMatch(/\.studio-search\s*\{[^}]*max-width:\s*460px;/s);
     expect(studioCss).toMatch(/\.studio-search\s+kbd/);
-    const paletteCss = stylesheets["command-palette.css"]!;
-    expect(paletteCss).toMatch(/\.palette-trigger\s+kbd/);
+    expect(studioCss).toMatch(/\.palette-trigger\s+kbd/);
 
     // ReadingPane container query + responsive label collapse rules exist.
     expect(studioCss).toMatch(/\.reader-column\s*\{[^}]*container-type:\s*inline-size;/s);

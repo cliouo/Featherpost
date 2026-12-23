@@ -32,7 +32,7 @@ import {
 import { Choice } from "./settings/Choice";
 import { ShortcutKeys } from "./ShortcutKeys";
 import { STUDIO_SHORTCUT_KEYS } from "./shortcuts";
-import { StudioTooltip } from "./ui";
+import { StudioTooltip } from "./ui/Tooltip";
 
 export interface SearchBarHandle {
   focus(): void;

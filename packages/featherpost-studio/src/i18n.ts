@@ -17,14 +17,30 @@ type NoArgMessage = (
   options?: { locale?: UiLocale },
 ) => string;
 
+const NO_ALIAS_KEY = {};
+const bilingualKeywordsCache = new WeakMap<
+  NoArgMessage,
+  WeakMap<object, readonly string[]>
+>();
+
 /**
  * 从无参界面消息生成去重后的中英双语关键词列表（零硬编码 CJK），
  * 供命令注册与未来的命令面板中英互搜使用。
+ * 结果按消息函数引用记忆化，避免每次打开命令面板重复分词与构造 Set。
  */
 export function bilingualKeywords(
   title: NoArgMessage,
   aliases?: NoArgMessage,
 ): readonly string[] {
+  let byAlias = bilingualKeywordsCache.get(title);
+  if (!byAlias) {
+    byAlias = new WeakMap();
+    bilingualKeywordsCache.set(title, byAlias);
+  }
+  const aliasKey = aliases ?? NO_ALIAS_KEY;
+  const cached = byAlias.get(aliasKey);
+  if (cached) return cached;
+
   const tokens = new Set<string>();
   for (const locale of ["zh-CN", "en"] as const) {
     const label = title({}, { locale }).trim();
@@ -36,7 +52,9 @@ export function bilingualKeywords(
       }
     }
   }
-  return [...tokens];
+  const result: readonly string[] = Object.freeze([...tokens]);
+  byAlias.set(aliasKey, result);
+  return result;
 }
 
 /** manifest `[l10n.<tag>]` 的一条（ADR-0048 决策 5）；缺的字段回落顶层。 */

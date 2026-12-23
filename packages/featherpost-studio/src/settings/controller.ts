@@ -475,83 +475,103 @@ export class SettingsController {
       section = s.section;
     this.store.patch({ loading: true, error: null });
     try {
-      if (
-        section === "maild.settings.accounts" ||
-        section === "maild.settings.addresses" ||
-        section === "maild.settings.extensions"
-      ) {
-        if (section === "maild.settings.extensions") {
-          const packages = await this.bridge.packages();
-          if (query !== this.query || generation !== this.generation) return;
-          this.store.patch({ packages });
-          try {
-            const profiles = await this.bridge.profiles();
-            if (query !== this.query || generation !== this.generation) return;
-            this.store.patch({ profiles });
-          } catch {
-            if (query === this.query && generation === this.generation)
-              this.store.patch({
-                profiles: null,
-                error: m.extensions_error_profiles_unavailable(),
-              });
-          }
-          return;
-        }
-        const profiles = await this.bridge.profiles();
+      if (section === "maild.settings.extensions") {
+        const [packagesRes, profilesRes] = await Promise.allSettled([
+          this.bridge.packages(),
+          this.bridge.profiles(),
+        ]);
         if (query !== this.query || generation !== this.generation) return;
-        this.store.patch({ profiles });
-        if (section === "maild.settings.accounts") {
-          const packages = await this.bridge.packages();
-          if (query !== this.query || generation !== this.generation) return;
-          this.store.patch({ packages });
-        } else {
-          const account = profiles.some((p) => p.id === s.addressAccount)
-            ? s.addressAccount
-            : (profiles[0]?.id ?? "");
-          const addresses = account
-            ? await this.bridge.addresses(account, 0)
-            : { addresses: [], total: 0 };
-          if (query !== this.query || generation !== this.generation) return;
-          const form = this.store.getSnapshot().addressForm;
-          if (form && form.account !== account) {
-            this.store.patch({
-              error: m.settings_address_error_account_gone(),
-            });
-            return;
-          }
+        if (packagesRes.status === "rejected") throw packagesRes.reason;
+        if (profilesRes.status === "fulfilled") {
           this.store.patch({
-            addressAccount: account,
-            addresses,
-            addressOffset: 0,
+            packages: packagesRes.value,
+            profiles: profilesRes.value,
+          });
+        } else {
+          this.store.patch({
+            packages: packagesRes.value,
+            profiles: null,
+            error: m.extensions_error_profiles_unavailable(),
           });
         }
-      } else if (section === "maild.settings.notifications") {
-        const r = await this.bridge.rules();
+      } else if (section === "maild.settings.accounts") {
+        const [profiles, packages] = await Promise.all([
+          this.bridge.profiles(),
+          this.bridge.packages(),
+        ]);
         if (query !== this.query || generation !== this.generation) return;
+        this.store.patch({ profiles, packages });
+      } else if (section === "maild.settings.addresses") {
+        const speculativeAccount =
+          s.addressAccount || s.profiles?.[0]?.id || "";
+        const profilesPromise = this.bridge.profiles();
+        const speculativeAddressesPromise = speculativeAccount
+          ? this.bridge.addresses(speculativeAccount, 0).then(
+              (value) => ({ ok: true as const, value }),
+              (error: unknown) => ({ ok: false as const, error }),
+            )
+          : null;
+        const profiles = await profilesPromise;
+        if (query !== this.query || generation !== this.generation) return;
+        this.store.patch({ profiles });
+        const account = profiles.some((p) => p.id === s.addressAccount)
+          ? s.addressAccount
+          : (profiles[0]?.id ?? "");
+        let addresses: AddressPage;
+        if (!account) {
+          addresses = { addresses: [], total: 0 };
+        } else if (speculativeAddressesPromise && account === speculativeAccount) {
+          const settled = await speculativeAddressesPromise;
+          if (!settled.ok) throw settled.error;
+          addresses = settled.value;
+        } else {
+          addresses = await this.bridge.addresses(account, 0);
+        }
+        if (query !== this.query || generation !== this.generation) return;
+        const form = this.store.getSnapshot().addressForm;
+        if (form && form.account !== account) {
+          this.store.patch({
+            error: m.settings_address_error_account_gone(),
+          });
+          return;
+        }
+        this.store.patch({
+          addressAccount: account,
+          addresses,
+          addressOffset: 0,
+        });
+      } else if (section === "maild.settings.notifications") {
+        const [rulesRes, notificationRes, profilesRes] =
+          await Promise.allSettled([
+            this.bridge.rules(),
+            this.bridge.notification(),
+            this.bridge.profiles(),
+          ]);
+        if (query !== this.query || generation !== this.generation) return;
+        if (rulesRes.status === "rejected") throw rulesRes.reason;
+        const r = rulesRes.value;
         if (!this.dirty)
           this.store.patch({
             rules: r.rules,
             rulesBaseline: JSON.stringify(r.rules),
             rulesPersisted: r.persisted,
           });
-        const notification = await this.bridge.notification();
-        if (query !== this.query || generation !== this.generation) return;
-        this.store.patch({ notification });
-        // 「按账户静音」需要账户名单；读不到只影响这一块。
-        try {
-          const profiles = await this.bridge.profiles();
-          if (query === this.query && generation === this.generation)
-            this.store.patch({ profiles });
-        } catch {
-          /* 名单缺失时界面显示说明 */
-        }
+        if (notificationRes.status === "rejected") throw notificationRes.reason;
+        this.store.patch({
+          notification: notificationRes.value,
+          // 「按账户静音」需要账户名单；读不到只影响这一块。
+          ...(profilesRes.status === "fulfilled"
+            ? { profiles: profilesRes.value }
+            : {}),
+        });
       } else if (section === "maild.settings.network") {
-        try {
-          const config = await this.bridge.proxyConfig();
-          if (query !== this.query || generation !== this.generation) return;
-          this.applyProxySnapshot(config);
-        } catch (e) {
-          if (query !== this.query || generation !== this.generation) return;
+        const [configRes, profilesRes] = await Promise.allSettled([
+          this.bridge.proxyConfig(),
+          this.bridge.profiles(),
+        ]);
+        if (query !== this.query || generation !== this.generation) return;
+        if (configRes.status === "rejected") {
+          const e = configRes.reason;
           if (
             e instanceof BridgeError &&
             e.detail.reason === "proxy_unsupported"
@@ -568,12 +588,9 @@ export class SettingsController {
           }
           throw e;
         }
-        try {
-          const profiles = await this.bridge.profiles();
-          if (query === this.query && generation === this.generation)
-            this.store.patch({ profiles });
-        } catch {
-          /* 账户名单不可用时仍允许手动输入测试目标 */
+        this.applyProxySnapshot(configRes.value);
+        if (profilesRes.status === "fulfilled") {
+          this.store.patch({ profiles: profilesRes.value });
         }
       }
     } catch (e) {

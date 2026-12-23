@@ -50,7 +50,7 @@ pub use bridge::{
     MAILBOX_CHANGED_EVENT, PROXY_EVENT, STATE_EVENT,
 };
 use documents::{
-    document_response_for_query, navigation_verdict, not_found, part_response,
+    document_response_for_query_async, navigation_verdict, not_found, part_response,
     remote_image_response, route, DocumentStore, ProtocolBase, Route, Verdict, SCHEME,
 };
 pub use translation::{
@@ -180,7 +180,9 @@ pub fn run_with_launch_options(
                 let state = app.state::<AppState>();
                 let response = match route(&path) {
                     Route::Doc(token) => match state.documents.get(&token) {
-                        Some(document) => document_response_for_query(&document, query.as_deref()),
+                        Some(document) => {
+                            document_response_for_query_async(&document, query.as_deref()).await
+                        }
                         None => not_found(),
                     },
                     Route::Part(token, part_index) => {

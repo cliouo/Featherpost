@@ -945,4 +945,27 @@ describe("Global ⌘K Command Palette", () => {
     });
     expect(app.host.state.getSnapshot().activeViewId).toBe(SETTINGS_VIEW);
   });
+
+  it("does not fire redundant language.load() RPCs on repeat ⌘K opens once locale preference is loaded", async () => {
+    const fakeLocale = new FakeLocale();
+    const loadSpy = vi.spyOn(fakeLocale, "preference");
+    const app = createStudioHarness({ locale: fakeLocale });
+
+    // Pre-populate language preference as happens on initial boot / first open.
+    await app.language.load();
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+
+    // Opening ⌘K repeatedly must fire ZERO additional locale preference RPCs.
+    const input = app.container.querySelector<HTMLInputElement>(
+      "input[data-mail-search]",
+    )!;
+    keydown(input, "k", { metaKey: true });
+    await flushPaint();
+    keydown(document.activeElement ?? document.body, "Escape");
+    await flushPaint();
+    keydown(input, "k", { metaKey: true });
+    await flushPaint();
+
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+  });
 });
