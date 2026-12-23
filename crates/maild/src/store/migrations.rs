@@ -520,19 +520,31 @@ pub(super) fn prepare_with_space_probe(
     db_path: Option<&Path>,
     space_probe: &dyn Fn(&Path) -> std::io::Result<u64>,
 ) -> Result<(), StoreOpenError> {
-    let pre_version = schema_version(conn)?;
-    if pre_version > SCHEMA_VERSION {
-        return Err(StoreOpenError::UnsupportedSchemaVersion {
-            found: pre_version,
-            supported: SCHEMA_VERSION,
-        });
-    }
-    if pre_version == SCHEMA_VERSION && has_optional_indexes_v11(conn)? {
-        // 稳态 v12 路径保持只读校验（完整 `validate_schema` 仍执行），避免打开时无谓获取写锁或起写事务。
-        validate_schema(conn)?;
-        ensure_wal_mode(conn)?;
-        return Ok(());
-    }
+    let pre_version = {
+        // 稳态 v12 快路径放进单个 `Deferred` 只读事务：60 余条 schema 校验查询共享 1 次 WAL 读锁，
+        // 零写事务、零锁抖动，且保留完整 `validate_schema`。
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let pre_version = schema_version(&tx)?;
+        if pre_version > SCHEMA_VERSION {
+            return Err(StoreOpenError::UnsupportedSchemaVersion {
+                found: pre_version,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if pre_version == SCHEMA_VERSION && has_optional_indexes_v11(&tx)? {
+            validate_schema(&tx)?;
+            let current_journal_mode: String =
+                tx.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            tx.finish()?;
+            if !current_journal_mode.eq_ignore_ascii_case("wal") {
+                let _mode: String =
+                    conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+            }
+            return Ok(());
+        }
+        tx.finish()?;
+        pre_version
+    };
     if pre_version > 0 && pre_version < 11 {
         if let Some(path) = db_path {
             check_v11_migration_disk_space(path, space_probe)?;
@@ -756,26 +768,69 @@ pub(super) fn apply_reader_pragmas(conn: &Connection, cache_kib: i64) -> Result<
     ))
 }
 
+fn parse_analyze_table(sql: &str) -> Option<&str> {
+    let rest = sql.strip_prefix("ANALYZE \"main\".\"")?;
+    let table = rest.strip_suffix('"')?;
+    (!table.is_empty() && table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then_some(table)
+}
+
+fn analyze_statement_has_effect(conn: &Connection, sql: &str, has_stat1_table: bool) -> bool {
+    let Some(table) = parse_analyze_table(sql) else {
+        return true;
+    };
+    let table_has_rows = conn
+        .query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM \"main\".\"{table}\" LIMIT 1)"),
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(true);
+    if table_has_rows {
+        return true;
+    }
+    if !has_stat1_table {
+        return false;
+    }
+    // 空表若在 `sqlite_stat1` 中无旧统计行，执行 `ANALYZE` 是严格空操作（却会触发无谓写事务与 WAL 帧）。
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_stat1 WHERE tbl = ?1)",
+        rusqlite::params![table],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(true)
+}
+
 /// 尽力而为刷新 SQLite 统计信息（`sqlite_stat1`），保持查询计划稳定。
-/// 先用只读试运行位（`0x0001`）探测是否有表需要 `ANALYZE`，无变更时直接返回 `false`；
-/// 仅在确实执行了 `ANALYZE` 后返回 `true`，供调用方按需刷新只读连接池的统计缓存。
+/// 先用只读试运行位（`0x0001`）探测是否有表需要 `ANALYZE`，并跳过对「空表且 `sqlite_stat1` 无旧行」
+/// 的无效分析（避免 SQLite 3.50+ 在 `0x10002` 下反复对空无二级索引表开写事务与写 WAL）；
+/// 仅在确实执行了有效 `ANALYZE` 后返回 `true`，供调用方按需刷新只读连接池统计缓存并回收内存/WAL。
 pub(super) fn run_optimize(conn: &Connection, on_open: bool) -> bool {
     let (probe_sql, exec_sql) = if on_open {
         ("PRAGMA optimize(0x10003)", "PRAGMA optimize(0x10002)")
     } else {
         ("PRAGMA optimize(0x0003)", "PRAGMA optimize")
     };
-    let needs_analyze = conn
+    let proposed: Vec<String> = conn
         .prepare(probe_sql)
         .and_then(|mut statement| {
-            let mut rows = statement.query([])?;
-            let mut has_work = false;
-            while rows.next()?.is_some() {
-                has_work = true;
-            }
-            Ok(has_work)
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()
         })
+        .unwrap_or_default();
+    if proposed.is_empty() {
+        return false;
+    }
+    let has_stat1_table = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
         .unwrap_or(false);
+    let needs_analyze = proposed
+        .iter()
+        .any(|sql| analyze_statement_has_effect(conn, sql, has_stat1_table));
     if !needs_analyze {
         return false;
     }

@@ -36,7 +36,8 @@ mod uploads;
 mod draft_send;
 mod mailbox_queries;
 pub use mailbox_queries::{
-    MenuInboxMessageRow, MenuInboxQueryResult, SummaryFilter, WriteReceipt,
+    BootstrapSnapshotReadRequest, BootstrapSnapshotReadResult, MenuInboxMessageRow,
+    MenuInboxQueryResult, SummaryFilter, WriteReceipt,
 };
 
 pub use backup::{backup_database, BackupError};
@@ -109,6 +110,14 @@ pub struct UnsubscribeTarget {
     pub mailto_uri: String,
     pub one_click: bool,
     pub unsubscribed_at: Option<u64>,
+}
+
+/// [`Store::get_message_detail`] 在单次只读 WAL 事务内返回的消息详情与可选退订上下文。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageDetail {
+    pub message: MailMessage,
+    pub unsubscribe_target: Option<UnsubscribeTarget>,
+    pub sender_unsubscribed_at: Option<u64>,
 }
 
 /// 写连接与 2 个只读 WAL 连接共享 1,024 KiB 总页缓存预算（512 + 2 × 256 = 1,024 KiB）。
@@ -340,6 +349,10 @@ const MESSAGE_COLUMNS: &str = "m.uid, m.account, m.sender, m.recipient, m.subjec
             WHERE tr.account = m.account AND tr.message_row_id = m.id)";
 
 /// 单文件夹点查列（已预解析 `folder_id` / `name` / `role`，无需 `LEFT JOIN folders`）。
+///
+/// 附带 `u.message_id`/`u.unsubscribed_at`（消除额外的 `lookup_unsubscribe_target` 往返）以及
+/// `CASE WHEN m.has_attachments != 0 THEN 1 ELSE EXISTS(...) END`（经覆盖索引 `idx_attachments_folder_part`
+/// 精准检测内联 CID 与降级兜底附件，无任何附件行时跳过二次 `attachments` 查询）。
 const MESSAGE_DETAIL_BY_FOLDER_ID_SQL: &str = "SELECT \
      m.id, m.uid, m.account, m.sender, m.recipient, m.subject, COALESCE(b.body, ''), \
      m.received_at, m.message_id, m.in_reply_to, m.reference_ids, m.cc, m.bcc, m.reply_to, \
@@ -348,7 +361,12 @@ const MESSAGE_DETAIL_BY_FOLDER_ID_SQL: &str = "SELECT \
      EXISTS(SELECT 1 FROM thread_refs tr \
             JOIN muted_thread_refs tm ON tm.account = tr.account AND tm.ref_id = tr.ref_id \
             WHERE tr.account = m.account AND tr.message_row_id = m.id), \
-     COALESCE(u.https_url, ''), COALESCE(u.mailto_uri, ''), COALESCE(u.one_click, 0) \
+     COALESCE(u.https_url, ''), COALESCE(u.mailto_uri, ''), COALESCE(u.one_click, 0), \
+     u.message_id, u.unsubscribed_at, \
+     CASE WHEN m.has_attachments != 0 THEN 1 \
+          ELSE EXISTS(SELECT 1 FROM attachments a \
+                      WHERE a.account = m.account AND a.folder_id = m.folder_id AND a.uid = m.uid) \
+     END \
      FROM messages m \
      LEFT JOIN message_bodies b ON b.message_id = m.id \
      LEFT JOIN message_unsubscribe u ON u.message_id = m.id \
@@ -826,16 +844,35 @@ pub(super) fn push_folder_filter_clauses(
     }
 }
 
+struct DecodedMessageDetail {
+    row_id: i64,
+    message: MailMessage,
+    unsubscribe_target: Option<UnsubscribeTarget>,
+    has_any_attachment: bool,
+}
+
 fn decode_message_detail_row(
     row: &rusqlite::Row<'_>,
     folder_name: &str,
     folder_role: &str,
-) -> rusqlite::Result<(i64, MailMessage)> {
+) -> rusqlite::Result<DecodedMessageDetail> {
     let row_id: i64 = row.get(0)?;
     let thread_muted: bool = row.get(24)?;
     let unsub_https: String = row.get(25)?;
     let unsub_mailto: String = row.get(26)?;
     let unsub_one_click: bool = row.get(27)?;
+    let unsub_row_id: Option<i64> = row.get(28)?;
+    let unsub_at = row
+        .get::<_, Option<i64>>(29)?
+        .and_then(|v| u64::try_from(v).ok());
+    let has_any_attachment: bool = row.get(30)?;
+    let unsubscribe_target = unsub_row_id.map(|message_id| UnsubscribeTarget {
+        message_id,
+        https_url: unsub_https.clone(),
+        mailto_uri: unsub_mailto.clone(),
+        one_click: unsub_one_click,
+        unsubscribed_at: unsub_at,
+    });
     let unsubscribe = (!unsub_https.is_empty() || !unsub_mailto.is_empty()).then_some(
         mime::UnsubscribeMeta {
             https_url: unsub_https,
@@ -874,7 +911,108 @@ fn decode_message_detail_row(
         thread_muted,
         declutter_silent: false,
     };
-    Ok((row_id, message))
+    Ok(DecodedMessageDetail {
+        row_id,
+        message,
+        unsubscribe_target,
+        has_any_attachment,
+    })
+}
+
+fn get_message_detail_on_conn(
+    conn: &Connection,
+    account: &str,
+    folder: Option<&str>,
+    uid: &str,
+    load_sender_unsub_history: bool,
+) -> Result<Option<MessageDetail>, rusqlite::Error> {
+    let found = if let Some(folder) = folder {
+        let Some((folder_id, folder_name, folder_role)) =
+            lookup_folder_meta(conn, account, folder)?
+        else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare_cached(MESSAGE_DETAIL_BY_FOLDER_ID_SQL)?;
+        stmt.query_row(params![account, folder_id, uid], |row| {
+            decode_message_detail_row(row, &folder_name, &folder_role)
+        })
+        .optional()?
+        .map(|decoded| (folder_id, decoded))
+    } else {
+        let folders: Vec<(i64, String, String)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, name, role FROM folders WHERE account = ?1
+                 ORDER BY (role = 'inbox') DESC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![account], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut detail_stmt = conn.prepare_cached(MESSAGE_DETAIL_BY_FOLDER_ID_SQL)?;
+        let mut best: Option<(bool, i64, DecodedMessageDetail)> = None;
+        for (folder_id, folder_name, folder_role) in &folders {
+            let is_inbox = folder_role == "inbox";
+            if best
+                .as_ref()
+                .is_some_and(|(best_inbox, _, _)| *best_inbox && !is_inbox)
+            {
+                break;
+            }
+            if let Some(decoded) = detail_stmt
+                .query_row(params![account, *folder_id, uid], |row| {
+                    decode_message_detail_row(row, folder_name, folder_role)
+                })
+                .optional()?
+            {
+                let replace = match &best {
+                    None => true,
+                    Some((best_inbox, _, best_decoded)) => {
+                        (is_inbox && !*best_inbox)
+                            || (is_inbox == *best_inbox && decoded.row_id < best_decoded.row_id)
+                    }
+                };
+                if replace {
+                    best = Some((is_inbox, *folder_id, decoded));
+                }
+            }
+        }
+        best.map(|(_, folder_id, decoded)| (folder_id, decoded))
+    };
+
+    let Some((folder_id, mut decoded)) = found else {
+        return Ok(None);
+    };
+    if decoded.has_any_attachment {
+        decoded.message.attachments = list_attachments_by_folder_id(conn, account, folder_id, uid)?;
+    }
+    let sender_unsubscribed_at = if load_sender_unsub_history && decoded.unsubscribe_target.is_some()
+    {
+        let sender_norm = crate::unsubscribe::normalized_sender_addr(&decoded.message.sender);
+        if sender_norm.is_empty() {
+            None
+        } else {
+            conn.prepare_cached(
+                "SELECT unsubscribed_at FROM unsubscribe_history
+                 WHERE account = ?1 AND sender_addr = ?2",
+            )?
+            .query_row(params![account, sender_norm], |row| {
+                Ok(row.get::<_, i64>(0)?.max(0) as u64)
+            })
+            .optional()?
+        }
+    } else {
+        None
+    };
+    Ok(Some(MessageDetail {
+        message: decoded.message,
+        unsubscribe_target: decoded.unsubscribe_target,
+        sender_unsubscribed_at,
+    }))
 }
 
 fn insert_op(
@@ -1568,6 +1706,18 @@ impl Store {
         })
     }
 
+    fn finish_startup_optimize(&self, updated: bool) {
+        if updated {
+            if let Some(readers) = &self.readers {
+                readers.invalidate_stats();
+            }
+            // ANALYZE 写入 `sqlite_stat1` 后立刻归还页缓存、截断 WAL 并释放未用堆内存，
+            // 维持 ADR-0041 稳态常驻内存（≤ 7.0 MiB）与 WAL = 0 B。
+            self.shrink_memory();
+            crate::daemon::release_unused_memory();
+        }
+    }
+
     /// 单飞执行启动期 `PRAGMA optimize(0x10002)`（默认由后台低优先级任务延后触发，不阻塞冷启动）。
     /// 返回 `true` 表示本次实际执行，`false` 表示此前已执行。
     pub fn run_startup_optimize(&self) -> bool {
@@ -1584,11 +1734,7 @@ impl Store {
         }
         let updated = migrations::run_optimize(&conn, true);
         drop(conn);
-        if updated {
-            if let Some(readers) = &self.readers {
-                readers.invalidate_stats();
-            }
-        }
+        self.finish_startup_optimize(updated);
         true
     }
 
@@ -1608,11 +1754,7 @@ impl Store {
         }
         let updated = migrations::run_optimize(&conn, true);
         drop(conn);
-        if updated {
-            if let Some(readers) = &self.readers {
-                readers.invalidate_stats();
-            }
-        }
+        self.finish_startup_optimize(updated);
         StartupOptimizeOutcome::Ran
     }
 
@@ -2454,69 +2596,28 @@ impl Store {
         uid: &str,
     ) -> Result<Option<MailMessage>, rusqlite::Error> {
         self.with_read_conn(|conn| {
-            if let Some(folder) = folder {
-                let Some((folder_id, folder_name, folder_role)) =
-                    lookup_folder_meta(conn, account, folder)?
-                else {
-                    return Ok(None);
-                };
-                let mut stmt = conn.prepare_cached(MESSAGE_DETAIL_BY_FOLDER_ID_SQL)?;
-                let found = stmt
-                    .query_row(params![account, folder_id, uid], |row| {
-                        decode_message_detail_row(row, &folder_name, &folder_role)
-                    })
-                    .optional()?;
-                let Some((_, mut message)) = found else {
-                    return Ok(None);
-                };
-                message.attachments = list_attachments_by_folder_id(conn, account, folder_id, uid)?;
-                return Ok(Some(message));
-            }
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let detail = get_message_detail_on_conn(&tx, account, folder, uid, false)?;
+            tx.finish()?;
+            Ok(detail.map(|d| d.message))
+        })
+    }
 
-            let folders: Vec<(i64, String, String)> = {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, name, role FROM folders WHERE account = ?1
-                     ORDER BY (role = 'inbox') DESC, id ASC",
-                )?;
-                let rows = stmt.query_map(params![account], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
-            let mut detail_stmt = conn.prepare_cached(MESSAGE_DETAIL_BY_FOLDER_ID_SQL)?;
-            let mut best: Option<(bool, i64, i64, MailMessage)> = None;
-            for (folder_id, folder_name, folder_role) in &folders {
-                let is_inbox = folder_role == "inbox";
-                if best.as_ref().is_some_and(|(best_inbox, _, _, _)| *best_inbox && !is_inbox) {
-                    break;
-                }
-                if let Some((row_id, message)) = detail_stmt
-                    .query_row(params![account, *folder_id, uid], |row| {
-                        decode_message_detail_row(row, folder_name, folder_role)
-                    })
-                    .optional()?
-                {
-                    let replace = match &best {
-                        None => true,
-                        Some((best_inbox, best_id, _, _)) => {
-                            (is_inbox && !*best_inbox)
-                                || (is_inbox == *best_inbox && row_id < *best_id)
-                        }
-                    };
-                    if replace {
-                        best = Some((is_inbox, row_id, *folder_id, message));
-                    }
-                }
-            }
-            let Some((_, _, folder_id, mut message)) = best else {
-                return Ok(None);
-            };
-            message.attachments = list_attachments_by_folder_id(conn, account, folder_id, uid)?;
-            Ok(Some(message))
+    /// 单 `ReadPool` 借出 + 单 `Deferred` 只读事务查询完整消息、附件元数据与退订上下文：
+    /// - 主查询同时带回 `message_unsubscribe` 全部字段，消除额外的 `lookup_unsubscribe_target` 往返；
+    /// - 仅当存在 `message_unsubscribe` 行时在同一只读事务内查 `unsubscribe_history`；
+    /// - 仅当 `has_attachments != 0` 或 `idx_attachments_folder_part` 存在内联/兜底附件行时才查 `attachments`。
+    pub fn get_message_detail(
+        &self,
+        account: &str,
+        folder: Option<&str>,
+        uid: &str,
+    ) -> Result<Option<MessageDetail>, rusqlite::Error> {
+        self.with_read_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let detail = get_message_detail_on_conn(&tx, account, folder, uid, true)?;
+            tx.finish()?;
+            Ok(detail)
         })
     }
 
@@ -3048,58 +3149,7 @@ impl Store {
         &self,
         account: Option<&str>,
     ) -> Result<Vec<(FolderRecord, i64, i64)>, rusqlite::Error> {
-        self.with_read_conn(|conn| {
-            let records = match account {
-                Some(account) => {
-                    let mut stmt = conn.prepare_cached(&format!(
-                        "SELECT {FOLDER_COLUMNS} FROM folders WHERE account = ?1
-                         ORDER BY account, display_name, id"
-                    ))?;
-                    let rows = stmt.query_map(params![account], decode_folder_row)?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                }
-                None => {
-                    let mut stmt = conn.prepare_cached(&format!(
-                        "SELECT {FOLDER_COLUMNS} FROM folders ORDER BY account, display_name, id"
-                    ))?;
-                    let rows = stmt.query_map([], decode_folder_row)?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                }
-            };
-            if records.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut counts: HashMap<i64, (i64, i64)> = HashMap::with_capacity(records.len());
-            match account {
-                Some(account) => {
-                    let mut stmt = conn.prepare_cached(SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT)?;
-                    let rows = stmt.query_map(params![account], |row| {
-                        Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
-                    })?;
-                    for row in rows {
-                        let (folder_id, pair) = row?;
-                        counts.insert(folder_id, pair);
-                    }
-                }
-                None => {
-                    let mut stmt = conn.prepare_cached(SQL_FOLDER_COUNTS_GROUP_BY_ALL)?;
-                    let rows = stmt.query_map([], |row| {
-                        Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
-                    })?;
-                    for row in rows {
-                        let (folder_id, pair) = row?;
-                        counts.insert(folder_id, pair);
-                    }
-                }
-            }
-            Ok(records
-                .into_iter()
-                .map(|record| {
-                    let (total, unseen) = counts.get(&record.id).copied().unwrap_or((0, 0));
-                    (record, total, unseen)
-                })
-                .collect())
-        })
+        self.with_read_conn(|conn| list_folders_with_counts_on_conn(conn, account))
     }
 
     /// 文件夹内的可见消息总数与未读数（排除 `pending_removal = 1`，命中部分覆盖索引）。
@@ -4337,10 +4387,115 @@ impl Store {
 
     /// 某账户当前的草稿份数（上限检查与 CLI 用）。
     pub fn count_drafts(&self, account: &str) -> Result<i64, rusqlite::Error> {
-        self.with_read_conn(|conn| {
-            conn.prepare_cached("SELECT COUNT(*) FROM drafts WHERE account = ?1")?
-                .query_row(params![account], |row| row.get(0))
+        self.with_read_conn(|conn| count_drafts_on_conn(conn, Some(account), None))
+    }
+}
+
+pub(super) fn list_folders_with_counts_on_conn(
+    conn: &Connection,
+    account: Option<&str>,
+) -> Result<Vec<(FolderRecord, i64, i64)>, rusqlite::Error> {
+    let records = match account {
+        Some(account) => {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {FOLDER_COLUMNS} FROM folders WHERE account = ?1
+                 ORDER BY account, display_name, id"
+            ))?;
+            let rows = stmt.query_map(params![account], decode_folder_row)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        }
+        None => {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {FOLDER_COLUMNS} FROM folders ORDER BY account, display_name, id"
+            ))?;
+            let rows = stmt.query_map([], decode_folder_row)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut counts: HashMap<i64, (i64, i64)> = HashMap::with_capacity(records.len());
+    match account {
+        Some(account) => {
+            let mut stmt = conn.prepare_cached(SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT)?;
+            let rows = stmt.query_map(params![account], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
+                ))
+            })?;
+            for row in rows {
+                let (folder_id, pair) = row?;
+                counts.insert(folder_id, pair);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare_cached(SQL_FOLDER_COUNTS_GROUP_BY_ALL)?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
+                ))
+            })?;
+            for row in rows {
+                let (folder_id, pair) = row?;
+                counts.insert(folder_id, pair);
+            }
+        }
+    }
+    Ok(records
+        .into_iter()
+        .map(|record| {
+            let (total, unseen) = counts.get(&record.id).copied().unwrap_or((0, 0));
+            (record, total, unseen)
         })
+        .collect())
+}
+
+pub(super) fn count_drafts_on_conn(
+    conn: &Connection,
+    account: Option<&str>,
+    accounts: Option<&[String]>,
+) -> Result<i64, rusqlite::Error> {
+    if let Some(list) = accounts {
+        let mut dedup: Vec<&str> = Vec::with_capacity(list.len());
+        for acc in list {
+            if !acc.is_empty() && !dedup.contains(&acc.as_str()) {
+                dedup.push(acc.as_str());
+            }
+        }
+        return match dedup.as_slice() {
+            [] => Ok(0),
+            [single] => conn
+                .prepare_cached("SELECT COUNT(*) FROM drafts WHERE account = ?1")?
+                .query_row(params![*single], |row| row.get(0)),
+            many => {
+                let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(many.len());
+                let mut placeholders = Vec::with_capacity(many.len());
+                for acc in many {
+                    values.push((*acc).to_owned().into());
+                    placeholders.push(format!("?{}", values.len()));
+                }
+                let sql = format!(
+                    "SELECT COUNT(*) FROM drafts WHERE account IN ({})",
+                    placeholders.join(", ")
+                );
+                conn.query_row(
+                    &sql,
+                    rusqlite::params_from_iter(values.iter()),
+                    |row| row.get(0),
+                )
+            }
+        };
+    }
+    match account {
+        Some(account) => conn
+            .prepare_cached("SELECT COUNT(*) FROM drafts WHERE account = ?1")?
+            .query_row(params![account], |row| row.get(0)),
+        None => conn
+            .prepare_cached("SELECT COUNT(*) FROM drafts")?
+            .query_row([], |row| row.get(0)),
     }
 }
 
@@ -5559,13 +5714,23 @@ mod tests {
         let _ = release_tx.send(());
         holder.join().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !has_stat1(&observer) {
+        while !has_stat1(&observer) || store.shrink_memory_call_count() < 1 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "写锁释放后后台 PRAGMA optimize(0x10002) 应填充 sqlite_stat1"
+                "写锁释放后后台 PRAGMA optimize(0x10002) 应填充 sqlite_stat1 并执行 shrink_memory()"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert_eq!(
+            store.shrink_memory_call_count(),
+            1,
+            "ANALYZE 更新 sqlite_stat1 后应恰好触发一次 shrink_memory()"
+        );
+        assert_eq!(
+            store.storage_metrics().wal_bytes,
+            0,
+            "ANALYZE 完成后 shrink_memory() 应将 WAL 截断回 0 B"
+        );
         assert!(
             !store.run_startup_optimize(),
             "单飞保护：后台执行过后不应重复执行"
@@ -5573,26 +5738,179 @@ mod tests {
         ctx.dispose().await;
         assert_eq!(Arc::strong_count(&store), 1);
 
+        // 2b. 已有 sqlite_stat1 的稳态重开：单 Deferred 只读事务零写事务，且 run_startup_optimize
+        //     在无需更新 sqlite_stat1 时不触发 shrink_memory() 也不产生写事务。
+        drop(store);
+        let dv_with_stat1: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        let clean_reopen = Store::open(db_path.to_str().unwrap()).unwrap();
+        let dv_after_reopen: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after_reopen, dv_with_stat1,
+            "已有 sqlite_stat1 的 v12 稳态重开（单 Deferred 事务）不得产生写事务"
+        );
+        assert!(clean_reopen.run_startup_optimize());
+        assert_eq!(
+            clean_reopen.shrink_memory_call_count(),
+            0,
+            "sqlite_stat1 无需更新时 run_startup_optimize 不应调用 shrink_memory()"
+        );
+        let dv_after_noop_opt: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after_noop_opt, dv_with_stat1,
+            "无更新的 run_startup_optimize 不得产生写事务"
+        );
+
         // 3. ADR-0036：存在 `send_state='sending'` 草稿时，Store::open 必须同步降级为 `unknown` 并递增 version。
         assert!(matches!(
-            store
+            clean_reopen
                 .create_draft("sending-1", "acc", &DraftPatch::default(), 100)
                 .unwrap(),
             DraftWrite::Saved(_)
         ));
         {
-            let conn = store.conn.lock().unwrap();
+            let conn = clean_reopen.conn.lock().unwrap();
             conn.execute(
                 "UPDATE drafts SET send_state = 'sending' WHERE id = 'sending-1'",
                 [],
             )
             .unwrap();
         }
-        drop(store);
+        drop(clean_reopen);
 
         let reopened = Store::open(db_path.to_str().unwrap()).unwrap();
         let recovered = reopened.get_draft("sending-1").unwrap().unwrap();
         assert_eq!(recovered.send_state, "unknown");
         assert_eq!(recovered.version, 2);
+    }
+
+    #[test]
+    fn get_message_detail_single_tx_handles_attachments_inline_cids_and_unsubscribe() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("msg-detail.sqlite3");
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        store
+            .upsert_folder("acc", "Archive", "Archive", Some(FolderRole::Archive))
+            .unwrap();
+
+        // 1. 含退订 + 常规附件
+        let mut with_unsub = threaded_msg("acc", "INBOX", "1", "u1@t", "", "", 100);
+        with_unsub.sender = "News <news@example.com>".into();
+        with_unsub.has_attachments = true;
+        with_unsub.attachments = vec![MailAttachment {
+            part_index: 0,
+            filename: "doc.txt".into(),
+            mime_type: "text/plain".into(),
+            content_id: String::new(),
+            inline: false,
+            size: 5,
+            stored: true,
+            content: Some(b"hello".to_vec()),
+        }];
+        with_unsub.unsubscribe = Some(mime::UnsubscribeMeta {
+            https_url: "https://unsub.example.com/1".into(),
+            mailto_uri: String::new(),
+            one_click: true,
+        });
+        let outcome = store.insert_message_returning(&with_unsub).unwrap();
+        store
+            .record_unsubscribed("acc", "INBOX", "1", "news@example.com", "unsub.example.com", 777)
+            .unwrap();
+
+        // 2. 仅内联 CID 附件（has_attachments = false）
+        let mut inline_only = threaded_msg("acc", "INBOX", "2", "u2@t", "", "", 101);
+        inline_only.has_attachments = false;
+        inline_only.attachments = vec![MailAttachment {
+            part_index: 0,
+            filename: "pixel.png".into(),
+            mime_type: "image/png".into(),
+            content_id: "img1@cid".into(),
+            inline: true,
+            size: 3,
+            stored: true,
+            content: Some(vec![1, 2, 3]),
+        }];
+        store.insert_message(&inline_only).unwrap();
+
+        // 3. 降级兜底 `message.eml`（has_attachments = false 且无 HTML 正文）
+        let mut degraded = threaded_msg("acc", "INBOX", "3", "u3@t", "", "", 102);
+        degraded.has_attachments = false;
+        degraded.attachments = vec![MailAttachment {
+            part_index: 0,
+            filename: "message.eml".into(),
+            mime_type: "message/rfc822".into(),
+            content_id: String::new(),
+            inline: false,
+            size: 4,
+            stored: true,
+            content: Some(b"raw!".to_vec()),
+        }];
+        store.insert_message(&degraded).unwrap();
+
+        // 4. 无附件、无退订（即便同发件人有退订历史，也应跳过 unsubscribe_history 查询返回 None）
+        let mut plain = threaded_msg("acc", "INBOX", "4", "u4@t", "", "", 103);
+        plain.sender = "news@example.com".into();
+        store.insert_message(&plain).unwrap();
+
+        // 5. 同 UID 在 Archive：省略 folder 时应消歧到 INBOX。
+        let arch = threaded_msg("acc", "Archive", "2", "u2-arch@t", "", "", 50);
+        store.insert_message(&arch).unwrap();
+
+        let d1 = store
+            .get_message_detail("acc", Some("INBOX"), "1")
+            .unwrap()
+            .expect("d1 found");
+        assert_eq!(d1.message.attachments.len(), 1);
+        assert_eq!(d1.message.attachments[0].filename, "doc.txt");
+        let target = d1.unsubscribe_target.expect("unsub target");
+        assert_eq!(target.message_id, outcome.row_id);
+        assert_eq!(target.unsubscribed_at, Some(777));
+        assert_eq!(d1.sender_unsubscribed_at, Some(777));
+
+        let d2 = store
+            .get_message_detail("acc", Some("INBOX"), "2")
+            .unwrap()
+            .expect("d2 found");
+        assert!(!d2.message.has_attachments);
+        assert_eq!(d2.message.attachments.len(), 1);
+        assert_eq!(d2.message.attachments[0].content_id, "img1@cid");
+        assert!(d2.unsubscribe_target.is_none());
+        assert!(d2.sender_unsubscribed_at.is_none());
+
+        let d3 = store
+            .get_message_detail("acc", Some("INBOX"), "3")
+            .unwrap()
+            .expect("d3 found");
+        assert!(!d3.message.has_attachments);
+        assert_eq!(d3.message.attachments.len(), 1);
+        assert_eq!(d3.message.attachments[0].filename, "message.eml");
+
+        let d4 = store
+            .get_message_detail("acc", Some("INBOX"), "4")
+            .unwrap()
+            .expect("d4 found");
+        assert!(d4.message.attachments.is_empty());
+        assert!(d4.unsubscribe_target.is_none());
+        assert!(d4.sender_unsubscribed_at.is_none());
+
+        let disambiguated = store
+            .get_message_detail("acc", None, "2")
+            .unwrap()
+            .expect("disambiguated");
+        assert_eq!(disambiguated.message.folder, "INBOX");
+        assert_eq!(disambiguated.message.attachments.len(), 1);
+
+        assert!(store
+            .get_message_detail("acc", Some("INBOX"), "missing")
+            .unwrap()
+            .is_none());
     }
 }

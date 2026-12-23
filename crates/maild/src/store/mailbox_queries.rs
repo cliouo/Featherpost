@@ -607,6 +607,79 @@ fn build_menu_inbox_count_sql(folder_ids: &[i64]) -> (String, Vec<rusqlite::type
     }
 }
 
+/// `getBootstrapSnapshot` 单事务只读参数：仅查询调用方已授权且请求的存储块。
+#[derive(Default)]
+pub struct BootstrapSnapshotReadRequest {
+    pub include_folders: bool,
+    pub folders_account: Option<String>,
+    pub inbox_filter: Option<(SummaryFilter, usize)>,
+    pub include_draft_count: bool,
+    pub draft_account: Option<String>,
+    pub draft_accounts: Option<Vec<String>>,
+}
+
+/// `getBootstrapSnapshot` 单事务只读结果：文件夹计数、初始列表页与草稿计数同属一个原子 WAL MVCC 快照。
+#[derive(Default)]
+pub struct BootstrapSnapshotReadResult {
+    pub folders: Option<Vec<(FolderRecord, i64, i64)>>,
+    pub inbox: Option<SummaryPage>,
+    pub draft_count: Option<i64>,
+}
+
+fn summary_page_on_conn(
+    conn: &Connection,
+    query: &SummaryFilter,
+    limit: usize,
+    offset: usize,
+    before: Option<SummaryCursor>,
+    after: Option<SummaryCursor>,
+) -> rusqlite::Result<SummaryPage> {
+    let Some(prepared) = prepare_summary_base_filter(conn, query)? else {
+        return Ok(SummaryPage::default());
+    };
+    let base_where = format!("WHERE {}", prepared.clauses.join(" AND "));
+    // `COUNT(*)` 不做 `LEFT JOIN folders`，直接命中 `WHERE pending_removal = 0` 部分覆盖索引。
+    let count_sql = format!("SELECT COUNT(*) FROM messages m {base_where}");
+    let total: i64 = if prepared.cacheable {
+        conn.prepare_cached(&count_sql)?
+            .query_row(rusqlite::params_from_iter(prepared.values.iter()), |r| {
+                r.get(0)
+            })?
+    } else {
+        conn.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(prepared.values.iter()),
+            |r| r.get(0),
+        )?
+    };
+    if total == 0 || limit == 0 {
+        return Ok(SummaryPage {
+            messages: Vec::new(),
+            total,
+            next_cursor: None,
+            prev_cursor: None,
+            has_more: false,
+        });
+    }
+    let built = build_summary_page_sql(&prepared, limit, offset, before, after);
+    let rows: Vec<(MessageSummary, i64)> = if built.cacheable {
+        conn.prepare_cached(&built.sql)?
+            .query_map(
+                rusqlite::params_from_iter(built.values.iter()),
+                decode_summary_with_id,
+            )?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        conn.prepare(&built.sql)?
+            .query_map(
+                rusqlite::params_from_iter(built.values.iter()),
+                decode_summary_with_id,
+            )?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    Ok(build_summary_page(rows, total, limit, built.reverse))
+}
+
 impl Store {
     /// 菜单栏伴侣单事务只读查询：在单个 WAL 快照内同时读取指定活跃账户集合的收件箱未读总数、
     /// 最近未读邮件（按 `(sort_at DESC, id DESC)`，至多 `limit` 条）以及各账户可用的归档文件夹。
@@ -890,6 +963,49 @@ impl Store {
         })
     }
 
+    /// `getBootstrapSnapshot` 单 `ReadPool` 借出 + 单 `TransactionBehavior::Deferred` 只读事务查询：
+    /// 在同一个原子 WAL MVCC 快照内读取文件夹及计数、初始列表页（复用 Phase 0 Form B `UNION ALL`
+    /// `MERGE`）与草稿总数，确保计数与列表行严格一致；返回前关闭事务，先于 JSON 序列化归还读连接。
+    pub fn bootstrap_snapshot_read(
+        &self,
+        req: &BootstrapSnapshotReadRequest,
+    ) -> rusqlite::Result<BootstrapSnapshotReadResult> {
+        if !req.include_folders && req.inbox_filter.is_none() && !req.include_draft_count {
+            return Ok(BootstrapSnapshotReadResult::default());
+        }
+        self.with_read_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let folders = if req.include_folders {
+                Some(list_folders_with_counts_on_conn(
+                    &tx,
+                    req.folders_account.as_deref(),
+                )?)
+            } else {
+                None
+            };
+            let inbox = if let Some((ref filter, limit)) = req.inbox_filter {
+                Some(summary_page_on_conn(&tx, filter, limit, 0, None, None)?)
+            } else {
+                None
+            };
+            let draft_count = if req.include_draft_count {
+                Some(count_drafts_on_conn(
+                    &tx,
+                    req.draft_account.as_deref(),
+                    req.draft_accounts.as_deref(),
+                )?)
+            } else {
+                None
+            };
+            tx.finish()?;
+            Ok(BootstrapSnapshotReadResult {
+                folders,
+                inbox,
+                draft_count,
+            })
+        })
+    }
+
     pub fn summary_page_with_cursors(
         &self,
         query: &SummaryFilter,
@@ -899,50 +1015,7 @@ impl Store {
         after: Option<SummaryCursor>,
     ) -> rusqlite::Result<SummaryPage> {
         self.with_read_conn(|conn| {
-            let Some(prepared) = prepare_summary_base_filter(conn, query)? else {
-                return Ok(SummaryPage::default());
-            };
-            let base_where = format!("WHERE {}", prepared.clauses.join(" AND "));
-            // `COUNT(*)` 不做 `LEFT JOIN folders`，直接命中 `WHERE pending_removal = 0` 部分覆盖索引。
-            let count_sql = format!("SELECT COUNT(*) FROM messages m {base_where}");
-            let total: i64 = if prepared.cacheable {
-                conn.prepare_cached(&count_sql)?
-                    .query_row(rusqlite::params_from_iter(prepared.values.iter()), |r| {
-                        r.get(0)
-                    })?
-            } else {
-                conn.query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(prepared.values.iter()),
-                    |r| r.get(0),
-                )?
-            };
-            if total == 0 || limit == 0 {
-                return Ok(SummaryPage {
-                    messages: Vec::new(),
-                    total,
-                    next_cursor: None,
-                    prev_cursor: None,
-                    has_more: false,
-                });
-            }
-            let built = build_summary_page_sql(&prepared, limit, offset, before, after);
-            let rows: Vec<(MessageSummary, i64)> = if built.cacheable {
-                conn.prepare_cached(&built.sql)?
-                    .query_map(
-                        rusqlite::params_from_iter(built.values.iter()),
-                        decode_summary_with_id,
-                    )?
-                    .collect::<rusqlite::Result<_>>()?
-            } else {
-                conn.prepare(&built.sql)?
-                    .query_map(
-                        rusqlite::params_from_iter(built.values.iter()),
-                        decode_summary_with_id,
-                    )?
-                    .collect::<rusqlite::Result<_>>()?
-            };
-            Ok(build_summary_page(rows, total, limit, built.reverse))
+            summary_page_on_conn(conn, query, limit, offset, before, after)
         })
     }
 
@@ -1596,5 +1669,103 @@ mod form_b_merge_tests {
             let expected = run_legacy_summary_page(&store, &filter, 50, 0, None, None);
             assert_pages_equal(label, &actual, &expected);
         }
+    }
+
+    #[test]
+    fn bootstrap_snapshot_read_matches_individual_queries_in_single_deferred_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bootstrap-read.sqlite3");
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+        seed_multi_account_inbox(&store);
+        store
+            .create_draft("d1", "acc1", &DraftPatch::default(), 100)
+            .unwrap();
+        store
+            .create_draft("d2", "acc2", &DraftPatch::default(), 101)
+            .unwrap();
+        store
+            .create_draft("d3", "acc3", &DraftPatch::default(), 102)
+            .unwrap();
+
+        let inbox_filter = SummaryFilter {
+            role: Some("inbox".into()),
+            ..Default::default()
+        };
+        let snap = store
+            .bootstrap_snapshot_read(&BootstrapSnapshotReadRequest {
+                include_folders: true,
+                folders_account: None,
+                inbox_filter: Some((
+                    SummaryFilter {
+                        role: Some("inbox".into()),
+                        ..Default::default()
+                    },
+                    50,
+                )),
+                include_draft_count: true,
+                draft_account: None,
+                draft_accounts: None,
+            })
+            .unwrap();
+
+        let expected_folders = store.list_folders_with_counts(None).unwrap();
+        let expected_inbox = store
+            .summary_page_with_cursors(&inbox_filter, 50, 0, None, None)
+            .unwrap();
+        let (_, expected_drafts) = store.list_drafts(None, 50, 0).unwrap();
+
+        assert_eq!(snap.folders.unwrap(), expected_folders);
+        assert_pages_equal("bootstrap-inbox", &snap.inbox.unwrap(), &expected_inbox);
+        assert_eq!(snap.draft_count, Some(expected_drafts));
+        assert_eq!(snap.draft_count, Some(3));
+
+        // 多账户子集过滤与空集合护栏。
+        let subset = store
+            .bootstrap_snapshot_read(&BootstrapSnapshotReadRequest {
+                include_folders: false,
+                folders_account: None,
+                inbox_filter: Some((
+                    SummaryFilter {
+                        accounts: Some(vec!["acc1".into(), "acc3".into()]),
+                        role: Some("inbox".into()),
+                        ..Default::default()
+                    },
+                    25,
+                )),
+                include_draft_count: true,
+                draft_account: None,
+                draft_accounts: Some(vec!["acc1".into(), "acc3".into()]),
+            })
+            .unwrap();
+        assert!(subset.folders.is_none());
+        assert_eq!(subset.draft_count, Some(2));
+        assert_eq!(subset.inbox.unwrap().messages.len(), 25);
+
+        let empty_accs = store
+            .bootstrap_snapshot_read(&BootstrapSnapshotReadRequest {
+                include_folders: false,
+                folders_account: None,
+                inbox_filter: Some((
+                    SummaryFilter {
+                        accounts: Some(Vec::new()),
+                        role: Some("inbox".into()),
+                        ..Default::default()
+                    },
+                    50,
+                )),
+                include_draft_count: true,
+                draft_account: None,
+                draft_accounts: Some(Vec::new()),
+            })
+            .unwrap();
+        assert_eq!(empty_accs.draft_count, Some(0));
+        assert_eq!(empty_accs.inbox.unwrap().total, 0);
+
+        let none_requested = store
+            .bootstrap_snapshot_read(&BootstrapSnapshotReadRequest::default())
+            .unwrap();
+        assert!(none_requested.folders.is_none());
+        assert!(none_requested.inbox.is_none());
+        assert!(none_requested.draft_count.is_none());
     }
 }
