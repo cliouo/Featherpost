@@ -20,11 +20,17 @@ static AGENT_ID_CONTRACT: &str = maild_brand::agent_id_contract!();
 /// First-run preinstall of the bundled frontend happens inside the Agent under its directory
 /// lease, so it also covers login-item starts and upgrades without this process.
 pub fn run(repair: bool) {
+    maild::daemon::launch_trace::emit("launcher", "main");
     // No `prepare_ui()` here (ADR-0044): a normal open that hosts or hands off the mail window
     // must never register a second foreground app. Native dialogs initialise AppKit lazily.
     // Before runtime/IPC/dialog creation: duplicate opens only focus the existing owner.
-    let installed = !maild_client::NativeAppLayout::has_custom_connection()
-        && maild_client::NativeAppLayout::discover().is_ok_and(|layout| layout.is_some());
+    let overrides = maild_client::NativeAppLayout::has_custom_connection();
+    let discovered_layout = if overrides {
+        Ok(None)
+    } else {
+        maild_client::NativeAppLayout::discover()
+    };
+    let installed = !overrides && discovered_layout.as_ref().is_ok_and(|layout| layout.is_some());
     let mut window_owner = if installed {
         match acquire_window() {
             Some(owner) => Some(owner),
@@ -34,11 +40,11 @@ pub fn run(repair: bool) {
         None
     };
     if installed && !repair {
-        if let Err(message) = bootstrap::prepare_installed_config() {
+        if let Err(message) = bootstrap::prepare_installed_config_if_installed(true) {
             eprintln!("{}: {message}", maild_brand::LAUNCHER_BIN);
         }
     }
-    match NativeController::discover() {
+    match NativeController::discover_with_layout(overrides, discovered_layout) {
         Ok(mut controller) => {
             if !repair {
                 // Keep ownership while starting/awaiting the Agent, but release it right before
@@ -105,7 +111,10 @@ fn host_in_place(exe: &std::path::Path) -> Result<(), &'static str> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        let _error = maild_client::native_child_command(exe).exec();
+        maild::daemon::launch_trace::emit("launcher", "exec_studio");
+        let mut command = maild_client::native_child_command(exe);
+        maild::daemon::launch_trace::propagate_env(&mut command);
+        let _error = command.exec();
         Err(l10n::text().error_open_mail_window_failed)
     }
     #[cfg(not(unix))]

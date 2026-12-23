@@ -404,6 +404,40 @@ pub async fn run() -> AppResult<()> {
     outcome
 }
 
+const CONNECT_RETRY_BUDGET: Duration = Duration::from_secs(2);
+
+fn connect_retry_delay(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(10),
+        1 => Duration::from_millis(20),
+        _ => Duration::from_millis(50),
+    }
+}
+
+/// 仅对初始 IPC 建连做有界快速重试（10→20→50 ms，上限 2s），消除 daemon 先拉起插件再绑定
+/// socket 时的 2,000 ms 退避悬崖；绝不重试 `authenticate` 认证拒绝。
+async fn connect_stream_with_retry(
+    endpoint: &Endpoint,
+    budget: Duration,
+) -> AppResult<maild_client::StreamConnection> {
+    let deadline = Instant::now() + budget;
+    let mut attempt = 0usize;
+    loop {
+        match maild_client::connect_stream(endpoint).await {
+            Ok(conn) => return Ok(conn),
+            Err(_) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(AppError::new(ErrorCode::Network, "无法连接宿主插件 IPC"));
+                }
+                let wait = connect_retry_delay(attempt).min(deadline.saturating_duration_since(now));
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
 pub async fn run_with_runtime(
     runtime: ProviderRuntime,
     endpoint: Endpoint,
@@ -415,9 +449,7 @@ pub async fn run_with_runtime(
             "transport provider 需要流式 IPC endpoint",
         ));
     }
-    let mut connection = maild_client::connect_stream(&endpoint)
-        .await
-        .map_err(|_| AppError::new(ErrorCode::Network, "无法连接宿主插件 IPC"))?;
+    let mut connection = connect_stream_with_retry(&endpoint, CONNECT_RETRY_BUDGET).await?;
     connection
         .authenticate(token)
         .await
@@ -1201,5 +1233,59 @@ mod tests {
         let requests = http_requests.lock().unwrap();
         assert_eq!(requests.len(), 4);
         assert!(requests[3].starts_with("POST /openapi/v1/send "));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_connect_retry_handles_boot_race_and_never_retries_auth_rejection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("delayed.sock");
+        let auth_attempts = Arc::new(AtomicUsize::new(0));
+        let auth_attempts_server = Arc::clone(&auth_attempts);
+        let server_socket = socket.clone();
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let listener = tokio::net::UnixListener::bind(&server_socket).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut read = tokio::io::BufReader::new(read_half);
+            let req = read_json_line(&mut read).await;
+            assert_eq!(req["method"], "authenticate");
+            auth_attempts_server.fetch_add(1, Ordering::SeqCst);
+            write_json_line(
+                &mut write_half,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": { "code": -32010, "message": "invalid token" }
+                }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        });
+
+        let state = StateStore::at_root(dir.path().join("state")).unwrap();
+        let runtime = ProviderRuntime::for_test(
+            ApiClient::for_test_with_read_timeout(
+                fake_secret(),
+                "http://127.0.0.1:1",
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+            state,
+            None,
+        );
+        let err = run_with_runtime(runtime, Endpoint::Unix { path: socket }, "bad-token")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Authentication);
+        server.await.unwrap();
+        assert_eq!(
+            auth_attempts.load(Ordering::SeqCst),
+            1,
+            "authentication rejection must never be retried"
+        );
     }
 }

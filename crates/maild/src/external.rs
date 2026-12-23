@@ -370,9 +370,18 @@ impl ExternalPluginManager {
     }
 
     /// 同步准备阶段：锁内完成 diff 与 spawn，被停的子进程句柄交还调用方
-    /// 在锁外等待。apply（同步上下文）只用这个。
+    /// 在锁外等待。
     pub(crate) fn refresh_prepare(
         &self,
+    ) -> Result<(RefreshReport, Vec<RunningChild>, Vec<RunningUi>), String> {
+        self.refresh_prepare_inner(true)
+    }
+
+    /// `rescan = false` 仅用于 `ExternalPlugin::apply` 首次启动：目录已在几微秒前完成校验与
+    /// `load_catalog`，直接复用 `core.records` 避免启动路径重复扫描 `plugins/`。
+    fn refresh_prepare_inner(
+        &self,
+        rescan: bool,
     ) -> Result<(RefreshReport, Vec<RunningChild>, Vec<RunningUi>), String> {
         let mut report = RefreshReport::default();
         let mut detached: Vec<RunningChild> = Vec::new();
@@ -388,13 +397,18 @@ impl ExternalPluginManager {
                 return Ok((report, detached, detached_ui));
             }
             core.prune_finished();
-            let (records, skipped) = load_catalog(&core.install_root)?;
-            if skipped > 0 {
-                eprintln!(
-                    "[maild/external] {} 个未知或损坏的 external package 已忽略",
-                    skipped
-                );
-            }
+            let records = if rescan {
+                let (records, skipped) = load_catalog(&core.install_root)?;
+                if skipped > 0 {
+                    eprintln!(
+                        "[maild/external] {} 个未知或损坏的 external package 已忽略",
+                        skipped
+                    );
+                }
+                records
+            } else {
+                core.records.clone()
+            };
             // 在身份/进程状态发生变化前先完成所有启用插件的数据目录门禁，避免
             // 部分 refresh 已停旧进程、另一插件才因不安全路径失败。
             for (id, record) in &records {
@@ -1029,7 +1043,7 @@ impl Plugin for ExternalPlugin {
                 ctx: Some(ctx.clone()),
             }),
         });
-        manager.refresh_prepare()?;
+        manager.refresh_prepare_inner(false)?;
         ctx.provide::<ExternalPluginManager>(manager.clone());
         ctx.effect_async(async move {
             manager.shutdown().await;

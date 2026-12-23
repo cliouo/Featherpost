@@ -369,7 +369,7 @@ mod macos {
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, Weak};
     use std::time::Duration;
 
     use core_foundation::array::CFArray;
@@ -560,6 +560,241 @@ mod macos {
         out
     }
 
+    type ListenerFn = Arc<dyn Fn() + Send + Sync>;
+
+    struct SharedStoreInner {
+        next_id: AtomicU64,
+        stopped: AtomicBool,
+        proxy_listeners: Mutex<Vec<(u64, ListenerFn)>>,
+        network_listeners: Mutex<Vec<(u64, ListenerFn)>>,
+    }
+
+    extern "C" fn retain_shared_context(info: *const c_void) -> *const c_void {
+        if !info.is_null() {
+            // SAFETY: `info` was created by `Arc::into_raw` on `Arc<SharedStoreInner>`.
+            unsafe { Arc::increment_strong_count(info as *const SharedStoreInner) };
+        }
+        info
+    }
+
+    extern "C" fn release_shared_context(info: *const c_void) {
+        if !info.is_null() {
+            // SAFETY: balances `Arc::into_raw` / `retain_shared_context`.
+            unsafe { Arc::decrement_strong_count(info as *const SharedStoreInner) };
+        }
+    }
+
+    extern "C" fn shared_dynamic_store_callback(
+        _store: SCDynamicStoreRef,
+        changed_keys: CFArrayRef,
+        info: *mut c_void,
+    ) {
+        if info.is_null() {
+            return;
+        }
+        // SAFETY: `SCDynamicStoreContext` retains `Arc<SharedStoreInner>` for callback lifetime.
+        let inner: Arc<SharedStoreInner> = unsafe {
+            let ptr = info as *const SharedStoreInner;
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        };
+        if inner.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut proxy_changed = false;
+        let mut network_changed = false;
+        if !changed_keys.is_null() {
+            // SAFETY: `changed_keys` is a valid CFArrayRef borrowed for the duration of the callback.
+            let keys: CFArray<CFString> = unsafe { CFArray::wrap_under_get_rule(changed_keys) };
+            for key in keys.iter() {
+                let text = key.to_string();
+                if text == GLOBAL_PROXIES_KEY {
+                    proxy_changed = true;
+                } else if text == GLOBAL_IPV4_KEY || text == GLOBAL_IPV6_KEY {
+                    network_changed = true;
+                }
+            }
+        } else {
+            proxy_changed = true;
+            network_changed = true;
+        }
+
+        if proxy_changed {
+            let callbacks: Vec<ListenerFn> = inner
+                .proxy_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(_, cb)| Arc::clone(cb))
+                .collect();
+            for cb in callbacks {
+                cb();
+            }
+        }
+        if network_changed {
+            let callbacks: Vec<ListenerFn> = inner
+                .network_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(_, cb)| Arc::clone(cb))
+                .collect();
+            for cb in callbacks {
+                cb();
+            }
+        }
+    }
+
+    /// Single ref-counted macOS `SCDynamicStore` + serial `DispatchQueue` shared between
+    /// [`SystemProxyWatcher`] (`Proxies`) and [`NetworkPowerWatcher`] (`IPv4`/`IPv6`).
+    /// Tears down automatically when the last subscriber drops.
+    struct SharedDynamicStore {
+        queue: DispatchRetained<DispatchQueue>,
+        store: SCDynamicStoreRef,
+        inner: Arc<SharedStoreInner>,
+    }
+
+    // SAFETY: `SCDynamicStoreRef` is only accessed on creation and once in `Drop`.
+    unsafe impl Send for SharedDynamicStore {}
+    unsafe impl Sync for SharedDynamicStore {}
+
+    static SHARED_DYNAMIC_STORE: Mutex<Option<Weak<SharedDynamicStore>>> = Mutex::new(None);
+
+    impl SharedDynamicStore {
+        fn acquire() -> Option<Arc<Self>> {
+            let mut slot = SHARED_DYNAMIC_STORE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = slot.as_ref().and_then(Weak::upgrade) {
+                return Some(existing);
+            }
+
+            let queue = DispatchQueue::new("com.featherpost.system-config-watcher", None);
+            let queue_ptr = DispatchRetained::as_ptr(&queue).as_ptr().cast::<c_void>();
+            let inner = Arc::new(SharedStoreInner {
+                next_id: AtomicU64::new(1),
+                stopped: AtomicBool::new(false),
+                proxy_listeners: Mutex::new(Vec::new()),
+                network_listeners: Mutex::new(Vec::new()),
+            });
+
+            let raw_info = Arc::into_raw(Arc::clone(&inner)) as *mut c_void;
+            let mut context = SCDynamicStoreContext {
+                version: 0,
+                info: raw_info,
+                retain: Some(retain_shared_context),
+                release: Some(release_shared_context),
+                copy_description: None,
+            };
+            let name = CFString::from_static_string("featherpost-system-config-watcher");
+            // SAFETY: valid CFStringRef and stack-allocated SCDynamicStoreContext.
+            let store = unsafe {
+                SCDynamicStoreCreate(
+                    ptr::null(),
+                    name.as_concrete_TypeRef(),
+                    Some(shared_dynamic_store_callback),
+                    &mut context,
+                )
+            };
+            // SAFETY: balances `Arc::into_raw` above (`SCDynamicStoreCreate` called `retain_shared_context`).
+            unsafe { Arc::decrement_strong_count(raw_info as *const SharedStoreInner) };
+
+            if store.is_null() {
+                return None;
+            }
+
+            let keys = CFArray::from_CFTypes(&[
+                CFString::from_static_string(GLOBAL_PROXIES_KEY),
+                CFString::from_static_string(GLOBAL_IPV4_KEY),
+                CFString::from_static_string(GLOBAL_IPV6_KEY),
+            ]);
+            // SAFETY: `store` and `keys` are valid CF objects.
+            let keys_ok = unsafe {
+                SCDynamicStoreSetNotificationKeys(
+                    store,
+                    keys.as_concrete_TypeRef(),
+                    ptr::null(),
+                )
+            };
+            let queue_ok = if keys_ok != 0 {
+                // SAFETY: `store` is valid and `queue_ptr` is a valid retained `dispatch_queue_t`.
+                unsafe { SCDynamicStoreSetDispatchQueue(store, queue_ptr) }
+            } else {
+                0
+            };
+            if keys_ok == 0 || queue_ok == 0 {
+                // SAFETY: release failed dynamic store session.
+                unsafe { CFRelease(store) };
+                return None;
+            }
+
+            let shared = Arc::new(Self {
+                queue,
+                store,
+                inner,
+            });
+            *slot = Some(Arc::downgrade(&shared));
+            Some(shared)
+        }
+
+        fn subscribe_proxy(&self, listener: ListenerFn) -> u64 {
+            let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .proxy_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((id, listener));
+            id
+        }
+
+        fn unsubscribe_proxy(&self, id: u64) {
+            self.inner
+                .proxy_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(existing, _)| *existing != id);
+        }
+
+        fn subscribe_network(&self, listener: ListenerFn) -> u64 {
+            let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .network_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((id, listener));
+            id
+        }
+
+        fn unsubscribe_network(&self, id: u64) {
+            self.inner
+                .network_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(existing, _)| *existing != id);
+        }
+
+        #[cfg(test)]
+        fn is_live() -> bool {
+            SHARED_DYNAMIC_STORE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some()
+        }
+    }
+
+    impl Drop for SharedDynamicStore {
+        fn drop(&mut self) {
+            self.inner.stopped.store(true, Ordering::Release);
+            // SAFETY: detach dispatch queue and release the dynamic store session.
+            unsafe {
+                SCDynamicStoreSetDispatchQueue(self.store, ptr::null());
+                CFRelease(self.store);
+            }
+        }
+    }
+
     struct WatcherInner {
         queue: DispatchRetained<DispatchQueue>,
         pending_seq: AtomicU64,
@@ -569,76 +804,47 @@ mod macos {
         on_change: Arc<dyn Fn(SystemProxySnapshot) + Send + Sync>,
     }
 
-    extern "C" fn retain_context(info: *const c_void) -> *const c_void {
-        if !info.is_null() {
-            // SAFETY: `info` was created by `Arc::into_raw` on `Arc<WatcherInner>`.
-            unsafe { Arc::increment_strong_count(info as *const WatcherInner) };
-        }
-        info
-    }
-
-    extern "C" fn release_context(info: *const c_void) {
-        if !info.is_null() {
-            // SAFETY: balances `Arc::into_raw` / `retain_context`.
-            unsafe { Arc::decrement_strong_count(info as *const WatcherInner) };
-        }
-    }
-
-    extern "C" fn dynamic_store_callback(
-        _store: SCDynamicStoreRef,
-        _changed_keys: CFArrayRef,
-        info: *mut c_void,
-    ) {
-        if info.is_null() {
-            return;
-        }
-        // SAFETY: `SCDynamicStoreContext` retains `Arc<WatcherInner>` for the duration of callbacks.
-        let inner: Arc<WatcherInner> = unsafe {
-            let ptr = info as *const WatcherInner;
-            Arc::increment_strong_count(ptr);
-            Arc::from_raw(ptr)
-        };
-        if inner.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        let seq = inner.pending_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let when = DispatchTime::try_from(WATCHER_DEBOUNCE).unwrap_or(DispatchTime::NOW);
-        let delayed = Arc::clone(&inner);
-        let _ = inner.queue.after(when, move || {
-            if delayed.stopped.load(Ordering::Acquire) {
+    impl WatcherInner {
+        fn schedule_refresh(self: &Arc<Self>) {
+            if self.stopped.load(Ordering::Acquire) {
                 return;
             }
-            if delayed.pending_seq.load(Ordering::Acquire) != seq {
-                return;
-            }
-            let next = (delayed.reader)();
-            let changed = {
-                let mut guard = delayed.last_snapshot.lock().unwrap();
-                if *guard == next {
-                    false
-                } else {
-                    *guard = next.clone();
-                    true
+            let seq = self.pending_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let when = DispatchTime::try_from(WATCHER_DEBOUNCE).unwrap_or(DispatchTime::NOW);
+            let delayed = Arc::clone(self);
+            let _ = self.queue.after(when, move || {
+                if delayed.stopped.load(Ordering::Acquire) {
+                    return;
                 }
-            };
-            if changed && !delayed.stopped.load(Ordering::Acquire) {
-                (delayed.on_change)(next);
-            }
-        });
+                if delayed.pending_seq.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                let next = (delayed.reader)();
+                let changed = {
+                    let mut guard = delayed.last_snapshot.lock().unwrap();
+                    if *guard == next {
+                        false
+                    } else {
+                        *guard = next.clone();
+                        true
+                    }
+                };
+                if changed && !delayed.stopped.load(Ordering::Acquire) {
+                    (delayed.on_change)(next);
+                }
+            });
+        }
     }
 
     /// Push-based macOS `SCDynamicStore` watcher for `State:/Network/Global/Proxies`.
     ///
-    /// Uses `dispatch2` serial queue with 500ms debounce and snapshot equality check (zero polling).
+    /// Shares the single `SCDynamicStore` session and serial `dispatch2` queue with
+    /// [`NetworkPowerWatcher`] (500ms debounce, snapshot equality check, zero polling).
     pub struct SystemProxyWatcher {
-        store: SCDynamicStoreRef,
+        shared: Arc<SharedDynamicStore>,
+        subscription_id: u64,
         inner: Arc<WatcherInner>,
     }
-
-    // SAFETY: `SCDynamicStoreRef` lifecycle calls (`SCDynamicStoreSetDispatchQueue` + `CFRelease`)
-    // are thread-safe and executed once during `Drop`.
-    unsafe impl Send for SystemProxyWatcher {}
-    unsafe impl Sync for SystemProxyWatcher {}
 
     impl SystemProxyWatcher {
         /// Start watching `State:/Network/Global/Proxies`. Returns `None` if SystemConfiguration
@@ -648,68 +854,24 @@ mod macos {
             reader: Arc<dyn Fn() -> SystemProxySnapshot + Send + Sync>,
             on_change: Arc<dyn Fn(SystemProxySnapshot) + Send + Sync>,
         ) -> Option<Self> {
-            let queue = DispatchQueue::new("com.featherpost.proxy-watcher", None);
-            let queue_ptr = DispatchRetained::as_ptr(&queue).as_ptr().cast::<c_void>();
+            let shared = SharedDynamicStore::acquire()?;
             let inner = Arc::new(WatcherInner {
-                queue,
+                queue: shared.queue.clone(),
                 pending_seq: AtomicU64::new(0),
                 stopped: AtomicBool::new(false),
                 last_snapshot: Mutex::new(initial),
                 reader,
                 on_change,
             });
-
-            let raw_info = Arc::into_raw(Arc::clone(&inner)) as *mut c_void;
-            let mut context = SCDynamicStoreContext {
-                version: 0,
-                info: raw_info,
-                retain: Some(retain_context),
-                release: Some(release_context),
-                copy_description: None,
-            };
-            let name = CFString::from_static_string("featherpost-proxy-watcher");
-            // SAFETY: valid CFStringRef and stack-allocated SCDynamicStoreContext (copied by SCDynamicStoreCreate).
-            let store = unsafe {
-                SCDynamicStoreCreate(
-                    ptr::null(),
-                    name.as_concrete_TypeRef(),
-                    Some(dynamic_store_callback),
-                    &mut context,
-                )
-            };
-            // Release our temporary ownership of `raw_info`; if `SCDynamicStoreCreate` succeeded,
-            // it invoked `retain_context` to take its own strong reference.
-            // SAFETY: balances `Arc::into_raw` above.
-            unsafe { Arc::decrement_strong_count(raw_info as *const WatcherInner) };
-
-            if store.is_null() {
-                return None;
-            }
-
-            let keys = CFArray::from_CFTypes(&[CFString::from_static_string(GLOBAL_PROXIES_KEY)]);
-            // SAFETY: `store` and `keys` are valid CF objects.
-            let keys_ok = unsafe {
-                SCDynamicStoreSetNotificationKeys(
-                    store,
-                    keys.as_concrete_TypeRef(),
-                    ptr::null(),
-                )
-            };
-            if keys_ok == 0 {
-                // SAFETY: `store` is a valid +1 retained SCDynamicStoreRef.
-                unsafe { CFRelease(store) };
-                return None;
-            }
-
-            // SAFETY: `store` is valid and `queue_ptr` is a valid retained `dispatch_queue_t`.
-            let queue_ok = unsafe { SCDynamicStoreSetDispatchQueue(store, queue_ptr) };
-            if queue_ok == 0 {
-                // SAFETY: `store` is a valid +1 retained SCDynamicStoreRef.
-                unsafe { CFRelease(store) };
-                return None;
-            }
-
-            Some(Self { store, inner })
+            let cb_inner = Arc::clone(&inner);
+            let subscription_id = shared.subscribe_proxy(Arc::new(move || {
+                cb_inner.schedule_refresh();
+            }));
+            Some(Self {
+                shared,
+                subscription_id,
+                inner,
+            })
         }
 
         /// Return the latest cached system proxy snapshot without invoking `SCDynamicStoreCopyProxies`.
@@ -720,56 +882,66 @@ mod macos {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         }
+
+        #[cfg(test)]
+        pub(super) fn shared_store_ptr(&self) -> usize {
+            Arc::as_ptr(&self.shared) as usize
+        }
     }
 
     impl Drop for SystemProxyWatcher {
         fn drop(&mut self) {
             self.inner.stopped.store(true, Ordering::Release);
-            // SAFETY: detaching the dispatch queue and releasing the dynamic store session.
-            unsafe {
-                SCDynamicStoreSetDispatchQueue(self.store, ptr::null());
-                CFRelease(self.store);
-            }
+            self.shared.unsubscribe_proxy(self.subscription_id);
         }
     }
 
     struct NetPowerContext {
-        debouncer: Arc<super::NetworkPowerDebouncer>,
+        queue: DispatchRetained<DispatchQueue>,
+        debounce: Duration,
+        pending_seq: AtomicU64,
+        pending_event: Mutex<Option<super::NetworkPowerEvent>>,
+        on_event: Arc<dyn Fn(super::NetworkPowerEvent) + Send + Sync>,
         root_port: AtomicU64,
         stopped: AtomicBool,
     }
 
-    extern "C" fn retain_net_context(info: *const c_void) -> *const c_void {
-        if !info.is_null() {
-            // SAFETY: `info` was created by `Arc::into_raw` on `Arc<NetPowerContext>`.
-            unsafe { Arc::increment_strong_count(info as *const NetPowerContext) };
-        }
-        info
-    }
-
-    extern "C" fn release_net_context(info: *const c_void) {
-        if !info.is_null() {
-            // SAFETY: balances `Arc::into_raw` / `retain_net_context`.
-            unsafe { Arc::decrement_strong_count(info as *const NetPowerContext) };
-        }
-    }
-
-    extern "C" fn network_store_callback(
-        _store: SCDynamicStoreRef,
-        _changed_keys: CFArrayRef,
-        info: *mut c_void,
-    ) {
-        if info.is_null() {
-            return;
-        }
-        // SAFETY: `SCDynamicStoreContext` retains `Arc<NetPowerContext>` for the duration of callbacks.
-        let ctx: Arc<NetPowerContext> = unsafe {
-            let ptr = info as *const NetPowerContext;
-            Arc::increment_strong_count(ptr);
-            Arc::from_raw(ptr)
-        };
-        if !ctx.stopped.load(Ordering::Acquire) {
-            ctx.debouncer.trigger(super::NetworkPowerEvent::NetworkChanged);
+    impl NetPowerContext {
+        fn trigger(self: &Arc<Self>, event: super::NetworkPowerEvent) {
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            {
+                let mut guard = self
+                    .pending_event
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(match *guard {
+                    Some(prev) => prev.merge(event),
+                    None => event,
+                });
+            }
+            let seq = self.pending_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let when = DispatchTime::try_from(self.debounce).unwrap_or(DispatchTime::NOW);
+            let delayed = Arc::clone(self);
+            let _ = self.queue.after(when, move || {
+                if delayed.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                if delayed.pending_seq.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                let event = delayed
+                    .pending_event
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(event) = event {
+                    if !delayed.stopped.load(Ordering::Acquire) {
+                        (delayed.on_event)(event);
+                    }
+                }
+            });
         }
     }
 
@@ -784,7 +956,11 @@ mod macos {
         }
         // SAFETY: `refcon` is kept alive by `NetworkPowerWatcher` until `IODeregisterForSystemPower`
         // + `IONotificationPortDestroy` complete in `Drop`.
-        let ctx = unsafe { &*(refcon as *const NetPowerContext) };
+        let ctx: Arc<NetPowerContext> = unsafe {
+            let ptr = refcon as *const NetPowerContext;
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        };
         let root_port = ctx.root_port.load(Ordering::Acquire) as IoConnectT;
         match message_type {
             K_IO_MESSAGE_CAN_SYSTEM_SLEEP | K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
@@ -794,7 +970,7 @@ mod macos {
                 }
             }
             K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON if !ctx.stopped.load(Ordering::Acquire) => {
-                ctx.debouncer.trigger(super::NetworkPowerEvent::SystemWake);
+                ctx.trigger(super::NetworkPowerEvent::SystemWake);
             }
             _ => {}
         }
@@ -802,10 +978,12 @@ mod macos {
 
     /// macOS push-based watcher for `State:/Network/Global/IPv4`, `State:/Network/Global/IPv6`,
     /// and IOKit system wake events (`kIOMessageSystemHasPoweredOn`), with external hook support
-    /// for `NSWorkspaceDidWakeNotification` sharing the exact same debouncer.
+    /// for `NSWorkspaceDidWakeNotification` sharing the exact same serial `dispatch2` debouncer
+    /// (zero extra OS threads) and consolidated `SCDynamicStore` session.
     pub struct NetworkPowerWatcher {
         _queue: DispatchRetained<DispatchQueue>,
-        store: SCDynamicStoreRef,
+        shared: Option<Arc<SharedDynamicStore>>,
+        subscription_id: Option<u64>,
         io_root_port: IoConnectT,
         io_notify_port: IoNotificationPortRef,
         io_notifier: IoObjectT,
@@ -813,8 +991,7 @@ mod macos {
         ctx: Arc<NetPowerContext>,
     }
 
-    // SAFETY: `SCDynamicStoreRef` and IOKit power notification handles are deregistered and
-    // released once during `Drop`.
+    // SAFETY: IOKit power notification handles are deregistered and released once during `Drop`.
     unsafe impl Send for NetworkPowerWatcher {}
     unsafe impl Sync for NetworkPowerWatcher {}
 
@@ -827,62 +1004,29 @@ mod macos {
             debounce: Duration,
             on_event: Arc<dyn Fn(super::NetworkPowerEvent) + Send + Sync>,
         ) -> Self {
-            let queue = DispatchQueue::new("com.featherpost.network-power-watcher", None);
+            // 1. Reuse the single consolidated `SCDynamicStore` + serial `DispatchQueue`.
+            let shared = SharedDynamicStore::acquire();
+            let queue = shared
+                .as_ref()
+                .map(|s| s.queue.clone())
+                .unwrap_or_else(|| DispatchQueue::new("com.featherpost.network-power-watcher", None));
             let queue_ptr = DispatchRetained::as_ptr(&queue).as_ptr().cast::<c_void>();
-            let debouncer = super::NetworkPowerDebouncer::new(debounce, on_event);
             let ctx = Arc::new(NetPowerContext {
-                debouncer,
+                queue: queue.clone(),
+                debounce,
+                pending_seq: AtomicU64::new(0),
+                pending_event: Mutex::new(None),
+                on_event,
                 root_port: AtomicU64::new(0),
                 stopped: AtomicBool::new(false),
             });
 
-            // 1. `SCDynamicStore` for `State:/Network/Global/IPv4` + `State:/Network/Global/IPv6`.
-            let raw_info = Arc::into_raw(Arc::clone(&ctx)) as *mut c_void;
-            let mut sc_ctx = SCDynamicStoreContext {
-                version: 0,
-                info: raw_info,
-                retain: Some(retain_net_context),
-                release: Some(release_net_context),
-                copy_description: None,
-            };
-            let name = CFString::from_static_string("featherpost-network-watcher");
-            // SAFETY: valid CFStringRef and stack-allocated SCDynamicStoreContext.
-            let mut store = unsafe {
-                SCDynamicStoreCreate(
-                    ptr::null(),
-                    name.as_concrete_TypeRef(),
-                    Some(network_store_callback),
-                    &mut sc_ctx,
-                )
-            };
-            // SAFETY: balances `Arc::into_raw` above (`SCDynamicStoreCreate` called `retain_net_context`).
-            unsafe { Arc::decrement_strong_count(raw_info as *const NetPowerContext) };
-
-            if !store.is_null() {
-                let keys = CFArray::from_CFTypes(&[
-                    CFString::from_static_string(GLOBAL_IPV4_KEY),
-                    CFString::from_static_string(GLOBAL_IPV6_KEY),
-                ]);
-                // SAFETY: `store` and `keys` are valid CF objects.
-                let keys_ok = unsafe {
-                    SCDynamicStoreSetNotificationKeys(
-                        store,
-                        keys.as_concrete_TypeRef(),
-                        ptr::null(),
-                    )
-                };
-                let queue_ok = if keys_ok != 0 {
-                    // SAFETY: `store` is valid and `queue_ptr` is a valid retained `dispatch_queue_t`.
-                    unsafe { SCDynamicStoreSetDispatchQueue(store, queue_ptr) }
-                } else {
-                    0
-                };
-                if keys_ok == 0 || queue_ok == 0 {
-                    // SAFETY: release failed dynamic store session.
-                    unsafe { CFRelease(store) };
-                    store = ptr::null();
-                }
-            }
+            let subscription_id = shared.as_ref().map(|store| {
+                let net_ctx = Arc::clone(&ctx);
+                store.subscribe_network(Arc::new(move || {
+                    net_ctx.trigger(super::NetworkPowerEvent::NetworkChanged);
+                }))
+            });
 
             // 2. IOKit system sleep/wake notification on the same serial dispatch queue.
             let mut io_notify_port: IoNotificationPortRef = ptr::null_mut();
@@ -910,7 +1054,8 @@ mod macos {
 
             Self {
                 _queue: queue,
-                store,
+                shared,
+                subscription_id,
                 io_root_port,
                 io_notify_port,
                 io_notifier,
@@ -922,22 +1067,30 @@ mod macos {
         /// Inject an external wake/network signal (e.g. `NSWorkspaceDidWakeNotification`) into the
         /// same debounced pipeline so duplicate OS signals coalesce into 1 clean event.
         pub fn notify_external(&self, event: super::NetworkPowerEvent) {
-            if !self.ctx.stopped.load(Ordering::Acquire) {
-                self.ctx.debouncer.trigger(event);
-            }
+            self.ctx.trigger(event);
         }
+
+        #[cfg(test)]
+        pub(super) fn shared_store_ptr(&self) -> Option<usize> {
+            self.shared.as_ref().map(|s| Arc::as_ptr(s) as usize)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn shared_store_is_live() -> bool {
+        SharedDynamicStore::is_live()
     }
 
     impl Drop for NetworkPowerWatcher {
         fn drop(&mut self) {
             self.ctx.stopped.store(true, Ordering::Release);
-            if !self.store.is_null() {
-                // SAFETY: detach dispatch queue and release dynamic store.
-                unsafe {
-                    SCDynamicStoreSetDispatchQueue(self.store, ptr::null());
-                    CFRelease(self.store);
-                }
-                self.store = ptr::null();
+            *self
+                .ctx
+                .pending_event
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            if let (Some(shared), Some(id)) = (&self.shared, self.subscription_id.take()) {
+                shared.unsubscribe_network(id);
             }
             if self.io_root_port != 0 {
                 // SAFETY: deregister power notifier and close root power domain port.
@@ -959,7 +1112,7 @@ mod macos {
                 unsafe { Arc::decrement_strong_count(self.io_refcon) };
                 self.io_refcon = ptr::null();
             }
-            self.ctx.debouncer.stop();
+            self.shared = None;
         }
     }
 }
@@ -1464,10 +1617,16 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    static SHARED_STORE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_detect_and_watcher_lifecycle_do_not_panic() {
         use std::sync::Arc;
 
+        let _guard = SHARED_STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snap = detect_system_proxy();
         assert!(!snap.source.is_empty());
         let watcher = SystemProxyWatcher::start(
@@ -1528,6 +1687,11 @@ mod tests {
     fn network_power_watcher_lifecycle_and_external_notify() {
         use std::sync::mpsc;
 
+        #[cfg(target_os = "macos")]
+        let _guard = SHARED_STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
         let (tx, rx) = mpsc::channel();
         let watcher = NetworkPowerWatcher::start_with_debounce(
             Duration::from_millis(50),
@@ -1542,5 +1706,48 @@ mod tests {
             .expect("external wake delivered");
         assert_eq!(received, NetworkPowerEvent::SystemWake);
         drop(watcher);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_proxy_and_network_watchers_share_one_dynamic_store_and_teardown_cleanly() {
+        use std::sync::mpsc;
+
+        let _guard = SHARED_STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = detect_system_proxy();
+        let proxy = SystemProxyWatcher::start(
+            snap,
+            Arc::new(detect_system_proxy),
+            Arc::new(|_| {}),
+        )
+        .expect("SystemProxyWatcher should acquire shared SCDynamicStore");
+        let (tx, rx) = mpsc::channel();
+        let net = NetworkPowerWatcher::start_with_debounce(
+            Duration::from_millis(40),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        assert_eq!(
+            Some(proxy.shared_store_ptr()),
+            net.shared_store_ptr(),
+            "proxy and network watchers must share one consolidated SCDynamicStore"
+        );
+        // Dropping proxy must keep network watcher functioning cleanly.
+        drop(proxy);
+        assert!(macos::shared_store_is_live());
+        net.notify_external(NetworkPowerEvent::NetworkChanged);
+        net.notify_external(NetworkPowerEvent::SystemWake);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            NetworkPowerEvent::SystemWake
+        );
+        drop(net);
+        assert!(
+            !macos::shared_store_is_live(),
+            "shared SCDynamicStore must tear down when the last subscriber drops"
+        );
     }
 }

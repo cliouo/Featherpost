@@ -12,7 +12,9 @@ use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
+#[cfg(target_os = "macos")]
+use maild::daemon::GuiSessionGate;
 #[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 #[cfg(target_os = "macos")]
@@ -21,6 +23,10 @@ use objc2_app_kit::{
 };
 #[cfg(target_os = "macos")]
 use objc2_foundation::NSPoint;
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 
@@ -182,6 +188,7 @@ fn main() {
     }
 
     clear_interactive_overrides();
+    maild::daemon::launch_trace::emit("agent", "main");
     let _ = maild::diag_log::init_process_log(&app_paths.log_dir, "agent.log");
     let lifecycle =
         match AgentLifecycleLock::acquire(lifecycle_root(&app_paths), &app_paths.runtime_dir) {
@@ -218,14 +225,18 @@ async fn run_agent(options: DaemonOptions) -> i32 {
 #[cfg(target_os = "macos")]
 fn run_agent(options: DaemonOptions) -> i32 {
     let mtm = MainThreadMarker::new().expect("Agent must start on the main thread");
-    maild::notify::prepare_macos_gui_session();
-    let application = NSApplication::sharedApplication(mtm);
-    application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let gui_gate = GuiSessionGate::new();
+    let options = options.with_gui_session_gate(Arc::clone(&gui_gate));
+    let worker_gate = Arc::clone(&gui_gate);
 
+    // 立即拉起后台 daemon 线程与主线程 `NSApplicationLoad()` 并行执行：
+    // TOML 解析、`Store::open`、`FrontendPlugin` 硬件 SHA-256 与 `ApiPlugin` socket bind 均不再
+    // 串行等待 ~22.5 ms AppKit 启动；触及 AppKit 的 `NotifyPlugin`/`NetworkWakeService` 则通过
+    // `GuiSessionGate` 严格等待 GUI 会话就绪后再装配。
     let worker = match std::thread::Builder::new()
         .name("maild-agent-daemon".into())
         .spawn(move || {
-            let _stop = StopApplicationOnDrop;
+            let _stop = StopApplicationOnDrop(worker_gate);
             maild::daemon::apply_background_qos();
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -244,37 +255,74 @@ fn run_agent(options: DaemonOptions) -> i32 {
             return 1;
         }
     };
-    application.run();
+
+    // Guard ensures even a panic during AppKit bootstrap unblocks `wait_gui_ready()`.
+    struct SignalGuiReadyOnDrop(Option<Arc<GuiSessionGate>>);
+    impl Drop for SignalGuiReadyOnDrop {
+        fn drop(&mut self) {
+            if let Some(gate) = self.0.take() {
+                let _ = gate.mark_gui_ready();
+            }
+        }
+    }
+    let mut gui_guard = SignalGuiReadyOnDrop(Some(Arc::clone(&gui_gate)));
+
+    maild::notify::prepare_macos_gui_session();
+    let application = NSApplication::sharedApplication(mtm);
+    application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    let should_run_loop = gui_guard
+        .0
+        .take()
+        .is_none_or(|gate| gate.mark_gui_ready());
+    if should_run_loop {
+        application.run();
+    }
     worker
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[cfg(target_os = "macos")]
-struct StopApplicationOnDrop;
+struct StopApplicationOnDrop(Arc<GuiSessionGate>);
+
+#[cfg(target_os = "macos")]
+fn dispatch_stop_when_running(remaining_retries: u8) {
+    DispatchQueue::main().exec_async(move || {
+        let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+        let application = NSApplication::sharedApplication(mtm);
+        if !application.isRunning() && remaining_retries > 0 {
+            let when =
+                DispatchTime::try_from(Duration::from_millis(1)).unwrap_or(DispatchTime::NOW);
+            let _ = DispatchQueue::main().after(when, move || {
+                dispatch_stop_when_running(remaining_retries - 1);
+            });
+            return;
+        }
+        application.stop(None);
+        // stop: alone does not wake AppKit's event fetch.
+        let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        )
+        .expect("application-defined wake event");
+        application.postEvent_atStart(&event, true);
+    });
+}
 
 #[cfg(target_os = "macos")]
 impl Drop for StopApplicationOnDrop {
     fn drop(&mut self) {
-        DispatchQueue::main().exec_async(|| {
-            let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
-            let application = NSApplication::sharedApplication(mtm);
-            application.stop(None);
-            // stop: alone does not wake AppKit's event fetch.
-            let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
-                NSEventType::ApplicationDefined,
-                NSPoint::new(0.0, 0.0),
-                NSEventModifierFlags::empty(),
-                0.0,
-                0,
-                None,
-                0,
-                0,
-                0,
-            )
-            .expect("application-defined wake event");
-            application.postEvent_atStart(&event, true);
-        });
+        if self.0.mark_daemon_exited() {
+            dispatch_stop_when_running(100);
+        }
     }
 }
 

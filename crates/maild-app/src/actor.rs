@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(test)]
 use std::time::Duration;
 
 use maild_client::{
@@ -16,6 +15,98 @@ use crate::{
     AccountsResult, ActorOptions, AppEvent, ConnectionPhase, IdentityFailure,
     MessageSummariesResult, MessageSummary, StatusResult, ViewState,
 };
+
+/// 启动期快速建连窗口：仅在首次 `connect_stream()` 尚未成功前的 2s 内生效，
+/// 使用 5ms → 8ms 有界轮询避免错过 Agent 监听后直接跌入 `ReconnectPolicy` 250ms 退避格。
+const BOOT_CONNECT_WINDOW: Duration = Duration::from_secs(2);
+const BOOT_CONNECT_INITIAL_DELAY: Duration = Duration::from_millis(5);
+const BOOT_CONNECT_STEP_DELAY: Duration = Duration::from_millis(8);
+
+/// 跨进程统一冷启动 `launch_id` 追踪钩子（`FEATHERPOST_TRACE_FILE` 未设置时零开销）。
+mod launch_trace {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    const TRACE_FILE_ENV: &str = "FEATHERPOST_TRACE_FILE";
+    const LAUNCH_ID_ENV: &str = "FEATHERPOST_LAUNCH_ID";
+
+    struct TraceSink {
+        path: PathBuf,
+        launch_id: String,
+    }
+
+    static SINK: OnceLock<Option<TraceSink>> = OnceLock::new();
+
+    fn sink() -> Option<&'static TraceSink> {
+        SINK.get_or_init(|| {
+            let path = std::env::var_os(TRACE_FILE_ENV).filter(|v| !v.is_empty())?;
+            let launch_id = std::env::var(LAUNCH_ID_ENV)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+            Some(TraceSink {
+                path: PathBuf::from(path),
+                launch_id,
+            })
+        })
+        .as_ref()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn mono_ns() -> u64 {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: std::ffi::c_long,
+            tv_nsec: std::ffi::c_long,
+        }
+        #[cfg(target_os = "macos")]
+        const CLOCK_ID: std::ffi::c_int = 8; // CLOCK_UPTIME_RAW
+        #[cfg(target_os = "linux")]
+        const CLOCK_ID: std::ffi::c_int = 1; // CLOCK_MONOTONIC
+        extern "C" {
+            fn clock_gettime(clk_id: std::ffi::c_int, tp: *mut Timespec) -> std::ffi::c_int;
+        }
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid mutable pointer to `Timespec`.
+        let rc = unsafe { clock_gettime(CLOCK_ID, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+        0
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn mono_ns() -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let start = START.get_or_init(std::time::Instant::now);
+        u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    pub(super) fn emit(stage: &str) {
+        let Some(sink) = sink() else {
+            return;
+        };
+        if let Ok(mut line) = serde_json::to_string(&serde_json::json!({
+            "launch_id": sink.launch_id,
+            "proc": "app",
+            "stage": stage,
+            "mono_ns": mono_ns(),
+        })) {
+            line.push('\n');
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&sink.path) {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+    }
+}
 
 const MAX_BUFFERED_NOTIFICATIONS: usize = 256;
 const MAX_BUFFERED_NOTIFICATION_BYTES: usize = 2 * 1024 * 1024;
@@ -234,6 +325,8 @@ impl Actor {
 
     async fn run_ipc(&mut self) {
         let mut attempt = 0_u32;
+        let mut reconnect_attempt = 0_u32;
+        let mut boot_deadline = Some(Instant::now() + BOOT_CONNECT_WINDOW);
         loop {
             self.set_phase(ConnectionPhase::Connecting { attempt });
             let client = self.client.clone();
@@ -257,11 +350,36 @@ impl Actor {
                 return;
             };
             let mut connection = match connection {
-                Ok(connection) => connection,
+                Ok(connection) => {
+                    // 一旦成功建立首次连接即关闭启动期快连窗口，后续重连全部走 `ReconnectPolicy`。
+                    let first_connect = boot_deadline.take().is_some();
+                    if first_connect {
+                        launch_trace::emit("app_connect");
+                    }
+                    connection
+                }
                 Err(error) => {
                     self.set_error(&error);
                     attempt = attempt.saturating_add(1);
-                    if matches!(self.wait_retry(attempt).await, LoopControl::Stop) {
+                    let delay = if let Some(deadline) = boot_deadline {
+                        let now = Instant::now();
+                        if now < deadline {
+                            let step = if attempt == 1 {
+                                BOOT_CONNECT_INITIAL_DELAY
+                            } else {
+                                BOOT_CONNECT_STEP_DELAY
+                            };
+                            step.min(deadline.saturating_duration_since(now))
+                        } else {
+                            boot_deadline = None;
+                            reconnect_attempt = reconnect_attempt.saturating_add(1);
+                            self.options.reconnect.delay(reconnect_attempt)
+                        }
+                    } else {
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        self.options.reconnect.delay(reconnect_attempt)
+                    };
+                    if matches!(self.wait_retry_delay(attempt, delay).await, LoopControl::Stop) {
                         return;
                     }
                     continue;
@@ -305,7 +423,9 @@ impl Actor {
                         self.state.identity_failure_code = Some(code);
                         self.set_error(&error);
                         attempt = attempt.saturating_add(1);
-                        if matches!(self.wait_retry(attempt).await, LoopControl::Stop) {
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        let delay = self.options.reconnect.delay(reconnect_attempt);
+                        if matches!(self.wait_retry_delay(attempt, delay).await, LoopControl::Stop) {
                             return;
                         }
                         continue;
@@ -324,9 +444,12 @@ impl Actor {
                     self.set_error(&error);
                     if synchronized {
                         attempt = 0;
+                        reconnect_attempt = 0;
                     }
                     attempt = attempt.saturating_add(1);
-                    if matches!(self.wait_retry(attempt).await, LoopControl::Stop) {
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    let delay = self.options.reconnect.delay(reconnect_attempt);
+                    if matches!(self.wait_retry_delay(attempt, delay).await, LoopControl::Stop) {
                         return;
                     }
                 }
@@ -638,7 +761,13 @@ impl Actor {
         tracker.waiters = waiters;
         *snapshot = Some(tracker);
         let mut requests = Vec::with_capacity(required_slots);
-        requests.push((SnapshotPart::Status, "status", json!({})));
+        // Phase 0：启动快照无需 `runtime` 磁盘/附件字节统计，传入 `include_runtime: false`
+        // 跳过 340 ms 真冷盘 `attachments` 全表扫描（兼容旧 daemon 忽略多余字段）。
+        requests.push((
+            SnapshotPart::Status,
+            "status",
+            json!({ "include_runtime": false }),
+        ));
         requests.push((SnapshotPart::Accounts, "listAccounts", json!({})));
         if include_messages {
             requests.push((
@@ -956,6 +1085,9 @@ impl Actor {
         };
         if new_connection {
             self.state.connection_epoch = self.state.connection_epoch.saturating_add(1);
+            if self.state.phase == ConnectionPhase::Online && self.state.connection_epoch == 1 {
+                launch_trace::emit("app_online");
+            }
         }
         self.publish();
         let mut waiters = snapshot.waiters;
@@ -1109,7 +1241,7 @@ impl Actor {
         new_connection: bool,
     ) -> Result<(), ClientError> {
         let status: StatusResult = self
-            .http_request_typed_at("status", json!({}), deadline)
+            .http_request_typed_at("status", json!({ "include_runtime": false }), deadline)
             .await?;
         validate_status(&status)?;
         let accounts = self
@@ -1170,6 +1302,9 @@ impl Actor {
         self.state.phase = ConnectionPhase::Online;
         if new_connection {
             self.state.connection_epoch = self.state.connection_epoch.saturating_add(1);
+            if self.state.phase == ConnectionPhase::Online && self.state.connection_epoch == 1 {
+                launch_trace::emit("app_online");
+            }
         }
         self.publish();
         Ok(())
@@ -1203,6 +1338,10 @@ impl Actor {
 
     async fn wait_retry(&mut self, attempt: u32) -> LoopControl {
         let delay = self.options.reconnect.delay(attempt);
+        self.wait_retry_delay(attempt, delay).await
+    }
+
+    async fn wait_retry_delay(&mut self, attempt: u32, delay: Duration) -> LoopControl {
         self.set_phase(ConnectionPhase::RetryWaiting { attempt, delay });
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
@@ -3609,5 +3748,111 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = session_task.await;
         server_task.abort();
+    }
+
+    /// Phase 0 deterministic boot-phase connect window test:
+    /// When the agent starts listening after 50 / 150 / 300 / 1000 ms (while default
+    /// `ReconnectPolicy` initial_delay is 250 ms), `maild-app` must connect within <= 30 ms
+    /// of bind, pass `{"include_runtime": false}` to `status`, and fall back to normal
+    /// `ReconnectPolicy` (>= 250 ms) on any disconnect after the initial connection.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn boot_connect_window_connects_within_30ms_of_delayed_bind_and_falls_back_to_reconnect_policy()
+    {
+        for delay_ms in [50_u64, 150, 300, 1000] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join(format!("boot-{delay_ms}.sock"));
+            let saw_include_runtime_false = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_flag = Arc::clone(&saw_include_runtime_false);
+
+            let (bind_tx, bind_rx) = oneshot::channel::<std::time::Instant>();
+            let (accept_tx, accept_rx) = oneshot::channel::<std::time::Instant>();
+            let (drop_tx, drop_rx) = oneshot::channel::<()>();
+
+            let server_socket = socket.clone();
+            let server_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let listener = tokio::net::UnixListener::bind(&server_socket).unwrap();
+                let _ = bind_tx.send(std::time::Instant::now());
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = accept_tx.send(std::time::Instant::now());
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half);
+                let mut line = String::new();
+                for _ in 0..3 {
+                    line.clear();
+                    if tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                        .await
+                        .unwrap()
+                        == 0
+                    {
+                        break;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let id = req["id"].clone();
+                    let result = match req["method"].as_str().unwrap_or_default() {
+                        "status" => {
+                            if req["params"]["include_runtime"] == json!(false) {
+                                saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            json!({"version": "0.4.0", "accounts": [], "message_count": 0})
+                        }
+                        "listAccounts" => json!({"accounts": []}),
+                        "getLocalePreference" => json!({"mode": "system", "effective": ["en"]}),
+                        _ => json!({}),
+                    };
+                    let resp = format!("{{\"jsonrpc\":\"2.0\",\"result\":{result},\"id\":{id}}}\n");
+                    tokio::io::AsyncWriteExt::write_all(&mut write_half, resp.as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let _ = drop_rx.await;
+                drop(write_half);
+                drop(listener);
+                let _ = std::fs::remove_file(&server_socket);
+            });
+
+            let handle = ConnectionHandle::spawn(
+                Endpoint::Unix { path: socket },
+                ActorOptions {
+                    fetch_initial_messages: false,
+                    reconnect: ReconnectPolicy::default(), // 250ms initial_delay
+                    ..ActorOptions::default()
+                },
+            )
+            .unwrap();
+            let mut state_rx = handle.subscribe_state();
+
+            wait_until(&mut state_rx, |s| s.phase == ConnectionPhase::Online).await;
+            let bind_at = bind_rx.await.unwrap();
+            let accepted_at = accept_rx.await.unwrap();
+            let connect_lag = accepted_at.saturating_duration_since(bind_at);
+            assert!(
+                connect_lag <= Duration::from_millis(30),
+                "delayed bind {delay_ms}ms: expected connect <= 30ms after bind, got {connect_lag:?}"
+            );
+            assert!(
+                saw_include_runtime_false.load(std::sync::atomic::Ordering::SeqCst),
+                "start_snapshot must pass include_runtime=false to status"
+            );
+
+            // On the shortest run, also verify a post-connect disconnect uses ReconnectPolicy (>= 250ms).
+            if delay_ms == 50 {
+                let _ = drop_tx.send(());
+                wait_until(&mut state_rx, |s| {
+                    matches!(
+                        s.phase,
+                        ConnectionPhase::RetryWaiting { delay, .. }
+                            if delay >= Duration::from_millis(250)
+                    )
+                })
+                .await;
+            } else {
+                let _ = drop_tx.send(());
+            }
+
+            handle.shutdown().await.unwrap();
+            let _ = server_task.await;
+        }
     }
 }

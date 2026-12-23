@@ -7,15 +7,217 @@
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
-use cordis::{Context, FiberState};
+use cordis::{Context, FiberState, Service};
 use maild_paths::AppPaths;
 
-use crate::api::{config_from_toml, validate_api_config, validate_config_file_security};
-use crate::loader::plugin_config;
-use crate::paths::{assemble_with_paths_from, resolve_api_path, resolve_store_path};
+use crate::api::{validate_api_config, validate_config_file_security};
+use crate::loader::ParsedConfig;
+use crate::paths::{assemble_with_paths_parsed, resolve_api_path, resolve_store_path};
 use crate::store::StoreConfig;
 use crate::Accounts;
+
+/// 跨进程统一冷启动 `launch_id` 追踪钩子（环境变量未设置时零开销）。
+///
+/// 当 `FEATHERPOST_TRACE_FILE` 存在且非空时，以单调时钟（macOS `CLOCK_UPTIME_RAW` /
+/// 其他 Unix `CLOCK_MONOTONIC`）向该文件以 `O_APPEND` 追加一行 JSONL：
+/// `{"launch_id":"...","proc":"...","stage":"...","mono_ns":<u64>}`。
+pub mod launch_trace {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    pub const TRACE_FILE_ENV: &str = "FEATHERPOST_TRACE_FILE";
+    pub const LAUNCH_ID_ENV: &str = "FEATHERPOST_LAUNCH_ID";
+
+    struct TraceSink {
+        path: PathBuf,
+        launch_id: String,
+    }
+
+    static SINK: OnceLock<Option<TraceSink>> = OnceLock::new();
+
+    fn sink() -> Option<&'static TraceSink> {
+        SINK.get_or_init(|| {
+            let path = std::env::var_os(TRACE_FILE_ENV).filter(|v| !v.is_empty())?;
+            let launch_id = std::env::var(LAUNCH_ID_ENV)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| format!("launch-{}-{}", std::process::id(), mono_ns()));
+            Some(TraceSink {
+                path: PathBuf::from(path),
+                launch_id,
+            })
+        })
+        .as_ref()
+    }
+
+    /// 单调时钟纳秒数（macOS `CLOCK_UPTIME_RAW` / 其他 Unix `CLOCK_MONOTONIC`）。
+    pub fn mono_ns() -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: valid mutable pointer to `timespec`.
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
+            if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+                return (ts.tv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(ts.tv_nsec as u64);
+            }
+            0
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: valid mutable pointer to `timespec`.
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+            if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+                return (ts.tv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(ts.tv_nsec as u64);
+            }
+            0
+        }
+        #[cfg(not(unix))]
+        {
+            static START: OnceLock<std::time::Instant> = OnceLock::new();
+            let start = START.get_or_init(std::time::Instant::now);
+            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        }
+    }
+
+    /// 未设置 `FEATHERPOST_TRACE_FILE` 时只做一次 `OnceLock` 指针判断（零分配、零系统调用）。
+    #[inline]
+    pub fn emit(proc_name: &str, stage: &str) {
+        let Some(sink) = sink() else {
+            return;
+        };
+        let _ = write_event_to(&sink.path, &sink.launch_id, proc_name, stage, mono_ns());
+    }
+
+    /// 若当前进程启用了追踪，将 `FEATHERPOST_TRACE_FILE` 与（可能自动生成的）`FEATHERPOST_LAUNCH_ID`
+    /// 传播到子进程环境变量（绕过 `native_child_command` 的 `env_clear`）。
+    pub fn propagate_env(command: &mut Command) {
+        let Some(sink) = sink() else {
+            return;
+        };
+        command
+            .env(TRACE_FILE_ENV, &sink.path)
+            .env(LAUNCH_ID_ENV, &sink.launch_id);
+    }
+
+    /// 供单元测试与显式目标路径复用：单次 `write_all` 原子追加一行 JSONL。
+    pub fn write_event_to(
+        path: &Path,
+        launch_id: &str,
+        proc_name: &str,
+        stage: &str,
+        mono_ns: u64,
+    ) -> std::io::Result<()> {
+        let mut line = serde_json::to_string(&serde_json::json!({
+            "launch_id": launch_id,
+            "proc": proc_name,
+            "stage": stage,
+            "mono_ns": mono_ns,
+        }))
+        .map_err(std::io::Error::other)?;
+        line.push('\n');
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(line.as_bytes())
+    }
+}
+
+/// 标记 macOS GUI 会话（`NSApplicationLoad` + `NSApplication::sharedApplication` +
+/// `Accessory` 策略）已就绪的 Cordis 响应式服务。
+pub(crate) struct GuiSessionReady;
+
+impl Service for GuiSessionReady {
+    fn name(&self) -> &'static str {
+        "agent.gui-session-ready"
+    }
+}
+
+#[derive(Default)]
+struct GuiGateInner {
+    gui_ready: bool,
+    daemon_exited: bool,
+}
+
+/// 协调 macOS 主线程 `NSApplicationLoad` 与后台 `maild-agent-daemon` 线程并行启动的门闩：
+/// - 防止 daemon 在 `application.run()` 之前提前退出导致 `StopApplicationOnDrop` 丢消息挂死；
+/// - 确保触及 AppKit 的插件（`NotifyPlugin` / `NetworkWakeService`）严格在 GUI 会话就绪后初始化，
+///   同时允许 TOML 解析、`Store::open`、`FrontendPlugin` SHA-256 与 `ApiPlugin` 绑定先行并行执行。
+pub struct GuiSessionGate {
+    state: Mutex<GuiGateInner>,
+    cvar: Condvar,
+}
+
+impl Service for GuiSessionGate {
+    fn name(&self) -> &'static str {
+        "agent.gui-session-gate"
+    }
+}
+
+impl GuiSessionGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GuiGateInner::default()),
+            cvar: Condvar::new(),
+        })
+    }
+
+    /// 主线程完成 GUI 会话初始化后调用：唤醒等待中的 daemon 线程；
+    /// 返回 `true` 表示 daemon 仍在运行，主线程应进入 `application.run()`；
+    /// 返回 `false` 表示 daemon 已经提前退出，主线程应跳过 `application.run()` 直接回收线程。
+    pub fn mark_gui_ready(&self) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.gui_ready = true;
+        let should_run_loop = !guard.daemon_exited;
+        self.cvar.notify_all();
+        should_run_loop
+    }
+
+    /// 后台 daemon 线程退出时（`StopApplicationOnDrop::drop`）调用：
+    /// 返回 `true` 表示主线程已标记 GUI 就绪（可能正在进入或已处于 `application.run()`），
+    /// 调用方应派发停止回调；返回 `false` 表示主线程尚未进入 `application.run()`，它会在
+    /// `mark_gui_ready()` 观察到 `daemon_exited == true` 并直接跳过事件循环。
+    pub fn mark_daemon_exited(&self) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.daemon_exited = true;
+        let gui_was_ready = guard.gui_ready;
+        self.cvar.notify_all();
+        gui_was_ready
+    }
+
+    /// 阻塞等待主线程完成 GUI 会话初始化（或 daemon 异常中止）。
+    pub fn wait_gui_ready(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !guard.gui_ready && !guard.daemon_exited {
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
 
 // —— 常驻进程的内存与调度姿态（ADR-0041 决策 6）——
 
@@ -92,13 +294,27 @@ pub fn apply_background_qos() {
 }
 
 /// Fully resolved inputs for one daemon run.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DaemonOptions {
     config_path: PathBuf,
     app_paths: AppPaths,
     legacy_cwd: Option<PathBuf>,
     recover_managed_socket: bool,
     managed_agent_control: bool,
+    gui_session_gate: Option<Arc<GuiSessionGate>>,
+}
+
+impl fmt::Debug for DaemonOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonOptions")
+            .field("config_path", &self.config_path)
+            .field("app_paths", &self.app_paths)
+            .field("legacy_cwd", &self.legacy_cwd)
+            .field("recover_managed_socket", &self.recover_managed_socket)
+            .field("managed_agent_control", &self.managed_agent_control)
+            .field("has_gui_session_gate", &self.gui_session_gate.is_some())
+            .finish()
+    }
 }
 
 impl DaemonOptions {
@@ -122,6 +338,7 @@ impl DaemonOptions {
             legacy_cwd: None,
             recover_managed_socket: false,
             managed_agent_control: false,
+            gui_session_gate: None,
         })
     }
 
@@ -146,6 +363,12 @@ impl DaemonOptions {
     /// Only the platform Agent host opts into the user-only graceful-stop service.
     pub fn with_managed_agent_control(mut self) -> Self {
         self.managed_agent_control = true;
+        self
+    }
+
+    /// macOS Agent 并行启动门闩：允许非 AppKit 启动项与主线程 `NSApplicationLoad()` 并行。
+    pub fn with_gui_session_gate(mut self, gate: Arc<GuiSessionGate>) -> Self {
+        self.gui_session_gate = Some(gate);
         self
     }
 }
@@ -212,17 +435,25 @@ where
     let toml_text = std::fs::read_to_string(path).map_err(|error| {
         DaemonError::configuration(format!("读配置失败 {path:?}: {}", terminal_text(&error)))
     })?;
-    let mut api_config = config_from_toml(&toml_text).map_err(|error| {
+    // 整份配置文件仅解析一次，复用至 daemon / paths / accounts / loader 全链路。
+    let parsed = ParsedConfig::parse(&toml_text).map_err(|error| {
         DaemonError::configuration(format!("配置错误: {}", terminal_text(&error)))
     })?;
-    let mut store_config = plugin_config::<StoreConfig>(&toml_text, "store").map_err(|error| {
-        DaemonError::configuration(format!("配置错误: {}", terminal_text(&error)))
-    })?;
-    let frontend_config = plugin_config::<crate::frontend::FrontendConfig>(&toml_text, "frontend")
+    let mut api_config = parsed
+        .plugin_config::<crate::api::ApiConfig>("api")
         .map_err(|error| {
             DaemonError::configuration(format!("配置错误: {}", terminal_text(&error)))
         })?;
-    let external_config = plugin_config::<crate::external::ExternalConfig>(&toml_text, "external")
+    let mut store_config = parsed.plugin_config::<StoreConfig>("store").map_err(|error| {
+        DaemonError::configuration(format!("配置错误: {}", terminal_text(&error)))
+    })?;
+    let frontend_config = parsed
+        .plugin_config::<crate::frontend::FrontendConfig>("frontend")
+        .map_err(|error| {
+            DaemonError::configuration(format!("配置错误: {}", terminal_text(&error)))
+        })?;
+    let external_config = parsed
+        .plugin_config::<crate::external::ExternalConfig>("external")
         .map_err(|error| {
             DaemonError::configuration(format!("配置错误: {}", terminal_text(&error)))
         })?;
@@ -281,6 +512,9 @@ where
     }
 
     let ctx = Context::new();
+    if let Some(gate) = &options.gui_session_gate {
+        ctx.provide(gate.clone());
+    }
     let managed_control = options.managed_agent_control.then(|| {
         let control = std::sync::Arc::new(crate::agent_control::ManagedAgentControl::default());
         ctx.provide(control.clone());
@@ -291,9 +525,9 @@ where
     ctx.provide(crate::provider::ProviderRegistry::new());
     // ADR-0050：外部翻译 provider 注册表同样经 Cordis ctx.provide 挂载，与引擎完全解耦。
     ctx.provide(crate::translation_provider::TranslationProviderRegistry::new());
-    let mut assembly = assemble_with_paths_from(
+    let mut assembly = assemble_with_paths_parsed(
         &ctx,
-        &toml_text,
+        &parsed,
         &options.app_paths,
         options.legacy_cwd.as_deref(),
         path,
@@ -363,11 +597,15 @@ where
     for error in &assembly.errors {
         eprintln!("[maild] 装配警告: {}", terminal_text(error));
     }
+    if plugin_is_active(&assembly, "api") {
+        launch_trace::emit("agent", "socket_ready");
+    }
     // stdout is reserved for the stdio JSON-RPC transport.
     eprintln!("[maild] 装配报告:");
     for (name, state) in assembly.report() {
         eprintln!("  {:<12} {state:?}", terminal_text(&name));
     }
+    launch_trace::emit("agent", "daemon_ready");
 
     let mut shutdown = Box::pin(async move {
         if let Some(control) = managed_control {
@@ -786,5 +1024,66 @@ mod tests {
             .unwrap_err();
         assert!(error.is_configuration_stop());
         assert!(error.to_string().contains("external"));
+    }
+
+    #[test]
+    fn gui_session_gate_handles_early_exit_normal_exit_and_parallel_wait() {
+        // Case 1: Daemon exits BEFORE main thread finishes NSApplicationLoad -> skip run loop!
+        let gate = GuiSessionGate::new();
+        assert!(
+            !gate.mark_daemon_exited(),
+            "daemon exiting before gui_ready must not dispatch stop"
+        );
+        assert!(
+            !gate.mark_gui_ready(),
+            "main thread must skip application.run() when daemon already exited"
+        );
+
+        // Case 2: Normal boot -> main thread finishes NSApplicationLoad first, then daemon exits.
+        let gate = GuiSessionGate::new();
+        assert!(
+            gate.mark_gui_ready(),
+            "main thread enters application.run() when daemon is alive"
+        );
+        assert!(
+            gate.mark_daemon_exited(),
+            "daemon exiting after gui_ready must dispatch stop"
+        );
+
+        // Case 3: Parallel wait unblocks as soon as main thread marks gui_ready.
+        let gate = GuiSessionGate::new();
+        let waiter_gate = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || {
+            waiter_gate.wait_gui_ready();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(gate.mark_gui_ready());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn launch_trace_writes_valid_monotonic_jsonl_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace_path = dir.path().join("trace.jsonl");
+        let t1 = launch_trace::mono_ns();
+        launch_trace::write_event_to(&trace_path, "launch-test-1", "launcher", "main", t1).unwrap();
+        let t2 = launch_trace::mono_ns();
+        assert!(t2 >= t1, "monotonic clock must not go backwards");
+        launch_trace::write_event_to(&trace_path, "launch-test-1", "agent", "socket_ready", t2)
+            .unwrap();
+
+        let text = std::fs::read_to_string(&trace_path).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["launch_id"], "launch-test-1");
+        assert_eq!(lines[0]["proc"], "launcher");
+        assert_eq!(lines[0]["stage"], "main");
+        assert_eq!(lines[0]["mono_ns"].as_u64().unwrap(), t1);
+        assert_eq!(lines[1]["proc"], "agent");
+        assert_eq!(lines[1]["stage"], "socket_ready");
+        assert!(lines[1]["mono_ns"].as_u64().unwrap() >= t1);
     }
 }
