@@ -84,8 +84,7 @@ impl NativeController {
         overrides: bool,
         discovered_layout: Result<Option<NativeAppLayout>, &'static str>,
     ) -> Result<Self, &'static str> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| text().error_connection_setup)?;

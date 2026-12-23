@@ -22,6 +22,12 @@ name = "featherpostctl"
 path = "src/bin/maildctl.rs"
 # END GENERATED BRAND BINS
 
+[features]
+# `featherpostctl --url http://...` 需要 maild-client/http；守护进程库本身与 maild-launcher
+# 仅使用本地流式 IPC，下游（如 maild-launcher）可通过 `default-features = false` 剥离 reqwest。
+default = ["ctl-http"]
+ctl-http = ["maild-client/http"]
+
 [dependencies]
 maild-brand = { path = "../maild-brand" }
 cordis = { path = "../cordis" }
@@ -39,7 +45,7 @@ http-body-util = "0.1"
 hyper = { version = "1.11", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 log = "0.4"
-maild-client = { path = "../maild-client" }
+maild-client = { path = "../maild-client", default-features = false }
 # ADR-0048 决策 6/7：内核界面文案（通知）与回复/转发引用块的文案目录
 maild-l10n = { path = "../maild-l10n" }
 maild-paths = { path = "../maild-paths" }

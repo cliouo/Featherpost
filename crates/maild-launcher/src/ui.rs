@@ -1,9 +1,15 @@
 use crate::l10n::text;
 use crate::{Controller, Operation, Status};
 use maild_l10n::Launcher;
-use rfd::MessageLevel;
 #[cfg(not(target_os = "macos"))]
-use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DialogLevel {
+    Info,
+    Warning,
+    Error,
+}
 
 fn title() -> String {
     (text().window_title)(maild_brand::PRODUCT_NAME)
@@ -120,16 +126,21 @@ fn login(controller: &mut dyn Controller) {
 }
 
 fn choose(description: &str, labels: [&str; 3]) -> Option<usize> {
-    dialog(&title(), description, MessageLevel::Info, &labels)
+    dialog(&title(), description, DialogLevel::Info, &labels)
 }
 
-fn dialog(title: &str, description: &str, level: MessageLevel, labels: &[&str]) -> Option<usize> {
+fn dialog(title: &str, description: &str, level: DialogLevel, labels: &[&str]) -> Option<usize> {
     #[cfg(target_os = "macos")]
     {
         super::platform::dialog(title, description, level, labels)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let level = match level {
+            DialogLevel::Info => MessageLevel::Info,
+            DialogLevel::Warning => MessageLevel::Warning,
+            DialogLevel::Error => MessageLevel::Error,
+        };
         let buttons = match labels {
             [one] => MessageButtons::OkCustom((*one).into()),
             [one, two] => MessageButtons::OkCancelCustom((*one).into(), (*two).into()),
@@ -156,15 +167,15 @@ fn confirm(title: &str, description: &str) -> bool {
     dialog(
         title,
         description,
-        MessageLevel::Warning,
+        DialogLevel::Warning,
         &[t.button_continue, t.button_cancel],
     ) == Some(0)
 }
 
 fn result(outcome: Result<&str, &str>) {
     let (text, level) = match outcome {
-        Ok(text) => (text, MessageLevel::Info),
-        Err(text) => (text, MessageLevel::Error),
+        Ok(text) => (text, DialogLevel::Info),
+        Err(text) => (text, DialogLevel::Error),
     };
     dialog(&title(), text, level, &[super::l10n::text().button_ok]);
 }

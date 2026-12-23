@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use maild_client::{
@@ -10,6 +10,7 @@ use maild_client::{
 use maild_proxy::{ProxyConfig, SystemProxySnapshot};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -30,17 +31,27 @@ const RATE_LIMITED: i64 = -32052;
 const RECEIVE_OPERATION_TIMEOUT: Duration = Duration::from_secs(40);
 const RECEIVE_RETURN_RESERVE: Duration = Duration::from_secs(8);
 const PROXY_IPC_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+const INIT_READY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DEFERRED_FRAMES: usize = 16;
 
 pub struct ProviderRuntime {
-    api: ApiClient,
+    api: Arc<ApiClient>,
     state: StateStore,
-    proxy_store: Option<PluginProxyStore>,
-    last_override_stamp: Mutex<Option<(SystemTime, u64)>>,
+    proxy_store: Option<Arc<PluginProxyStore>>,
+    last_override_stamp: Arc<Mutex<Option<(SystemTime, u64)>>>,
 }
 
 impl ProviderRuntime {
     pub fn production() -> AppResult<Self> {
+        Self::production_with_proxy(None)
+    }
+
+    /// Construct a production runtime, building `reqwest::Client` exactly once with the
+    /// daemon-supplied global proxy config when available (falling back to OS detection only
+    /// when talking to an older daemon without `getProxyConfig`).
+    pub fn production_with_proxy(
+        global_proxy: Option<(ProxyConfig, SystemProxySnapshot)>,
+    ) -> AppResult<Self> {
         let secret = PlatformSecretStore.load()?;
         let state = StateStore::discover()?;
         let proxy_store = PluginProxyStore::discover().ok();
@@ -50,12 +61,16 @@ impl ProviderRuntime {
             .and_then(|store| store.load().ok())
             .map(|settings| settings.proxy_override)
             .unwrap_or_default();
-        let proxy_snapshot = ProxySnapshot::default_system().with_override(plugin_override);
+        let base_proxy = match global_proxy {
+            Some((config, system)) => ProxySnapshot::from_global(config, system),
+            None => ProxySnapshot::default_system(),
+        };
+        let proxy_snapshot = base_proxy.with_override(plugin_override);
         Ok(Self {
-            api: ApiClient::production_with_proxy(secret, proxy_snapshot)?,
+            api: Arc::new(ApiClient::production_with_proxy(secret, proxy_snapshot)?),
             state,
-            proxy_store,
-            last_override_stamp: Mutex::new(last_stamp),
+            proxy_store: proxy_store.map(Arc::new),
+            last_override_stamp: Arc::new(Mutex::new(last_stamp)),
         })
     }
 
@@ -67,10 +82,10 @@ impl ProviderRuntime {
     ) -> Self {
         let last_stamp = proxy_store.as_ref().and_then(PluginProxyStore::file_stamp);
         Self {
-            api,
+            api: Arc::new(api),
             state,
-            proxy_store,
-            last_override_stamp: Mutex::new(last_stamp),
+            proxy_store: proxy_store.map(Arc::new),
+            last_override_stamp: Arc::new(Mutex::new(last_stamp)),
         }
     }
 
@@ -81,30 +96,64 @@ impl ProviderRuntime {
         }
     }
 
-    /// Check if `proxy_override.json` was updated externally (e.g. from UI or CLI) and reload it.
-    fn refresh_local_override(&self) {
-        let Some(store) = &self.proxy_store else {
-            return;
-        };
-        let stamp = store.file_stamp();
-        let mut last = self
-            .last_override_stamp
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *last == stamp {
-            return;
-        }
-        *last = stamp;
-        drop(last);
-        if let Ok(settings) = store.load() {
-            if let Err(error) = self.api.update_plugin_override(settings.proxy_override) {
-                eprintln!("nodeseek-email-provider: 更新插件代理覆盖失败: {error}");
+    /// Offload `reqwest::Client` rebuild off the `current_thread` Tokio reactor.
+    async fn update_global_proxy_async(&self, config: ProxyConfig, system: SystemProxySnapshot) {
+        let api = Arc::clone(&self.api);
+        let outcome = tokio::task::spawn_blocking(move || api.update_global_proxy(config, system))
+            .await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("nodeseek-email-provider: 更新全局代理失败: {error}");
+            }
+            Err(_) => {
+                eprintln!("nodeseek-email-provider: 更新全局代理后台任务异常终止");
             }
         }
     }
 
+    /// Check if `proxy_override.json` was updated externally (e.g. from UI or CLI) and reload it
+    /// on the blocking pool so disk I/O and `reqwest::Client` rebuilds never stall the reactor.
+    async fn refresh_local_override_async(&self) {
+        let Some(store) = self.proxy_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let last_override_stamp = Arc::clone(&self.last_override_stamp);
+        let api = Arc::clone(&self.api);
+        let _ = tokio::task::spawn_blocking(move || {
+            let stamp = store.file_stamp();
+            let mut last = last_override_stamp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *last == stamp {
+                return;
+            }
+            *last = stamp;
+            drop(last);
+            if let Ok(settings) = store.load() {
+                if let Err(error) = api.update_plugin_override(settings.proxy_override) {
+                    eprintln!("nodeseek-email-provider: 更新插件代理覆盖失败: {error}");
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Offload synchronous SQLite operations onto Tokio's blocking pool so reads, timers, and
+    /// deadline cancellations on the `current_thread` runtime never stall.
+    async fn run_state_blocking<T, F>(&self, op: F) -> AppResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(StateStore) -> AppResult<T> + Send + 'static,
+    {
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || op(state))
+            .await
+            .map_err(|_| AppError::state())?
+    }
+
     pub async fn handle(&self, method: &str, params: Value) -> Result<Value, JsonRpcError> {
-        self.refresh_local_override();
+        self.refresh_local_override_async().await;
         match method {
             "transport/probe" => self.probe(parse_params(params)?).await,
             "transport/receive" => self.receive(parse_params(params)?).await,
@@ -123,9 +172,10 @@ impl ProviderRuntime {
         }
         let mailbox = if params.account.is_empty() {
             let address = canonicalize_address(&params.address).map_err(provider_error)?;
+            let address_for_state = address.clone();
             if self
-                .state
-                .binding_for_address(&address)
+                .run_state_blocking(move |state| state.binding_for_address(&address_for_state))
+                .await
                 .map_err(provider_error)?
                 .is_some()
             {
@@ -197,33 +247,40 @@ impl ProviderRuntime {
         )
         .await
         .map_err(provider_error)?;
-        let mut pending = self
-            .state
-            .pending(&params.account, since, max)
-            .map_err(provider_error)?;
+        let account_for_pending = params.account.clone();
+        let mut pending = before_receive_deadline(
+            work_deadline,
+            self.run_state_blocking(move |state| state.pending(&account_for_pending, since, max)),
+        )
+        .await
+        .map_err(provider_error)?;
         // Drain already-discovered mail before spending a request on another list page. When the
         // queue is empty, advance exactly one persisted discovery page so large inboxes make
         // progress across polls without exhausting the shared rate budget before details begin.
         if pending.is_empty() {
-            let offset = self
-                .state
-                .scan_offset(&params.account)
-                .map_err(provider_error)?;
+            let account_for_offset = params.account.clone();
+            let offset = before_receive_deadline(
+                work_deadline,
+                self.run_state_blocking(move |state| state.scan_offset(&account_for_offset)),
+            )
+            .await
+            .map_err(provider_error)?;
             let page = before_receive_deadline(
                 work_deadline,
                 self.api.remote_mail_ids_page(binding.mailbox_id, offset),
             )
             .await
             .map_err(provider_error)?;
-            self.state
-                .assign_remote_ids(&params.account, &page.ids)
-                .map_err(provider_error)?;
-            self.state
-                .set_scan_offset(&params.account, page.next_offset)
-                .map_err(provider_error)?;
+            let account_for_update = params.account.clone();
+            let page_ids = page.ids;
+            let next_offset = page.next_offset;
             pending = self
-                .state
-                .pending(&params.account, since, max)
+                .run_state_blocking(move |state| {
+                    state.assign_remote_ids(&account_for_update, &page_ids)?;
+                    state.set_scan_offset(&account_for_update, next_offset)?;
+                    state.pending(&account_for_update, since, max)
+                })
+                .await
                 .map_err(provider_error)?;
         }
 
@@ -238,9 +295,13 @@ impl ProviderRuntime {
             {
                 Ok(remote) => remote,
                 Err(error) if error.code() == ErrorCode::NotFound => {
-                    self.state
-                        .mark_remote_missing(&params.account, pending_mail.remote_mail_id)
-                        .map_err(provider_error)?;
+                    let account_for_missing = params.account.clone();
+                    let remote_mail_id = pending_mail.remote_mail_id;
+                    self.run_state_blocking(move |state| {
+                        state.mark_remote_missing(&account_for_missing, remote_mail_id)
+                    })
+                    .await
+                    .map_err(provider_error)?;
                     continue;
                 }
                 Err(error) if should_return_partial(&error, messages.len()) => break,
@@ -306,12 +367,21 @@ impl ProviderRuntime {
 
     async fn checked_binding(&self, account: &str, address: &str) -> AppResult<MailboxBinding> {
         let address = canonicalize_address(address)?;
-        let binding = match self.state.binding(account) {
+        let account_owned = account.to_owned();
+        let binding = match self
+            .run_state_blocking(move |state| state.binding(&account_owned))
+            .await
+        {
             Ok(binding) => binding,
             Err(error) if error.code() == ErrorCode::NotFound => {
                 let mailbox = self.api.resolve_mailbox(&address).await?;
-                self.state
-                    .import_mailbox(account, &mailbox.address, mailbox.id)?
+                let account_for_import = account.to_owned();
+                let mailbox_address = mailbox.address;
+                let mailbox_id = mailbox.id;
+                self.run_state_blocking(move |state| {
+                    state.import_mailbox(&account_for_import, &mailbox_address, mailbox_id)
+                })
+                .await?
             }
             Err(error) => return Err(error),
         };
@@ -326,20 +396,41 @@ impl ProviderRuntime {
 
     /// Probing never imports a binding. Receive/send still establish it after the host has saved
     /// the account; a discarded editor must not reserve this remote mailbox in local state.
-    async fn probe_existing_mailbox(&self, account: &str, address: &str) -> AppResult<crate::api::Mailbox> {
-        let address=canonicalize_address(address)?;
-        match self.state.binding(account) {
+    async fn probe_existing_mailbox(
+        &self,
+        account: &str,
+        address: &str,
+    ) -> AppResult<crate::api::Mailbox> {
+        let address = canonicalize_address(address)?;
+        let account_owned = account.to_owned();
+        match self
+            .run_state_blocking(move |state| state.binding(&account_owned))
+            .await
+        {
             Ok(binding) => {
-                if binding.address != address { return Err(AppError::new(ErrorCode::Conflict,"宿主账户地址与导入的远端邮箱不一致")); }
+                if binding.address != address {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "宿主账户地址与导入的远端邮箱不一致",
+                    ));
+                }
                 self.checked_remote_mailbox(&binding).await
             }
-            Err(error) if error.code()==ErrorCode::NotFound => {
-                if self.state.binding_for_address(&address)?.is_some() {
-                    return Err(AppError::new(ErrorCode::Conflict,"远端邮箱仍绑定到另一个本地账户"));
+            Err(error) if error.code() == ErrorCode::NotFound => {
+                let address_for_state = address.clone();
+                if self
+                    .run_state_blocking(move |state| state.binding_for_address(&address_for_state))
+                    .await?
+                    .is_some()
+                {
+                    return Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "远端邮箱仍绑定到另一个本地账户",
+                    ));
                 }
                 self.api.resolve_mailbox(&address).await
             }
-            Err(error)=>Err(error),
+            Err(error) => Err(error),
         }
     }
 
@@ -356,6 +447,322 @@ impl ProviderRuntime {
         }
         Ok(mailbox)
     }
+}
+
+type RuntimeFactory = Arc<
+    dyn Fn(Option<(ProxyConfig, SystemProxySnapshot)>) -> AppResult<ProviderRuntime> + Send + Sync,
+>;
+
+#[derive(Clone, Debug)]
+enum ProxyPolicyState {
+    /// Initial `getProxyConfig` has not completed yet; lazy init MUST wait before constructing
+    /// `reqwest::Client` so no request ever runs with an uninitialized proxy policy.
+    Pending,
+    /// Authoritative global proxy policy delivered by the daemon (`getProxyConfig` or push).
+    Daemon {
+        generation: u64,
+        policy: Box<(ProxyConfig, SystemProxySnapshot)>,
+    },
+    /// Older daemon without `getProxyConfig` (or initial fetch timed out): fall back to OS
+    /// detection inside `spawn_blocking` on first init.
+    FallbackSystem { generation: u64 },
+}
+
+impl ProxyPolicyState {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Pending => 0,
+            Self::Daemon { generation, .. } | Self::FallbackSystem { generation } => *generation,
+        }
+    }
+}
+
+enum InitSlot {
+    Uninitialized,
+    Initializing(watch::Receiver<Option<AppResult<Arc<ProviderRuntime>>>>),
+    Ready(Arc<ProviderRuntime>),
+}
+
+struct LazyInner {
+    proxy_policy: ProxyPolicyState,
+    slot: InitSlot,
+}
+
+/// Distinguishes `registered` (IPC handshake complete) from `ready` (Keychain, SQLite, and
+/// `reqwest::Client` initialized with the daemon's proxy policy).
+///
+/// Initialization runs strictly after `authenticate` + `providerRegister` + `getProxyConfig`,
+/// offloaded onto `spawn_blocking`, protected by a single-flight deadline-bounded readiness gate.
+/// Failed attempts (e.g., missing Keychain credential before the user runs `configure`) reset to
+/// `Uninitialized` so later requests can recover without restarting the provider process.
+pub struct LazyProviderRuntime {
+    inner: Arc<Mutex<LazyInner>>,
+    policy_settled_tx: watch::Sender<bool>,
+    policy_settled_rx: watch::Receiver<bool>,
+    factory: RuntimeFactory,
+    init_timeout: Duration,
+}
+
+impl LazyProviderRuntime {
+    pub fn new_lazy_production() -> Self {
+        Self::from_factory(
+            Arc::new(ProviderRuntime::production_with_proxy),
+            INIT_READY_TIMEOUT,
+        )
+    }
+
+    pub fn ready(runtime: ProviderRuntime) -> Self {
+        let (policy_settled_tx, policy_settled_rx) = watch::channel(true);
+        Self {
+            inner: Arc::new(Mutex::new(LazyInner {
+                proxy_policy: ProxyPolicyState::FallbackSystem { generation: 0 },
+                slot: InitSlot::Ready(Arc::new(runtime)),
+            })),
+            policy_settled_tx,
+            policy_settled_rx,
+            factory: Arc::new(|_| Err(AppError::state())),
+            init_timeout: INIT_READY_TIMEOUT,
+        }
+    }
+
+    fn from_factory(factory: RuntimeFactory, init_timeout: Duration) -> Self {
+        let (policy_settled_tx, policy_settled_rx) = watch::channel(false);
+        Self {
+            inner: Arc::new(Mutex::new(LazyInner {
+                proxy_policy: ProxyPolicyState::Pending,
+                slot: InitSlot::Uninitialized,
+            })),
+            policy_settled_tx,
+            policy_settled_rx,
+            factory,
+            init_timeout,
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(guard.slot, InitSlot::Ready(_))
+    }
+
+    /// Settle the initial daemon proxy policy once `getProxyConfig` completes (or falls back).
+    pub async fn set_initial_proxy_policy(
+        &self,
+        initial: Option<(ProxyConfig, SystemProxySnapshot)>,
+    ) {
+        let ready_to_update = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next_gen = guard.proxy_policy.generation().saturating_add(1);
+            match &initial {
+                Some((config, system)) => {
+                    guard.proxy_policy = ProxyPolicyState::Daemon {
+                        generation: next_gen,
+                        policy: Box::new((config.clone(), system.clone())),
+                    };
+                }
+                None => {
+                    // Do not downgrade an already-delivered Daemon policy to FallbackSystem.
+                    if matches!(guard.proxy_policy, ProxyPolicyState::Pending) {
+                        guard.proxy_policy = ProxyPolicyState::FallbackSystem {
+                            generation: next_gen,
+                        };
+                    }
+                }
+            }
+            match (&guard.slot, initial) {
+                (InitSlot::Ready(rt), Some((config, system))) => {
+                    Some((Arc::clone(rt), config, system))
+                }
+                _ => None,
+            }
+        };
+        let _ = self.policy_settled_tx.send(true);
+        if let Some((runtime, config, system)) = ready_to_update {
+            runtime.update_global_proxy_async(config, system).await;
+        }
+    }
+
+    /// Record a live `preferences/proxy` update. If the runtime is not initialized yet, no
+    /// `reqwest::Client` is built; if init is currently in flight, the single-flight task will
+    /// apply this newer generation atomically before publishing `Ready`.
+    pub async fn update_global_proxy(&self, config: ProxyConfig, system: SystemProxySnapshot) {
+        let ready_rt = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next_gen = guard.proxy_policy.generation().saturating_add(1);
+            guard.proxy_policy = ProxyPolicyState::Daemon {
+                generation: next_gen,
+                policy: Box::new((config.clone(), system.clone())),
+            };
+            match &guard.slot {
+                InitSlot::Ready(rt) => Some(Arc::clone(rt)),
+                _ => None,
+            }
+        };
+        let _ = self.policy_settled_tx.send(true);
+        if let Some(runtime) = ready_rt {
+            runtime.update_global_proxy_async(config, system).await;
+        }
+    }
+
+    pub async fn ensure_ready(&self) -> AppResult<Arc<ProviderRuntime>> {
+        self.ensure_ready_within(self.init_timeout).await
+    }
+
+    pub async fn ensure_ready_within(&self, timeout: Duration) -> AppResult<Arc<ProviderRuntime>> {
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let InitSlot::Ready(rt) = &guard.slot {
+                return Ok(Arc::clone(rt));
+            }
+        }
+
+        if timeout.is_zero() {
+            return Err(init_timeout_error());
+        }
+        let deadline = Instant::now() + timeout;
+
+        let mut settled_rx = self.policy_settled_rx.clone();
+        if !*settled_rx.borrow() {
+            tokio::time::timeout_at(deadline, settled_rx.wait_for(|&settled| settled))
+                .await
+                .map_err(|_| init_timeout_error())?
+                .map_err(|_| AppError::state())?;
+        }
+
+        let mut wait_rx = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &guard.slot {
+                InitSlot::Ready(rt) => return Ok(Arc::clone(rt)),
+                InitSlot::Initializing(rx) => rx.clone(),
+                InitSlot::Uninitialized => {
+                    let (init_gen, initial_proxy) = match &guard.proxy_policy {
+                        ProxyPolicyState::Pending => return Err(init_timeout_error()),
+                        ProxyPolicyState::Daemon { generation, policy } => {
+                            (*generation, Some((**policy).clone()))
+                        }
+                        ProxyPolicyState::FallbackSystem { generation } => (*generation, None),
+                    };
+                    let (tx, rx) = watch::channel(None);
+                    guard.slot = InitSlot::Initializing(rx.clone());
+                    let inner = Arc::clone(&self.inner);
+                    let factory = Arc::clone(&self.factory);
+                    tokio::spawn(async move {
+                        run_single_flight_init(inner, factory, init_gen, initial_proxy, tx).await;
+                    });
+                    rx
+                }
+            }
+        };
+
+        tokio::time::timeout_at(deadline, async move {
+            loop {
+                if let Some(result) = wait_rx.borrow().clone() {
+                    return result;
+                }
+                if wait_rx.changed().await.is_err() {
+                    return Err(AppError::state());
+                }
+            }
+        })
+        .await
+        .map_err(|_| init_timeout_error())?
+    }
+
+    pub async fn handle(&self, method: &str, params: Value) -> Result<Value, JsonRpcError> {
+        if !matches!(
+            method,
+            "transport/probe" | "transport/receive" | "transport/send"
+        ) {
+            return Err(JsonRpcError {
+                code: METHOD_NOT_FOUND,
+                message: "provider 方法不存在".into(),
+                data: None,
+            });
+        }
+        if contains_reserved_credential_field(&params) {
+            return Err(invalid_params());
+        }
+        let runtime = self.ensure_ready().await.map_err(provider_error)?;
+        runtime.handle(method, params).await
+    }
+}
+
+async fn run_single_flight_init(
+    inner: Arc<Mutex<LazyInner>>,
+    factory: RuntimeFactory,
+    mut built_gen: u64,
+    initial_proxy: Option<(ProxyConfig, SystemProxySnapshot)>,
+    tx: watch::Sender<Option<AppResult<Arc<ProviderRuntime>>>>,
+) {
+    let built = tokio::task::spawn_blocking(move || factory(initial_proxy)).await;
+    let runtime = match built {
+        Ok(Ok(runtime)) => Arc::new(runtime),
+        Ok(Err(error)) => {
+            let mut guard = inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.slot = InitSlot::Uninitialized;
+            drop(guard);
+            let _ = tx.send(Some(Err(error)));
+            return;
+        }
+        Err(_) => {
+            let mut guard = inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.slot = InitSlot::Uninitialized;
+            drop(guard);
+            let _ = tx.send(Some(Err(AppError::state())));
+            return;
+        }
+    };
+
+    // Atomically publish `Ready` only once `runtime` has absorbed every proxy update observed
+    // while `spawn_blocking` was running.
+    loop {
+        let newer = {
+            let mut guard = inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &guard.proxy_policy {
+                ProxyPolicyState::Daemon { generation, policy } if *generation > built_gen => {
+                    let (config, system) = (**policy).clone();
+                    Some((*generation, config, system))
+                }
+                _ => {
+                    guard.slot = InitSlot::Ready(Arc::clone(&runtime));
+                    None
+                }
+            }
+        };
+        match newer {
+            Some((next_gen, config, system)) => {
+                runtime.update_global_proxy_async(config, system).await;
+                built_gen = next_gen;
+            }
+            None => break,
+        }
+    }
+
+    let _ = tx.send(Some(Ok(runtime)));
+}
+
+const fn init_timeout_error() -> AppError {
+    AppError::new(ErrorCode::Timeout, "NodeSeek Email provider 初始化超时")
 }
 
 fn ensure_primary_from(from: &str, account_address: &str) -> AppResult<()> {
@@ -391,7 +798,6 @@ const fn receive_timeout() -> AppError {
 }
 
 pub async fn run() -> AppResult<()> {
-    let runtime = ProviderRuntime::production()?;
     let token = std::env::var(maild_brand::PLUGIN_TOKEN_ENV)
         .ok()
         .filter(|value| !value.is_empty())
@@ -399,7 +805,8 @@ pub async fn run() -> AppResult<()> {
         .ok_or_else(|| AppError::new(ErrorCode::CredentialMissing, "缺少宿主提供的插件认证令牌"))?;
     let endpoint = maild_client::discover_endpoint(&DiscoveryOptions::default())
         .map_err(|_| AppError::new(ErrorCode::Network, "无法发现宿主插件 IPC endpoint"))?;
-    let outcome = run_with_runtime(runtime, endpoint, &token).await;
+    let runtime = Arc::new(LazyProviderRuntime::new_lazy_production());
+    let outcome = run_with_lazy_runtime(runtime, endpoint, &token).await;
     drop(token);
     outcome
 }
@@ -443,6 +850,14 @@ pub async fn run_with_runtime(
     endpoint: Endpoint,
     token: &str,
 ) -> AppResult<()> {
+    run_with_lazy_runtime(Arc::new(LazyProviderRuntime::ready(runtime)), endpoint, token).await
+}
+
+pub async fn run_with_lazy_runtime(
+    runtime: Arc<LazyProviderRuntime>,
+    endpoint: Endpoint,
+    token: &str,
+) -> AppResult<()> {
     if !endpoint.supports_notifications() {
         return Err(AppError::new(
             ErrorCode::Unsupported,
@@ -460,24 +875,30 @@ pub async fn run_with_runtime(
         .map_err(|_| AppError::new(ErrorCode::Upstream, "宿主 provider 注册失败"))?;
 
     // Fetch initial global proxy configuration (including optional auth password) over local
-    // stream IPC. Older daemons without `getProxyConfig` fall back cleanly to system defaults.
-    if let Ok(value) = connection
+    // stream IPC BEFORE lazily constructing `reqwest::Client`. Older daemons without
+    // `getProxyConfig` fall back cleanly to system defaults on first init.
+    let mut deferred: VecDeque<Incoming> = VecDeque::new();
+    let initial_proxy = match connection
         .call_with_timeout(
             "getProxyConfig",
             json!({ "include_secret": true }),
             PROXY_IPC_FETCH_TIMEOUT,
-            |_| {},
+            |notification| {
+                if deferred.len() < MAX_DEFERRED_FRAMES {
+                    deferred.push_back(Incoming::Notification(notification));
+                }
+            },
         )
         .await
     {
-        if let Ok(result) = serde_json::from_value::<ProxyConfigResult>(value) {
-            let (cfg, sys) = convert_client_proxy_result(&result);
-            runtime.update_global_proxy(cfg, sys);
-        }
-    }
+        Ok(value) => serde_json::from_value::<ProxyConfigResult>(value)
+            .ok()
+            .map(|result| convert_client_proxy_result(&result)),
+        Err(_) => None,
+    };
+    runtime.set_initial_proxy_policy(initial_proxy).await;
 
     let (mut reader, mut writer) = connection.into_split();
-    let mut deferred: VecDeque<Incoming> = VecDeque::new();
     loop {
         let next = match deferred.pop_front() {
             Some(frame) => frame,
@@ -505,7 +926,7 @@ pub async fn run_with_runtime(
                         .await?;
                     } else {
                         let (cfg, sys) = convert_proxy_event(&event);
-                        runtime.update_global_proxy(cfg, sys);
+                        runtime.update_global_proxy(cfg, sys).await;
                     }
                 }
             }
@@ -523,7 +944,7 @@ async fn fetch_proxy_with_secret_on_stream(
     reader: &mut StreamReader,
     writer: &mut StreamWriter,
     deferred: &mut VecDeque<Incoming>,
-    runtime: &ProviderRuntime,
+    runtime: &LazyProviderRuntime,
 ) -> AppResult<()> {
     let expected_id = writer
         .send_request("getProxyConfig", json!({ "include_secret": true }))
@@ -547,7 +968,7 @@ async fn fetch_proxy_with_secret_on_stream(
                 if let Ok(value) = result {
                     if let Ok(parsed) = serde_json::from_value::<ProxyConfigResult>(value) {
                         let (cfg, sys) = convert_client_proxy_result(&parsed);
-                        runtime.update_global_proxy(cfg, sys);
+                        runtime.update_global_proxy(cfg, sys).await;
                     }
                 }
                 return Ok(());
@@ -1286,6 +1707,515 @@ mod tests {
             auth_attempts.load(Ordering::SeqCst),
             1,
             "authentication rejection must never be retried"
+        );
+    }
+
+    async fn repeatable_mailbox_server(
+        expected_hits: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            for _ in 0..expected_hits {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0_u8; 1024];
+                    let count = stream.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&request);
+                let target = req_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body: &[u8] = if target.starts_with("/openapi/v1/mailboxes/") {
+                    br#"{"data":{"id":41,"address":"box@seek.li","sendDisabled":false}}"#
+                } else {
+                    br#"{"data":[{"id":41,"address":"box@seek.li","sendDisabled":false}]}"#
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(body).await.unwrap();
+            }
+        });
+        (format!("http://{address}/openapi/v1"), task)
+    }
+
+    async fn mini_http_proxy() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let hits_clone = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    res = listener.accept() => res,
+                    _ = stop_rx.changed() => break,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(512);
+                    let mut byte = [0_u8; 1];
+                    loop {
+                        let Ok(n) = stream.read(&mut byte).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.push(byte[0]);
+                        if buf.ends_with(b"\r\n\r\n") || buf.len() > 16384 {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let mut lines = text.split("\r\n");
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let uri = parts.next().unwrap_or("");
+                    let version = parts.next().unwrap_or("HTTP/1.1");
+                    let Ok(parsed) = url::Url::parse(uri) else {
+                        return;
+                    };
+                    let target_host = parsed.host_str().unwrap_or("127.0.0.1");
+                    let target_port = parsed.port_or_known_default().unwrap_or(80);
+                    let Ok(mut upstream) =
+                        tokio::net::TcpStream::connect((target_host, target_port)).await
+                    else {
+                        return;
+                    };
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut path = parsed.path().to_string();
+                    if let Some(query) = parsed.query() {
+                        path.push('?');
+                        path.push_str(query);
+                    }
+                    let mut forwarded = format!("{method} {path} {version}\r\n");
+                    for header in lines.filter(|line| !line.is_empty()) {
+                        forwarded.push_str(header);
+                        forwarded.push_str("\r\n");
+                    }
+                    forwarded.push_str("Connection: close\r\n\r\n");
+                    if upstream.write_all(forwarded.as_bytes()).await.is_ok() {
+                        let _ = upstream.flush().await;
+                        let _ = tokio::io::copy(&mut upstream, &mut stream).await;
+                    }
+                });
+            }
+        });
+        (port, hits, stop_tx)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn lazy_provider_registers_before_init_and_builds_client_once_with_daemon_proxy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (origin, api_server) = repeatable_mailbox_server(2).await;
+        let (proxy_port, proxy_hits, _proxy_stop) = mini_http_proxy().await;
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let build_count = Arc::new(AtomicUsize::new(0));
+        let build_count_factory = Arc::clone(&build_count);
+        let origin_factory = origin.clone();
+
+        let lazy = Arc::new(LazyProviderRuntime::from_factory(
+            Arc::new(move |global_proxy| {
+                build_count_factory.fetch_add(1, Ordering::SeqCst);
+                let (cfg, sys) = global_proxy.expect("daemon proxy config must be passed to init");
+                let snap = ProxySnapshot::from_global(cfg, sys).with_allow_loopback_proxy(true);
+                let api = ApiClient::for_test_with_proxy(fake_secret(), &origin_factory, snap)?;
+                let state = StateStore::at_root(state_dir.clone())?;
+                Ok(ProviderRuntime::for_test(api, state, None))
+            }),
+            Duration::from_secs(2),
+        ));
+
+        let socket = root.path().join("lazy-provider.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let build_count_ipc = Arc::clone(&build_count);
+        let lazy_ipc = Arc::clone(&lazy);
+        let ipc_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = tokio::io::split(stream);
+            let mut read = BufReader::new(read);
+
+            let auth = read_json_line(&mut read).await;
+            assert_eq!(auth["method"], "authenticate");
+            assert_eq!(build_count_ipc.load(Ordering::SeqCst), 0);
+            write_json_line(&mut write, &json!({"jsonrpc":"2.0","id":auth["id"],"result":{}}))
+                .await;
+
+            let register = read_json_line(&mut read).await;
+            assert_eq!(register["method"], "providerRegister");
+            assert_eq!(
+                build_count_ipc.load(Ordering::SeqCst),
+                0,
+                "provider must register before Keychain/SQLite/reqwest init"
+            );
+            assert!(!lazy_ipc.is_ready());
+            write_json_line(
+                &mut write,
+                &json!({"jsonrpc":"2.0","id":register["id"],"result":{}}),
+            )
+            .await;
+
+            let get_proxy = read_json_line(&mut read).await;
+            assert_eq!(get_proxy["method"], "getProxyConfig");
+            assert_eq!(build_count_ipc.load(Ordering::SeqCst), 0);
+            write_json_line(
+                &mut write,
+                &json!({
+                    "jsonrpc":"2.0",
+                    "id":get_proxy["id"],
+                    "result":{
+                        "config":{
+                            "mode":"custom",
+                            "custom":{"protocol":"http","host":"127.0.0.1","port":proxy_port,"bypass":[]}
+                        },
+                        "has_password":false,
+                        "effective_system":{"bypass":[],"exclude_simple_hostnames":false,"source":"none"},
+                        "persisted":true
+                    }
+                }),
+            )
+            .await;
+
+            // Two probes must trigger exactly one lazy client build and route through proxy_port.
+            for id in ["probe-1", "probe-2"] {
+                write_json_line(
+                    &mut write,
+                    &json!({
+                        "jsonrpc":"2.0","id":id,"method":"transport/probe",
+                        "params":{"account":"","address":"box@seek.li","direction":"incoming"}
+                    }),
+                )
+                .await;
+                let resp = read_json_line(&mut read).await;
+                assert_eq!(resp["id"], id);
+                assert_eq!(resp["result"]["ok"], true);
+            }
+        });
+
+        let provider = tokio::spawn(run_with_lazy_runtime(
+            Arc::clone(&lazy),
+            Endpoint::Unix { path: socket },
+            "mdp_test_token",
+        ));
+
+        ipc_server.await.unwrap();
+        assert_eq!(
+            provider.await.unwrap().unwrap_err().code(),
+            ErrorCode::Network
+        );
+        api_server.await.unwrap();
+        assert!(lazy.is_ready());
+        assert_eq!(
+            build_count.load(Ordering::SeqCst),
+            1,
+            "ApiClient / reqwest::Client must be constructed exactly once"
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            2,
+            "every request including the very first must honor daemon proxy policy"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lazy_init_single_flight_blocks_concurrent_first_requests_until_ready() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (origin, api_server) = repeatable_mailbox_server(4).await;
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let build_count = Arc::new(AtomicUsize::new(0));
+        let build_count_factory = Arc::clone(&build_count);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let lazy = Arc::new(LazyProviderRuntime::from_factory(
+            Arc::new(move |_| {
+                build_count_factory.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+                let api = ApiClient::for_test(fake_secret(), &origin)?;
+                let state = StateStore::at_root(state_dir.clone())?;
+                Ok(ProviderRuntime::for_test(api, state, None))
+            }),
+            Duration::from_secs(2),
+        ));
+        lazy.set_initial_proxy_policy(Some((
+            ProxyConfig {
+                mode: maild_proxy::ProxyMode::Direct,
+                custom: None,
+            },
+            SystemProxySnapshot::default(),
+        )))
+        .await;
+
+        let params = json!({"account":"","address":"box@seek.li","direction":"incoming"});
+        let lazy_gate = Arc::clone(&lazy);
+        let build_count_gate = Arc::clone(&build_count);
+        let releaser = tokio::spawn(async move {
+            entered_rx.await.unwrap();
+            // Let all 4 concurrent callers enter the single-flight wait before releasing.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(build_count_gate.load(Ordering::SeqCst), 1);
+            assert!(!lazy_gate.is_ready());
+            release_tx.send(()).unwrap();
+        });
+
+        let (r1, r2, r3, r4) = tokio::join!(
+            lazy.handle("transport/probe", params.clone()),
+            lazy.handle("transport/probe", params.clone()),
+            lazy.handle("transport/probe", params.clone()),
+            lazy.handle("transport/probe", params),
+        );
+        releaser.await.unwrap();
+        api_server.await.unwrap();
+
+        for resp in [r1, r2, r3, r4] {
+            assert_eq!(resp.unwrap()["ok"], true);
+        }
+        assert!(lazy.is_ready());
+        assert_eq!(
+            build_count.load(Ordering::SeqCst),
+            1,
+            "4 concurrent first requests must trigger exactly 1 single-flight build"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lazy_init_respects_deadline_and_recovers_after_retryable_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Part A: bounded init deadline returns timeout promptly without aborting in-flight init.
+        let (origin, api_server) = repeatable_mailbox_server(1).await;
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state-a");
+        let build_count = Arc::new(AtomicUsize::new(0));
+        let build_count_factory = Arc::clone(&build_count);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let lazy = Arc::new(LazyProviderRuntime::from_factory(
+            Arc::new(move |_| {
+                build_count_factory.fetch_add(1, Ordering::SeqCst);
+                let _ = release_rx.lock().unwrap().recv();
+                let api = ApiClient::for_test(fake_secret(), &origin)?;
+                let state = StateStore::at_root(state_dir.clone())?;
+                Ok(ProviderRuntime::for_test(api, state, None))
+            }),
+            Duration::from_millis(60),
+        ));
+        lazy.set_initial_proxy_policy(Some((
+            ProxyConfig {
+                mode: maild_proxy::ProxyMode::Direct,
+                custom: None,
+            },
+            SystemProxySnapshot::default(),
+        )))
+        .await;
+
+        let params = json!({"account":"","address":"box@seek.li","direction":"incoming"});
+        let started = Instant::now();
+        let err = lazy
+            .handle("transport/probe", params.clone())
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(err.data.unwrap()["kind"], "timeout");
+        assert_eq!(build_count.load(Ordering::SeqCst), 1);
+
+        // Once the in-flight init completes, the next caller succeeds reusing that same build.
+        release_tx.send(()).unwrap();
+        let ok = lazy.handle("transport/probe", params.clone()).await.unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(build_count.load(Ordering::SeqCst), 1);
+        api_server.await.unwrap();
+
+        // Part B: retryable failure (e.g., missing Keychain credential) wakes all concurrent
+        // waiters and resets to Uninitialized so a later request recovers cleanly.
+        let (origin_b, api_server_b) = repeatable_mailbox_server(2).await;
+        let state_dir_b = root.path().join("state-b");
+        let key_ready = Arc::new(AtomicBool::new(false));
+        let key_ready_factory = Arc::clone(&key_ready);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_factory = Arc::clone(&attempts);
+
+        let lazy_b = Arc::new(LazyProviderRuntime::from_factory(
+            Arc::new(move |_| {
+                attempts_factory.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                if !key_ready_factory.load(Ordering::SeqCst) {
+                    return Err(AppError::new(
+                        ErrorCode::CredentialMissing,
+                        "Keychain 中没有可用的 NodeSeek Email API key",
+                    ));
+                }
+                let api = ApiClient::for_test(fake_secret(), &origin_b)?;
+                let state = StateStore::at_root(state_dir_b.clone())?;
+                Ok(ProviderRuntime::for_test(api, state, None))
+            }),
+            Duration::from_secs(2),
+        ));
+        lazy_b
+            .set_initial_proxy_policy(Some((
+                ProxyConfig {
+                    mode: maild_proxy::ProxyMode::Direct,
+                    custom: None,
+                },
+                SystemProxySnapshot::default(),
+            )))
+            .await;
+
+        let (e1, e2) = tokio::join!(
+            lazy_b.handle("transport/probe", params.clone()),
+            lazy_b.handle("transport/probe", params.clone()),
+        );
+        assert_eq!(e1.unwrap_err().data.unwrap()["kind"], "credential_missing");
+        assert_eq!(e2.unwrap_err().data.unwrap()["kind"], "credential_missing");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!lazy_b.is_ready());
+
+        key_ready.store(true, Ordering::SeqCst);
+        assert_eq!(
+            lazy_b
+                .handle("transport/probe", params.clone())
+                .await
+                .unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            lazy_b.handle("transport/probe", params).await.unwrap()["ok"],
+            true
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(lazy_b.is_ready());
+        api_server_b.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lazy_init_waits_for_proxy_policy_and_applies_mid_init_proxy_update() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Part A: Pending proxy policy blocks init until settled (never fires with unset policy).
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let factory_calls_clone = Arc::clone(&factory_calls);
+        let pending_lazy = LazyProviderRuntime::from_factory(
+            Arc::new(move |_| {
+                factory_calls_clone.fetch_add(1, Ordering::SeqCst);
+                Err(AppError::state())
+            }),
+            Duration::from_millis(50),
+        );
+        let params = json!({"account":"","address":"box@seek.li","direction":"incoming"});
+        let err = pending_lazy
+            .handle("transport/probe", params.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.unwrap()["kind"], "timeout");
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            0,
+            "factory must never run before proxy policy is settled"
+        );
+
+        // Part B: A live proxy update arriving during single-flight init is absorbed atomically
+        // before publishing Ready, so the very first request routes through the newer proxy.
+        let (origin, api_server) = repeatable_mailbox_server(1).await;
+        let (proxy_a_port, proxy_a_hits, _stop_a) = mini_http_proxy().await;
+        let (proxy_b_port, proxy_b_hits, _stop_b) = mini_http_proxy().await;
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state-mid");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let lazy = Arc::new(LazyProviderRuntime::from_factory(
+            Arc::new(move |global_proxy| {
+                let (cfg, sys) = global_proxy.expect("initial proxy must be set");
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+                let snap = ProxySnapshot::from_global(cfg, sys).with_allow_loopback_proxy(true);
+                let api = ApiClient::for_test_with_proxy(fake_secret(), &origin, snap)?;
+                let state = StateStore::at_root(state_dir.clone())?;
+                Ok(ProviderRuntime::for_test(api, state, None))
+            }),
+            Duration::from_secs(2),
+        ));
+
+        let proxy_a = ProxyConfig {
+            mode: maild_proxy::ProxyMode::Custom,
+            custom: Some(maild_proxy::CustomProxyConfig {
+                protocol: maild_proxy::ProxyProtocol::Http,
+                host: "127.0.0.1".into(),
+                port: proxy_a_port,
+                username: None,
+                password: None,
+                bypass: vec![],
+            }),
+        };
+        let proxy_b = ProxyConfig {
+            mode: maild_proxy::ProxyMode::Custom,
+            custom: Some(maild_proxy::CustomProxyConfig {
+                protocol: maild_proxy::ProxyProtocol::Http,
+                host: "127.0.0.1".into(),
+                port: proxy_b_port,
+                username: None,
+                password: None,
+                bypass: vec![],
+            }),
+        };
+        lazy.set_initial_proxy_policy(Some((proxy_a, SystemProxySnapshot::default())))
+            .await;
+
+        let lazy_updater = Arc::clone(&lazy);
+        let updater = tokio::spawn(async move {
+            entered_rx.await.unwrap();
+            lazy_updater
+                .update_global_proxy(proxy_b, SystemProxySnapshot::default())
+                .await;
+            release_tx.send(()).unwrap();
+        });
+
+        let resp = lazy.handle("transport/probe", params).await.unwrap();
+        updater.await.unwrap();
+        api_server.await.unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(proxy_a_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            proxy_b_hits.load(Ordering::SeqCst),
+            1,
+            "mid-init proxy update must take effect before first request executes"
         );
     }
 }

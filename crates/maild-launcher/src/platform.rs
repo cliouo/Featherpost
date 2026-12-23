@@ -216,7 +216,7 @@ fn find_main_window_pid(
 pub(crate) fn dialog(
     title: &str,
     body: &str,
-    level: rfd::MessageLevel,
+    level: crate::ui::DialogLevel,
     labels: &[&str],
 ) -> Option<usize> {
     use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle};
@@ -224,9 +224,9 @@ pub(crate) fn dialog(
     let marker = MainThreadMarker::new()?;
     let alert = NSAlert::new(marker);
     let style = match level {
-        rfd::MessageLevel::Info => NSAlertStyle::Informational,
-        rfd::MessageLevel::Warning => NSAlertStyle::Warning,
-        rfd::MessageLevel::Error => NSAlertStyle::Critical,
+        crate::ui::DialogLevel::Info => NSAlertStyle::Informational,
+        crate::ui::DialogLevel::Warning => NSAlertStyle::Warning,
+        crate::ui::DialogLevel::Error => NSAlertStyle::Critical,
     };
     alert.setAlertStyle(style);
     alert.setMessageText(&NSString::from_str(title));

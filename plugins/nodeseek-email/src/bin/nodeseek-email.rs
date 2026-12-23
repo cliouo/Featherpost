@@ -108,7 +108,7 @@ enum MailboxCommand {
     },
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     match execute(Cli::parse()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
