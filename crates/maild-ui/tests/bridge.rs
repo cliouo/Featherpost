@@ -2096,16 +2096,21 @@ async fn spawn_uds_rpc_counting_proxy(
     proxy_socket: std::path::PathBuf,
 ) -> (
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
     tokio::task::JoinHandle<()>,
 ) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{UnixListener, UnixStream};
 
     let listener = UnixListener::bind(&proxy_socket).unwrap();
     let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let connects = std::sync::Arc::new(AtomicUsize::new(0));
     let methods_for_task = std::sync::Arc::clone(&methods);
+    let connects_for_task = std::sync::Arc::clone(&connects);
     let task = tokio::spawn(async move {
         while let Ok((client_stream, _)) = listener.accept().await {
+            connects_for_task.fetch_add(1, Ordering::SeqCst);
             let upstream = upstream.clone();
             let methods = std::sync::Arc::clone(&methods_for_task);
             tokio::spawn(async move {
@@ -2142,7 +2147,7 @@ async fn spawn_uds_rpc_counting_proxy(
             });
         }
     });
-    (methods, task)
+    (methods, connects, task)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2238,7 +2243,7 @@ async fn bootstrap_prefetch_cuts_boot_rpcs_refreshes_on_reload_and_never_leaks_p
 
     // Put a transparent UDS counting proxy in front of the real daemon for cold Studio boot.
     let proxy_socket = paths.runtime_dir.join("proxy.sock");
-    let (rpc_methods, proxy_task) =
+    let (rpc_methods, uds_connects, proxy_task) =
         spawn_uds_rpc_counting_proxy(real_socket.clone(), proxy_socket.clone()).await;
 
     let bridge = Bridge::spawn(Endpoint::Unix {
@@ -2282,14 +2287,25 @@ async fn bootstrap_prefetch_cuts_boot_rpcs_refreshes_on_reload_and_never_leaks_p
     assert!(!boot1_json.contains("executable_path"));
     assert!(!boot1_json.contains("body_html"));
 
-    // Exact daemon boot RPC budget assertions (down from 22 to <= 8!).
+    // Exact daemon boot RPC budget assertions (Phase 1c: down from 22 -> 8 -> <= 3 RPCs on 1 UDS!).
     let recorded = rpc_methods.lock().unwrap().clone();
     let count = |name: &str| recorded.iter().filter(|m| m.as_str() == name).count();
+    assert_eq!(
+        uds_connects.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "Studio cold boot must use exactly 1 UDS socket (zero short-lived reveal socket): {recorded:?}"
+    );
     assert!(
-        recorded.len() <= 8,
-        "boot RPC count must be <= 8, got {} ({recorded:?})",
+        recorded.len() <= 3,
+        "boot RPC count must be <= 3, got {} ({recorded:?})",
         recorded.len()
     );
+    assert_eq!(count("bootstrapSession"), 1, "{recorded:?}");
+    assert_eq!(count("revealPluginToken"), 0, "{recorded:?}");
+    assert_eq!(count("authenticate"), 0, "{recorded:?}");
+    assert_eq!(count("whoami"), 0, "{recorded:?}");
+    assert_eq!(count("status"), 0, "{recorded:?}");
+    assert_eq!(count("listAccounts"), 0, "{recorded:?}");
     assert_eq!(count("getBootstrapSnapshot"), 1, "{recorded:?}");
     assert_eq!(bridge.bootstrap_snapshot_rpc_count(), 1);
     assert_eq!(
@@ -2307,8 +2323,8 @@ async fn bootstrap_prefetch_cuts_boot_rpcs_refreshes_on_reload_and_never_leaks_p
     assert_eq!(count("getProxyConfig"), 0, "{recorded:?}");
     assert_eq!(
         count("getLocalePreference"),
-        1,
-        "zero duplicate getLocalePreference: {recorded:?}"
+        0,
+        "bootstrapSession + getBootstrapSnapshot eliminate standalone getLocalePreference: {recorded:?}"
     );
     assert_eq!(count("claimNextOpenIntent"), 1, "{recorded:?}");
 

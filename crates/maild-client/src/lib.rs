@@ -470,6 +470,30 @@ pub struct BootstrapSnapshotResult {
     pub translation_providers: Option<TranslationProvidersResult>,
 }
 
+/// `bootstrapSession` 轻量状态分段（不含 `runtime` / 附件 BLOB 扫描）。
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct BootstrapSessionStatus {
+    pub version: String,
+    #[serde(default)]
+    pub accounts: Vec<AccountState>,
+    pub message_count: i64,
+}
+
+/// `bootstrapSession` 应答（Phase 1c）：单帧不可逆连接级前端身份绑定 + 按降权主体
+/// capability 严格过滤后的启动元数据（零令牌发放、零盘写、零 fsync）。
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapSessionResult {
+    pub principal: String,
+    pub agent_info: AgentInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<LocalePreferenceResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<AccountState>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<BootstrapSessionStatus>,
+}
+
 /// 列表 keyset 分页游标（对应 `ORDER BY sort_at DESC, id DESC`）。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct SummaryCursor {
@@ -4337,6 +4361,42 @@ impl StreamConnection {
         )
         .await
         .map(|_| ())
+    }
+
+    /// 连接级无令牌前端身份绑定（Phase 1c，ADR-0017/0030/0031 补遗）：
+    /// 必须是同用户流式 IPC 连接上的首帧请求（严禁通知形态、严禁 HTTP/stdio）。
+    /// 成功后本连接不可逆降权为 `frontend:<frontend_id>`，并按新主体 capability 返回
+    /// 过滤后的最小启动元数据；任意失败均由服务端立即关闭连接。
+    pub async fn bootstrap_session(
+        &mut self,
+        frontend_id: &str,
+    ) -> Result<BootstrapSessionResult, ClientError> {
+        self.bootstrap_session_with_timeout(frontend_id, REQUEST_TIMEOUT, |_| {})
+            .await
+    }
+
+    /// 带超时与中途通知捕获的 `bootstrapSession`（供 `maild-app` 在单往返期间接住降权后推送）。
+    pub async fn bootstrap_session_with_timeout<F>(
+        &mut self,
+        frontend_id: &str,
+        timeout: Duration,
+        on_notification: F,
+    ) -> Result<BootstrapSessionResult, ClientError>
+    where
+        F: FnMut(Notification),
+    {
+        let value = self
+            .call_with_timeout(
+                "bootstrapSession",
+                json!({
+                    "frontend_id": frontend_id,
+                }),
+                timeout,
+                on_notification,
+            )
+            .await?;
+        serde_json::from_value(value)
+            .map_err(|error| ClientError::rpc(format!("bootstrapSession 响应解码失败: {error}")))
     }
 
     /// 在本长连接上发送请求并将 `result` 反序列化为目标类型（忽略中途推送通知）。

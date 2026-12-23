@@ -15,12 +15,13 @@ use tokio::time::Instant;
 
 pub use maild_client::{
     compat_from_response, AccountDraftInput, AccountProfileView, AccountSecretUpdate,
-    AccountSource, AccountsResult, AccountState, CancelTranslationRequest, CancelTranslationResult,
-    CompatVerdict, CreateAccountResult, CredentialsView, CustomProxyConfig, CustomProxyUpdate,
-    ExternalPluginInfo, ExternalPluginsResult, FrontendInfo, FrontendsResult, IncomingInput,
-    IncomingView, InvokeTranslationRequest, InvokeTranslationResult, MailMessage,
-    MailboxChangedEvent, MessageResult, MessageSummariesResult, MessageSummary, MessagesResult,
-    Notification, NotificationAuthorization, NotificationAvailability, NotificationStatus,
+    AccountSource, AccountState, AccountsResult, BootstrapSessionResult, BootstrapSessionStatus,
+    CancelTranslationRequest, CancelTranslationResult, CompatVerdict, CreateAccountResult,
+    CredentialsView, CustomProxyConfig, CustomProxyUpdate, ExternalPluginInfo,
+    ExternalPluginsResult, FrontendInfo, FrontendsResult, IncomingInput, IncomingView,
+    InvokeTranslationRequest, InvokeTranslationResult, MailMessage, MailboxChangedEvent,
+    MessageResult, MessageSummariesResult, MessageSummary, MessagesResult, Notification,
+    NotificationAuthorization, NotificationAvailability, NotificationStatus,
     OpenExternalPluginUiResult, OpenFrontendResult, OpenIntent, OpenIntentResult, OutgoingInput,
     OutgoingView, ProbeOutcomeView, ProbeReportView, ProfilesResult, ProxyConfig,
     ProxyConfigResult, ProxyConfigUpdate, ProxyEndpointInfo, ProxyPreferenceChanged, QuietHours,
@@ -129,16 +130,17 @@ impl ViewState {
     }
 }
 
-/// 前端身份绑定为什么失败（ADR-0030 决策 6 的三步）。修复动作各不相同，所以给前端稳定 code。
+/// 前端身份绑定为什么失败（Phase 1c `bootstrapSession` / ADR-0030 决策 6 兼容回退）。
+/// 修复动作各不相同，所以给前端稳定 code。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IdentityFailure {
-    /// `revealPluginToken` 被拒：前端包未安装或没有身份条目。修复动作是安装。
+    /// 前端包未安装、不在权威目录中或没有身份条目。修复动作是安装。
     NotInstalled,
-    /// `authenticate` 或 `whoami` 被拒（凭证失效、daemon 应答异常）。
+    /// `bootstrapSession` / `authenticate` / `whoami` 被拒（协议不匹配、凭证失效、daemon 应答异常）。
     Rejected,
-    /// `whoami` 回报的主体不是本前端。
+    /// 服务端回报的主体不是本前端。
     PrincipalMismatch,
-    /// 绑定途中连接断开或超时。
+    /// 绑定途中连接断开、超时或身份缝/前端目录暂不可用。
     Unavailable,
 }
 
@@ -154,11 +156,12 @@ impl IdentityFailure {
     }
 }
 
-/// 以前端主体连接（ADR-0030 决策 6，ADR-0031 决策 3）。
+/// 以前端主体连接（Phase 1c `bootstrapSession` / ADR-0030 决策 6 / ADR-0031 决策 3）。
 ///
-/// actor 在每次建立 IPC 连接后、发第一个快照请求前：用一条短命的 user 连接
-/// `revealPluginToken`（reveal 即轮换），在长连接上 `authenticate`，再以 `whoami` 校验。
-/// 三步任一失败按连接失败退避重试——用户可能正在安装包。
+/// actor 在每次建立同用户流式 IPC 连接后的首帧发送零令牌、零落盘的 `bootstrapSession`，
+/// 将该连接不可逆降权为 `frontend:<id>` 并校验协议代数与主体；仅在老 daemon 明确返回
+/// 顶层 `-32601` 时打开一条全新连接回退旧三步握手（`revealPluginToken` → `authenticate` →
+/// `whoami`）。任意失败按连接失败退避重试，绝不静默降级为 `user`。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrontendIdentity {
     /// frontend package id，必须等于受管目录名。

@@ -201,3 +201,26 @@ whoami {}                         → {"principal": "user" | "plugin:<id>" | "fr
 - ADR-0015 §9：RequestOrigin 来源门禁先例（本缝在其上叠加主体维度）
 - ADR-0016：协议代数与 -32601 判据（本缝不触发代数提升）
 - `docs/plugins/README.md`：逐插件 token 承诺的出处
+
+## 补遗（2026-12-23，Phase 1c：连接级无令牌 `bootstrapSession` 与 `PendingAuth` 推送门控）
+
+针对本地前端冷启动路径，新增一条 additive、协议代数不变（`PROTOCOL_VERSION = 1`）的
+连接级单向降权入口 `bootstrapSession { frontend_id }`，同时**100% 保留** `revealPluginToken`
+与 `plugin_auth.toml` 的落盘哈希与吊销语义：
+
+1. **零令牌、零落盘写、零 `fsync`**：`bootstrapSession` 不生成、不返回也不轮换任何令牌，
+   只以只读方式核验权威前端目录（`FrontendBroker`）与 `IdentitySeam` 就绪状态
+   （`verify_registered`）；`plugin_auth.toml` 不发生写入，也不引入内存旁路令牌表，
+   因此旧令牌经 `revealPluginToken` 吊销后重启仍保持失效。
+2. **最外层首帧硬门禁**：仅限同用户流式 IPC（Unix socket / 带显式当前用户 DACL 的
+   Windows named pipe；严格拒绝 HTTP 与 stdio），仅允许作为连接首帧、禁止 JSON-RPC 通知
+   形态（必须非空 `id`）、禁止非 `User` 主体或重复调用；任意校验失败（含畸形帧）一律立即
+   关闭连接，绝不静默回落 `User`。
+3. **不可逆降权与 `PendingAuth` 推送门控**：新接受的同用户流式 IPC 连接在首帧落定前处于
+   `PendingAuth` 态，抑制一切 `User` 级敏感数据推送（`message/received`、`mailbox/changed`、
+   `account/state`、`draft/state`、`translation/providers`、`frontend/intent`、`agent/stopping`）；
+   首帧经 `bootstrapSession` 或 `authenticate` 不可逆绑定主体（`SharedPrincipal::bind_once`）
+   并清空预降权队列后，才切入按新主体 capability 过滤的常规推送；首帧走普通 `User` 请求则
+   保持既有被动订阅契约。
+4. **独立/外部路径不变**：supervised 外部插件与 independent/CLI 凭证流沿用既有
+   `revealPluginToken` + `authenticate` + `plugin_auth.toml` 轮换吊销机制。

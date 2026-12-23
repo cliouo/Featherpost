@@ -336,11 +336,39 @@ struct BootstrapSnapshotPayload {
     translation_providers: Option<maild_client::TranslationProvidersResult>,
 }
 
+/// `bootstrapSession` 轻量状态分段（不含 `runtime` / 附件全表扫描）。
+#[derive(Serialize)]
+struct BootstrapSessionStatusPayload {
+    version: &'static str,
+    accounts: Vec<AccountStateInfo>,
+    message_count: i64,
+}
+
+/// `bootstrapSession` 强类型应答载荷（Phase 1c）：
+/// 严格在会话不可逆降权为 `Principal::Frontend(frontend_id)` **之后**，
+/// 按新主体的有效 capability 逐段构造：
+/// - `principal` / `agentInfo` / `locale`：对应 `Open` 策略（任何主体可见，无敏感数据）；
+/// - `accounts` / `status`：仅在持有 `messages_read` 时返回，否则彻底省略（绝不以 `User` 构造后透传）；
+/// - 绝不含代理密码、凭据秘密、`OpenIntent`（不消费意图）或附件全表扫描。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapSessionPayload {
+    principal: String,
+    agent_info: AgentInfoPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locale: Option<crate::locale_preference::LocaleView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts: Option<Vec<AccountStateInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<BootstrapSessionStatusPayload>,
+}
+
 /// 热路径免 `Value` DOM 构造的强类型结果变体。
 enum DirectResult {
     MessageDetail(Box<MessageDetailPayload>),
     SummaryPage(SummaryPagePayload),
     BootstrapSnapshot(Box<BootstrapSnapshotPayload>),
+    BootstrapSession(Box<BootstrapSessionPayload>),
 }
 
 /// 内部统一分发应答：传输层直接序列化 [`DispatchResponse::Direct`] 为 JSON 字节，
@@ -387,6 +415,14 @@ impl DispatchResponse {
                         id: &id,
                     },
                 ),
+                DirectResult::BootstrapSession(payload) => bounded_serialized_bytes(
+                    &id,
+                    &TypedJsonRpcOk {
+                        jsonrpc: "2.0",
+                        result: payload.as_ref(),
+                        id: &id,
+                    },
+                ),
             },
         }
     }
@@ -404,6 +440,7 @@ impl DispatchResponse {
                     DirectResult::MessageDetail(payload) => serde_json::to_value(*payload),
                     DirectResult::SummaryPage(payload) => serde_json::to_value(payload),
                     DirectResult::BootstrapSnapshot(payload) => serde_json::to_value(*payload),
+                    DirectResult::BootstrapSession(payload) => serde_json::to_value(*payload),
                 };
                 match encoded {
                     Ok(value) => JsonRpcResponse::ok(id, value),
@@ -709,30 +746,51 @@ pub async fn dispatch_with_origin(
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 流式会话事件推送模式（v0.6 P2-PR1）。
+/// 流式会话事件推送模式（v0.6 P2-PR1 + Phase 1c `PendingAuth` 推送门控）。
 ///
-/// - `Default`（0）：常规流式连接，接收全量已授权事件，不接收 `menu/snapshot`；
-/// - `MenuCompanion`（1）：经 `menuSubscribe` 切换后的菜单栏伴侣模式，仅接收
+/// - `PendingAuth`（0）：本地流式 IPC（Unix socket / Windows named pipe）首帧完成前的待判定态；
+///   抑制一切 `User` 级敏感数据推送（`MailFiltered` / `MailboxChanged` / `AccountState` /
+///   `DraftStateChanged` / `TranslationProvidersChanged` / `FrontendIntentQueued` /
+///   `AgentStoppingEvent` / `MenuSnapshotChanged`），确保首帧走 `bootstrapSession` 或
+///   `authenticate` 的前端在降权前绝不入队或收到 `User` 级完整正文 `message/received`；
+///   仅放行 `Open` 非敏感偏好通知（`preferences/locale`、`preferences/proxy`）；
+/// - `Default`（1）：常规流式连接，主体已确定，按主体 capability 接收已授权事件，不接收 `menu/snapshot`；
+/// - `MenuCompanion`（2）：经 `menuSubscribe` 切换后的菜单栏伴侣模式，仅接收
 ///   `menu/snapshot` 与 `preferences/locale`，抑制其余高噪音事件。
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionEventMode {
-    Default = 0,
-    MenuCompanion = 1,
+    PendingAuth = 0,
+    Default = 1,
+    MenuCompanion = 2,
+}
+
+fn event_mode_of(event_mode: &AtomicU8) -> SessionEventMode {
+    match event_mode.load(Ordering::Acquire) {
+        0 => SessionEventMode::PendingAuth,
+        2 => SessionEventMode::MenuCompanion,
+        _ => SessionEventMode::Default,
+    }
+}
+
+fn is_default_event_mode(event_mode: &AtomicU8) -> bool {
+    event_mode_of(event_mode) == SessionEventMode::Default
 }
 
 fn is_menu_companion_mode(event_mode: &AtomicU8) -> bool {
-    event_mode.load(Ordering::Acquire) == SessionEventMode::MenuCompanion as u8
+    event_mode_of(event_mode) == SessionEventMode::MenuCompanion
 }
 
-/// 会话级认证状态（ADR-0017）。每个连接一份，由 serve 循环持有；
-/// `authenticate` 成功后主体绑定且连接内不可变；`AUTH_REJECTED` 应答后关闭连接。
+/// 会话级认证状态（ADR-0017 / Phase 1c）。每个连接一份，由 serve 循环持有；
+/// `authenticate` / `bootstrapSession` 成功后主体不可逆绑定且连接内不可变；
+/// `AUTH_REJECTED` 或任何 `bootstrapSession` 失败应答后立即关闭连接。
 /// 主体存于 [`SharedPrincipal`]：推送监听器持同一句柄做投递前过滤（ADR-0018）。
 pub struct SessionAuth {
     session_id: u64,
     principal: SharedPrincipal,
     event_mode: Arc<AtomicU8>,
     menu_subscriber: Option<MenuSubscriberGuard>,
+    first_frame_consumed: bool,
     close_after_reply: bool,
     /// 会话输出句柄（providerRegister / translationProviderRegister 借给端点写反向请求帧）。
     outbound: Option<tokio::sync::mpsc::Sender<String>>,
@@ -748,12 +806,19 @@ pub struct SessionAuth {
 }
 
 impl SessionAuth {
-    fn new(_origin: RequestOrigin) -> Self {
+    fn new(origin: RequestOrigin) -> Self {
+        // 仅同用户本地流式 IPC（UnixSocket / NamedPipe）允许首帧身份降权，
+        // 故默认以 `PendingAuth` 门控敏感推送；stdio 恒为 `User`（保持被动订阅契约）。
+        let initial_mode = match origin {
+            RequestOrigin::UnixSocket | RequestOrigin::NamedPipe => SessionEventMode::PendingAuth,
+            RequestOrigin::Stdio | RequestOrigin::Http => SessionEventMode::Default,
+        };
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             principal: SharedPrincipal::new(),
-            event_mode: Arc::new(AtomicU8::new(SessionEventMode::Default as u8)),
+            event_mode: Arc::new(AtomicU8::new(initial_mode as u8)),
             menu_subscriber: None,
+            first_frame_consumed: false,
             close_after_reply: false,
             outbound: None,
             calls: crate::provider::SessionCallState::new(),
@@ -766,6 +831,16 @@ impl SessionAuth {
         self.session_id
     }
 
+    /// 消费并回报是否为本连接首帧（最外层读循环与直接 dispatch 共享同一状态，绝不可重置）。
+    fn consume_first_frame(&mut self) -> bool {
+        if self.first_frame_consumed {
+            false
+        } else {
+            self.first_frame_consumed = true;
+            true
+        }
+    }
+
     /// 当前会话主体的共享句柄（推送过滤用）。
     pub fn shared_principal(&self) -> SharedPrincipal {
         self.principal.clone()
@@ -774,6 +849,17 @@ impl SessionAuth {
     /// 当前会话事件推送模式的共享句柄（推送监听器快速过滤用）。
     pub fn shared_event_mode(&self) -> Arc<AtomicU8> {
         Arc::clone(&self.event_mode)
+    }
+
+    /// 退出 `PendingAuth` 并切入 `Default` 推送模式（释放前防卫性清空所有敏感控制队列；
+    /// `Ordering::Release` 与监听器的 `Ordering::Acquire` 构成 happens-before，确保监听器
+    /// 一旦观察到 `Default` 必见已写入的最新主体）。
+    fn activate_default_pushes_if_pending(&self, control: &ControlLane) {
+        if event_mode_of(&self.event_mode) == SessionEventMode::PendingAuth {
+            control.clear_sensitive_pending();
+            self.event_mode
+                .store(SessionEventMode::Default as u8, Ordering::Release);
+        }
     }
 
     /// 切换为 `MenuCompanion` 推送模式并登记活跃订阅者计数（幂等；连接断开自动释放）。
@@ -973,8 +1059,10 @@ fn method_policy(method: &str) -> MethodPolicy {
         // 提权防线（ADR-0018 决策 1，ADR-0030 决策 6 保留并加强）：持有一份凭证的主体不得
         // 铸造凭证，否则声明上限可以自己给自己改。ADR-0039 另保留原生恢复维护例外。
         // v0.6 P2-PR1：`getMenuOtpCode` 按需提取明文一次性验证码，严格限定用户主体（拒绝 Plugin/Frontend）。
-        "revealPluginToken" | "repairBuiltinFrontend" | "resyncBuiltinFrontend"
-        | "stopManagedAgent" | "getMenuOtpCode" => MethodPolicy::UserOnly,
+        // Phase 1c：`bootstrapSession` 仅限未降权 User 主体在同用户流式 IPC 首帧发起单向降权；
+        // 已降权主体再次调用一律 `-32016` 拒绝并关闭连接。
+        "bootstrapSession" | "revealPluginToken" | "repairBuiltinFrontend"
+        | "resyncBuiltinFrontend" | "stopManagedAgent" | "getMenuOtpCode" => MethodPolicy::UserOnly,
         // fail-closed 默认：未登记的方法对插件主体一律拒绝。
         _ => MethodPolicy::UserOnly,
     }
@@ -1058,6 +1146,10 @@ async fn dispatch_response_with_session(
     session: &mut SessionAuth,
     request: &JsonRpcRequest,
 ) -> DispatchResponse {
+    let is_first_frame = session.consume_first_frame();
+    if request.method == "bootstrapSession" {
+        return bootstrap_session_rpc(ctx, origin, session, None, request, is_first_frame).await;
+    }
     if request.jsonrpc != "2.0"
         || request.method.is_empty()
         || !matches!(
@@ -4833,7 +4925,14 @@ fn authenticate_session(
     };
     match seam.verify(&params.token) {
         Ok(principal) => {
-            session.principal.set(principal);
+            if !session.principal.bind_once(principal) {
+                session.close_after_reply = true;
+                return Err(JsonRpcError {
+                    code: AUTH_REJECTED,
+                    message: "会话已认证，不能重复 authenticate".into(),
+                    data: None,
+                });
+            }
             eprintln!(
                 "[maild/auth] 会话绑定主体 {}（origin={}）",
                 session.principal().as_str(),
@@ -4868,6 +4967,212 @@ fn authenticate_session(
 async fn whoami_session(session: &SessionAuth, params: &Value) -> HandlerResult {
     require_empty_params(params)?;
     Ok(json!({ "principal": session.principal().as_str() }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootstrapSessionParams {
+    frontend_id: String,
+}
+
+fn valid_bootstrap_frontend_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !value.is_empty()
+        && value.len() <= 128
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !value.contains("..")
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// Phase 1c：连接级无令牌前端身份绑定（`bootstrapSession { frontend_id }`）。
+///
+/// 严格安全不变量（Claude B3 / Codex B2）：
+/// - 仅限同用户流式 IPC（Unix socket / Windows named pipe，`ensure_plugin_secret_origin`），
+///   严禁 HTTP 与 stdio；
+/// - 仅限连接首帧、禁止通知形态（必须非空 `id`）、禁止非 `User` 主体或重复调用；
+/// - 任意失败一律置 `session.close_after_reply = true` 立即关闭连接，绝不回落 `User`；
+/// - 零令牌发放、零 `plugin_auth.toml` 写入与 `fsync`，完整保留 `revealPluginToken` 吊销语义；
+/// - fail-closed 核验权威 `FrontendBroker` 与 `IdentitySeam`，不可逆降权为
+///   `Principal::Frontend(frontend_id)` 并解除 `PendingAuth` 推送门控后，才按新主体有效
+///   capability 构造过滤后的最小启动元数据（绝不以 `User` 构造后透传，绝不含代理密码或消费 `OpenIntent`）。
+async fn bootstrap_session_rpc(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session: &mut SessionAuth,
+    control: Option<&ControlLane>,
+    request: &JsonRpcRequest,
+    is_first_frame: bool,
+) -> DispatchResponse {
+    let reply_id = if valid_request_id(&request.id) {
+        request.id.clone()
+    } else {
+        Value::Null
+    };
+    let fail = |session: &mut SessionAuth, error: JsonRpcError| {
+        session.close_after_reply = true;
+        DispatchResponse::err(reply_id.clone(), error)
+    };
+
+    // 1. 禁止通知形态（缺 id 或 id=null）与非法 JSON-RPC 2.0 形态。
+    if request.id.is_null() || !validate_request_shape(request) {
+        return fail(
+            session,
+            JsonRpcError {
+                code: INVALID_REQUEST,
+                message: "bootstrapSession 必须是带非空 id 的合法 JSON-RPC 2.0 请求（禁止通知形态）"
+                    .into(),
+                data: None,
+            },
+        );
+    }
+
+    // 2. MethodPolicy::UserOnly：已降权主体（重复调用 / authenticate 后调用）返回 -32016、记拒并关闭。
+    if let Err(error) = ensure_principal_allowed(ctx, session, "bootstrapSession") {
+        return fail(session, error);
+    }
+
+    // 3. 严格首帧门禁（在读循环最外层与 SessionAuth 双重约束）。
+    if !is_first_frame {
+        eprintln!(
+            "[maild/auth] 拒绝非首帧 bootstrapSession（origin={}）",
+            origin.as_str()
+        );
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_REJECTED,
+                message: "bootstrapSession 仅允许作为连接首帧请求".into(),
+                data: None,
+            },
+        );
+    }
+
+    // 4. 来源门禁：仅同用户 Unix socket / Windows named pipe；严格拒绝 HTTP 与 stdio。
+    if let Err(error) = ensure_plugin_secret_origin(origin) {
+        return fail(session, error);
+    }
+
+    // 5. 严格参数校验（deny_unknown_fields；拒绝非法 id 与内置恢复 id）。
+    let params: BootstrapSessionParams = match serde_json::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(_) => return fail(session, invalid_params("bootstrapSession 参数无效")),
+    };
+    if !valid_bootstrap_frontend_id(&params.frontend_id)
+        || is_builtin_frontend(&params.frontend_id)
+    {
+        return fail(
+            session,
+            invalid_params("bootstrapSession frontend_id 无效或不可绑定"),
+        );
+    }
+
+    // 6. 权威前端目录 fail-closed 核验：目录停摆/非权威 → -32015；未安装/已移除/损坏 → -32602。
+    let Some(broker) = ctx.get::<crate::frontend::FrontendBroker>() else {
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_UNSUPPORTED_ORIGIN,
+                message: "前端目录服务未装配".into(),
+                data: None,
+            },
+        );
+    };
+    if !broker.permits_package_mutation() {
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_UNSUPPORTED_ORIGIN,
+                message: "前端目录不可用，拒绝 bootstrapSession".into(),
+                data: None,
+            },
+        );
+    }
+    if broker.api_capabilities_of(&params.frontend_id).is_none() {
+        return fail(session, invalid_params("前端包未安装或不在权威目录中"));
+    }
+
+    // 7. 权威身份缝只读 fail-closed 核验（零盘写、零 fsync、不改动 plugin_auth.toml）。
+    let Some(seam) = ctx.get::<IdentitySeam>() else {
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_UNSUPPORTED_ORIGIN,
+                message: "插件身份缝未装配".into(),
+                data: None,
+            },
+        );
+    };
+    if let Err(error) = seam.verify_registered(PluginKind::Frontend, &params.frontend_id) {
+        return match error {
+            RotateError::UnknownId => fail(session, invalid_params("前端包未安装或没有身份条目")),
+            RotateError::Unavailable => fail(
+                session,
+                JsonRpcError {
+                    code: AUTH_UNSUPPORTED_ORIGIN,
+                    message: "插件身份缝停摆".into(),
+                    data: None,
+                },
+            ),
+        };
+    }
+
+    // 8. 原子、不可逆降权：Principal::User → Principal::Frontend(frontend_id)。
+    let bound_principal = Principal::Frontend(params.frontend_id.clone());
+    if !session.principal.bind_once(bound_principal.clone()) {
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_REJECTED,
+                message: "会话已绑定主体，不能重复 bootstrapSession".into(),
+                data: None,
+            },
+        );
+    }
+    // 严格在主体不可逆写入之后，清空预降权敏感队列并开启按新主体 capability 过滤的常规推送。
+    if let Some(control) = control {
+        session.activate_default_pushes_if_pending(control);
+    }
+    eprintln!(
+        "[maild/auth] 会话经 bootstrapSession 绑定主体 {}（origin={}）",
+        bound_principal.as_str(),
+        origin.as_str()
+    );
+
+    // 9. 严格在降权之后，按新主体有效 capability 逐段构造响应（绝不以 User 构造）。
+    let can_read_messages = principal_has_capability(ctx, &bound_principal, "messages_read");
+    let agent_info = build_agent_info_payload();
+    let locale = ctx.get::<LocalePreference>().map(|pref| pref.view());
+    let (accounts, status) = if can_read_messages {
+        let accounts_vec = account_states_typed(ctx);
+        let message_count = match ctx.get::<Store>() {
+            Some(store) => tokio::task::spawn_blocking(move || store.count().unwrap_or(0))
+                .await
+                .unwrap_or(0),
+            None => 0,
+        };
+        let status_payload = BootstrapSessionStatusPayload {
+            version: env!("CARGO_PKG_VERSION"),
+            accounts: accounts_vec.clone(),
+            message_count,
+        };
+        (Some(accounts_vec), Some(status_payload))
+    } else {
+        (None, None)
+    };
+
+    DispatchResponse::ok_direct(
+        reply_id,
+        DirectResult::BootstrapSession(Box::new(BootstrapSessionPayload {
+            principal: bound_principal.as_str(),
+            agent_info,
+            locale,
+            accounts,
+            status,
+        })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -6953,6 +7258,31 @@ impl ControlLane {
         self.inner.1.notify_one();
     }
 
+    /// 退出 `PendingAuth` 前防卫性清空所有敏感控制队列，确保绝不向降权后的前端投递预降权残留帧。
+    fn clear_sensitive_pending(&self) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.agent_stopping = None;
+        state.account_states.clear();
+        state.draft_states.clear();
+        state.frontend_intent = None;
+        state.translation_providers = None;
+        state.mailbox_changes.clear();
+        state.lagged_dropped = 0;
+    }
+
+    /// 进入 `MenuCompanion` 时清理所有非菜单伴侣控制事件（仅保留 `menu_snapshot` 与 `locale`）。
+    fn clear_non_menu_pending(&self) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.agent_stopping = None;
+        state.account_states.clear();
+        state.draft_states.clear();
+        state.frontend_intent = None;
+        state.proxy = None;
+        state.translation_providers = None;
+        state.mailbox_changes.clear();
+        state.lagged_dropped = 0;
+    }
+
     fn close(&self) {
         let mut state = self.inner.0.lock().unwrap();
         state.closed = true;
@@ -7039,7 +7369,7 @@ fn agent_stopping_listener_with_mode(
     event_mode: Arc<AtomicU8>,
 ) -> ListenerGuard {
     ListenerGuard::new(ctx.on_agent_stopping(move |_| {
-        if is_menu_companion_mode(&event_mode) {
+        if !is_default_event_mode(&event_mode) {
             return;
         }
         if let Some(line) = agent_stopping_notification(&principal.get()) {
@@ -7401,6 +7731,9 @@ async fn serve_with_shutdown<R, W, F>(
     session.attach_output(tx.clone());
 
     // 订阅事件 → 服务端推送（scope=ROOT：见所有账户）；按主体 capability 与会话模式过滤。
+    // Phase 1c：敏感数据推送（MailFiltered/MailboxChanged/AccountState/FrontendIntent/
+    // TranslationProviders/DraftState/AgentStopping）仅在 `SessionEventMode::Default` 下入队，
+    // `PendingAuth`（同用户本地流式连接首帧完成前）与 `MenuCompanion` 一律抑制。
     let message_listener = {
         let data_tx = data_tx.clone();
         let control = control.clone();
@@ -7408,7 +7741,7 @@ async fn serve_with_shutdown<R, W, F>(
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<MailFiltered>(move |msg| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             let current_principal = principal.get();
@@ -7444,7 +7777,7 @@ async fn serve_with_shutdown<R, W, F>(
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<MailboxChanged>(move |event| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
@@ -7459,7 +7792,7 @@ async fn serve_with_shutdown<R, W, F>(
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<AccountState>(move |info| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
@@ -7476,7 +7809,7 @@ async fn serve_with_shutdown<R, W, F>(
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<FrontendIntentQueued>(move |frontend| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if let Some(line) = frontend_intent_notification(&principal.get(), &frontend) {
@@ -7507,7 +7840,7 @@ async fn serve_with_shutdown<R, W, F>(
             control.push_menu_snapshot(menu_snapshot_notification(snapshot));
         }))
     };
-    // 全局代理偏好/系统代理变化 → 仅常规流式连接（MenuCompanion 抑制）。
+    // 全局代理偏好/系统代理变化 → 仅常规流式连接（Open 无秘密摘要；MenuCompanion 抑制）。
     let proxy_listener = {
         let control = control.clone();
         let event_mode = session.shared_event_mode();
@@ -7518,14 +7851,14 @@ async fn serve_with_shutdown<R, W, F>(
             control.push_proxy(proxy_notification(event));
         }))
     };
-    // ADR-0050：外部翻译 provider 注册/状态变化 → 按 `plugins_manage` 权限过滤推送（MenuCompanion 抑制）。
+    // ADR-0050：外部翻译 provider 注册/状态变化 → 按 `plugins_manage` 权限过滤推送（PendingAuth / MenuCompanion 抑制）。
     let translation_providers_listener = {
         let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<TranslationProvidersChanged>(move |event| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if !principal_has_capability(&filter_ctx, &principal.get(), "plugins_manage") {
@@ -7534,21 +7867,21 @@ async fn serve_with_shutdown<R, W, F>(
             control.push_translation_providers(translation_providers_notification(event));
         }))
     };
-    // 用户请求整体停机 → 已认证前端在排空窗口内刷盘草稿、撤下 Dock 图标后自行退出（MenuCompanion 抑制）。
+    // 用户请求整体停机 → 已认证前端在排空窗口内刷盘草稿、撤下 Dock 图标后自行退出（PendingAuth / MenuCompanion 抑制）。
     let stopping_listener = agent_stopping_listener_with_mode(
         &ctx,
         control.clone(),
         session.shared_principal(),
         session.shared_event_mode(),
     );
-    // P0-2：后台草稿投递状态变迁（sending → sent/failed/unknown）按 `drafts_read` 过滤推送（MenuCompanion 抑制）。
+    // P0-2：后台草稿投递状态变迁（sending → sent/failed/unknown）按 `drafts_read` 过滤推送（PendingAuth / MenuCompanion 抑制）。
     let draft_listener = {
         let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<DraftStateChanged>(move |event| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if !principal_has_capability(&filter_ctx, &principal.get(), "drafts_read") {
@@ -7622,6 +7955,7 @@ async fn serve_with_shutdown<R, W, F>(
         let frame = match next_frame {
             Ok(Some(Ok(frame))) => frame,
             Ok(Some(Err(()))) => {
+                let _ = session.consume_first_frame();
                 let resp = JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError {
@@ -7638,6 +7972,9 @@ async fn serve_with_shutdown<R, W, F>(
         if frame.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
+        // Phase 1c 最外层首帧门禁：凡非空帧（含坏帧、伪造反向应答、通知、并发读、重复认证）
+        // 均在此立即消费首帧资格，彻底堵死一切旁路。
+        let is_first_frame = session.consume_first_frame();
         // ADR-0021 / ADR-0050：按帧形状区分反向应答与普通请求；已命中与迟到丢弃的应答
         // 均直接 continue，绝不落回 parse_request 误发错误帧。
         if may_be_provider_response(&frame) {
@@ -7650,12 +7987,47 @@ async fn serve_with_shutdown<R, W, F>(
         let request = match parse_request(&frame) {
             Ok(req) => req,
             Err(resp) => {
-                if tx.send(response_line(*resp)).await.is_err() {
+                let is_malformed_bootstrap = serde_json::from_slice::<Value>(&frame)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .map(|method| method == "bootstrapSession")
+                    })
+                    .unwrap_or(false);
+                if tx.send(response_line(*resp)).await.is_err() || is_malformed_bootstrap {
                     break;
                 }
                 continue;
             }
         };
+        // Phase 1c：`bootstrapSession` 必须在最外层读循环拦截（绝不进入纯只读并发池、
+        // 慢网络池或静默通知分支），校验首帧、非通知、来源、权威目录与身份缝；任意失败立即关闭连接。
+        if request.method == "bootstrapSession" {
+            if !drain_read_tasks(&mut read_tasks, &mut writer_done_rx, &mut shutdown).await {
+                break;
+            }
+            let resp = bootstrap_session_rpc(
+                &ctx,
+                origin,
+                &mut session,
+                Some(&control),
+                &request,
+                is_first_frame,
+            )
+            .await;
+            let send_ok = tx.send(resp.into_line()).await.is_ok();
+            if !send_ok || session.close_after_reply() {
+                break;
+            }
+            continue;
+        }
+        // 非认证/非 menuSubscribe 的合法首帧：若会话仍处于 `PendingAuth`，切入 `Default`
+        // 放行常规 `User` 推送契约（保持 CLI / 外部脚本被动监听行为不变）。
+        if request.method != "authenticate" && request.method != "menuSubscribe" {
+            session.activate_default_pushes_if_pending(&control);
+        }
         // Phase 1b：严格正白名单纯只读 RPC（并发走 `ReadPool`，单会话 <= 4、全局 <= 16）。
         if !request.id.is_null() && is_pure_read_rpc(&request) {
             if !validate_request_shape(&request) {
@@ -7851,6 +8223,13 @@ async fn serve_with_shutdown<R, W, F>(
             continue;
         }
         let resp = dispatch_response_with_session(&ctx, origin, &mut session, &request).await;
+        if request.method == "authenticate" && session.principal() != Principal::User {
+            session.activate_default_pushes_if_pending(&control);
+        } else if request.method == "menuSubscribe"
+            && is_menu_companion_mode(&session.shared_event_mode())
+        {
+            control.clear_non_menu_pending();
+        }
         if tx.send(resp.into_line()).await.is_err() {
             break;
         }
@@ -8828,8 +9207,9 @@ mod tests {
             ("invokeTranslation", Capability("messages_read")),
             ("cancelTranslation", Capability("messages_read")),
             ("testTranslationProvider", Capability("settings_read")),
-            // 提权防线（决策 6），另有 ADR-0039 原生维护例外。持证者不得铸证，否则声明上限
-            // 可以自己给自己改。
+            // 提权防线（决策 6），另有 ADR-0039 原生维护例外与 Phase 1c 首帧降权入口。
+            // 持证者不得铸证或再次降权，否则声明上限可以自己给自己改。
+            ("bootstrapSession", UserOnly),
             ("revealPluginToken", UserOnly),
             ("repairBuiltinFrontend", UserOnly),
             ("resyncBuiltinFrontend", UserOnly),
@@ -13866,6 +14246,7 @@ mod tests {
             json!(1)
         )));
         for non_read in [
+            "bootstrapSession",
             "authenticate",
             "revealPluginToken",
             "whoami",
@@ -14241,6 +14622,131 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         store.set_read_checkout_hook(None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bootstrap_session_cross_platform_named_pipe_origin_and_first_frame_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let frontends_root = dir.path().join("frontends");
+        let pkg_dir = frontends_root.join("org.example.winui");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("frontend.toml"),
+            "schema_version = 2\nprotocol_version = 1\nid = \"org.example.winui\"\nname = \"Win UI\"\nversion = \"1.0.0\"\nlifecycle = \"independent\"\ncapabilities = [\"compose\", \"settings\"]\npermissions = []\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&frontends_root, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(&pkg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(
+                pkg_dir.join("frontend.toml"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let ctx = Context::new();
+        let broker = Arc::new(
+            crate::frontend::FrontendBroker::with_install_root(
+                &crate::frontend::FrontendConfig {
+                    default: "org.example.winui".into(),
+                },
+                Some(&frontends_root),
+            )
+            .unwrap(),
+        );
+        ctx.provide::<crate::frontend::FrontendBroker>(broker);
+        let seam = IdentitySeam::open(dir.path().join("plugin_auth.toml"));
+        seam.reconcile(PluginKind::Frontend, &["org.example.winui"])
+            .unwrap();
+        ctx.provide::<IdentitySeam>(seam);
+
+        let bs_req = request(
+            "bootstrapSession",
+            json!({ "frontend_id": "org.example.winui" }),
+            json!(1),
+        );
+
+        // 1. NamedPipe first frame succeeds, downgrades irreversibly, and filters out messages_read fields.
+        let mut pipe_session = SessionAuth::new(RequestOrigin::NamedPipe);
+        assert_eq!(
+            event_mode_of(&pipe_session.shared_event_mode()),
+            SessionEventMode::PendingAuth
+        );
+        let resp =
+            dispatch_with_session(&ctx, RequestOrigin::NamedPipe, &mut pipe_session, &bs_req)
+                .await;
+        let result = resp.result.expect("NamedPipe bootstrapSession succeeds");
+        assert_eq!(result["principal"], "frontend:org.example.winui");
+        assert!(result.get("accounts").is_none());
+        assert!(result.get("status").is_none());
+        assert!(!pipe_session.close_after_reply());
+        assert_eq!(
+            pipe_session.principal(),
+            Principal::Frontend("org.example.winui".into())
+        );
+
+        // Repeat call on downgraded session fails with -32016 and sets close_after_reply.
+        let repeat =
+            dispatch_with_session(&ctx, RequestOrigin::NamedPipe, &mut pipe_session, &bs_req)
+                .await;
+        assert_eq!(
+            repeat.error.as_ref().map(|e| e.code),
+            Some(METHOD_NOT_PERMITTED)
+        );
+        assert!(pipe_session.close_after_reply());
+
+        // 2. Notification form (id: null) fails with -32600 and sets close_after_reply.
+        let mut notif_session = SessionAuth::new(RequestOrigin::NamedPipe);
+        let notif_req = request(
+            "bootstrapSession",
+            json!({ "frontend_id": "org.example.winui" }),
+            Value::Null,
+        );
+        let notif_resp = dispatch_with_session(
+            &ctx,
+            RequestOrigin::NamedPipe,
+            &mut notif_session,
+            &notif_req,
+        )
+        .await;
+        assert_eq!(
+            notif_resp.error.as_ref().map(|e| e.code),
+            Some(INVALID_REQUEST)
+        );
+        assert!(notif_session.close_after_reply());
+        assert_eq!(notif_session.principal(), Principal::User);
+
+        // 3. Non-first frame fails with -32014 and sets close_after_reply.
+        let mut second_session = SessionAuth::new(RequestOrigin::NamedPipe);
+        let whoami_req = request("whoami", json!({}), json!(1));
+        let _ = dispatch_with_session(
+            &ctx,
+            RequestOrigin::NamedPipe,
+            &mut second_session,
+            &whoami_req,
+        )
+        .await;
+        let late_resp = dispatch_with_session(
+            &ctx,
+            RequestOrigin::NamedPipe,
+            &mut second_session,
+            &bs_req,
+        )
+        .await;
+        assert_eq!(late_resp.error.as_ref().map(|e| e.code), Some(AUTH_REJECTED));
+        assert!(second_session.close_after_reply());
+
+        // 4. HTTP and Stdio origins rejected with -32600 and set close_after_reply.
+        for origin in [RequestOrigin::Http, RequestOrigin::Stdio] {
+            let mut s = SessionAuth::new(origin);
+            let r = dispatch_with_session(&ctx, origin, &mut s, &bs_req).await;
+            assert_eq!(r.error.as_ref().map(|e| e.code), Some(INVALID_REQUEST));
+            assert!(s.close_after_reply());
+            assert_eq!(s.principal(), Principal::User);
+        }
     }
 
     #[cfg(windows)]
