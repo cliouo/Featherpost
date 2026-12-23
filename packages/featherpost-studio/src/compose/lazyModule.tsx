@@ -194,17 +194,21 @@ export class LazyComposeHandle implements ComposeHandle {
         controller.setBeforeClose(this.beforeCloseGuard);
         controller.setBeforeNavigate(this.leaveGuard);
         controller.setDropScope(this.dropScopeCheck);
-        this.runtimeMod = mod;
-        this.loaded = controller;
-        this.stopMirror = controller.store.subscribe(() => {
-          this.store.set(controller.store.getSnapshot());
-        });
         await controller.start({ attachWindowListeners: false });
         if (this.disposed) {
           controller.stop();
           return null;
         }
+        controller.setContactSource(this.contactSource);
+        controller.setBeforeClose(this.beforeCloseGuard);
+        controller.setBeforeNavigate(this.leaveGuard);
+        controller.setDropScope(this.dropScopeCheck);
         controller.setOnline(this.online);
+        this.runtimeMod = mod;
+        this.loaded = controller;
+        this.stopMirror = controller.store.subscribe(() => {
+          this.store.set(controller.store.getSnapshot());
+        });
         this.store.set(controller.store.getSnapshot());
         return { mod, controller };
       })
@@ -236,6 +240,9 @@ export class LazyComposeHandle implements ComposeHandle {
   }
 
   async flush(): Promise<void> {
+    if (!this.loaded && this.loading) {
+      await this.loading;
+    }
     if (!this.loaded) return;
     await this.loaded.flush();
   }
@@ -257,6 +264,9 @@ export class LazyComposeHandle implements ComposeHandle {
   }
 
   async handleCloseRequested(): Promise<void> {
+    if (!this.loaded && this.loading) {
+      await this.loading;
+    }
     if (this.loaded) {
       await this.loaded.closeWindow();
       return;

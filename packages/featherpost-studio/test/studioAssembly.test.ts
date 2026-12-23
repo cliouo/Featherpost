@@ -132,3 +132,45 @@ it("assembles lazy production modules preserving all roles, 9 settings sections,
     host.stop();
   }
 });
+
+it("awaits in-flight lazy chunk loads during close guard instead of bypassing loaded controllers", async () => {
+  vi.stubGlobal("window", {
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  });
+  const bridge = new FakeBridge();
+  const host = new Host(bridge);
+  const composer = new LazyComposeHandle(
+    bridge.compose,
+    (id) => host.openView(id),
+    (text) => host.notify(text),
+  );
+  const language = new LanguageController(bridge.locale);
+  const settings = new LazySettingsHandle(host, language, () => {});
+  const mailbox = studioMailbox(host, composer, () => {});
+  const bundles = [
+    mailbox.bundle,
+    lazyComposeModule(host, composer),
+    lazySettingsModule(host, settings, language),
+  ];
+  composer.setBeforeClose(() => settings.beforeClose());
+  try {
+    bundles.forEach((bundle) => host.registerBuiltin(bundle));
+    host.finishAssembly();
+
+    // Start loading both lazy runtimes and immediately request window close while imports are in flight.
+    const loadingCompose = composer.ensureLoaded();
+    const loadingSettings = settings.ensureLoaded();
+    const closing = composer.handleCloseRequested();
+
+    await Promise.all([loadingCompose, loadingSettings, closing]);
+    expect(composer.resolveController()).not.toBeNull();
+    expect(settings.getController()).not.toBeNull();
+    // Both controllers completed their real close-guard paths (settings locked close, compose closed window).
+    expect(settings.getController()!.store.getSnapshot().closeLocked).toBe(true);
+    expect(bridge.compose.closed).toBe(true);
+  } finally {
+    bundles.forEach((bundle) => bundle.dispose?.());
+    host.stop();
+  }
+});

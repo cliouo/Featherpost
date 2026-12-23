@@ -165,6 +165,7 @@ export class ComposeController {
     seq: number;
     kind: "create" | "reply";
     cancelled: boolean;
+    touchedFields: Set<keyof Fields>;
   } | null = null;
   private initSeq = 0;
   private contactSource: ContactSearchSource = {};
@@ -300,6 +301,9 @@ export class ComposeController {
   ) {
     const s = this.store.getSnapshot();
     if (!s.fields) return;
+    if (s.initializing && this.pendingInit && touchedField) {
+      this.pendingInit.touchedFields.add(touchedField);
+    }
     const lists = recipientArraysOf(s.fields, nextRecipients);
     const nextFields: Fields = {
       ...s.fields,
@@ -602,6 +606,9 @@ export class ComposeController {
       this.applyRecipients(nextRecipients, names, field);
       return;
     }
+    if (s.initializing && this.pendingInit) {
+      this.pendingInit.touchedFields.add(field);
+    }
     this.store.patch({
       fields: { ...s.fields, [field]: value },
       revision: s.revision + 1,
@@ -713,7 +720,12 @@ export class ComposeController {
       inline?: boolean;
     },
   ) {
-    const token = { seq: ++this.initSeq, kind, cancelled: false };
+    const token = {
+      seq: ++this.initSeq,
+      kind,
+      cancelled: false,
+      touchedFields: new Set<keyof Fields>(),
+    };
     this.pendingInit = token;
     const toList = initial.to?.trim() ? [initial.to.trim()] : [];
     const { recipients, names } = createRecipientMap({
@@ -771,7 +783,12 @@ export class ComposeController {
     return true;
   }
   private finishOptimisticCreate(
-    token: { seq: number; kind: "create" | "reply"; cancelled: boolean },
+    token: {
+      seq: number;
+      kind: "create" | "reply";
+      cancelled: boolean;
+      touchedFields: Set<keyof Fields>;
+    },
     draft: Draft,
     source: string | null = null,
     inline = false,
@@ -787,24 +804,82 @@ export class ComposeController {
       return;
     }
     const localFields = cur.fields!;
-    const mergedFields: Fields = {
-      account: localFields.account || draft.account,
-      from: localFields.from || draft.from,
-      to: localFields.to || draft.to.join(", "),
-      cc: localFields.cc || draft.cc.join(", "),
-      bcc: localFields.bcc || draft.bcc.join(", "),
-      subject: localFields.subject || draft.subject,
-      body:
-        token.kind === "reply" && draft.body && localFields.body
-          ? `${localFields.body}\n\n${draft.body}`
-          : localFields.body || draft.body,
+    const draftMap = createRecipientMap(draft);
+    const mergedRecipients: RecipientMap = {
+      to: draftMap.recipients.to,
+      cc: draftMap.recipients.cc,
+      bcc: draftMap.recipients.bcc,
     };
-    const mergedRecipients =
-      cur.recipients ?? createRecipientMap(draft).recipients;
+    for (const field of RECIPIENT_FIELDS) {
+      const draftField = draftMap.recipients[field];
+      const localField = cur.recipients?.[field];
+      if (!localField || !token.touchedFields.has(field)) {
+        mergedRecipients[field] = draftField;
+        continue;
+      }
+      if (token.kind === "create") {
+        mergedRecipients[field] = localField;
+        continue;
+      }
+      const mergedChips = [...draftField.chips];
+      const seen = new Set(draftField.chips.map(recipientDedupKey));
+      let nextEditingIndex: number | null = null;
+      let nextEditingOriginal = localField.editingOriginal;
+      for (let i = 0; i < localField.chips.length; i++) {
+        const chip = localField.chips[i]!;
+        const key = recipientDedupKey(chip);
+        if (!seen.has(key)) {
+          seen.add(key);
+          const idx = mergedChips.length;
+          mergedChips.push(chip);
+          if (localField.editingIndex === i) nextEditingIndex = idx;
+        } else if (localField.editingIndex === i) {
+          const existingIdx = mergedChips.findIndex(
+            (v) => recipientDedupKey(v) === key,
+          );
+          if (existingIdx >= 0) nextEditingIndex = existingIdx;
+        }
+      }
+      if (nextEditingIndex === null) {
+        nextEditingOriginal = null;
+      }
+      mergedRecipients[field] = {
+        chips: mergedChips,
+        pending: localField.pending,
+        editingIndex: nextEditingIndex,
+        editingOriginal: nextEditingOriginal,
+      };
+    }
+    const mergedNames = { ...draftMap.names, ...cur.recipientNames };
+    const mergedLists = recipientArraysOf(localFields, mergedRecipients);
+    const mergedFields: Fields = {
+      account:
+        token.touchedFields.has("account") && localFields.account
+          ? localFields.account
+          : draft.account,
+      from:
+        token.touchedFields.has("from") && localFields.from
+          ? localFields.from
+          : draft.from,
+      to: mergedLists.to.join(", "),
+      cc: mergedLists.cc.join(", "),
+      bcc: mergedLists.bcc.join(", "),
+      subject: token.touchedFields.has("subject")
+        ? localFields.subject
+        : draft.subject,
+      body: !token.touchedFields.has("body")
+        ? draft.body
+        : token.kind === "reply"
+          ? draft.body && localFields.body
+            ? `${localFields.body}\n\n${draft.body}`
+            : localFields.body || draft.body
+          : localFields.body,
+    };
     this.store.patch({
       draft,
       fields: mergedFields,
       recipients: mergedRecipients,
+      recipientNames: mergedNames,
       savedRevision: 0,
       initializing: false,
       error: null,
@@ -874,6 +949,7 @@ export class ComposeController {
       seq: number;
       kind: "create" | "reply";
       cancelled: boolean;
+      touchedFields: Set<keyof Fields>;
     } | null = null;
     if (canOptimistic) {
       const cachedSender = prefill.account
@@ -1028,6 +1104,7 @@ export class ComposeController {
       seq: number;
       kind: "create" | "reply";
       cancelled: boolean;
+      touchedFields: Set<keyof Fields>;
     } | null = null;
     if (canOptimistic) {
       const cachedSender =

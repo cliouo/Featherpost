@@ -537,3 +537,121 @@ it("opens optimistic compose shell immediately, locks send until draft resolves,
   await creatingOrphan;
   expect(discarded).toEqual([orphanDraft.id]);
 });
+
+it("preserves server reply_all to/cc recipients and merges local recipient edits when typing during pending reply", async () => {
+  const bridge = new FakeCompose();
+  const c = new ComposeController(
+    bridge,
+    () => {},
+    () => {},
+  );
+  controllers.push(c);
+  c.setOnline(true);
+  await c.refresh();
+
+  // Case 1: user clicks Reply All and types in body before bridge.reply resolves.
+  const pendingReply = deferred<Draft>();
+  bridge.reply = () => pendingReply.promise;
+
+  const replying = c.reply(
+    { account: "demo", folder: "INBOX", uid: "42" },
+    "reply_all",
+  );
+  expect(c.store.getSnapshot().initializing).toBe(true);
+  c.change("body", "Sounds great, count me in.");
+
+  const serverDraft1: Draft = {
+    id: "reply-1",
+    account: "demo",
+    from: "me@example.test",
+    to: ["Alice <alice@example.test>"],
+    cc: ["Bob <bob@example.test>", "dan@example.test"],
+    bcc: [],
+    subject: "Re: Q4 launch",
+    body: "> Original thread text",
+    has_html: false,
+    version: 1,
+    send_state: "editing",
+    sent_archive: null,
+    attachments: [],
+    updated_at: 1,
+  };
+  bridge.rows.set(serverDraft1.id, serverDraft1);
+  pendingReply.resolve(serverDraft1);
+  await replying;
+
+  const after1 = c.store.getSnapshot();
+  expect(after1.initializing).toBe(false);
+  expect(after1.recipients?.to.chips).toEqual(["alice@example.test"]);
+  expect(after1.recipients?.cc.chips).toEqual([
+    "bob@example.test",
+    "dan@example.test",
+  ]);
+  expect(after1.recipientNames["alice@example.test"]).toBe("Alice");
+  expect(after1.recipientNames["bob@example.test"]).toBe("Bob");
+  expect(after1.fields?.to).toBe("alice@example.test");
+  expect(after1.fields?.cc).toBe("bob@example.test, dan@example.test");
+  expect(after1.fields?.subject).toBe("Re: Q4 launch");
+  expect(after1.fields?.body).toBe(
+    "Sounds great, count me in.\n\n> Original thread text",
+  );
+
+  await c.flush();
+  expect(bridge.saves.at(-1)?.patch.to).toEqual(["alice@example.test"]);
+  expect(bridge.saves.at(-1)?.patch.cc).toEqual([
+    "bob@example.test",
+    "dan@example.test",
+  ]);
+  expect(bridge.saves.at(-1)?.patch.body).toBe(
+    "Sounds great, count me in.\n\n> Original thread text",
+  );
+
+  // Case 2: user also adds a local Cc recipient while another Reply All is pending.
+  const pendingReply2 = deferred<Draft>();
+  bridge.reply = () => pendingReply2.promise;
+
+  const replying2 = c.reply(
+    { account: "demo", folder: "INBOX", uid: "43" },
+    "reply_all",
+  );
+  expect(c.store.getSnapshot().initializing).toBe(true);
+  c.change("body", "Looping in Carol as well.");
+  c.commitRecipientInput("cc", "Carol <carol@example.test>");
+
+  const serverDraft2: Draft = {
+    id: "reply-2",
+    account: "demo",
+    from: "me@example.test",
+    to: ["alice@example.test"],
+    cc: ["bob@example.test"],
+    bcc: [],
+    subject: "Re: Follow-up",
+    body: "> Previous message",
+    has_html: false,
+    version: 1,
+    send_state: "editing",
+    sent_archive: null,
+    attachments: [],
+    updated_at: 2,
+  };
+  bridge.rows.set(serverDraft2.id, serverDraft2);
+  pendingReply2.resolve(serverDraft2);
+  await replying2;
+
+  const after2 = c.store.getSnapshot();
+  expect(after2.recipients?.to.chips).toEqual(["alice@example.test"]);
+  expect(after2.recipients?.cc.chips).toEqual([
+    "bob@example.test",
+    "carol@example.test",
+  ]);
+  expect(after2.recipientNames["carol@example.test"]).toBe("Carol");
+  expect(after2.fields?.to).toBe("alice@example.test");
+  expect(after2.fields?.cc).toBe("bob@example.test, carol@example.test");
+
+  await c.flush();
+  expect(bridge.saves.at(-1)?.patch.to).toEqual(["alice@example.test"]);
+  expect(bridge.saves.at(-1)?.patch.cc).toEqual([
+    "bob@example.test",
+    "carol@example.test",
+  ]);
+});

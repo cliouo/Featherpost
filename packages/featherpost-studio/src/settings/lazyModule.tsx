@@ -177,8 +177,11 @@ export class LazySettingsHandle {
     void this.ensureLoaded();
   }
 
-  beforeClose(): Promise<boolean> {
-    if (!this.instance) return Promise.resolve(true);
+  async beforeClose(): Promise<boolean> {
+    if (!this.instance && this.loading) {
+      await this.loading;
+    }
+    if (!this.instance) return true;
     return this.instance.controller.beforeClose();
   }
 

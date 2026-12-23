@@ -328,7 +328,7 @@ impl TextSampler {
         if is_block || skipped || quoted || tag == "br" {
             self.mark_boundary();
         }
-        if is_sample_void_tag(tag) || el.is_self_closing() {
+        if !el.can_have_content() || is_sample_void_tag(tag) || el.is_self_closing() {
             return None;
         }
         let elem_id = self.next_elem_id;
@@ -343,7 +343,31 @@ impl TextSampler {
         Some(elem_id)
     }
 
-    fn enter_removed_element(&mut self, tag: &str) {
+    /// Record an element removed via `el.remove()`. In `lol_html`, `el.remove()` suppresses output
+    /// emission but still dispatches `doc_text!` for descendants, so non-void removed elements
+    /// must push a `skipped: true` frame and pop on `on_end_tag` to avoid leaking their text.
+    fn enter_removed_element(&mut self, tag: &str, el: &Element) -> Option<usize> {
+        self.apply_implicit_closures(tag);
+        let is_block = is_sample_block_tag(tag);
+        self.mark_boundary();
+        if !el.can_have_content() || is_sample_void_tag(tag) || el.is_self_closing() {
+            return None;
+        }
+        let elem_id = self.next_elem_id;
+        self.next_elem_id = self.next_elem_id.saturating_add(1);
+        self.open_stack.push(SampleFrame {
+            elem_id,
+            tag: tag.to_string(),
+            skipped: true,
+            quoted: false,
+            is_block,
+        });
+        Some(elem_id)
+    }
+
+    /// Record an element unwrapped via `el.remove_and_keep_content()` (e.g. `<form>`), keeping its
+    /// descendant text un-skipped while preserving implicit closures and block boundaries.
+    fn enter_unwrapped_element(&mut self, tag: &str) {
         self.apply_implicit_closures(tag);
         if is_sample_block_tag(tag) {
             self.mark_boundary();
@@ -475,12 +499,18 @@ fn is_sample_void_tag(tag: &str) -> bool {
         tag,
         "area"
             | "base"
+            | "basefont"
+            | "bgsound"
             | "br"
             | "col"
+            | "command"
             | "embed"
+            | "frame"
             | "hr"
             | "img"
             | "input"
+            | "isindex"
+            | "keygen"
             | "link"
             | "meta"
             | "param"
@@ -658,6 +688,12 @@ enum Resource {
     Keep,
     Rewrite(String),
     Remove,
+}
+
+enum ElementDisposition {
+    Kept,
+    Removed,
+    Unwrapped,
 }
 
 struct Rewriter<'a> {
@@ -844,17 +880,15 @@ impl Rewriter<'_> {
         let _ = el.set_attribute("href", &target);
     }
 
-    fn rewrite_element(&self, state: &mut State, el: &mut Element) -> bool {
+    fn rewrite_element(&self, state: &mut State, el: &mut Element) -> ElementDisposition {
         let tag = el.tag_name().to_ascii_lowercase();
         if REMOVED_ELEMENTS.contains(&tag.as_str()) {
-            state.sampler.enter_removed_element(&tag);
             el.remove();
-            return false;
+            return ElementDisposition::Removed;
         }
         if tag == "form" {
-            state.sampler.enter_removed_element(&tag);
             el.remove_and_keep_content();
-            return false;
+            return ElementDisposition::Unwrapped;
         }
         let is_link = tag == "a" || tag == "area";
         let is_svg_ref = tag == "image" || tag == "use" || tag == "feimage";
@@ -897,7 +931,7 @@ impl Rewriter<'_> {
                 }
             }
         }
-        true
+        ElementDisposition::Kept
     }
 
     fn apply_resource(&self, state: &mut State, el: &mut Element, name: &str, value: &str) {
@@ -1132,16 +1166,26 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared, String> {
                     let state = Rc::clone(&state);
                     move |el| {
                         let tag = el.tag_name().to_ascii_lowercase();
-                        let kept = rewriter_ref.rewrite_element(&mut state.borrow_mut(), el);
-                        if kept {
-                            let elem_id = state.borrow_mut().sampler.enter_kept_element(&tag, el);
-                            if let Some(id) = elem_id {
-                                let end_state = Rc::clone(&state);
-                                el.on_end_tag(Box::new(move |_| {
-                                    end_state.borrow_mut().sampler.on_explicit_end(id);
-                                    Ok(())
-                                }))?;
+                        let disposition =
+                            rewriter_ref.rewrite_element(&mut state.borrow_mut(), el);
+                        let elem_id = match disposition {
+                            ElementDisposition::Kept => {
+                                state.borrow_mut().sampler.enter_kept_element(&tag, el)
                             }
+                            ElementDisposition::Removed => {
+                                state.borrow_mut().sampler.enter_removed_element(&tag, el)
+                            }
+                            ElementDisposition::Unwrapped => {
+                                state.borrow_mut().sampler.enter_unwrapped_element(&tag);
+                                None
+                            }
+                        };
+                        if let Some(id) = elem_id {
+                            let end_state = Rc::clone(&state);
+                            el.on_end_tag(Box::new(move |_| {
+                                end_state.borrow_mut().sampler.on_explicit_end(id);
+                                Ok(())
+                            }))?;
                         }
                         Ok(())
                     }
@@ -1870,5 +1914,54 @@ mod tests {
         let h_out = run(&huge, false);
         assert!(h_out.text_sample.len() <= MAX_TEXT_SAMPLE_BYTES);
         assert!(h_out.text_sample.len() > MAX_TEXT_SAMPLE_BYTES - 16);
+    }
+
+    #[test]
+    fn prepare_skips_removed_elements_in_body_without_leaking_or_stalling_on_frame() {
+        let html = concat!(
+            "<html><body>",
+            "<script>window.leakScript = '脚本泄露';</script>",
+            "<iframe>iframe-fallback-leak</iframe>",
+            "<object>object-fallback-leak</object>",
+            "<textarea>textarea-leak</textarea>",
+            "<select><option>select-opt-1<option>select-opt-2</select>",
+            "<button>button-label-leak</button>",
+            "<video>video-fallback-leak</video>",
+            "<audio>audio-fallback-leak</audio>",
+            "<frame src=\"https://evil.example/frame\">",
+            "<form><p>Form inner text stays visible</p></form>",
+            "<p>Real body paragraph after removed elements and frame tag.</p>",
+            "</body></html>",
+        );
+        let out = run(html, false);
+        for leaked in [
+            "leakScript",
+            "脚本泄露",
+            "iframe-fallback-leak",
+            "object-fallback-leak",
+            "textarea-leak",
+            "select-opt-1",
+            "select-opt-2",
+            "button-label-leak",
+            "video-fallback-leak",
+            "audio-fallback-leak",
+        ] {
+            assert!(
+                !out.text_sample.contains(leaked),
+                "removed element text `{leaked}` leaked into text_sample: {:?}",
+                out.text_sample
+            );
+        }
+        assert!(
+            out.text_sample.contains("Form inner text stays visible"),
+            "unwrapped <form> text must remain in text_sample: {:?}",
+            out.text_sample
+        );
+        assert!(
+            out.text_sample
+                .contains("Real body paragraph after removed elements and frame tag."),
+            "real body text after <frame> must remain in text_sample: {:?}",
+            out.text_sample
+        );
     }
 }
