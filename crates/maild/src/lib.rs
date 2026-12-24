@@ -26,6 +26,7 @@ pub mod contacts;
 pub mod containment;
 pub mod credential;
 pub mod credential_kek;
+pub mod credential_migrating;
 pub mod credential_vault;
 pub mod daemon;
 pub mod declutter;

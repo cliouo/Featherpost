@@ -17,7 +17,7 @@
 //! [`SecretBuffer`]，离开作用域即清零；错误只暴露稳定分类与 OSStatus，
 //! 不回传 Keychain localized description。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -210,6 +210,8 @@ const ERR_SEC_SUCCESS: i32 = 0;
 #[cfg(any(target_os = "macos", test))]
 const ERR_SEC_USER_CANCELED: i32 = -128;
 #[cfg(any(target_os = "macos", test))]
+const ERR_SEC_INVALID_OWNER_EDIT: i32 = -25244;
+#[cfg(any(target_os = "macos", test))]
 const ERR_SEC_NOT_AVAILABLE: i32 = -25291;
 #[cfg(any(target_os = "macos", test))]
 const ERR_SEC_AUTH_FAILED: i32 = -25293;
@@ -226,6 +228,7 @@ pub(crate) fn map_os_status_code(code: i32) -> CredentialErrorKind {
         ERR_SEC_ITEM_NOT_FOUND => CredentialErrorKind::NotFound,
         ERR_SEC_USER_CANCELED => CredentialErrorKind::UserCanceled,
         ERR_SEC_AUTH_FAILED => CredentialErrorKind::AuthDenied,
+        ERR_SEC_INVALID_OWNER_EDIT => CredentialErrorKind::AclBlocked,
         ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_NOT_AVAILABLE => {
             CredentialErrorKind::Unavailable
         }
@@ -244,6 +247,7 @@ fn map_os_status_error(code: i32) -> CredentialError {
         CredentialErrorKind::AuthDenied => {
             "系统钥匙串拒绝了凭据访问授权，请解锁或授权后手动重试"
         }
+        CredentialErrorKind::AclBlocked => "当前构建无权修改或删除其他构建创建的钥匙串条目",
         CredentialErrorKind::Unavailable => "系统钥匙串已锁定或当前不可交互",
         _ => "Keychain 操作失败",
     };
@@ -261,6 +265,27 @@ pub struct CredentialAttrListing {
     pub attrs: Vec<String>,
     /// 仅当后端可确认结果完整覆盖本 service 下全部条目时为 `true`。
     pub complete: bool,
+}
+
+/// 零弹窗凭据存在性三态（用于非阻塞状态展示与安全孤儿判定，绝不触发 Keychain 密码弹窗）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialPresence {
+    /// 明确存在（已认证保险库集合或无弹窗 Keychain 属性查询命中）。
+    Saved,
+    /// 明确不存在（或经无弹窗查询确认孤立保险库无对应 KEK 副本）。
+    Missing,
+    /// 保险库尚未解锁或系统钥匙串暂时不可交互，存在性未知。
+    Unknown,
+}
+
+impl CredentialPresence {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Saved => "saved",
+            Self::Missing => "missing",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// 凭据存储 spine service。实现必须线程安全且无 panicking 路径。
@@ -308,6 +333,45 @@ pub trait CredentialStore: Send + Sync {
         }
     }
 
+    /// 显式零弹窗存在性三态检查：返回 `Saved | Missing | Unknown`，绝不触发 Keychain 弹窗或解锁 KEK。
+    fn contains_presence(&self, key: &CredentialKey) -> Result<CredentialPresence, CredentialError> {
+        match self.contains(key) {
+            Ok(true) => Ok(CredentialPresence::Saved),
+            Ok(false) => Ok(CredentialPresence::Missing),
+            Err(error) if error.kind() == CredentialErrorKind::Unavailable => {
+                Ok(CredentialPresence::Unknown)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 清除进程级粘性 KEK 取消/拒绝失败态（仅由显式用户手动重试/重连/重授权/保存凭据触发）。
+    fn user_retry(&self) {}
+
+    /// 启动期初始凭据加载全部收敛后的钩子（PR 2 为 no-op；PR 3 实现同构建第 2 次启动旧条目清理）。
+    fn after_startup_settled(&self, _referenced: &HashSet<String>) {}
+
+    /// 锁定会话：立即清零内存中的 32B KEK 与已认证键集合（关停/休眠/锁屏时调用）。
+    fn lock_session(&self) {}
+
+    /// 将保险库孤儿键加入延迟裁剪队列（绝不触发 KEK 解锁），待下次已认证打开/写入时执行裁剪。
+    fn queue_orphan_prune(&self, _keys: Vec<String>) {}
+
+    /// 若当前后端为已解锁的加密保险库，返回内存已认证键集合副本（零磁盘 I/O、零 Keychain 调用）。
+    fn authenticated_vault_keys(&self) -> Option<HashSet<String>> {
+        None
+    }
+
+    /// 当前后端是否正处于进程级粘性 KEK 拒绝/取消态（用于区分 KEK 全进程挂起与单账号旧条目挂起）。
+    fn has_sticky_failure(&self) -> bool {
+        false
+    }
+
+    /// 后端是否通过 `queue_orphan_prune` 延迟裁剪孤儿键（而非在 `sweep_orphan_credentials` 中同步循环删旧）。
+    fn defers_orphan_prune(&self) -> bool {
+        false
+    }
+
     /// 当前凭据存储后端是否已实现（macOS Keychain / 测试内存库为 true；Windows/Linux 占位为 false）。
     fn is_supported(&self) -> bool {
         true
@@ -321,6 +385,32 @@ pub trait CredentialStore: Send + Sync {
             Err(CredentialError::unsupported(std::env::consts::OS))
         }
     }
+}
+
+/// 旧版逐账号凭据库后端契约（供 [`crate::credential_migrating::MigratingStore`] 在 macOS 生产路径
+/// 与跨平台确定性单元测试中共同使用）。
+pub trait LegacyKeychainBackend: Send + Sync {
+    /// 读取旧条目秘密及其修改时间 `kSecAttrModificationDate`（Unix 秒）。
+    fn load_with_mdat(&self, key: &CredentialKey) -> Result<(SecretBuffer, i64), CredentialError>;
+
+    /// 无弹窗枚举本旧 service 下全部 `(account_attr -> mdat)` 与完整性标记。
+    fn list_attrs_with_mdat(&self) -> Result<(HashMap<String, i64>, bool), CredentialError>;
+
+    /// 无弹窗查询单条旧条目的 `mdat`（存在返回 `Ok(Some(mdat))`，不存在返回 `Ok(None)`）。
+    fn mdat_for(&self, key: &CredentialKey) -> Result<Option<i64>, CredentialError> {
+        let (map, _) = self.list_attrs_with_mdat()?;
+        Ok(map.get(&key.attr_account()).copied())
+    }
+
+    /// 无弹窗检查旧条目是否存在。
+    fn contains_legacy(&self, key: &CredentialKey) -> Result<bool, CredentialError>;
+
+    /// 删除指定旧条目；不存在返回 `Ok(false)`；跨构建 ACL 拒绝返回 `CredentialErrorKind::AclBlocked`（`-25244`）。
+    fn delete_legacy(&self, key: &CredentialKey) -> Result<bool, CredentialError>;
+
+    /// 仅对已显式删除或不再被任何账户引用的旧条目执行 E4 1 字节 `[0u8]` 覆写抹密（update-only）。
+    /// 严禁对任何仍被引用的键调用。
+    fn scrub_unreferenced_legacy(&self, key: &CredentialKey) -> Result<(), CredentialError>;
 }
 
 pub(crate) fn check_secret_budget(
@@ -399,22 +489,52 @@ impl CredentialJob {
         }
     }
 
-    fn execute(self, store: &dyn CredentialStore) {
+    fn execute(self, store: &dyn CredentialStore, on_ok: Option<&Arc<dyn Fn() + Send + Sync>>) {
         match self {
             CredentialJob::Load { key, reply } => {
-                let _ = reply.send(store.load(&key));
+                let res = store.load(&key);
+                if res.is_ok() {
+                    if let Some(hook) = on_ok {
+                        hook();
+                    }
+                }
+                let _ = reply.send(res);
             }
             CredentialJob::Save { key, secret, reply } => {
-                let _ = reply.send(store.save(&key, &secret));
+                let res = store.save(&key, &secret);
+                if res.is_ok() {
+                    if let Some(hook) = on_ok {
+                        hook();
+                    }
+                }
+                let _ = reply.send(res);
             }
             CredentialJob::UpdateExisting { key, secret, reply } => {
-                let _ = reply.send(store.update_existing(&key, &secret));
+                let res = store.update_existing(&key, &secret);
+                if res.is_ok() {
+                    if let Some(hook) = on_ok {
+                        hook();
+                    }
+                }
+                let _ = reply.send(res);
             }
             CredentialJob::DeleteAsync { key, reply } => {
-                let _ = reply.send(store.delete(&key));
+                let res = store.delete(&key);
+                if res.is_ok() {
+                    if let Some(hook) = on_ok {
+                        hook();
+                    }
+                }
+                let _ = reply.send(res);
             }
             CredentialJob::DeleteSync { key, reply } => {
-                let _ = reply.send(store.delete(&key));
+                let res = store.delete(&key);
+                if res.is_ok() {
+                    if let Some(hook) = on_ok {
+                        hook();
+                    }
+                }
+                let _ = reply.send(res);
             }
         }
     }
@@ -434,6 +554,8 @@ struct WorkerShared {
     draining_normal: AtomicBool,
     /// 完全停机标志：工作线程在每次 FFI 调用前检查，已入队但未开始的所有任务立即取消。
     shutdown: AtomicBool,
+    /// 每次秘密操作成功完成后的轻量通知回调（用于同步已解锁保险库存在性缓存与恢复被 KEK 挂起的账户）。
+    on_after_secret_op: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl WorkerShared {
@@ -498,8 +620,13 @@ fn worker_loop(shared: Arc<WorkerShared>) {
         }
 
         // 捕获潜在 panic：保证单一凭据工作线程永不死亡或导致锁毒化。
+        let on_ok = shared
+            .on_after_secret_op
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.execute(shared.store.as_ref());
+            job.execute(shared.store.as_ref(), on_ok.as_ref());
         }));
     }
 }
@@ -526,12 +653,22 @@ impl CredentialWorker {
                 cvar: Condvar::new(),
                 draining_normal: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
+                on_after_secret_op: Mutex::new(None),
             }),
         })
     }
 
     pub fn store(&self) -> &Arc<dyn CredentialStore> {
         &self.shared.store
+    }
+
+    /// 注册秘密操作成功完成后的轻量回调（仅做内存状态刷新，绝不阻塞在工作线程上）。
+    pub fn set_on_after_secret_op(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .shared
+            .on_after_secret_op
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     /// 停机阶段 1：取消并拒绝未开始的普通读写/删除，允许高优在途已轮换 OAuth RT 落盘完成。
@@ -858,8 +995,14 @@ where
 
 #[cfg(target_os = "macos")]
 mod macos_sec_ffi {
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr;
+
+    use super::{
+        map_os_status_error, CredentialError, CredentialErrorKind, SecretBuffer,
+        ERR_SEC_ITEM_NOT_FOUND, ERR_SEC_SUCCESS,
+    };
 
     #[repr(C)]
     struct CfOpaque {
@@ -867,22 +1010,25 @@ mod macos_sec_ffi {
     }
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    /// Apple `CFAbsoluteTime` 纪元（2001-01-01T00:00:00Z）相对 Unix 纪元（1970-01-01T00:00:00Z）的秒偏移。
+    const CF_ABSOLUTE_TIME_INTERVAL_SINCE_1970: f64 = 978_307_200.0;
     const ERR_SEC_PARAM: i32 = -50;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFAllocatorDefault: *const c_void;
+        static kCFBooleanTrue: *const c_void;
         static kCFTypeDictionaryKeyCallBacks: CfOpaque;
         static kCFTypeDictionaryValueCallBacks: CfOpaque;
 
-        fn CFStringCreateWithBytes(
-            alloc: *const c_void,
-            bytes: *const u8,
-            num_bytes: isize,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> *const c_void;
-        fn CFDataCreate(alloc: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+
+        fn CFDictionaryGetTypeID() -> usize;
         fn CFDictionaryCreate(
             allocator: *const c_void,
             keys: *const *const c_void,
@@ -891,7 +1037,32 @@ mod macos_sec_ffi {
             key_callbacks: *const CfOpaque,
             value_callbacks: *const CfOpaque,
         ) -> *const c_void;
-        fn CFRelease(cf: *const c_void);
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+
+        fn CFStringGetTypeID() -> usize;
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFStringGetLength(string: *const c_void) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(
+            string: *const c_void,
+            buffer: *mut u8,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+
+        fn CFDataGetTypeID() -> usize;
+        fn CFDataCreate(alloc: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
+        fn CFDataGetLength(data: *const c_void) -> isize;
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+
+        fn CFDateGetTypeID() -> usize;
+        fn CFDateGetAbsoluteTime(date: *const c_void) -> f64;
     }
 
     #[link(name = "Security", kind = "framework")]
@@ -901,10 +1072,16 @@ mod macos_sec_ffi {
         static kSecAttrService: *const c_void;
         static kSecAttrAccount: *const c_void;
         static kSecAttrLabel: *const c_void;
+        static kSecAttrModificationDate: *const c_void;
         static kSecValueData: *const c_void;
+        static kSecReturnData: *const c_void;
+        static kSecReturnAttributes: *const c_void;
+        static kSecMatchLimit: *const c_void;
+        static kSecMatchLimitAll: *const c_void;
 
         fn SecItemAdd(attributes: *const c_void, result: *mut *const c_void) -> i32;
         fn SecItemUpdate(query: *const c_void, attributes_to_update: *const c_void) -> i32;
+        fn SecItemCopyMatching(query: *const c_void, result: *mut *const c_void) -> i32;
     }
 
     struct CfOwned(*const c_void);
@@ -926,7 +1103,7 @@ mod macos_sec_ffi {
     impl Drop for CfOwned {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: `self.0` was obtained from a CoreFoundation Create-rule API.
+                // SAFETY: `self.0` was obtained from a CoreFoundation Create/Copy-rule API.
                 unsafe { CFRelease(self.0) };
             }
         }
@@ -974,6 +1151,79 @@ mod macos_sec_ffi {
             )
         };
         CfOwned::new(ptr)
+    }
+
+    fn cf_string_to_rust(ptr: *const c_void) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: verify runtime CFTypeID before calling CFString APIs.
+        unsafe {
+            if CFGetTypeID(ptr) != CFStringGetTypeID() {
+                return None;
+            }
+            let len = CFStringGetLength(ptr);
+            if len < 0 {
+                return None;
+            }
+            let max_bytes = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8);
+            if max_bytes < 0 {
+                return None;
+            }
+            let buf_len = usize::try_from(max_bytes).ok()?.checked_add(1)?;
+            let mut buf = vec![0u8; buf_len];
+            let ok = CFStringGetCString(
+                ptr,
+                buf.as_mut_ptr(),
+                isize::try_from(buf_len).ok()?,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if ok == 0 {
+                return None;
+            }
+            let nul = buf.iter().position(|&b| b == 0)?;
+            buf.truncate(nul);
+            String::from_utf8(buf).ok()
+        }
+    }
+
+    fn cf_data_to_vec(ptr: *const c_void) -> Option<Vec<u8>> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: verify runtime CFTypeID before inspecting CFData bytes.
+        unsafe {
+            if CFGetTypeID(ptr) != CFDataGetTypeID() {
+                return None;
+            }
+            let len = CFDataGetLength(ptr);
+            let len_usize = usize::try_from(len).ok()?;
+            if len_usize == 0 {
+                return Some(Vec::new());
+            }
+            let bytes = CFDataGetBytePtr(ptr);
+            if bytes.is_null() {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(bytes, len_usize).to_vec())
+        }
+    }
+
+    fn cf_date_to_unix_secs(ptr: *const c_void) -> Option<i64> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: verify runtime CFTypeID before calling CFDateGetAbsoluteTime.
+        unsafe {
+            if CFGetTypeID(ptr) != CFDateGetTypeID() {
+                return None;
+            }
+            let abs = CFDateGetAbsoluteTime(ptr);
+            if !abs.is_finite() {
+                return None;
+            }
+            Some((abs + CF_ABSOLUTE_TIME_INTERVAL_SINCE_1970).floor() as i64)
+        }
     }
 
     /// 仅更新 `kSecValueData`；匹配谓词严格限定为 `(kSecClassGenericPassword, kSecAttrService, kSecAttrAccount)`，
@@ -1031,6 +1281,204 @@ mod macos_sec_ffi {
         // SAFETY: `attrs` is a valid immutable CFDictionaryRef; NULL result skips returning item ref.
         unsafe { SecItemAdd(attrs.as_ptr(), ptr::null_mut()) }
     }
+
+    /// 单次查询同时读取旧条目秘密字节与 `kSecAttrModificationDate`（Unix 秒）。
+    pub(super) fn sec_item_load_with_mdat(
+        service: &str,
+        account: &str,
+    ) -> Result<(SecretBuffer, i64), CredentialError> {
+        let (Some(cf_service), Some(cf_account)) = (cf_string(service), cf_string(account)) else {
+            return Err(map_os_status_error(ERR_SEC_PARAM));
+        };
+        // SAFETY: immutable Security/CF constant refs.
+        let query = unsafe {
+            cf_dictionary(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, cf_service.as_ptr()),
+                (kSecAttrAccount, cf_account.as_ptr()),
+                (kSecReturnData, kCFBooleanTrue),
+                (kSecReturnAttributes, kCFBooleanTrue),
+            ])
+        }
+        .ok_or_else(|| map_os_status_error(ERR_SEC_PARAM))?;
+
+        let mut raw_result: *const c_void = ptr::null();
+        // SAFETY: valid CFDictionaryRef query; `raw_result` receives an owned CFTypeRef.
+        let status = unsafe { SecItemCopyMatching(query.as_ptr(), &mut raw_result) };
+        if status != ERR_SEC_SUCCESS {
+            return Err(map_os_status_error(status));
+        }
+        let result = CfOwned::new(raw_result).ok_or_else(|| {
+            CredentialError::new(
+                CredentialErrorKind::Os,
+                None,
+                "Keychain 旧条目读取返回空结果",
+            )
+        })?;
+        // SAFETY: verify CFDictionary type before reading keys.
+        unsafe {
+            if CFGetTypeID(result.as_ptr()) != CFDictionaryGetTypeID() {
+                return Err(CredentialError::new(
+                    CredentialErrorKind::Os,
+                    None,
+                    "Keychain 旧条目读取返回非预期对象类型",
+                ));
+            }
+            let data_ptr = CFDictionaryGetValue(result.as_ptr(), kSecValueData);
+            let bytes = cf_data_to_vec(data_ptr).ok_or_else(|| {
+                CredentialError::new(
+                    CredentialErrorKind::Os,
+                    None,
+                    "Keychain 旧条目缺少有效的秘密字节",
+                )
+            })?;
+            let mdat_ptr = CFDictionaryGetValue(result.as_ptr(), kSecAttrModificationDate);
+            let mdat = cf_date_to_unix_secs(mdat_ptr).unwrap_or(0);
+            Ok((SecretBuffer::new(bytes), mdat))
+        }
+    }
+
+    /// 无弹窗枚举旧 service 下全部 `(account -> mdat)` 与完整性标记（绝不请求 `kSecReturnData`/`kSecReturnRef`）。
+    pub(super) fn sec_item_list_attrs_with_mdat(
+        service: &str,
+    ) -> Result<(HashMap<String, i64>, bool), CredentialError> {
+        let cf_service = cf_string(service).ok_or_else(|| map_os_status_error(ERR_SEC_PARAM))?;
+        // SAFETY: immutable Security/CF constant refs.
+        let query = unsafe {
+            cf_dictionary(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, cf_service.as_ptr()),
+                (kSecMatchLimit, kSecMatchLimitAll),
+                (kSecReturnAttributes, kCFBooleanTrue),
+            ])
+        }
+        .ok_or_else(|| map_os_status_error(ERR_SEC_PARAM))?;
+
+        let mut raw_result: *const c_void = ptr::null();
+        // SAFETY: valid CFDictionaryRef query; `raw_result` receives an owned CFTypeRef.
+        let status = unsafe { SecItemCopyMatching(query.as_ptr(), &mut raw_result) };
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok((HashMap::new(), true));
+        }
+        if status != ERR_SEC_SUCCESS {
+            return Err(map_os_status_error(status));
+        }
+        let Some(result) = CfOwned::new(raw_result) else {
+            return Ok((HashMap::new(), false));
+        };
+
+        let mut map: HashMap<String, i64> = HashMap::new();
+        let mut complete = true;
+
+        let mut inspect_dict = |dict_ptr: *const c_void| {
+            // SAFETY: verify CFDictionary type before inspecting keys.
+            unsafe {
+                if dict_ptr.is_null() || CFGetTypeID(dict_ptr) != CFDictionaryGetTypeID() {
+                    complete = false;
+                    return;
+                }
+                let acct_ptr = CFDictionaryGetValue(dict_ptr, kSecAttrAccount);
+                let Some(acct) = cf_string_to_rust(acct_ptr).filter(|s| !s.is_empty()) else {
+                    complete = false;
+                    return;
+                };
+                let mdat_ptr = CFDictionaryGetValue(dict_ptr, kSecAttrModificationDate);
+                let mdat = match cf_date_to_unix_secs(mdat_ptr) {
+                    Some(ts) => ts,
+                    None => {
+                        complete = false;
+                        0
+                    }
+                };
+                map.entry(acct)
+                    .and_modify(|existing| {
+                        complete = false;
+                        if mdat > *existing {
+                            *existing = mdat;
+                        }
+                    })
+                    .or_insert(mdat);
+            }
+        };
+
+        // SAFETY: `result` is an owned CFTypeRef returned by SecItemCopyMatching.
+        unsafe {
+            let tid = CFGetTypeID(result.as_ptr());
+            if tid == CFArrayGetTypeID() {
+                let count = CFArrayGetCount(result.as_ptr());
+                for idx in 0..count {
+                    let elem = CFArrayGetValueAtIndex(result.as_ptr(), idx);
+                    inspect_dict(elem);
+                }
+            } else if tid == CFDictionaryGetTypeID() {
+                inspect_dict(result.as_ptr());
+            } else {
+                complete = false;
+            }
+        }
+        Ok((map, complete))
+    }
+
+    /// 无弹窗查询单条旧条目的 `kSecAttrModificationDate`（若存在多条取最大 `mdat` 保守防漏检）。
+    pub(super) fn sec_item_mdat_for(
+        service: &str,
+        account: &str,
+    ) -> Result<Option<i64>, CredentialError> {
+        let (Some(cf_service), Some(cf_account)) = (cf_string(service), cf_string(account)) else {
+            return Err(map_os_status_error(ERR_SEC_PARAM));
+        };
+        // SAFETY: immutable Security/CF constant refs.
+        let query = unsafe {
+            cf_dictionary(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, cf_service.as_ptr()),
+                (kSecAttrAccount, cf_account.as_ptr()),
+                (kSecMatchLimit, kSecMatchLimitAll),
+                (kSecReturnAttributes, kCFBooleanTrue),
+            ])
+        }
+        .ok_or_else(|| map_os_status_error(ERR_SEC_PARAM))?;
+
+        let mut raw_result: *const c_void = ptr::null();
+        // SAFETY: valid CFDictionaryRef query; `raw_result` receives an owned CFTypeRef.
+        let status = unsafe { SecItemCopyMatching(query.as_ptr(), &mut raw_result) };
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERR_SEC_SUCCESS {
+            return Err(map_os_status_error(status));
+        }
+        let Some(result) = CfOwned::new(raw_result) else {
+            return Ok(None);
+        };
+
+        let mut max_mdat: Option<i64> = None;
+        let mut inspect_dict = |dict_ptr: *const c_void| {
+            // SAFETY: verify CFDictionary type before inspecting keys.
+            unsafe {
+                if dict_ptr.is_null() || CFGetTypeID(dict_ptr) != CFDictionaryGetTypeID() {
+                    return;
+                }
+                let mdat_ptr = CFDictionaryGetValue(dict_ptr, kSecAttrModificationDate);
+                let ts = cf_date_to_unix_secs(mdat_ptr).unwrap_or(0);
+                max_mdat = Some(max_mdat.map_or(ts, |prev| prev.max(ts)));
+            }
+        };
+
+        // SAFETY: `result` is an owned CFTypeRef returned by SecItemCopyMatching.
+        unsafe {
+            let tid = CFGetTypeID(result.as_ptr());
+            if tid == CFArrayGetTypeID() {
+                let count = CFArrayGetCount(result.as_ptr());
+                for idx in 0..count {
+                    inspect_dict(CFArrayGetValueAtIndex(result.as_ptr(), idx));
+                }
+            } else if tid == CFDictionaryGetTypeID() {
+                inspect_dict(result.as_ptr());
+            }
+        }
+        Ok(max_mdat)
+    }
 }
 
 // —— macOS Keychain provider ——
@@ -1055,6 +1503,61 @@ impl MacosKeychainStore {
             }
         }
         label
+    }
+
+    /// 读取旧条目秘密及其修改时间 `kSecAttrModificationDate`（Unix 秒）。
+    pub fn load_with_mdat(
+        &self,
+        key: &CredentialKey,
+    ) -> Result<(SecretBuffer, i64), CredentialError> {
+        macos_sec_ffi::sec_item_load_with_mdat(CREDENTIAL_SERVICE, &key.attr_account())
+    }
+
+    /// 无弹窗属性枚举，返回 `(account_attr -> mdat_unix_secs, complete)`。
+    pub fn list_attrs_with_mdat(&self) -> Result<(HashMap<String, i64>, bool), CredentialError> {
+        macos_sec_ffi::sec_item_list_attrs_with_mdat(CREDENTIAL_SERVICE)
+    }
+
+    /// 无弹窗查询单条旧条目的修改时间 `kSecAttrModificationDate`（Unix 秒）。
+    pub fn mdat_for(&self, key: &CredentialKey) -> Result<Option<i64>, CredentialError> {
+        macos_sec_ffi::sec_item_mdat_for(CREDENTIAL_SERVICE, &key.attr_account())
+    }
+
+    /// 仅对已显式删除或不再被任何账户引用的旧条目执行 E4 1 字节 `[0u8]` 覆写抹密（update-only）。
+    /// 严禁对任何仍被 `accounts.toml` 引用的键调用。
+    pub fn scrub_unreferenced_legacy(&self, key: &CredentialKey) -> Result<(), CredentialError> {
+        let account = key.attr_account();
+        match macos_sec_ffi::sec_item_update_value(CREDENTIAL_SERVICE, &account, &[0u8]) {
+            ERR_SEC_SUCCESS | ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+            code => Err(map_os_status_error(code)),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl LegacyKeychainBackend for MacosKeychainStore {
+    fn load_with_mdat(&self, key: &CredentialKey) -> Result<(SecretBuffer, i64), CredentialError> {
+        MacosKeychainStore::load_with_mdat(self, key)
+    }
+
+    fn list_attrs_with_mdat(&self) -> Result<(HashMap<String, i64>, bool), CredentialError> {
+        MacosKeychainStore::list_attrs_with_mdat(self)
+    }
+
+    fn mdat_for(&self, key: &CredentialKey) -> Result<Option<i64>, CredentialError> {
+        MacosKeychainStore::mdat_for(self, key)
+    }
+
+    fn contains_legacy(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
+        <Self as CredentialStore>::contains(self, key)
+    }
+
+    fn delete_legacy(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
+        <Self as CredentialStore>::delete(self, key)
+    }
+
+    fn scrub_unreferenced_legacy(&self, key: &CredentialKey) -> Result<(), CredentialError> {
+        MacosKeychainStore::scrub_unreferenced_legacy(self, key)
     }
 }
 
@@ -1114,46 +1617,9 @@ impl CredentialStore for MacosKeychainStore {
     }
 
     fn list_attrs_with_completeness(&self) -> Result<CredentialAttrListing, CredentialError> {
-        use security_framework::item::{ItemClass, ItemSearchOptions, Limit, SearchResult};
-
-        let mut options = ItemSearchOptions::new();
-        options
-            .class(ItemClass::generic_password())
-            .service(CREDENTIAL_SERVICE)
-            .limit(Limit::All)
-            .load_attributes(true)
-            .load_data(false)
-            .load_refs(false);
-        let results = match options.search() {
-            Ok(results) => results,
-            Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => {
-                return Ok(CredentialAttrListing {
-                    attrs: Vec::new(),
-                    complete: true,
-                });
-            }
-            Err(error) => return Err(map_security_framework_error(error)),
-        };
-        let mut attrs = Vec::with_capacity(results.len());
-        let mut complete = true;
-        for result in results {
-            match result {
-                SearchResult::Dict(dict) => {
-                    if let Some(fields) = SearchResult::Dict(dict).simplify_dict() {
-                        if let Some(attr) = fields.get("acct").filter(|s| !s.is_empty()) {
-                            attrs.push(attr.clone());
-                        } else {
-                            complete = false;
-                        }
-                    } else {
-                        complete = false;
-                    }
-                }
-                _ => {
-                    complete = false;
-                }
-            }
-        }
+        let (map, complete) = self.list_attrs_with_mdat()?;
+        let mut attrs: Vec<String> = map.into_keys().collect();
+        attrs.sort();
         Ok(CredentialAttrListing { attrs, complete })
     }
 
@@ -1247,6 +1713,18 @@ pub fn platform_store_for(catalog_path: &std::path::Path) -> std::sync::Arc<dyn 
             .clone();
         return store;
     }
+    #[cfg(target_os = "macos")]
+    {
+        if catalog_path.is_absolute() {
+            if let Some(vault_path) = maild_paths::credentials_vault_path_for(catalog_path) {
+                return std::sync::Arc::new(crate::credential_migrating::MigratingStore::new(
+                    vault_path,
+                    crate::credential_kek::MacosKekProvider::new(),
+                    MacosKeychainStore,
+                ));
+            }
+        }
+    }
     platform_store()
 }
 
@@ -1329,6 +1807,8 @@ mod tests {
         assert!(map_os_status_error(-128).requires_user_action());
         assert_eq!(map_os_status_code(-25293), CredentialErrorKind::AuthDenied);
         assert!(map_os_status_error(-25293).requires_user_action());
+        assert_eq!(map_os_status_code(-25244), CredentialErrorKind::AclBlocked);
+        assert!(!map_os_status_error(-25244).requires_user_action());
         assert_eq!(map_os_status_code(-25308), CredentialErrorKind::Unavailable);
         assert!(!map_os_status_error(-25308).requires_user_action());
         assert_eq!(map_os_status_code(-25291), CredentialErrorKind::Unavailable);

@@ -634,6 +634,8 @@ struct ReceiveInner {
     bodystructure_skip_uids: Mutex<std::collections::HashSet<(String, u32)>>,
     /// 当收信循环因钥匙串取消/拒绝挂起后收到用户显式手动同步时触发的回调（例如清除 OAuth 凭据挂起位）。
     on_manual_retry: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 当前是否正挂起于 `wait_for_manual_retry_or_shutdown`（用于 KEK 解锁后唤醒同进程其他被挂起账户）。
+    credential_halted: AtomicBool,
 }
 
 struct ManualSync {
@@ -782,6 +784,7 @@ impl Receive {
                 fetch_rx: tokio::sync::Mutex::new(fetch_rx),
                 bodystructure_skip_uids: Mutex::new(std::collections::HashSet::new()),
                 on_manual_retry: Mutex::new(None),
+                credential_halted: AtomicBool::new(false),
                 state: Mutex::new(AccountStateInfo::plain(account, AccountStateKind::Connecting)),
                 online,
                 shutdown,
@@ -853,6 +856,11 @@ impl Receive {
 
     pub fn is_reauth_required(&self) -> bool {
         self.inner.reauth_required.load(Ordering::SeqCst)
+    }
+
+    /// 当前是否处于因凭据取消/拒绝而暂停自动重试的挂起态。
+    pub(crate) fn is_credential_halted(&self) -> bool {
+        self.inner.credential_halted.load(Ordering::Acquire)
     }
 
     /// 撤权进入挂起态：仅发一次 `Offline(OAuthReauthRequired)` 通知，挂起后台刷新与手工同步，
@@ -1123,6 +1131,68 @@ impl Drop for MacosWorkspaceWakeObserver {
     }
 }
 
+/// macOS 系统休眠与锁屏（屏幕休眠）监听器：触发时调用 `lock_session()` 立即清零内存 32B KEK。
+#[cfg(target_os = "macos")]
+pub(crate) struct MacosSessionLockObserver {
+    observers: Vec<
+        objc2::rc::Retained<
+            objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>,
+        >,
+    >,
+}
+
+// SAFETY: Apple documents `NSNotificationCenter::removeObserver` as thread-safe.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacosSessionLockObserver {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for MacosSessionLockObserver {}
+
+#[cfg(target_os = "macos")]
+impl MacosSessionLockObserver {
+    pub(crate) fn start(on_lock: Arc<dyn Fn() + Send + Sync>) -> Self {
+        use std::ptr::NonNull;
+
+        use block2::RcBlock;
+        use objc2_app_kit::{
+            NSWorkspace, NSWorkspaceScreensDidSleepNotification, NSWorkspaceWillSleepNotification,
+        };
+        use objc2_foundation::NSNotification;
+
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let mut observers = Vec::with_capacity(2);
+        for name in [
+            unsafe { NSWorkspaceWillSleepNotification },
+            unsafe { NSWorkspaceScreensDidSleepNotification },
+        ] {
+            let cb = Arc::clone(&on_lock);
+            let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+                (cb)();
+            });
+            // SAFETY: valid static `NSNotificationName` and `RcBlock` copied by `NSNotificationCenter`
+            // until `removeObserver` in `Drop`.
+            let obs = unsafe {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+            };
+            observers.push(obs);
+        }
+        Self { observers }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosSessionLockObserver {
+    fn drop(&mut self) {
+        let center = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
+        for observer in &self.observers {
+            // SAFETY: opaque Objective-C observer token returned by `addObserverForName_object_queue_usingBlock`.
+            let obj: &objc2::runtime::AnyObject = unsafe {
+                &*std::ptr::from_ref(&**observer).cast::<objc2::runtime::AnyObject>()
+            };
+            unsafe { center.removeObserver(obj) };
+        }
+    }
+}
+
 /// 跨平台系统休眠唤醒与网络接口切换广播服务：所有账户共享 1 份 OS 监听与防抖器。
 pub struct NetworkWakeService {
     tx: Arc<watch::Sender<(u64, NetworkPowerEvent)>>,
@@ -1350,7 +1420,19 @@ impl Receive {
 
     /// 在钥匙串被用户取消（`-128`）或拒绝（`-25293`）后挂起自动重连：
     /// 不设 5–300s 定时器、不监听网络/休眠唤醒与代理变化，仅等待用户显式手动同步或关断。
-    async fn wait_for_manual_retry_or_shutdown(&self) -> CredentialHaltWake {
+    async fn wait_for_manual_retry_or_shutdown(
+        &self,
+        sync_before_fetch: u64,
+    ) -> CredentialHaltWake {
+        struct HaltFlagGuard<'a>(&'a AtomicBool);
+        impl Drop for HaltFlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.inner.credential_halted.store(true, Ordering::Release);
+        let _guard = HaltFlagGuard(&self.inner.credential_halted);
+
         let mut shutdown_rx = self.shutdown_rx();
         let mut reauth_rx = self.reauth_rx();
         let mut sync_rx = self.sync_rx();
@@ -1360,7 +1442,7 @@ impl Receive {
         if self.is_reauth_required() {
             return CredentialHaltWake::ReauthRequired;
         }
-        if self.has_queued_manual_sync() {
+        if self.has_queued_manual_sync() || *sync_rx.borrow() != sync_before_fetch {
             return CredentialHaltWake::ManualRetry;
         }
         let woke = tokio::select! {
@@ -1471,13 +1553,14 @@ async fn run_loop(
         receive.set_state(&ctx, state);
         first = false;
 
-        // 在每次尝试建立连接前消费当前代理与网络/唤醒代号，确保连接期间变更能立即唤醒恢复。
+        // 在每次尝试建立连接前消费当前代理、网络与手动同步代号，确保并发唤醒绝不丢失。
         if let Some(rx) = proxy_rx.as_mut() {
             rx.borrow_and_update();
         }
         if let Some(rx) = network_rx.as_mut() {
             rx.borrow_and_update();
         }
+        let sync_before_fetch = *receive.inner.sync_wake.borrow();
 
         // 钥匙串读取是同步阻塞的系统调用：`SecItemCopyMatching` 要等 securityd，
         // 钥匙串锁定或 Agent 签名变更时还会弹授权窗。守护进程跑在 tokio
@@ -1510,7 +1593,10 @@ async fn run_loop(
                         receive.set_offline(&ctx, &error);
                         receive.set_online(false);
                         if error.halts_auto_retry() {
-                            match receive.wait_for_manual_retry_or_shutdown().await {
+                            match receive
+                                .wait_for_manual_retry_or_shutdown(sync_before_fetch)
+                                .await
+                            {
                                 CredentialHaltWake::Shutdown => return,
                                 CredentialHaltWake::ReauthRequired => {
                                     receive.wait_for_shutdown_only().await;
@@ -1560,7 +1646,10 @@ async fn run_loop(
                         receive.set_online(false);
                         eprintln!("[maild/receive] 账户 {}: {error}", cfg.account);
                         if error.halts_auto_retry() {
-                            match receive.wait_for_manual_retry_or_shutdown().await {
+                            match receive
+                                .wait_for_manual_retry_or_shutdown(sync_before_fetch)
+                                .await
+                            {
                                 CredentialHaltWake::Shutdown => return,
                                 CredentialHaltWake::ReauthRequired => {
                                     receive.wait_for_shutdown_only().await;
@@ -1625,7 +1714,10 @@ async fn run_loop(
                         // 钥匙串用户取消（-128）或拒绝访问（-25293）：立即停止自动 5–300s 重试，
                         // 且绝不因网络切换/休眠唤醒/代理变更恢复，直到用户显式手动重试或重连。
                         if error.halts_auto_retry() {
-                            match receive.wait_for_manual_retry_or_shutdown().await {
+                            match receive
+                                .wait_for_manual_retry_or_shutdown(sync_before_fetch)
+                                .await
+                            {
                                 CredentialHaltWake::Shutdown => return,
                                 CredentialHaltWake::ReauthRequired => {
                                     receive.wait_for_shutdown_only().await;
@@ -1704,7 +1796,10 @@ async fn run_loop(
                 receive.set_online(false);
                 eprintln!("[maild/receive] 账户 {}: {e}", cfg.account);
                 if e.halts_auto_retry() {
-                    match receive.wait_for_manual_retry_or_shutdown().await {
+                    match receive
+                        .wait_for_manual_retry_or_shutdown(sync_before_fetch)
+                        .await
+                    {
                         CredentialHaltWake::Shutdown => return,
                         CredentialHaltWake::ReauthRequired => {
                             receive.wait_for_shutdown_only().await;

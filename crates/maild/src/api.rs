@@ -1537,8 +1537,14 @@ async fn sync_messages(ctx: &Context, params: &Value) -> HandlerResult {
             let done = receive.manual_sync_done(id).map_err(internal)?;
             return Ok(json!({ "done": done }));
         }
+        if let Some(manager) = ctx.get::<crate::accounts::AccountManager>() {
+            manager.user_retry();
+        }
         let id = receive.start_manual_sync(folder).map_err(internal)?;
         return Ok(json!({ "sync_id": id }));
+    }
+    if let Some(manager) = ctx.get::<crate::accounts::AccountManager>() {
+        manager.user_retry();
     }
     let entries = ctx
         .get::<Accounts>()

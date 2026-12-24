@@ -27,8 +27,8 @@ use crate::account_catalog::{
 };
 use crate::api::{ApiConfig, ApiPlugin};
 use crate::credential::{
-    CredentialError, CredentialErrorKind, CredentialOpPriority, CredentialStore, CredentialWorker,
-    SecretBuffer,
+    CredentialError, CredentialErrorKind, CredentialOpPriority, CredentialPresence,
+    CredentialStore, CredentialWorker, SecretBuffer,
 };
 use crate::daemon::{GuiSessionGate, GuiSessionReady};
 use crate::external::{ExternalConfig, ExternalPlugin};
@@ -673,24 +673,6 @@ struct ManagerState {
     legacy: Vec<(String, ReceiveConfig, RealmId, Receive)>,
 }
 
-/// 内存凭据存在性缓存位（仅记录存在与否，绝不缓存秘密字节）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CredentialPresence {
-    Saved,
-    Missing,
-    Unknown,
-}
-
-impl CredentialPresence {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Saved => "saved",
-            Self::Missing => "missing",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct PresenceEntry {
     state: Option<CredentialPresence>,
@@ -840,6 +822,12 @@ pub struct AccountManager {
     cred_worker: Arc<CredentialWorker>,
     /// 凭据存在性位缓存（带 epoch/rev 护栏，仅存 Saved/Missing/Unknown，绝不缓存秘密）。
     credential_presence: Arc<Mutex<PresenceCache>>,
+    /// 因进程级粘性 KEK 拒绝/取消（而非单账号旧条目取消）而挂起的账户集合：
+    /// 一旦 KEK 解锁成功，逐一解除挂起并唤醒重连，避免其余账户滞留离线。
+    kek_halted_accounts: Arc<Mutex<HashSet<String>>>,
+    /// macOS 系统休眠/锁屏监听器（仅 GUI Agent 会话启用，触发时调用 `store.lock_session()` 清零 KEK）。
+    #[cfg(target_os = "macos")]
+    sleep_lock_observer: Mutex<Option<crate::receive::MacosSessionLockObserver>>,
     oauth: Arc<OAuthTokenService>,
     oauth_flows: Arc<OAuthFlowManager>,
     catalog_path: PathBuf,
@@ -1108,6 +1096,9 @@ impl AccountManager {
             store,
             cred_worker,
             credential_presence: Arc::new(Mutex::new(PresenceCache::new())),
+            kek_halted_accounts: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(target_os = "macos")]
+            sleep_lock_observer: Mutex::new(None),
             oauth,
             oauth_flows,
             catalog_path: options.catalog_path,
@@ -1165,6 +1156,29 @@ impl AccountManager {
                 receive.halt_for_reauth(&scoped, &error);
             }
         }));
+
+        // 当保险库在任意秘密操作中成功解锁或写入后，立即将内存存在性缓存从 "unknown" 刷新为
+        // "saved"，并唤醒同进程中此前因粘性 KEK 拒绝/取消而挂起的其他账户（零轮询循环）。
+        let weak_for_unlock = Arc::downgrade(&manager);
+        manager
+            .cred_worker
+            .set_on_after_secret_op(Arc::new(move || {
+                if let Some(mgr) = weak_for_unlock.upgrade() {
+                    mgr.sync_after_vault_unlock();
+                }
+            }));
+
+        #[cfg(target_os = "macos")]
+        if ctx.get::<GuiSessionGate>().is_some() {
+            let weak_for_sleep = Arc::downgrade(&manager);
+            let observer = crate::receive::MacosSessionLockObserver::start(Arc::new(move || {
+                if let Some(mgr) = weak_for_sleep.upgrade() {
+                    mgr.store.lock_session();
+                    mgr.reset_credential_presence_cache();
+                }
+            }));
+            *manager.sleep_lock_observer.lock().unwrap() = Some(observer);
+        }
 
         if let Some(handle) = runtime_handle {
             // Codex B1 关键屏障：在 `AccountManager` 暴露给任何 RPC 调用方之前同步拿下
@@ -1306,11 +1320,28 @@ impl AccountManager {
             }
         }
 
-        // 破坏性孤儿清理安全护栏：`accounts.toml` 缺失、空目录或枚举不完整时严禁删除任何条目！
+        // 破坏性孤儿清理安全护栏：`accounts.toml` 缺失、空目录或枚举不完整（含保险库未解锁）时严禁删除任何条目！
         if self.catalog_origin != CatalogLoadOrigin::Existing
             || catalog_is_empty
             || !listing.complete
         {
+            return;
+        }
+
+        // 支持延迟裁剪的保险库/迁移后端：绝不把混合枚举送进旧钥匙串逐条删旧循环，
+        // 仅将规范未引用孤儿键入队待下次已认证打开/写入时裁剪（且 `save()` 会移出复用键）。
+        if self.store.defers_orphan_prune() {
+            let orphans: Vec<String> = listing
+                .attrs
+                .into_iter()
+                .filter(|attr| !referenced.contains(attr))
+                .filter(|attr| {
+                    CredentialKey::parse(attr).is_some_and(|key| key.attr_account() == *attr)
+                })
+                .collect();
+            if !orphans.is_empty() {
+                self.store.queue_orphan_prune(orphans);
+            }
             return;
         }
 
@@ -1427,20 +1458,108 @@ impl AccountManager {
         cache.lock().unwrap().invalidate(key.attr_account());
     }
 
+    /// 显式用户手动重试/同步入口：清除底层凭据库进程级 KEK 粘性拒绝/取消态。
+    pub fn user_retry(&self) {
+        self.store.user_retry();
+    }
+
+    fn all_referenced_attrs(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .catalog
+            .profiles
+            .iter()
+            .flat_map(|profile| {
+                let (incoming, outgoing) = Self::profile_credential_keys(profile);
+                incoming.into_iter().chain(outgoing).map(|k| k.attr_account())
+            })
+            .collect()
+    }
+
+    /// 保险库已认证解锁后的轻量内存同步（绝不触碰磁盘或 Keychain）：
+    /// 1) 将所有在已认证保险库中的引用键立即更新为 `Saved`（让 `"unknown"` 平滑转为 `"saved"`）；
+    /// 2) 唤醒此前因进程级粘性 KEK 失败而挂起的其他兄弟账户。
+    fn sync_after_vault_unlock(&self) {
+        let Some(vault_keys) = self.store.authenticated_vault_keys() else {
+            return;
+        };
+        let referenced = self.all_referenced_attrs();
+        {
+            let mut cache = self.credential_presence.lock().unwrap();
+            for attr in referenced {
+                if vault_keys.contains(&attr) {
+                    if cache.get(&attr) != Some(CredentialPresence::Saved) {
+                        cache.record_authoritative(attr, CredentialPresence::Saved);
+                    }
+                } else if cache.get(&attr) == Some(CredentialPresence::Unknown) {
+                    // 保险库现已解锁但该键不在库中（可能仍在旧钥匙串或已丢失）：失效未知位以便单次无弹窗复核。
+                    cache.invalidate(attr);
+                }
+            }
+        }
+
+        let halted: Vec<String> = {
+            let mut guard = self.kek_halted_accounts.lock().unwrap();
+            if guard.is_empty() {
+                return;
+            }
+            guard.drain().collect()
+        };
+        let snapshot = self.accounts.snapshot();
+        for account_id in halted {
+            self.oauth.clear_credential_halt(&account_id);
+            if let Some((_, _, receive)) = snapshot.iter().find(|(name, _, _)| name == &account_id)
+            {
+                if receive.is_credential_halted()
+                    || receive.state().detail_code == Some(AccountDetailCode::CredentialLocked)
+                {
+                    receive.trigger_sync();
+                }
+            }
+        }
+    }
+
     fn presence_from_load_result(res: &Result<SecretBuffer, CredentialError>) -> CredentialPresence {
         match res {
             Ok(_) => CredentialPresence::Saved,
-            Err(err) if err.kind() == CredentialErrorKind::NotFound => CredentialPresence::Missing,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    CredentialErrorKind::NotFound | CredentialErrorKind::KekMissing
+                ) =>
+            {
+                CredentialPresence::Missing
+            }
             Err(_) => CredentialPresence::Unknown,
         }
     }
 
-    fn presence_from_contains_result(res: &Result<bool, CredentialError>) -> CredentialPresence {
+    fn presence_from_contains_presence_result(
+        res: &Result<CredentialPresence, CredentialError>,
+    ) -> CredentialPresence {
         match res {
-            Ok(true) => CredentialPresence::Saved,
-            Ok(false) => CredentialPresence::Missing,
+            Ok(presence) => *presence,
             Err(_) => CredentialPresence::Unknown,
         }
+    }
+
+    /// 写凭据前确保受管配置目录已就绪时持有跨进程 `CatalogLock`（空目录首写兜底）。
+    fn ensure_catalog_lock_for_write(&self) -> Result<(), ManagerError> {
+        let mut guard = self.catalog_lock.lock().unwrap();
+        if guard.is_some() {
+            return Ok(());
+        }
+        if self
+            .catalog_path
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.exists())
+        {
+            let lock = CatalogLock::try_acquire(&self.catalog_path).map_err(|err| {
+                ManagerError::Unavailable(format!("无法取得账户目录排他锁: {err}"))
+            })?;
+            *guard = Some(lock);
+        }
+        Ok(())
     }
 
     /// 经专用单线程串行凭据工作器执行 `save` 并维护存在性位缓存。
@@ -1449,6 +1568,9 @@ impl AccountManager {
         key: CredentialKey,
         secret: Vec<u8>,
     ) -> Result<(), ManagerError> {
+        // 显式保存凭据是用户主动操作：解除此前进程级 KEK 粘性失败态。
+        self.store.user_retry();
+        self.ensure_catalog_lock_for_write()?;
         let presence = self.credential_presence.clone();
         let secret = Zeroizing::new(secret);
         let result = self
@@ -1516,12 +1638,16 @@ impl AccountManager {
         let key = CredentialKey::new(profile.id.clone(), CredentialRole::Incoming, revision);
         let account_id = profile.id.clone();
         let cred_worker = Arc::clone(&self.cred_worker);
+        let store = Arc::clone(&self.store);
         let presence = self.credential_presence.clone();
+        let kek_halted = Arc::clone(&self.kek_halted_accounts);
         let sweep_done = self.sweep_done.clone();
         let startup_gate = Arc::clone(&self.startup_gate);
         Ok(Arc::new(move || {
             let cred_worker = Arc::clone(&cred_worker);
+            let store = Arc::clone(&store);
             let presence = presence.clone();
+            let kek_halted = Arc::clone(&kek_halted);
             let key = key.clone();
             let account_id = account_id.clone();
             let mut sweep_done = sweep_done.clone();
@@ -1538,6 +1664,9 @@ impl AccountManager {
                 // 凭据库的报错是我们自己的文字，不作为 `server_detail` 透出（ADR-0048 L6）。
                 res.map_err(|error| {
                     if error.requires_user_action() {
+                        if store.has_sticky_failure() {
+                            kek_halted.lock().unwrap().insert(account_id.clone());
+                        }
                         ReceiveError::new(
                             AccountDetailCode::CredentialLocked,
                             format!("凭据读取失败: {error}"),
@@ -1575,19 +1704,46 @@ impl AccountManager {
         )
         .map_err(ManagerError::Invalid)?;
         let account_id = profile.id.clone();
+        let oauth_key = CredentialKey::new(
+            profile.id.clone(),
+            CredentialRole::OAuthRefresh,
+            oauth_ref.credential_generation,
+        );
         let oauth = self.oauth.clone();
+        let store = Arc::clone(&self.store);
+        let presence = self.credential_presence.clone();
+        let kek_halted = Arc::clone(&self.kek_halted_accounts);
         let sweep_done = self.sweep_done.clone();
         Ok(Arc::new(move || {
             let account_id = account_id.clone();
+            let oauth_key = oauth_key.clone();
             let oauth_ref = oauth_ref.clone();
             let oauth = oauth.clone();
+            let store = Arc::clone(&store);
+            let presence = presence.clone();
+            let kek_halted = Arc::clone(&kek_halted);
             let mut sweep_done = sweep_done.clone();
             Box::pin(async move {
                 wait_sweep_done(&mut sweep_done).await;
-                oauth
+                let res = oauth
                     .get_access_token(&account_id, &oauth_ref, OAuthMailScope::Imap)
-                    .await
-                    .map(|token| SecretBuffer::new(token.as_bytes().to_vec()))
+                    .await;
+                match &res {
+                    Ok(_) => AccountManager::record_credential_presence(
+                        &presence,
+                        &oauth_key,
+                        CredentialPresence::Saved,
+                    ),
+                    Err(error) if error.kind == crate::oauth::OAuthErrorKind::CredentialMissing => {
+                        AccountManager::record_credential_presence(
+                            &presence,
+                            &oauth_key,
+                            CredentialPresence::Missing,
+                        );
+                    }
+                    Err(_) => {}
+                }
+                res.map(|token| SecretBuffer::new(token.as_bytes().to_vec()))
                     .map_err(|error| {
                         let mut recv_err =
                             ReceiveError::new(error.to_detail_code(), error.fixed_message())
@@ -1595,6 +1751,9 @@ impl AccountManager {
                                     error.retry_after_secs.map(std::time::Duration::from_secs),
                                 );
                         if error.requires_user_action() {
+                            if store.has_sticky_failure() {
+                                kek_halted.lock().unwrap().insert(account_id.clone());
+                            }
                             recv_err = recv_err.with_halt_until_manual_retry();
                         }
                         recv_err
@@ -1636,14 +1795,19 @@ impl AccountManager {
                     (receive, task)
                 } else {
                     let fetcher = self.incoming_fetcher(profile)?;
-                    spawn_managed_receive_async(
+                    let (receive, task) = spawn_managed_receive_async(
                         &self.ctx,
                         realm,
                         Self::build_receive_config(profile),
                         fetcher,
                         scheduler,
                     )
-                    .map_err(ManagerError::Internal)?
+                    .map_err(ManagerError::Internal)?;
+                    let store = Arc::clone(&self.store);
+                    receive.set_on_manual_retry(Arc::new(move || {
+                        store.user_retry();
+                    }));
+                    (receive, task)
                 }
             }
             IncomingSettings::Plugin { provider, poll_secs } => {
@@ -1752,11 +1916,18 @@ impl AccountManager {
             .wait_for_inflight_refreshes(OAUTH_REFRESH_SHUTDOWN_TIMEOUT)
             .await;
         // 阶段 2：彻底关闭专用凭据工作器并丢弃所有残余未开始任务，绝不无限挂起退出。
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.sleep_lock_observer.lock().unwrap().take();
+        }
         self.cred_worker.shutdown();
         let sweep_task = self.sweep_task.lock().unwrap().take();
         if let Some(sweep_task) = sweep_task {
             let _ = tokio::time::timeout(RUNTIME_STOP_TIMEOUT, sweep_task).await;
         }
+        // 停机收尾立即清零内存 32B KEK 并清空存在性缓存。
+        self.store.lock_session();
+        self.reset_credential_presence_cache();
         // 收尾释放常驻目录排他锁，确保同进程重启测试可立即重新接管。
         let _ = self.catalog_lock.lock().unwrap().take();
     }
@@ -2010,7 +2181,8 @@ impl AccountManager {
                     );
                     continue;
                 }
-                let state = Self::presence_from_contains_result(&store.contains(&key));
+                let state =
+                    Self::presence_from_contains_presence_result(&store.contains_presence(&key));
                 presence.lock().unwrap().complete_background_refresh(
                     &attr,
                     captured_epoch,
@@ -2032,35 +2204,42 @@ impl AccountManager {
         let mut missing_keys: Vec<CredentialKey> = Vec::new();
         let mut seen_attrs: HashSet<String> = HashSet::new();
         let mut views = Vec::with_capacity(managed.len() + legacy.len());
+        // 纯内存快路径：若保险库已在当前会话解锁，直接对命中的键补齐 Saved（零 I/O、零 Keychain、零轮询）。
+        let unlocked_vault_keys = self.store.authenticated_vault_keys();
         {
-            let cache = self.credential_presence.lock().unwrap();
+            let mut cache = self.credential_presence.lock().unwrap();
+            let mut resolve_key = |key: &CredentialKey| -> String {
+                let attr = key.attr_account();
+                if let Some(state) = cache.get(&attr) {
+                    if state == CredentialPresence::Unknown
+                        && unlocked_vault_keys
+                            .as_ref()
+                            .is_some_and(|keys| keys.contains(&attr))
+                    {
+                        cache.record_authoritative(attr, CredentialPresence::Saved);
+                        return CredentialPresence::Saved.as_str().to_string();
+                    }
+                    return state.as_str().to_string();
+                }
+                if unlocked_vault_keys
+                    .as_ref()
+                    .is_some_and(|keys| keys.contains(&attr))
+                {
+                    cache.record_authoritative(attr, CredentialPresence::Saved);
+                    return CredentialPresence::Saved.as_str().to_string();
+                }
+                if seen_attrs.insert(attr) {
+                    missing_keys.push(key.clone());
+                }
+                CredentialPresence::Unknown.as_str().to_string()
+            };
             for (profile, runtime) in &managed {
                 let (incoming_key, outgoing_key) = Self::profile_credential_keys(profile);
                 let incoming_state = match incoming_key.as_ref() {
                     None => "missing".to_string(),
-                    Some(key) => match cache.get(&key.attr_account()) {
-                        Some(state) => state.as_str().to_string(),
-                        None => {
-                            let attr = key.attr_account();
-                            if seen_attrs.insert(attr) {
-                                missing_keys.push(key.clone());
-                            }
-                            CredentialPresence::Unknown.as_str().to_string()
-                        }
-                    },
+                    Some(key) => resolve_key(key),
                 };
-                let outgoing_state = outgoing_key.as_ref().map(|key| {
-                    match cache.get(&key.attr_account()) {
-                        Some(state) => state.as_str().to_string(),
-                        None => {
-                            let attr = key.attr_account();
-                            if seen_attrs.insert(attr) {
-                                missing_keys.push(key.clone());
-                            }
-                            CredentialPresence::Unknown.as_str().to_string()
-                        }
-                    }
-                });
+                let outgoing_state = outgoing_key.as_ref().map(&mut resolve_key);
                 views.push(self.build_managed_view(
                     profile,
                     runtime.clone(),
@@ -2118,8 +2297,9 @@ impl AccountManager {
                     missing_keys
                         .into_iter()
                         .map(|key| {
-                            let state =
-                                Self::presence_from_contains_result(&store.contains(&key));
+                            let state = Self::presence_from_contains_presence_result(
+                                &store.contains_presence(&key),
+                            );
                             (key, state)
                         })
                         .collect::<Vec<_>>()
@@ -3699,6 +3879,8 @@ impl AccountManager {
                     let revision = next
                         .incoming_credential_revision
                         .ok_or_else(|| ManagerError::Invalid("账户缺少收信凭据引用".into()))?;
+                    // 显式编辑/重探测密码账户是用户主动操作，清除进程级 KEK 粘性失败态。
+                    self.store.user_retry();
                     self.load_credential_blocking(CredentialKey::new(
                         next.id.clone(),
                         CredentialRole::Incoming,
@@ -3736,16 +3918,19 @@ impl AccountManager {
                         credentials.outgoing.clone()
                     }
                     _ => match next.outgoing_credential_revision {
-                        Some(revision) => Some(
-                            self.load_credential_blocking(CredentialKey::new(
-                                next.id.clone(),
-                                CredentialRole::Outgoing,
-                                revision,
-                            ))
-                            .await?
-                            .expose()
-                            .to_vec(),
-                        ),
+                        Some(revision) => {
+                            self.store.user_retry();
+                            Some(
+                                self.load_credential_blocking(CredentialKey::new(
+                                    next.id.clone(),
+                                    CredentialRole::Outgoing,
+                                    revision,
+                                ))
+                                .await?
+                                .expose()
+                                .to_vec(),
+                            )
+                        }
                         None => None,
                     },
                 },
@@ -3820,6 +4005,7 @@ impl AccountManager {
             .map_err(|pub_err| pub_err.error)?;
 
         if enabled {
+            self.store.user_retry();
             self.oauth.clear_credential_halt(id);
             if let Err(error) = self.mount_runtime(&next) {
                 let _ = self.restore_catalog_confirmed(&previous_catalog).await;
@@ -4244,6 +4430,8 @@ impl AccountManager {
         let auth = outgoing.auth().unwrap_or(AuthMethod::Password);
         let password = match auth {
             AuthMethod::Password => {
+                // 显式发信是用户主动动作，解除此前的进程级 KEK 粘性失败态。
+                self.store.user_retry();
                 let secret_bytes = self.outgoing_secret(profile, sharing).await?;
                 String::from_utf8(secret_bytes)
                     .map_err(|_| ManagerError::Invalid("发信密码不是有效的 UTF-8 文本".into()))?
@@ -5118,6 +5306,9 @@ mod tests {
             store,
             cred_worker,
             credential_presence: Arc::new(Mutex::new(PresenceCache::new())),
+            kek_halted_accounts: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(target_os = "macos")]
+            sleep_lock_observer: Mutex::new(None),
             oauth,
             oauth_flows,
             catalog_path: PathBuf::new(),
@@ -6392,5 +6583,507 @@ mod tests {
         mgr.shutdown_all().await;
         mgr2.shutdown_all().await;
         imap_task.abort();
+    }
+
+    /// PR 2 回归：
+    /// - 锁定态 `MigratingStore` 启动时 `sweep_orphan_credentials` 触发 0 次 KEK 弹窗、删除 0 条条目；
+    /// - 解锁态 `MigratingStore` 下 `sweep_orphan_credentials` 通过 `queue_orphan_prune` 延迟裁剪保险库孤儿，
+    ///   绝不误触旧钥匙串条目，且 `save()` 复用同键时保留活键；
+    /// - 孤立保险库（0 KEK 副本）在 `profiles_view` 汇报 `"missing"`。
+    #[tokio::test(flavor = "current_thread")]
+    async fn migrating_store_sweep_never_prompts_kek_deletes_zero_while_locked_and_queues_vault_orphans(
+    ) {
+        use crate::credential_kek::MemoryKekProvider;
+        use crate::credential_migrating::test_support::{
+            MemoryLegacyKeychain, SharedMemoryKek, SharedMemoryLegacy,
+        };
+        use crate::credential_migrating::MigratingStore;
+
+        // 1. Locked MigratingStore at startup: 0 KEK prompts, 0 deletes (neither vault nor legacy!).
+        let (_dir, config_dir) = make_secure_config_dir();
+        let catalog_path = config_dir.join("accounts.toml");
+        let vault_path = config_dir.join("credentials.vault");
+        let kek = Arc::new(MemoryKekProvider::new("build-v1"));
+        let legacy = Arc::new(MemoryLegacyKeychain::new());
+
+        let live_id = account_catalog::generate_account_id();
+        let live_key = CredentialKey::new(&live_id, CredentialRole::Incoming, 1);
+        let vault_orphan = CredentialKey::new(
+            account_catalog::generate_account_id(),
+            CredentialRole::Incoming,
+            1,
+        );
+        let legacy_orphan = CredentialKey::new(
+            account_catalog::generate_account_id(),
+            CredentialRole::Outgoing,
+            3,
+        );
+
+        let seed_store = MigratingStore::new(
+            vault_path.clone(),
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        );
+        seed_store.save(&live_key, b"live-secret").unwrap();
+        seed_store.save(&vault_orphan, b"vault-orphan").unwrap();
+        legacy.seed(&legacy_orphan, b"legacy-orphan", 100);
+
+        // Restart on new build (build-v2) with locked vault!
+        kek.set_current_owner("build-v2");
+        kek.reset_counters();
+        legacy.reset_counters();
+
+        let locked_store = Arc::new(MigratingStore::new(
+            vault_path.clone(),
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        ));
+        let mut catalog = AccountCatalog::empty();
+        catalog
+            .profiles
+            .push(make_disabled_imap_profile(&live_id, "locked-live", 1));
+
+        let ctx = Context::new();
+        let mgr = AccountManager::start_with_store_oauth_and_origin(
+            &ctx,
+            ManagedAccountsOptions {
+                catalog_path: catalog_path.clone(),
+            },
+            LoadedCatalog::existing(catalog.clone()),
+            Arc::new(Accounts::empty()),
+            Vec::new(),
+            locked_store.clone(),
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(kek.prompt_count(), 0, "sweep must NEVER prompt KEK");
+        assert_eq!(kek.own_read_count(), 0, "sweep must NEVER unlock KEK");
+        assert_eq!(
+            legacy.delete_count(),
+            0,
+            "sweep must delete 0 items while vault is locked (complete == false)"
+        );
+        assert!(legacy.has_attr(&legacy_orphan.attr_account()));
+        assert_eq!(
+            mgr.profiles_view(false)[0].credentials.incoming,
+            "unknown",
+            "locked vault-only key must report unknown before unlock"
+        );
+        // Unlock vault via load -> PresenceCache transitions "unknown" -> "saved" automatically!
+        assert_eq!(
+            mgr.load_credential_blocking(live_key.clone())
+                .await
+                .unwrap()
+                .expose(),
+            b"live-secret"
+        );
+        assert_eq!(
+            mgr.profiles_view(false)[0].credentials.incoming,
+            "saved",
+            "PresenceCache must transition unknown -> saved upon vault unlock without polling"
+        );
+        // Verify vault_orphan was NOT deleted while locked!
+        assert_eq!(
+            locked_store.load(&vault_orphan).unwrap().expose(),
+            b"vault-orphan"
+        );
+        mgr.shutdown_all().await;
+        assert!(
+            !locked_store.vault().is_unlocked(),
+            "shutdown_all MUST call lock_session() to zeroize in-memory KEK"
+        );
+
+        // 2. Unlocked MigratingStore: sweep queues vault_orphan via queue_orphan_prune without
+        //    calling legacy.delete; next authenticated load prunes vault_orphan while legacy untouched.
+        kek.set_current_owner("build-v2");
+        legacy.reset_counters();
+        assert_eq!(locked_store.load(&live_key).unwrap().expose(), b"live-secret");
+        let ctx2 = Context::new();
+        let mgr2 = AccountManager::start_with_store_oauth_and_origin(
+            &ctx2,
+            ManagedAccountsOptions {
+                catalog_path: catalog_path.clone(),
+            },
+            LoadedCatalog::existing(catalog.clone()),
+            Arc::new(Accounts::empty()),
+            Vec::new(),
+            locked_store.clone(),
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.delete_count(),
+            0,
+            "deferred-prune sweep must NOT pass mixed listing to legacy delete loop"
+        );
+        // Next authenticated load applies deferred prune of vault_orphan.
+        assert_eq!(locked_store.load(&live_key).unwrap().expose(), b"live-secret");
+        assert_eq!(
+            locked_store.load(&vault_orphan).unwrap_err().kind(),
+            CredentialErrorKind::NotFound
+        );
+        assert!(legacy.has_attr(&legacy_orphan.attr_account()));
+        mgr2.shutdown_all().await;
+
+        // 3. Orphaned vault (KekMissing, 0 KEK copies): profiles_view reports "missing"!
+        kek.wipe_all_copies();
+        let orphan_store = Arc::new(MigratingStore::new(
+            vault_path,
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        ));
+        let ctx3 = Context::new();
+        let mgr3 = AccountManager::start_with_store_oauth_and_origin(
+            &ctx3,
+            ManagedAccountsOptions { catalog_path },
+            LoadedCatalog::existing(catalog),
+            Arc::new(Accounts::empty()),
+            Vec::new(),
+            orphan_store,
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mgr3.profiles_view_async(false).await[0].credentials.incoming,
+            "missing",
+            "orphaned vault with 0 KEK copies must report missing"
+        );
+        mgr3.shutdown_all().await;
+    }
+
+    /// PR 2 回归：粘性 KEK 失败（1 次弹窗覆盖多账号）+ Password 与 OAuth 两类账户的 `user_retry`
+    /// 均能解除粘性态、解锁 KEK 后自动唤醒其余被挂起的 `CredentialLocked` 账户、同步更新
+    /// `PresenceCache`（含禁用账户 `"unknown" -> "saved"`），并在关停时清零 KEK。
+    #[tokio::test(flavor = "current_thread")]
+    async fn sticky_kek_failure_resumes_all_halted_password_and_oauth_accounts_on_user_retry() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+        use crate::credential_kek::{KekFault, MemoryKekProvider};
+        use crate::credential_migrating::test_support::{
+            MemoryLegacyKeychain, SharedMemoryKek, SharedMemoryLegacy,
+        };
+        use crate::credential_migrating::MigratingStore;
+        use crate::oauth::{
+            ApprovedEndpoint, ClientIdFormat, OAuth2ProviderSpec, OAuthHttpsEndpoint,
+        };
+
+        std::env::set_var("MAILD_TEST_ACCEPT_INVALID_CERTS", "1");
+
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+
+        // Minimal loopback OAuth token server.
+        let oauth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oauth_port = oauth_listener.local_addr().unwrap().port();
+        let oauth_acceptor = acceptor.clone();
+        let oauth_srv = tokio::spawn(async move {
+            while let Ok((tcp, _)) = oauth_listener.accept().await {
+                let acceptor = oauth_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                    let body = r#"{"access_token":"at-ok","refresh_token":"rt-v1","expires_in":3600,"token_type":"Bearer","scope":"imap"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.flush().await;
+                });
+            }
+        });
+
+        // Minimal loopback TLS IMAP server accepting both LOGIN and AUTHENTICATE XOAUTH2.
+        let imap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_logins = Arc::new(AtomicUsize::new(0));
+        let imap_logins_srv = Arc::clone(&imap_logins);
+        let imap_srv = tokio::spawn(async move {
+            while let Ok((tcp, _)) = imap_listener.accept().await {
+                let acceptor = acceptor.clone();
+                let logins = Arc::clone(&imap_logins_srv);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let (r, mut w) = tokio::io::split(tls);
+                    let mut lines = BufReader::new(r).lines();
+                    let _ = w
+                        .write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE AUTH=XOAUTH2] mock\r\n")
+                        .await;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let tag = line.split_whitespace().next().unwrap_or("A0");
+                        let upper = line.to_ascii_uppercase();
+                        if upper.contains("LOGIN") || upper.contains("AUTHENTICATE") {
+                            logins.fetch_add(1, Ordering::SeqCst);
+                            let _ = w.write_all(format!("{tag} OK AUTH\r\n").as_bytes()).await;
+                        } else if upper.contains("SELECT") {
+                            let _ = w.write_all(b"* 0 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK [READ-WRITE] SELECT\r\n").as_bytes()).await;
+                        } else if upper.contains("IDLE") {
+                            let _ = w.write_all(b"+ idling\r\n").await;
+                        } else if upper == "DONE" {
+                            let _ = w.write_all(b"A0 OK IDLE done\r\n").await;
+                        } else if upper.contains("LOGOUT") {
+                            let _ = w.write_all(b"* BYE\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes()).await;
+                            break;
+                        } else {
+                            let _ = w.write_all(format!("{tag} OK ok\r\n").as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut spec = OAuth2ProviderSpec::microsoft();
+        spec.id = "test_sticky_oauth".into();
+        spec.token_endpoint = OAuthHttpsEndpoint::new("127.0.0.1", oauth_port, "/token");
+        spec.default_client_id = Some("client-sticky".into());
+        spec.client_id_env_var = None;
+        spec.client_id_format = ClientIdFormat::NonEmptyAscii;
+        spec.scopes = vec!["imap".into()];
+        spec.required_imap_scope = "imap".into();
+        spec.required_smtp_scope = "imap".into();
+        spec.approved_imap_endpoints = vec![ApprovedEndpoint::new(
+            "127.0.0.1",
+            imap_port,
+            crate::account_catalog::SecurityMode::Implicit,
+        )];
+        spec.extra_root_ca_der = Some(cert.cert.der().to_vec());
+        let oauth_registry = Arc::new(OAuth2ProviderRegistry::from_specs([spec]));
+
+        for retry_via_oauth in [false, true] {
+            let (_dir, config_dir) = make_secure_config_dir();
+            let catalog_path = config_dir.join("accounts.toml");
+            let vault_path = config_dir.join("credentials.vault");
+            let kek = Arc::new(MemoryKekProvider::new("build-v1"));
+            let legacy = Arc::new(MemoryLegacyKeychain::new());
+
+            let pw1_id = account_catalog::generate_account_id();
+            let pw2_id = account_catalog::generate_account_id();
+            let oauth_id = account_catalog::generate_account_id();
+            let disabled_id = account_catalog::generate_account_id();
+
+            let seed = MigratingStore::new(
+                vault_path.clone(),
+                SharedMemoryKek(Arc::clone(&kek)),
+                SharedMemoryLegacy(Arc::clone(&legacy)),
+            );
+            seed.save(&CredentialKey::new(&pw1_id, CredentialRole::Incoming, 1), b"pw1")
+                .unwrap();
+            seed.save(&CredentialKey::new(&pw2_id, CredentialRole::Incoming, 1), b"pw2")
+                .unwrap();
+            seed.save(
+                &CredentialKey::new(&oauth_id, CredentialRole::OAuthRefresh, 1),
+                b"rt-v1",
+            )
+            .unwrap();
+            seed.save(
+                &CredentialKey::new(&disabled_id, CredentialRole::Incoming, 1),
+                b"pw-disabled",
+            )
+            .unwrap();
+
+            // Upgrade to build-v2 and inject ONE UserCanceled on KEK read!
+            kek.set_current_owner("build-v2");
+            kek.reset_counters();
+            kek.set_one_shot_read_fault(None, KekFault::UserCanceled);
+
+            let store = Arc::new(MigratingStore::new(
+                vault_path,
+                SharedMemoryKek(Arc::clone(&kek)),
+                SharedMemoryLegacy(Arc::clone(&legacy)),
+            ));
+
+            let make_enabled_pw = |id: &str, name: &str| AccountProfile {
+                id: id.to_string(),
+                revision: 1,
+                display_name: name.to_string(),
+                address: format!("{name}@example.test"),
+                enabled: true,
+                archived_at: None,
+                incoming_credential_revision: Some(1),
+                outgoing_credential_revision: None,
+                oauth: None,
+                incoming: IncomingSettings::Imap {
+                    server: "127.0.0.1".into(),
+                    port: imap_port,
+                    security: crate::account_catalog::SecurityMode::Implicit,
+                    username: format!("{name}@example.test"),
+                    mailbox: "INBOX".into(),
+                    idle: true,
+                    poll_secs: 60,
+                    auth: AuthMethod::Password,
+                },
+                outgoing: None,
+            };
+            let oauth_profile = AccountProfile {
+                id: oauth_id.clone(),
+                revision: 1,
+                display_name: "oauth".into(),
+                address: "oauth@example.test".into(),
+                enabled: true,
+                archived_at: None,
+                incoming_credential_revision: None,
+                outgoing_credential_revision: None,
+                oauth: Some(OAuthAccountRef {
+                    provider: "test_sticky_oauth".into(),
+                    client_id: "client-sticky".into(),
+                    issuer: "https://login.microsoftonline.com/test/v2.0".into(),
+                    subject: "sub-sticky".into(),
+                    credential_generation: 1,
+                }),
+                incoming: IncomingSettings::Imap {
+                    server: "127.0.0.1".into(),
+                    port: imap_port,
+                    security: crate::account_catalog::SecurityMode::Implicit,
+                    username: "oauth@example.test".into(),
+                    mailbox: "INBOX".into(),
+                    idle: true,
+                    poll_secs: 60,
+                    auth: AuthMethod::OAuth2,
+                },
+                outgoing: None,
+            };
+
+            let mut catalog = AccountCatalog::empty();
+            catalog.profiles.push(make_enabled_pw(&pw1_id, "pw1"));
+            catalog.profiles.push(make_enabled_pw(&pw2_id, "pw2"));
+            catalog.profiles.push(oauth_profile);
+            catalog
+                .profiles
+                .push(make_disabled_imap_profile(&disabled_id, "disabled", 1));
+
+            let ctx = Context::new();
+            let accounts = Arc::new(Accounts::empty());
+            let mgr = AccountManager::start_with_store_oauth_and_origin(
+                &ctx,
+                ManagedAccountsOptions { catalog_path },
+                LoadedCatalog::existing(catalog),
+                Arc::clone(&accounts),
+                Vec::new(),
+                store.clone(),
+                Arc::clone(&oauth_registry),
+                false,
+            )
+            .unwrap();
+
+            // Wait until ALL 3 enabled accounts enter Offline(CredentialLocked) halted state!
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let snap = accounts.snapshot();
+                let all_halted = [&pw1_id, &pw2_id, &oauth_id].iter().all(|id| {
+                    snap.iter().any(|(name, _, recv)| {
+                        name == *id
+                            && recv.is_credential_halted()
+                            && recv.state().detail_code
+                                == Some(AccountDetailCode::CredentialLocked)
+                    })
+                });
+                if all_halted {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "all 3 accounts should halt on sticky KEK UserCanceled (retry_via_oauth={retry_via_oauth})"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                kek.prompt_count(),
+                1,
+                "ALL 3 accounts MUST share 1 single KEK prompt on Cancel"
+            );
+            assert!(store.has_sticky_failure());
+
+            // Disabled account is still "unknown" while vault is locked.
+            assert_eq!(
+                mgr.profiles_view(false)
+                    .into_iter()
+                    .find(|v| v.id == disabled_id)
+                    .unwrap()
+                    .credentials
+                    .incoming,
+                "unknown"
+            );
+
+            // Trigger manual retry on EITHER Password account (pw1) OR OAuth account (oauth):
+            // -> clears sticky KEK failure, unlocks KEK on 1 prompt, AND automatically resumes ALL
+            //    other halted accounts (both password and OAuth)!
+            let trigger_id = if retry_via_oauth { &oauth_id } else { &pw1_id };
+            let target_recv = accounts
+                .snapshot()
+                .into_iter()
+                .find(|(name, _, _)| name == trigger_id)
+                .unwrap()
+                .2;
+            target_recv.trigger_sync();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let snap = accounts.snapshot();
+                let all_online = [&pw1_id, &pw2_id, &oauth_id].iter().all(|id| {
+                    snap.iter()
+                        .any(|(name, _, recv)| name == *id && recv.is_online())
+                });
+                if all_online {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "ALL 3 accounts must come online after single user_retry (retry_via_oauth={retry_via_oauth})"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            assert_eq!(
+                kek.prompt_count(),
+                2,
+                "unlock after user_retry must trigger 1 single KEK prompt across all 3 accounts"
+            );
+            assert!(!store.has_sticky_failure());
+            assert!(store.vault().is_unlocked());
+
+            // Disabled account's PresenceCache transitioned "unknown" -> "saved" on vault unlock!
+            let views = mgr.profiles_view(false);
+            for id in [&pw1_id, &pw2_id, &oauth_id, &disabled_id] {
+                assert_eq!(
+                    views.iter().find(|v| &v.id == id).unwrap().credentials.incoming,
+                    "saved",
+                    "account {id} must report saved after vault unlock"
+                );
+            }
+
+            mgr.shutdown_all().await;
+            assert!(
+                !store.vault().is_unlocked(),
+                "shutdown_all MUST zeroize in-memory KEK via lock_session()"
+            );
+        }
+
+        oauth_srv.abort();
+        imap_srv.abort();
     }
 }

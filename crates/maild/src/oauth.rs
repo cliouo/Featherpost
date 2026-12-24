@@ -2041,13 +2041,15 @@ impl OAuthTokenService {
         *self.inner.startup_gate.lock().unwrap() = Some(gate);
     }
 
-    /// 清除因钥匙串用户取消/拒绝造成的自动刷新挂起标记（仅在显式用户触发重试/重连/发信时调用）。
+    /// 清除因钥匙串用户取消/拒绝造成的自动刷新挂起标记，并解除底层凭据库进程级 KEK 粘性失败态
+    /// （仅在显式用户触发重试/重连/发信时调用）。
     pub fn clear_credential_halt(&self, account_id: &str) {
         self.inner
             .credential_halted
             .lock()
             .unwrap()
             .remove(account_id);
+        self.inner.store.user_retry();
     }
 
     pub fn credential_halt_kind(

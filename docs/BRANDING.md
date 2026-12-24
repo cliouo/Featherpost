@@ -37,7 +37,8 @@ packaging/macos/build-universal.sh --output "$PWD/dist/macos/<app_bundle_name>"
 | `icon_name` | `Featherpost` | `Contents/Resources/<icon_name>.icns` 与 `CFBundleIconFile` |
 | `app_bundle_id` / `agent_bundle_id` / `ui_bundle_id` | `dev.featherpost.desktop` / `.mail-agent` / `.studio` | plist `CFBundleIdentifier`、`SMAppService` 登录项、`UNUserNotificationCenter` 通知身份、编译期 identity contract、内置前端包 id 与 `frontends/<ui_bundle_id>/`、Tauri `identifier` |
 | `uri_scheme` | `featherpost-mail` | HTML 阅读器隔离文档的自定义协议，同步进 Tauri CSP `frame-src` |
-| `keychain_service` | `featherpost.account.credentials.v1` | macOS Keychain 中账户凭据的 service 名 |
+| `keychain_service` | `featherpost.account.credentials.v1` | macOS Keychain 中旧版按条目存储的账户凭据 service 名（迁移期只读/受控清理） |
+| `vault_key_service` | `featherpost.account.vault-key.v1` | macOS Keychain 中 `credentials.vault` 单安装 add-only 32B 根密钥（KEK）的 service 名（[ADR-0053](decisions/0053-macos-credential-vault-and-single-kek.md)） |
 
 `sync-brand.sh` 在写任何文件之前校验字段：`slug` 只含小写字母、数字与 `-`；`env_prefix` 只含大写字母、数字与 `_`；
 二进制名符合 Cargo 规则；bundle 名以 `.app` 结尾且不含 `/`；bundle ID 是反向 DNS；`product_name` 不含引号与反斜杠
@@ -75,7 +76,7 @@ macOS 打包模板（`packaging/macos/templates/*.in`）本身是品牌中立的
 
 - `slug`：配置、邮件库、备份与 socket 的目录随之改变，新版本看不到旧目录里的数据（不会自动迁移）。
 - `*_bundle_id`：系统会把它当成另一个 App——登录项需要重新登记、通知授权需要重新请求、`manage-app.sh` 拒绝跨 ID 升级。
-- `keychain_service`：旧凭据仍留在钥匙串里，但新版本按新 service 读取，账户需要重新登录。
+- `keychain_service` / `vault_key_service`：旧凭据或根密钥仍留在钥匙串里，但新版本按新 service 读取，账户需要重新登录（且本地 `credentials.vault` 因找不到对应 KEK 会按孤儿保险库受控恢复，绝不静默覆盖）。
 - `env_prefix`：脚本、launchd plist 或 shell 配置里的旧环境变量不再生效。
 - `uri_scheme`：只影响运行时阅读器，可以随时改。
 
