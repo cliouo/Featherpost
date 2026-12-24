@@ -374,6 +374,17 @@ pub fn rename_private_file(from: &Path, to: &Path) -> Result<(), AtomicFileError
                 reason: "归档目标不能是符号链接".into(),
             });
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if to_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(AtomicFileError::UnsafeShape {
+                    path: to.to_path_buf(),
+                    reason: "归档目标不能是重解析点或符号链接".into(),
+                });
+            }
+        }
     }
 
     fs::rename(from, to).map_err(|source| AtomicFileError::Io {

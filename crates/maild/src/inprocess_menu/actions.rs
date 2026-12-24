@@ -289,6 +289,9 @@ fn dispatch_cmd<F>(
             });
         }
         InProcessMenuCmd::SyncNow => {
+            if let Some(manager) = ctx.get::<crate::accounts::AccountManager>() {
+                manager.user_retry();
+            }
             if let Some(accounts) = ctx.get::<Accounts>() {
                 for (_, _, receive) in accounts.snapshot() {
                     receive.trigger_sync();

@@ -39,7 +39,7 @@ use crate::atomic_file::{
 };
 use crate::credential::{
     check_secret_budget, CredentialAttrListing, CredentialError, CredentialErrorKind,
-    CredentialStore, SecretBuffer,
+    CredentialPresence, CredentialStore, SecretBuffer,
 };
 use crate::credential_kek::{KekCopyMeta, KekId, KekProvider, KEK_ID_LEN, KEK_LEN};
 
@@ -550,16 +550,8 @@ pub fn open_vault(kek: &[u8; KEK_LEN], bytes: &[u8]) -> Result<VaultSnapshot, Va
 
 // —— VaultStore<K: KekProvider> ——
 
-/// 零明文存在性查询三态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VaultPresence {
-    /// 本会话已认证打开/写入，且目标键位于已认证键集合内。
-    Saved,
-    /// 保险库文件不存在，或经无弹窗属性查询确认对应 KEK 副本数为 0，或已解锁集合内无此键。
-    Missing,
-    /// 保险库文件与 KEK 副本均存在（或 KEK 属性查询暂时不可用），尚未解锁认证。
-    Unknown,
-}
+/// 零明文存在性查询三态（与 [`CredentialPresence`] 同一定义，保持向后兼容）。
+pub type VaultPresence = CredentialPresence;
 
 struct UnlockedVault {
     kek_id: KekId,
@@ -587,7 +579,7 @@ struct VaultState {
     retry_epoch: u64,
 }
 
-/// 平台无关的加密凭据保险库存储实现（PR 1 中尚未接入 `platform_store_for()` 生产主路径）。
+/// 平台无关的加密凭据保险库存储实现（由 `MigratingStore` 在 macOS 受管目录生产路径下驱动）。
 pub struct VaultStore<K: KekProvider> {
     vault_path: PathBuf,
     kek_provider: K,
@@ -647,6 +639,14 @@ impl<K: KekProvider> VaultStore<K> {
 
     pub fn has_sticky_failure(&self) -> bool {
         self.lock_state().sticky_failure.is_some()
+    }
+
+    /// 若当前会话已认证解锁，返回内存已认证键集合的副本（绝不阻塞在 `op_lock` 上，绝不触碰磁盘或 Keychain）。
+    pub(crate) fn authenticated_keys(&self) -> Option<HashSet<String>> {
+        self.lock_state()
+            .session
+            .as_ref()
+            .map(|s| s.authenticated_keys.clone())
     }
 
     /// 清除进程级粘性 KEK 拒绝/取消态（仅由显式用户操作触发）。
@@ -1015,7 +1015,13 @@ impl<K: KekProvider> VaultStore<K> {
 
         let own_copy_verified = match self.kek_provider.add_copy(&kek_id, &current_owner, &kek) {
             Ok(()) => {
-                let readback = self.kek_provider.read_copy(&kek_id, &current_owner)?;
+                let readback = match self.kek_provider.read_copy(&kek_id, &current_owner) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.latch_if_user_action(&error, retry_epoch);
+                        return Err(error);
+                    }
+                };
                 if !bool::from(readback.as_slice().ct_eq(kek.as_slice())) {
                     return Err(CredentialError::new(
                         CredentialErrorKind::Os,
@@ -1027,7 +1033,13 @@ impl<K: KekProvider> VaultStore<K> {
             }
             Err(error) if error.kind() == CredentialErrorKind::Duplicate => {
                 // 并发窗口下本构建副本已存在：重读并常量时间比对确认内容一致。
-                let readback = self.kek_provider.read_copy(&kek_id, &current_owner)?;
+                let readback = match self.kek_provider.read_copy(&kek_id, &current_owner) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.latch_if_user_action(&error, retry_epoch);
+                        return Err(error);
+                    }
+                };
                 if !bool::from(readback.as_slice().ct_eq(kek.as_slice())) {
                     return Err(CredentialError::new(
                         CredentialErrorKind::Os,
@@ -1340,6 +1352,34 @@ impl<K: KekProvider> CredentialStore for VaultStore<K> {
                 "凭据保险库尚未解锁，存在性未知",
             )),
         }
+    }
+
+    fn contains_presence(&self, key: &CredentialKey) -> Result<CredentialPresence, CredentialError> {
+        self.presence(key)
+    }
+
+    fn user_retry(&self) {
+        VaultStore::user_retry(self);
+    }
+
+    fn lock_session(&self) {
+        VaultStore::lock_session(self);
+    }
+
+    fn queue_orphan_prune(&self, keys: Vec<String>) {
+        VaultStore::queue_orphan_prune(self, keys);
+    }
+
+    fn authenticated_vault_keys(&self) -> Option<HashSet<String>> {
+        self.authenticated_keys()
+    }
+
+    fn has_sticky_failure(&self) -> bool {
+        VaultStore::has_sticky_failure(self)
+    }
+
+    fn defers_orphan_prune(&self) -> bool {
+        true
     }
 }
 
@@ -2427,5 +2467,77 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(handle.join().unwrap().unwrap().expose(), b"pw");
         assert_eq!(store.presence(&k).unwrap(), VaultPresence::Saved);
+    }
+
+    #[test]
+    fn duplicate_add_readback_user_action_latches_sticky_failure() {
+        struct DuplicateReadbackCancelKek {
+            inner: Arc<MemoryKekProvider>,
+        }
+        impl KekProvider for DuplicateReadbackCancelKek {
+            fn current_owner_tag(&self) -> Result<String, CredentialError> {
+                self.inner.current_owner_tag()
+            }
+            fn list_copies(&self, kek_id: &KekId) -> Result<Vec<KekCopyMeta>, CredentialError> {
+                self.inner.list_copies(kek_id)
+            }
+            fn read_copy(
+                &self,
+                kek_id: &KekId,
+                owner_tag: &str,
+            ) -> Result<Zeroizing<[u8; KEK_LEN]>, CredentialError> {
+                self.inner.read_copy(kek_id, owner_tag)
+            }
+            fn add_copy(
+                &self,
+                _kek_id: &KekId,
+                _owner_tag: &str,
+                _key: &[u8; KEK_LEN],
+            ) -> Result<(), CredentialError> {
+                Err(CredentialError::duplicate(Some(-25299), "race duplicate"))
+            }
+            fn delete_copy(
+                &self,
+                kek_id: &KekId,
+                owner_tag: &str,
+            ) -> Result<(), CredentialError> {
+                self.inner.delete_copy(kek_id, owner_tag)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = private_vault_path(dir.path());
+        let k = key_for(&generate_account_id(), CredentialRole::Incoming, 1);
+
+        let inner = Arc::new(MemoryKekProvider::new("build-v1"));
+        let seed_store = VaultStore::new(
+            vault_path.clone(),
+            crate::credential_migrating::test_support::SharedMemoryKek(Arc::clone(&inner)),
+        );
+        seed_store.save(&k, b"pw").unwrap();
+
+        // Upgrade to build-v2: foreign read succeeds, add_copy hits Duplicate,
+        // readback of build-v2 hits AuthDenied -> MUST latch sticky failure!
+        inner.set_current_owner("build-v2");
+        inner.set_read_fault(Some("build-v2"), Some(KekFault::AuthDenied));
+        inner.reset_counters();
+
+        let store_v2 = VaultStore::new(
+            vault_path,
+            DuplicateReadbackCancelKek {
+                inner: Arc::clone(&inner),
+            },
+        );
+        let err1 = store_v2.load(&k).unwrap_err();
+        assert_eq!(err1.kind(), CredentialErrorKind::AuthDenied);
+        assert!(
+            store_v2.has_sticky_failure(),
+            "Duplicate arm readback AuthDenied MUST latch sticky failure"
+        );
+        let prompts_after_first = inner.prompt_count();
+        // Second load short-circuits with 0 extra KEK prompts!
+        let err2 = store_v2.load(&k).unwrap_err();
+        assert_eq!(err2.kind(), CredentialErrorKind::AuthDenied);
+        assert_eq!(inner.prompt_count(), prompts_after_first);
     }
 }

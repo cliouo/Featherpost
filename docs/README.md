@@ -41,7 +41,7 @@ Featherpost 的文档按“入口、架构、设计、状态、路线、运维�
 | [decisions/0012-m3-5-native-notifications.md](decisions/0012-m3-5-native-notifications.md) | M3.5 Agent 原生通知身份、显式授权与有界投递 | 通知身份、授权协议、隐私或关闭语义变化时更新 |
 | [decisions/0013-m3-5-macos-release-lifecycle.md](decisions/0013-m3-5-macos-release-lifecycle.md) | M3.5 macOS 用户级安装、可恢复升级/卸载与正式发布门禁 | 安装位、回滚、签名、notary 或外部门禁变化时更新 |
 | [decisions/0014-m3-6-frontend-activation-and-plugin-lifecycle.md](decisions/0014-m3-6-frontend-activation-and-plugin-lifecycle.md) | M3.6 前端激活、OpenIntent 与外部进程生命周期边界 | 前端路由、默认消费者、插件隔离或生命周期协议变化时更新 |
-| [decisions/0015-m3-7-account-management-and-credentials.md](decisions/0015-m3-7-account-management-and-credentials.md) | M3.7 受管账户目录、macOS Keychain、动态账户生命周期与 UI 闭环 | 账户 schema、凭据、CRUD、探测、per-account 收发或迁移边界变化时更新 |
+| [decisions/0015-m3-7-account-management-and-credentials.md](decisions/0015-m3-7-account-management-and-credentials.md) | M3.7 受管账户目录、macOS Keychain、动态账户生命周期与 UI 闭环（macOS 第 5、6 节与回滚已被 ADR-0053 修订） | 账户 schema、凭据、CRUD、探测、per-account 收发或迁移边界变化时更新 |
 | [decisions/0016-m3-7-agent-version-handshake.md](decisions/0016-m3-7-agent-version-handshake.md) | M3.7 内核版本握手（协议代数 + `getAgentInfo`）与一键重启内核 | 协议代数晋升规则、握手契约或重启流程变化时更新 |
 | [decisions/0017-m4-1-plugin-identity-and-auth-seam.md](decisions/0017-m4-1-plugin-identity-and-auth-seam.md) | M4-01 插件主体识别、逐插件凭证注册表与 `authenticate` 认证缝 | 凭证格式、认证协议、注册表纪律或信任边界声明变化时更新 |
 | [decisions/0018-m4-2-method-capability-enforcement.md](decisions/0018-m4-2-method-capability-enforcement.md) | M4-02 方法→capability 授权表、推送过滤、`-32016` 与拒绝计数（策略表与 frontend 词表限制已被 ADR-0030 取代） | 方法策略表、route 翻译或观测语义变化时更新 |
@@ -79,6 +79,7 @@ Featherpost 的文档按“入口、架构、设计、状态、路线、运维�
 | [decisions/0050-email-translation-and-provider-plugins.md](decisions/0050-email-translation-and-provider-plugins.md) | 邮件翻译架构与热插拔外部翻译 Provider 插件总线：双层 Cordis 体系、`translation_provider` 可撤销代次、非阻塞可取消 IPC、凭据与端点绑定、防隐式闭合安全 HTML 重写与极简阅读区 UX | 翻译总线协议、权限边界、缓存或安全重写契约变化时更新 |
 | [decisions/0051-menubar-lightweight-triage.md](decisions/0051-menubar-lightweight-triage.md) | macOS 原生菜单栏轻量分诊与零轮询伴侣架构：纯标准 `NSMenuItem` + `submenu`、`muted_accounts` 排除口径、`SessionEventMode::MenuCompanion` 2-RPC 零轮询协议、指针式无明文 `OtpCache`、`show_sensitive` 防肩窥边界、`dispatch2` 0ms 主线程渲染与冷启动 `OpenIntent::Message` 协同 | 菜单栏协议、未读/静音口径、OTP 缓存与剪贴板策略或主线程渲染约束变化时更新 |
 | [decisions/0052-inbox-auto-declutter.md](decisions/0052-inbox-auto-declutter.md) | 收件箱自动整理、线程静音与一键退订安全边界：单表 `muted_thread_refs`、`inbox_rules.toml` 原子侧车与防伪造匹配、3 路径落库后整理与 `MailFiltered`/`MailboxChanged` 契约、代理 DNS 委托与存量邮件边界 | 静音模型、扁平规则格式、回填上限、落库后事件契约或退订网络边界变化时更新 |
+| [decisions/0053-macos-credential-vault-and-single-kek.md](decisions/0053-macos-credential-vault-and-single-kek.md) | macOS 单根密钥（KEK）与整文件 AEAD 凭据保险库（修订 ADR-0015 §§5–6 与回滚）：add-only 32B KEK（`featherpost.account.vault-key.v1`）、零明文头 `credentials.vault`（`FPVAULT1`）、进程级粘性失败、S0→S3 懒迁移与同版本第 2 次启动清理、`credentials.vault.orphaned` 恢复 | KEK 副本模型、Vault 线格式、迁移/清理门禁或跨平台 `KekProvider` 变化时更新 |
 | [rust-port-design.md](rust-port-design.md) | cordis 方法论到 Rust 的设计映射 | 内核语义或 API 变化时更新 |
 | [m0-spike.md](m0-spike.md) | TS M0 spike 的历史结果与规格对照 | 仅在重新验证 M0 时更新 |
 

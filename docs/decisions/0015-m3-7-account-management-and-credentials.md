@@ -1,8 +1,10 @@
 # ADR-0015：M3.7 账号管理、凭据与动态生命周期
 
-- 状态：已接受，等待实现
+- 状态：已接受并已实现；**macOS 凭据存储与清理（第 5、6 节与「回滚」节）已于 2026-12 被 [ADR-0053](0053-macos-credential-vault-and-single-kek.md) 修订**——账户目录模型、revision 逻辑键、零明文泄漏与动态生命周期契约保持不变
 - 日期：2026-08-21
 - 适用范围：M3.7 macOS 首版账号管理；Windows 凭据 provider 与 OAuth2 延后
+
+> **修订说明（[ADR-0053](0053-macos-credential-vault-and-single-kek.md)）**：为解决 macOS `0x200` 登录钥匙串在 ad-hoc 预览版升级时的 O(N) 授权弹窗、规避 `SecItemUpdate` 跨构建静默覆写与 OAuth 轮换遇锁丢令牌风险，macOS 生产凭据存储由“每凭据一条 Keychain item”演进为“单安装 add-only 32 字节 KEK（服务名 `featherpost.account.vault-key.v1`）+ 受管私有目录整文件 AEAD 加密 `credentials.vault`（`0600`，`FPVAULT1`）”。解锁会话期间 32B KEK 可驻留于 `CredentialWorker` 可清零内存（退出/锁屏清零），各账户凭据仍按需解密并立即清零；旧条目迁移验证跨两次启动后允许自动清理。本文第 1–4、7–10 节及不变量作为历史基线原样保留。
 
 ## 背景
 
