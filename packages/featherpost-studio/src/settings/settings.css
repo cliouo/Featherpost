@@ -89,6 +89,7 @@ body[data-studio-settings],
 .studio-settings-nav-footer > span { display: flex; align-items: center; gap: 6px; }
 .studio-settings .status-dot { width: 6px; height: 6px; background: var(--studio-mark); flex: 0 0 auto; border-radius: 50%; display: inline-block; }
 .studio-settings .status-dot.warn { background: var(--studio-danger); }
+.studio-settings .status-dot.muted { background: var(--studio-muted); }
 .studio-settings .settings-content { background: var(--studio-canvas); overscroll-behavior: contain; }
 .studio-settings .settings-content .page-column { padding: 35px calc(44px - var(--scrollbar-size, 10px)) 28px 44px; max-width: 1440px; width: 100%; margin: 0; }
 .studio-settings-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 28px; }

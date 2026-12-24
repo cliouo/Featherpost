@@ -36,8 +36,48 @@ import { BRAND } from "../brand";
 import { Field } from "./Field";
 
 export { Field };
+export type CredentialPresenceState = "saved" | "missing" | "unknown";
+
+/**
+ * 将后端 `profile.credentials.incoming` 归一化为显式三态（PR 1 非阻塞缓存视图）：
+ * `"saved"` 表示已保存、`"missing"` 表示已确认缺失、`"unknown"`（含未识别值）表示仍在检查中，绝不误报缺失。
+ */
+export function incomingCredentialPresence(
+  value: string | null | undefined,
+): CredentialPresenceState {
+  if (value === "saved") return "saved";
+  if (value === "missing") return "missing";
+  return "unknown";
+}
+
+export function incomingCredentialStatusText(
+  value: string | null | undefined,
+): string {
+  switch (incomingCredentialPresence(value)) {
+    case "saved":
+      return m.studio_account_credentials_saved();
+    case "missing":
+      return m.studio_account_credentials_missing();
+    case "unknown":
+      return m.studio_account_credentials_unknown();
+  }
+}
+
+export function isUnverifiedCredentialState(p: AccountProfile): boolean {
+  return (
+    p.editable &&
+    p.incoming.kind !== "plugin" &&
+    incomingCredentialPresence(p.credentials.incoming) === "unknown" &&
+    p.runtime.state === "needs_credentials" &&
+    !p.runtime.detail_code &&
+    !p.runtime.detail.trim()
+  );
+}
+
 export function needsRepair(p: AccountProfile) {
-  return p.enabled && (p.runtime.state === "needs_credentials" || p.runtime.state === "error");
+  if (!p.enabled) return false;
+  if (isUnverifiedCredentialState(p)) return false;
+  return p.runtime.state === "needs_credentials" || p.runtime.state === "error";
 }
 const accountStates: Record<string, () => string> = {
   online: m.studio_account_state_online,
@@ -48,6 +88,9 @@ const accountStates: Record<string, () => string> = {
   error: m.studio_account_state_error,
 };
 export function accountState(p: AccountProfile) {
+  if (isUnverifiedCredentialState(p)) {
+    return m.studio_account_credentials_checking();
+  }
   const label = Object.prototype.hasOwnProperty.call(
     accountStates,
     p.runtime.state,
@@ -55,6 +98,17 @@ export function accountState(p: AccountProfile) {
     ? accountStates[p.runtime.state]
     : undefined;
   return label ? label() : m.studio_account_state_unknown();
+}
+export function accountAlertText(p: AccountProfile, oauthProfile: boolean): string {
+  if (p.runtime.detail_code === "credential_locked") {
+    return m.studio_account_alert_keychain_access();
+  }
+  if (p.runtime.state === "needs_credentials") {
+    return oauthProfile
+      ? m.studio_account_alert_oauth_reauth()
+      : m.studio_account_alert_credentials();
+  }
+  return m.studio_account_alert_error();
 }
 /** 把带 `{占位}` 的整句消息拆成前后两段，中间的值以 <strong> 渲染；词序由各语言的消息决定。 */
 const MARK = "\u0000";
@@ -185,7 +239,13 @@ function Editor({ controller }: { controller: SettingsController }) {
             value={e.secrets[role] ?? ""}
             maxLength={8192}
             aria-label={label}
-            placeholder={saved?.credentials[role] === "saved" ? m.studio_account_secret_keep() : m.studio_account_secret_enter({ label })}
+            placeholder={
+              saved?.credentials[role] === "saved"
+                ? m.studio_account_secret_keep()
+                : saved?.credentials[role] === "unknown"
+                  ? m.studio_account_secret_checking()
+                  : m.studio_account_secret_enter({ label })
+            }
             autoComplete="new-password"
             autoCapitalize="none"
             spellCheck={false}
@@ -448,7 +508,12 @@ function Editor({ controller }: { controller: SettingsController }) {
                     : m.studio_account_oauth_title()}
                 </strong>
                 <p>
-                  {e.id && saved?.runtime.state === "needs_credentials" && oauth.phase === "idle"
+                  {e.id &&
+                  saved &&
+                  saved.runtime.state === "needs_credentials" &&
+                  !isUnverifiedCredentialState(saved) &&
+                  saved.runtime.detail_code !== "credential_locked" &&
+                  oauth.phase === "idle"
                     ? m.studio_account_oauth_reauth_needed_desc()
                     : e.id
                       ? m.studio_account_oauth_existing_desc()
@@ -816,6 +881,7 @@ export function AccountMore({ profile, controller, disabled = false }: { profile
   useUiLocale();
   const s = useStore(controller.store);
   const itemDisabled = disabled || !s.online || s.busy || s.closeLocked;
+  const incomingPresence = incomingCredentialPresence(profile.credentials.incoming);
   const confirm = (remove: boolean) => {
     if (disabled || controller.dirty || !s.online || s.busy || s.closeLocked) return;
     // Account actions refresh profile revisions. Never retain an obsolete editor.
@@ -847,7 +913,9 @@ export function AccountMore({ profile, controller, disabled = false }: { profile
       <StudioDropdownMenuMeta>
         {disabled && <small>{m.studio_account_save_first()}</small>}
         <small>{m.studio_account_id_revision({ id: profile.id, revision: profile.revision })}</small>
-        <small>{profile.credentials.incoming === "saved" ? m.studio_account_credentials_saved() : m.studio_account_credentials_missing()}</small>
+        <small data-credential-presence={incomingPresence}>
+          {incomingCredentialStatusText(profile.credentials.incoming)}
+        </small>
       </StudioDropdownMenuMeta>
     </StudioDropdownMenu>
   );
@@ -868,11 +936,27 @@ export function Accounts({ controller }: { controller: SettingsController }) {
       {s.profiles?.map(p => {
         const expanded = s.editor?.id === p.id;
         const oauthProfile = isOAuthProfile(p);
+        const incomingPresence = incomingCredentialPresence(p.credentials.incoming);
+        const unverifiedCredentials = isUnverifiedCredentialState(p);
+        const checkingCredentials =
+          p.editable &&
+          p.incoming.kind !== "plugin" &&
+          incomingPresence === "unknown" &&
+          !unverifiedCredentials;
+        const repair = needsRepair(p);
         const oauthNeedsReauth =
           p.editable &&
           oauthProfile &&
+          !unverifiedCredentials &&
+          p.runtime.detail_code !== "credential_locked" &&
           (p.runtime.state === "needs_credentials" ||
             p.runtime.detail_code === "oauth_reauth_required");
+        const statusDotClass =
+          p.runtime.state === "online"
+            ? "status-dot"
+            : unverifiedCredentials
+              ? "status-dot muted"
+              : "status-dot warn";
         return <article className={`studio-account${expanded ? " expanded" : ""}`} key={p.id}>
           <div className="account-row">
             <span className="account-monogram" aria-hidden="true">{accountLabel(p).slice(0,1).toUpperCase()}</span>
@@ -881,16 +965,26 @@ export function Accounts({ controller }: { controller: SettingsController }) {
               {p.incoming.provider && <small>{providerName(s.packages?.plugins, p.incoming.provider)}</small>}
               {oauthProfile && <small>{m.studio_account_oauth_badge()}</small>}
               {!p.editable && <small>{m.studio_account_readonly()}</small>}
-              {needsRepair(p) && <p className="account-alert" role="status">
-                {p.runtime.state === "needs_credentials"
-                  ? oauthProfile
-                    ? m.studio_account_alert_oauth_reauth()
-                    : m.studio_account_alert_credentials()
-                  : m.studio_account_alert_error()}
+              {checkingCredentials && (
+                <small
+                  className="account-credential-status"
+                  data-credential-presence="unknown"
+                >
+                  {m.studio_account_credentials_checking()}
+                </small>
+              )}
+              {repair && <p className="account-alert" role="status">
+                {accountAlertText(p, oauthProfile)}
                 <AccountReason source={p.runtime} />
               </p>}
             </div>
-            <span className="studio-account-state"><i className={`status-dot${p.runtime.state === "online" ? "" : " warn"}`} />{accountState(p)}</span>
+            <span
+              className="studio-account-state"
+              data-credential-presence={unverifiedCredentials ? "unknown" : undefined}
+            >
+              <i className={statusDotClass} aria-hidden="true" />
+              {accountState(p)}
+            </span>
             {p.editable && <div className="settings-actions">
               {oauthNeedsReauth && !expanded && (
                 <button
@@ -904,7 +998,7 @@ export function Accounts({ controller }: { controller: SettingsController }) {
               )}
               <button type="button" className="text-button studio-account-manage" aria-expanded={expanded} disabled={!s.online || s.busy || s.closeLocked}
                 onClick={() => change(() => expanded ? controller.closeEditor() : controller.beginAccount(p))}>
-                {expanded ? m.studio_account_collapse() : needsRepair(p) ? (p.runtime.state === "needs_credentials" ? m.studio_account_update_credentials() : m.studio_account_repair()) : m.studio_account_manage()}<Icon name="back" />
+                {expanded ? m.studio_account_collapse() : repair ? (p.runtime.state === "needs_credentials" ? m.studio_account_update_credentials() : m.studio_account_repair()) : m.studio_account_manage()}<Icon name="back" />
               </button>
               {!expanded && <AccountMore profile={p} controller={controller} disabled={controller.dirty} />}
             </div>}
