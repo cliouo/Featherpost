@@ -243,6 +243,10 @@ repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
     die "missing $script_dir/brand.env; run bash scripts/sync-brand.sh"
 # shellcheck source=brand.env
 . "$script_dir/brand.env"
+[ ! -L "$script_dir/default-version.sh" ] && [ -f "$script_dir/default-version.sh" ] ||
+    die "missing $script_dir/default-version.sh"
+# shellcheck source=default-version.sh
+. "$script_dir/default-version.sh"
 for brand_key in BRAND_PRODUCT_NAME BRAND_SLUG BRAND_ENV_PREFIX \
     BRAND_LAUNCHER_BIN BRAND_AGENT_BIN BRAND_MENU_BIN BRAND_UI_BIN \
     BRAND_APP_BUNDLE BRAND_AGENT_BUNDLE BRAND_MENU_BUNDLE BRAND_UI_BUNDLE BRAND_ICON_NAME \
@@ -323,7 +327,10 @@ for manifest_pair in "app:$app_bundle_id" "agent:$agent_bundle_id" "menu:$menu_b
 done
 short_version_env="${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION"
 build_version_env="${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION"
-short_version=$(brand_env_value BUNDLE_SHORT_VERSION 0.4.0)
+short_version=$(brand_env_value BUNDLE_SHORT_VERSION '')
+if [ -z "$short_version" ]; then
+    short_version=$(default_short_version "$repo_root")
+fi
 build_version=$(brand_env_value BUNDLE_BUILD_VERSION 1)
 
 validate_bundle_id BRAND_APP_BUNDLE_ID "$app_bundle_id"

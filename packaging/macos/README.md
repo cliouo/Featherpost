@@ -133,7 +133,7 @@ launcher 的 `SMAppService` identifier、Agent 的 `UNUserNotificationCenter` �
 
 ### 版本变量
 
-可选版本变量为 `${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION`（默认 `0.4.0`）和
+可选版本变量为 `${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION`（默认取仓库最高 `vX.Y.Z*` git tag 与 `crates/maild/Cargo.toml` 版本中的较高 semver，均不可用时回退 `0.6.0`）和
 `${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION`（默认 `1`），当前即 `FEATHERPOST_BUNDLE_SHORT_VERSION` /
 `FEATHERPOST_BUNDLE_BUILD_VERSION`。旧名 `MAILD_BUNDLE_SHORT_VERSION` / `MAILD_BUNDLE_BUILD_VERSION` 仍作为
 回退被读取；两者同时存在时品牌前缀优先。

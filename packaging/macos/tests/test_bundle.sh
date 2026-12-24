@@ -12,8 +12,11 @@ command -v cc >/dev/null 2>&1 || {
 
 test_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 packaging_dir=$(CDPATH= cd -- "$test_dir/.." && pwd -P)
+repo_root=$(CDPATH= cd -- "$packaging_dir/../.." && pwd -P)
 # shellcheck source=../brand.env
 . "$packaging_dir/brand.env"
+# shellcheck source=../default-version.sh
+. "$packaging_dir/default-version.sh"
 work=$(mktemp -d "${TMPDIR:-/tmp}/$BRAND_SLUG-bundle-test.XXXXXX")
 cleanup() {
     rm -rf -- "$work"
@@ -90,8 +93,21 @@ done
 [ "$(plutil -extract CFBundleIdentifier raw \
     "$default_bundle/$payload_rel/$BRAND_UI_BUNDLE/Contents/Info.plist")" = "$BRAND_UI_BUNDLE_ID" ] ||
     fail 'default UI bundle identifier drifted'
-[ "$(plutil -extract CFBundleShortVersionString raw "$default_bundle/Contents/Info.plist")" = 0.4.0 ] ||
-    fail 'default short version is not 0.4.0'
+expected_default_short_version=$(default_short_version "$repo_root")
+actual_default_short_version=$(plutil -extract CFBundleShortVersionString raw "$default_bundle/Contents/Info.plist")
+[ "$actual_default_short_version" = "$expected_default_short_version" ] ||
+    fail "default short version is '$actual_default_short_version', expected '$expected_default_short_version'"
+# Default version in this repo must never silently fall behind the repo's v0.6.0* tags.
+if /usr/bin/git -C "$repo_root" tag --list 'v0.6.0*' 2>/dev/null | grep -q .; then
+    printf '%s\n' "$actual_default_short_version" | /usr/bin/awk '
+        {
+            n = split($0, p, ".")
+            maj = (n >= 1) ? (p[1] + 0) : 0
+            min = (n >= 2) ? (p[2] + 0) : 0
+            exit (maj > 0 || (maj == 0 && min >= 6)) ? 0 : 1
+        }
+    ' || fail "default short version '$actual_default_short_version' fell behind v0.6.0* tag"
+fi
 
 # Legacy MAILD_BUNDLE_* is still honoured as a fallback; the branded name wins when both are set.
 legacy_bundle="$work/output/legacy/$BRAND_APP_BUNDLE"
@@ -681,6 +697,115 @@ chmod 0755 "$host_ui"
 "${unset_versions[@]}" "$packaging_dir/build-preview-dmg.sh" --app "$default_bundle" \
     --output "$work/output/preview.dmg" >/dev/null
 hdiutil verify "$work/output/preview.dmg" >/dev/null
+
+# Local packaging default short-version resolution (build-universal.sh & build-bundle.sh):
+# - Never silently falls behind v0.6.0* git tags when crates/maild/Cargo.toml is older (0.4.0);
+# - Uses numeric semver max(highest vX.Y.Z* tag, Cargo.toml version);
+# - Explicit --short-version overrides always win;
+# - Falls back cleanly to Cargo.toml when no git tag exists, and 0.6.0 outside any repo/manifest.
+stub_bin="$work/universal-stub-bin"
+mkdir -p -- "$stub_bin"
+cat >"$stub_bin/pnpm" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat >"$stub_bin/cargo" <<'EOF'
+#!/bin/sh
+set -eu
+target=
+bin=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --target) target=$2; shift 2 ;;
+        --bin) bin=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+case "$target" in
+    aarch64-apple-darwin) arch=arm64 ;;
+    x86_64-apple-darwin) arch=x86_64 ;;
+    *) exit 1 ;;
+esac
+mkdir -p -- "$CARGO_TARGET_DIR/$target/release"
+cp -X -- "$FIXTURE_SLICE_DIR/${bin}-${arch}" "$CARGO_TARGET_DIR/$target/release/$bin"
+chmod 0755 "$CARGO_TARGET_DIR/$target/release/$bin"
+EOF
+chmod 0755 "$stub_bin/pnpm" "$stub_bin/cargo"
+
+universal_repo="$work/universal-repo"
+mkdir -p -- "$universal_repo/packaging" "$universal_repo/crates/maild"
+cp -R -- "$packaging_dir" "$universal_repo/packaging/macos"
+rm -rf -- "$universal_repo/packaging/macos/tests"
+printf '[package]\nname = "maild"\nversion = "0.4.0"\nedition = "2021"\n' \
+    >"$universal_repo/crates/maild/Cargo.toml"
+git -C "$universal_repo" init -q
+git -C "$universal_repo" config user.name 'Packaging Test'
+git -C "$universal_repo" config user.email 'packaging-test@example.invalid'
+git -C "$universal_repo" add -A
+git -C "$universal_repo" commit -qm 'initial 0.4.0'
+
+run_universal_stub() {
+    local out=$1
+    shift
+    "${unset_versions[@]}" \
+        PATH="$stub_bin:$PATH" \
+        FIXTURE_SLICE_DIR="$work/bin" \
+        CARGO_TARGET_DIR="$work/universal-target" \
+        "$universal_repo/packaging/macos/build-universal.sh" \
+            --output "$out" "$@" >/dev/null
+}
+
+# 1. No git tags yet -> falls back to Cargo.toml (0.4.0).
+uv_notags="$work/output/uv-notags/$BRAND_APP_BUNDLE"
+run_universal_stub "$uv_notags"
+[ "$(plutil -extract CFBundleShortVersionString raw "$uv_notags/Contents/Info.plist")" = 0.4.0 ] ||
+    fail 'build-universal.sh did not fall back to Cargo.toml when no git tag exists'
+
+# 2. v0.6.0-preview.3 tag overrides stale Cargo.toml 0.4.0 -> 0.6.0.
+git -C "$universal_repo" tag v0.6.0-preview.3
+uv_tagged="$work/output/uv-tagged/$BRAND_APP_BUNDLE"
+run_universal_stub "$uv_tagged"
+[ "$(plutil -extract CFBundleShortVersionString raw "$uv_tagged/Contents/Info.plist")" = 0.6.0 ] ||
+    fail 'build-universal.sh default short version fell behind v0.6.0-preview.3 tag'
+"${unset_versions[@]}" "$universal_repo/packaging/macos/verify-bundle.sh" "$uv_tagged" >/dev/null ||
+    fail 'verify-bundle.sh default short version disagreed with build-universal.sh'
+
+# 3. Explicit --short-version override always wins over git tag default.
+uv_override="$work/output/uv-override/$BRAND_APP_BUNDLE"
+run_universal_stub "$uv_override" --short-version 1.2.3 --build-version 9
+[ "$(plutil -extract CFBundleShortVersionString raw "$uv_override/Contents/Info.plist")" = 1.2.3 ] ||
+    fail 'build-universal.sh ignored explicit --short-version override'
+[ "$(plutil -extract CFBundleVersion raw "$uv_override/Contents/Info.plist")" = 9 ] ||
+    fail 'build-universal.sh ignored explicit --build-version override'
+
+# 4. Numeric semver comparison: v0.10.0-preview.1 > v0.6.0-preview.3 -> 0.10.0.
+git -C "$universal_repo" tag v0.10.0-preview.1
+uv_semver="$work/output/uv-semver/$BRAND_APP_BUNDLE"
+run_universal_stub "$uv_semver"
+[ "$(plutil -extract CFBundleShortVersionString raw "$uv_semver/Contents/Info.plist")" = 0.10.0 ] ||
+    fail 'build-universal.sh did not compare semver numerically (0.10.0 vs 0.6.0)'
+
+# 5. Cargo.toml newer than tags (0.11.0 > v0.10.0-preview.1) -> picks 0.11.0 via max_semver.
+printf '[package]\nname = "maild"\nversion = "0.11.0"\nedition = "2021"\n' \
+    >"$universal_repo/crates/maild/Cargo.toml"
+uv_cargo_newer="$work/output/uv-cargo-newer/$BRAND_APP_BUNDLE"
+run_universal_stub "$uv_cargo_newer"
+[ "$(plutil -extract CFBundleShortVersionString raw "$uv_cargo_newer/Contents/Info.plist")" = 0.11.0 ] ||
+    fail 'build-universal.sh did not pick newer Cargo.toml version over older git tag'
+
+# 6. Standalone packaging/macos copy (non-git, no Cargo.toml, unset env vars) -> 0.6.0 fallback.
+standalone_pkg="$work/standalone/packaging/macos"
+mkdir -p -- "$(dirname -- "$standalone_pkg")"
+cp -R -- "$packaging_dir" "$standalone_pkg"
+rm -rf -- "$standalone_pkg/tests"
+standalone_bundle="$work/output/standalone/$BRAND_APP_BUNDLE"
+"${unset_versions[@]}" "$standalone_pkg/build-bundle.sh" \
+    --launcher-bin "$work/bin/$launcher_name" \
+    --agent-bin "$work/bin/$agent_name" \
+    --output "$standalone_bundle" >/dev/null
+[ "$(plutil -extract CFBundleShortVersionString raw "$standalone_bundle/Contents/Info.plist")" = 0.6.0 ] ||
+    fail 'standalone build-bundle.sh fallback short version is not 0.6.0'
+"${unset_versions[@]}" "$standalone_pkg/verify-bundle.sh" "$standalone_bundle" >/dev/null
 
 "$packaging_dir/dry-run.sh" >/dev/null
 printf 'test_bundle: PASS\n'

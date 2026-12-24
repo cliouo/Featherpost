@@ -1066,3 +1066,94 @@ async fn bootstrap_session_performs_zero_plugin_auth_writes_and_revocation_survi
     let _ = shutdown2.send(());
     task2.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn bootstrap_session_message_count_uses_o1_folder_stats_and_preserves_status_physical_count()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _seam) = setup_in_process_context(dir.path());
+    let store = ctx.get::<Store>().unwrap();
+
+    // 验证 bootstrapSession 使用的查询计划走 O(1) `SCAN folder_stats`，零 `SCAN messages`。
+    let plan = store
+        .explain_visible_message_count_plan()
+        .unwrap()
+        .join(" | ");
+    assert!(
+        plan.contains("SCAN folder_stats"),
+        "bootstrapSession message_count query must scan folder_stats: {plan}"
+    );
+    assert!(
+        !plan.contains("messages"),
+        "bootstrapSession message_count query must NOT scan messages: {plan}"
+    );
+
+    // setup_in_process_context 已在 acct-1/INBOX 写入 1 封邮件；再补 2 封（跨文件夹）并乐观移动 1 封。
+    store
+        .upsert_folder("acct-1", "Archive", "Archive", Some(FolderRole::Archive))
+        .unwrap();
+    store
+        .upsert_folder("acct-2", "INBOX", "INBOX", Some(FolderRole::Inbox))
+        .unwrap();
+    for (account, folder, uid) in [("acct-1", "INBOX", "2"), ("acct-2", "INBOX", "3")] {
+        store
+            .insert_message(&MailMessage {
+                account: account.into(),
+                folder: folder.into(),
+                uid: uid.into(),
+                sender: "bob@example.test".into(),
+                recipient: "me@example.test".into(),
+                subject: format!("Subject {uid}"),
+                body: "Body".into(),
+                received_at: 200,
+                sort_at: 200,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    store
+        .queue_move_ops("acct-1", "INBOX", &["2".into()], "Archive", 300)
+        .unwrap();
+    assert_eq!(store.visible_message_count().unwrap(), 2);
+    assert_eq!(store.count().unwrap(), 3);
+
+    // 1. bootstrapSession 返回准确可见计数（2，来自 folder_stats）。
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server);
+    let srv = tokio::spawn(serve_with_origin(
+        ctx.clone(),
+        RequestOrigin::UnixSocket,
+        BufReader::new(srv_r),
+        srv_w,
+    ));
+    let mut conn = maild_client::StreamConnection::from_stream(client);
+    let bs = conn.bootstrap_session(FULL_FRONTEND_ID).await.unwrap();
+    assert_eq!(
+        bs.status.as_ref().map(|s| s.message_count),
+        Some(2),
+        "bootstrapSession must return O(1) folder_stats visible message count"
+    );
+    drop(conn);
+    srv.await.unwrap();
+
+    // 2. 独立 status RPC 仍保持物理行数口径（3，语义 100% 不变）。
+    let status_resp = dispatch_with_origin(
+        &ctx,
+        RequestOrigin::UnixSocket,
+        &JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: json!(1),
+            method: "status".into(),
+            params: json!({ "include_runtime": false }),
+        },
+    )
+    .await;
+    assert_eq!(
+        status_resp
+            .result
+            .as_ref()
+            .and_then(|v| v["message_count"].as_i64()),
+        Some(3),
+        "standalone status RPC must preserve physical store.count() semantics"
+    );
+}
