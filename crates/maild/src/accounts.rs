@@ -845,6 +845,8 @@ pub struct AccountManager {
     /// 则与 sweep 共享 `mutation_lock`，彻底消除 Codex B1 并发删新建凭据的竞态。
     sweep_done: watch::Receiver<bool>,
     sweep_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 启动期全部初始凭据加载收敛后触发同构建第 2 次启动旧条目清理（PR 3）的一次性任务句柄。
+    startup_cleanup_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     permits: Arc<tokio::sync::Semaphore>,
     /// 每账户独立发信信号量：与全局 4 槽 `permits` 隔离，避免慢发信饿死账户管理/探测。
     send_semaphores: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
@@ -1109,6 +1111,7 @@ impl AccountManager {
             mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             sweep_done: sweep_done_rx,
             sweep_task: Mutex::new(None),
+            startup_cleanup_task: Mutex::new(None),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),
             send_semaphores: Mutex::new(std::collections::HashMap::new()),
             draft_deliveries: Mutex::new(Vec::new()),
@@ -1223,6 +1226,35 @@ impl AccountManager {
                     truncate_short(&profile.id),
                     error
                 );
+            }
+        }
+
+        // PR 3：仅当 `accounts.toml` 明确存在且当前运行在 Tokio 运行时内时，在启动期初始凭据
+        // 加载全部收敛后，经现有单线程 `cred_worker` 触发同构建第 2 次启动旧条目安全清理
+        // （若保险库未在本次启动解锁，`after_startup_settled` 为零开销 no-op，绝不解锁 KEK）。
+        if manager.catalog_origin == CatalogLoadOrigin::Existing {
+            if let Some(handle) = manager.runtime_handle.clone() {
+                let cleanup_mgr = Arc::clone(&manager);
+                let cleanup_task = handle.spawn(async move {
+                    cleanup_mgr
+                        .startup_gate
+                        .wait_all_initial_loads_done()
+                        .await;
+                    if cleanup_mgr.shutting_down.load(Ordering::Acquire) {
+                        return;
+                    }
+                    cleanup_mgr.wait_sweep_complete().await;
+                    if cleanup_mgr.shutting_down.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let referenced: HashSet<String> =
+                        cleanup_mgr.all_referenced_attrs().into_iter().collect();
+                    cleanup_mgr
+                        .cred_worker
+                        .after_startup_settled_async(referenced)
+                        .await;
+                });
+                *manager.startup_cleanup_task.lock().unwrap() = Some(cleanup_task);
             }
         }
 
@@ -1921,6 +1953,10 @@ impl AccountManager {
             let _ = self.sleep_lock_observer.lock().unwrap().take();
         }
         self.cred_worker.shutdown();
+        let cleanup_task = self.startup_cleanup_task.lock().unwrap().take();
+        if let Some(cleanup_task) = cleanup_task {
+            let _ = tokio::time::timeout(RUNTIME_STOP_TIMEOUT, cleanup_task).await;
+        }
         let sweep_task = self.sweep_task.lock().unwrap().take();
         if let Some(sweep_task) = sweep_task {
             let _ = tokio::time::timeout(RUNTIME_STOP_TIMEOUT, sweep_task).await;
@@ -5322,6 +5358,7 @@ mod tests {
             mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             sweep_done: watch::channel(true).1,
             sweep_task: Mutex::new(None),
+            startup_cleanup_task: Mutex::new(None),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),
             send_semaphores: Mutex::new(std::collections::HashMap::new()),
             draft_deliveries: Mutex::new(Vec::new()),
@@ -7084,6 +7121,187 @@ mod tests {
         }
 
         oauth_srv.abort();
+        imap_srv.abort();
+    }
+
+    /// PR 3 端到端回归：`AccountManager` + `StartupCredentialGate` 在启动期初始加载全部收敛后
+    /// 自动调用 `after_startup_settled`：Launch #1 绝不删除旧条目，同构建 Launch #2（含单账户场景）
+    /// 自动删除 `mdat` 一致的旧条目并推进 `S2 -> S3`，未解锁时零弹窗零删除。
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_manager_startup_settled_runs_launch_two_legacy_cleanup_even_for_single_account(
+    ) {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        use crate::credential_kek::MemoryKekProvider;
+        use crate::credential_migrating::test_support::{
+            MemoryLegacyKeychain, SharedMemoryKek, SharedMemoryLegacy,
+        };
+        use crate::credential_migrating::MigratingStore;
+        use crate::credential_vault::RECORD_FLAG_MIGRATED_FROM_LEGACY;
+
+        std::env::set_var("MAILD_TEST_ACCEPT_INVALID_CERTS", "1");
+
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+        let imap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_srv = tokio::spawn(async move {
+            while let Ok((tcp, _)) = imap_listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let (r, mut w) = tokio::io::split(tls);
+                    let mut lines = BufReader::new(r).lines();
+                    let _ = w.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] mock\r\n").await;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let tag = line.split_whitespace().next().unwrap_or("A0");
+                        let upper = line.to_ascii_uppercase();
+                        if upper.contains("SELECT") {
+                            let _ = w.write_all(b"* 0 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK [READ-WRITE] SELECT\r\n").as_bytes()).await;
+                        } else if upper.contains("IDLE") {
+                            let _ = w.write_all(b"+ idling\r\n").await;
+                        } else if upper == "DONE" {
+                            let _ = w.write_all(b"A0 OK IDLE done\r\n").await;
+                        } else if upper.contains("LOGOUT") {
+                            let _ = w.write_all(b"* BYE\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes()).await;
+                            break;
+                        } else {
+                            let _ = w.write_all(format!("{tag} OK ok\r\n").as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (_dir, config_dir) = make_secure_config_dir();
+        let catalog_path = config_dir.join("accounts.toml");
+        let vault_path = config_dir.join("credentials.vault");
+        let kek = Arc::new(MemoryKekProvider::new("build-v1"));
+        let legacy = Arc::new(MemoryLegacyKeychain::new());
+
+        let acct_id = account_catalog::generate_account_id();
+        let key = CredentialKey::new(&acct_id, CredentialRole::Incoming, 1);
+        legacy.seed(&key, b"pw-single", 1_700_000_555);
+
+        let profile = AccountProfile {
+            id: acct_id.clone(),
+            revision: 1,
+            display_name: "single".into(),
+            address: "single@example.test".into(),
+            enabled: true,
+            archived_at: None,
+            incoming_credential_revision: Some(1),
+            outgoing_credential_revision: None,
+            oauth: None,
+            incoming: IncomingSettings::Imap {
+                server: "127.0.0.1".into(),
+                port: imap_port,
+                security: crate::account_catalog::SecurityMode::Implicit,
+                username: "single@example.test".into(),
+                mailbox: "INBOX".into(),
+                idle: true,
+                poll_secs: 60,
+                auth: AuthMethod::Password,
+            },
+            outgoing: None,
+        };
+        let mut catalog = AccountCatalog::empty();
+        catalog.profiles.push(profile);
+
+        // Launch #1: single enabled account migrates S0 -> S2; legacy MUST NOT be deleted in Launch #1!
+        let store1 = Arc::new(MigratingStore::new(
+            vault_path.clone(),
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        ));
+        let ctx1 = Context::new();
+        let accounts1 = Arc::new(Accounts::empty());
+        let mgr1 = AccountManager::start_with_store_oauth_and_origin(
+            &ctx1,
+            ManagedAccountsOptions {
+                catalog_path: catalog_path.clone(),
+            },
+            LoadedCatalog::existing(catalog.clone()),
+            Arc::clone(&accounts1),
+            Vec::new(),
+            store1.clone(),
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+            false,
+        )
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !accounts1
+            .snapshot()
+            .iter()
+            .any(|(name, _, recv)| name == &acct_id && recv.is_online())
+        {
+            assert!(tokio::time::Instant::now() < deadline, "launch #1 account did not come online");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Give startup_cleanup_task time to complete.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            legacy.has_attr(&key.attr_account()),
+            "Launch #1 MUST NOT delete legacy Keychain item"
+        );
+        assert_eq!(legacy.delete_count(), 0);
+        mgr1.shutdown_all().await;
+
+        // Launch #2 (same build, single account): after startup load settles, cleanup automatically
+        // deletes legacy item and transitions vault record S2 -> S3!
+        let store2 = Arc::new(MigratingStore::new(
+            vault_path,
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        ));
+        let ctx2 = Context::new();
+        let accounts2 = Arc::new(Accounts::empty());
+        let mgr2 = AccountManager::start_with_store_oauth_and_origin(
+            &ctx2,
+            ManagedAccountsOptions { catalog_path },
+            LoadedCatalog::existing(catalog),
+            Arc::clone(&accounts2),
+            Vec::new(),
+            store2.clone(),
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+            false,
+        )
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while legacy.has_attr(&key.attr_account()) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Launch #2 startup_cleanup_task must automatically delete legacy item even for 1 account"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(legacy.delete_count(), 1);
+        assert_eq!(
+            store2.vault().load_record(&key).unwrap().flags & RECORD_FLAG_MIGRATED_FROM_LEGACY,
+            0,
+            "Launch #2 cleanup must clear FLAG_HAS_LEGACY (S2 -> S3)"
+        );
+
+        mgr2.shutdown_all().await;
         imap_srv.abort();
     }
 }

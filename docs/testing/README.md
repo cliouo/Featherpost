@@ -33,7 +33,7 @@
 | 本地检索与线程（M4.5-07） | 中文两字词命中长串（`发票` → `发票已开具`）且**短语要求相邻**（`发货……票据` 不命中）、拉丁词与完整地址、大小写不敏感、多词 AND；`"` / `*` / `-` / `(` / `NEAR` / `subject:` / `OR` 七种 FTS5 语法输入既不报错也不跨列检索；发件人子串、时间窗口、有无附件、文件夹与账户过滤，无查询词时退化为纯过滤；结果排序与 `listMessageSummaries` 同键；`pending_removal` 的行不可见；`rebuild_folder` 删消息后索引与线程边**由触发器一并消失**（不留幻影命中）；线程：回复并入、乱序到达收敛、双线程合并取小 id、同主题不并、跨文件夹同线程、不跨账户；回填按批推进且 pending 单调下降、中断可续、完成后空转，回填与实时落库并发收敛到同一线程；schema：分词器被换/触发器被改或删除时拒绝打开；假服务器 e2e：`UID SEARCH` 带 `CHARSET UTF-8`、结果标注来源信箱与标记位、空结果不是错误、**全程只有一条 IMAP 连接**；**卸载不变量：StorePlugin 卸载返回的那一刻数据库必须可以立刻再打开**（该用例在「只发停止信号 + abort」的旧写法下必然失败，正在 `spawn_blocking` 里的那一批持有真 `Arc`）；协议：三方法参数校验与错误码、策略表钉死在 `messages_read` | `tests/search.rs` ×19 + `search` 模块单测 ×11 + api 单测 ×2（2026-08-30，ADR-0029） |
 | 发信补全与回复/转发（M4.5-06） | 组装出的报文一律用 `mailparse` **解回来**断言：纯文本 7bit 可读、中文主题与正文往返一致且报文纯 ASCII、长主题折行不超 998 且不切碎字符；**Bcc 不出现在报文任何位置但在信封收件人里**、信封保序去重；text+html alternative 与带附件 mixed 的 part 树与附件字节逐字节还原；会话头写入；`Message-ID`/`References` 输入的头注入清洗；RFC 5322 日期覆盖闰年与世纪边界、`Message-ID` 唯一且带发件域；主题前缀不累积、`References` 超限保留会话根、全部回复排除自身与别名、转发只带非内联附件且字节已在库内；`append` op 只在有 Sent 文件夹时入队且归档的是同一份字节、其「结果未知」是终态；假服务器 e2e：`APPEND` 抵达已发送；协议：`prepareReply` 三种模式与错误码、收件人逐项校验与未知键拒绝 | `tests/compose.rs` ×13 + `compose` 模块单测 ×8 + api 单测（2026-08-29，ADR-0028） |
 | NodeSeek Email provider（M4-07） | 社区 provider 与 companion CLI；固定生产 origin、禁环境代理与 redirect、macOS Keychain 秘密边界、按插件隔离的私有数据目录、synthetic uid、429 gate、只读有界重试、create/send 不重放与不确定结果；Cloudflare/DNS catch-all 已冻结 | 仓库实现与 hermetic 覆盖已完成；2026-08-23 直接 OpenAPI 只读侦察已记录，插件 live 只读与 mutation 验收仍待执行。具体边界和脱敏记录见 [`nodeseek-email.md`](nodeseek-email.md) |
-| macOS Keychain 真机 | generic password 写入/读回/更新/删除/枚举收敛、label 清洗；锁定/授权弹窗、ad-hoc 升级与 Developer ID 签名后的 item 复用 | 2026-08-21 本机 login keychain 冒烟通过（`cargo test -p maild --lib credential::tests::macos_real_keychain -- --ignored`，1 passed：写入→读回→更新→枚举→删除收敛）；锁定/授权弹窗、ad-hoc 升级与 Developer ID 签名后的 item 复用仍为真机外部证据 |
+| macOS Keychain / Vault 真机（ADR-0015 / ADR-0053） | 逐条目旧路径：`v0.6.0-preview.5` 实机 `securityd` 日志确认 Launch #1 3 次 ad-hoc 升级授权、Launch #2 0 弹窗（3 条 15 ms + OAuth 静默更新）；`0x200` 隔离临时 `HOME` 分区钥匙串实测覆盖 E1–E12（含 E3 开放 ACL 仍拦截、E4 静默跨构建覆写、E6 跨构建删旧 `-25244`、E8 更新丢旧分区、E9 `SecItemAdd` 冲突保护 `-25299`）与 `ring` Vault 原型（0/138 篡改接受、40/40 `kill -9` 无损坏）；Vault 线格式/KEK/迁移/清理单测与**独立 macOS 用户账户双升级真机 UI 门禁** | 2026-08-21 本机 login keychain 冒烟通过（1 passed）；2026-12-24 `v0.6.0-preview.5` 实机统一日志核验 Launch #2 0 弹窗 + 临时 `HOME` `0x200` 分区钥匙串 E1–E12 实测完成；**ADR-0053 独立用户账户双升级真机 UI 门禁（`preview.5` → 迁移版 → 二次 ad-hoc 严格 1 弹窗）与 Developer ID 0 弹窗仍为发布前必跑人工外部门禁**（清单见[下文](#adr-0053macos-credential-vault-与双升级真机-ui-发布门禁)） |
 | Preview DMG（M3.7-03） | universal2 构建、bundle 结构与逐 slice identity、ad-hoc 签名 deep-strict 验证、UDZO 挂载校验 | 2026-08-22 `dist/macos/Maild-preview-m3.7.dmg`（SHA-256 `063fde3a9df150b60b5e0f85aaba8cb7a491ca7bf7654cf3a367ebde4a6f9f98`，v0.1.0，x86_64+arm64，codesign --deep --strict 通过；已含 M3.7-04 版本握手，agent 内探针命中 `getAgentInfo`/账户方法并嵌入 build_rev `0141f480845c`）；hdiutil 需要完整文件访问，沙箱内构建须显式提权 |
 | 真实邮箱全链路（M3.7-03） | iCloud 或 Gmail App Password：add→receive→OTP notification→open message→send→change password→disable/enable→remove；凭据不进仓库/日志/测试产物 | 待真机执行（需用户自有 App 专用密码）：安装上述 DMG 后全点击完成；Keychain 锁定/签名复用同批验证。2026-08-21 验收实录：覆盖安装后中午旧安装的 `maild-agent` 存活并占住受管 socket，新桌面壳报 -32601 `listAccountProfiles`（包内容无错，vnode 取证确认）；kill 旧 agent/menu 并从 `/Applications` 重启后 RPC 恢复。产品化方案见 ADR-0016 |
 | 独立实现 | Stalwart 0.15.5：SMTP STARTTLS → IMAP STARTTLS/IDLE → store/OTP/notify | 2026-08-20 实跑 ignored 测试通过 |
@@ -608,3 +608,34 @@ target/release/examples/footprint_bench
 登录项、通知授权归属、升级/回滚/卸载演练）；真实 QQ / 网易 / Gmail / iCloud 账户的 465 + `AUTH LOGIN` 全链路与
 自定义域名自动发现；5 万封级信箱、休眠唤醒与 24 小时 soak；Windows 真机；NodeSeek provider live 验收。
 完整清单见 [PROGRESS](../PROGRESS.md#剩余外部门禁1-边界)。
+
+## ADR-0053：macOS Credential Vault 与双升级真机 UI 发布门禁
+
+本节固化 [ADR-0053](../decisions/0053-macos-credential-vault-and-single-kek.md) 的自动化边界与发布前人工真机验收门禁。任何未经独立用户账户真机 UI 实测的构建，均不得声称跨升级弹窗预算已达成。
+
+### 1. 仓库内自动化与隔离 `0x200` 分区钥匙串回归
+
+- **Vault 线格式与密码学边界（跨平台 hermetic）**：`FPVAULT1` 编解码、全字节篡改/截断/尾随字节拒绝、错误 KEK、未知 `magic`/`version`/`suite` fail-closed、4 MiB / 384 条上限、非 `0600`/符号链接/多硬链接/宽权限父目录拒绝、无明文 Header 与 `unknown`/`missing` 存在性语义。
+- **Add-only KEK 与弹窗计数（`MemoryKekProvider`）**：验证零 `SecItemUpdate`、add 冲突 `-25299` 重读、本构建副本失败绝不回退异构建副本、仅读取 1 份最新异构建副本；64 账户新构建严格 **1 次**授权、同构建重启 **0 次**、`-128`/`-25293` 进程级粘性失败仅 **1 次**直至 `user_retry()`。
+- **迁移、同版本清理与恢复**：`S0 → S1 → S2 → S3` 每条边崩溃/磁盘满/部分取消（3 账户批准 2 取消 1）；首次启动绝不删旧、第 2 次启动校验 `legacy_mdat` 删旧、`-25244` 对引用键保留与对未引用键 1 字节抹密；孤儿 Vault 确认 0 KEK 副本后不自动覆盖、重存归档至 `credentials.vault.orphaned`；延迟孤儿裁剪遇 `save(key)` 复用 revision 不误删；会话解锁后锁钥匙串时 OAuth 轮换仍成功。
+- **隔离临时 `HOME` 分区 `0x200` 钥匙串 `#[ignore]` 回归（macOS）**：使用独立临时 `HOME`（绝不触碰真实 `login.keychain-db` 或 `/tmp` 旧格式 `0x100` 钥匙串）回归 E1–E12 行为。注意：无头测试禁用 SecurityAgent UI，无法替代真实系统弹窗验收。
+- **依赖与资源预算门禁**：
+  ```sh
+  cargo tree --offline --locked -p maild -e normal | wc -l   # 必须 <= 464（精确 464，零新增 crate）
+  cargo clippy --offline --locked --target x86_64-pc-windows-gnu --workspace --exclude maild-ui -- -D warnings
+  cargo build --release -p maild --examples --bins --locked && target/release/examples/footprint_bench
+  ```
+
+### 2. 发布硬门禁：独立 macOS 用户账户人工双升级真机 UI 验收
+
+在**全新独立隔离的 macOS 用户账户**（严禁使用日常账户、严禁操作日常 `/Applications/Featherpost.app`、真实 `login.keychain-db` 或个人邮件库）执行以下完整链路，并以 `/usr/bin/log show` 核对 `SecurityAgent` 与 `com.apple.securityd` 统一日志（验收记录脱敏后仅保留构建号、弹窗计数、OSStatus 与 `securityd` 结论，严禁写入任何邮箱地址、密码或令牌）：
+
+| 步骤 | 操作 | 必过验收标准 |
+| --- | --- | --- |
+| **Step 0（基线）** | 安装 `v0.6.0-preview.5` 并配置 3 个测试账号（覆盖密码、OAuth2 与独立 SMTP 密码） | 重启同版 `preview.5` 确认为 **0 次**弹窗；`accounts.toml` 为 `format_version = 3` |
+| **Step 1（升级 #1 · 过渡迁移）** | 覆盖升级到首个 Vault 预览版（`preview.6`），完成首次启动（Launch #1） | 仅触发一次性 N 次旧条目授权；生成 `0600` `credentials.vault` 与 `featherpost.account.vault-key.v1` KEK 副本；**首次启动期间不删除旧 `featherpost.account.credentials.v1` 条目** |
+| **Step 2（同版重启 · 第 2 次启动清理）** | 完全退出后重新启动同一构建（Launch #2） | **0 次**弹窗；所有账号静默上线；启动稳定且校验 `legacy_mdat` 后自动清理已迁移的旧 `featherpost.account.credentials.v1` 条目 |
+| **Step 3（升级 #2 · 二次 ad-hoc 升级）** | 覆盖升级到重新构建的下一个 ad-hoc 预览版（`preview.7`，`cdhash` 变化）并分别测试 5 种用户动作 | ① **Always Allow**：全程严格 **1 次**弹窗，静默写入本构建 KEK 副本并保留上一构建副本；同版重启 **0 次**，单步回滚上一 Vault 版 **0 次**；<br>② **Allow Once（「允许」）**：升级 **1 次**弹窗，同版重启仍为 **0 次**；<br>③ **Cancel**（`-128`）：严格 **1 次**弹窗后全进程锁存粘性失败（绝不弹第 2..N 次），点击手动重试/重连后才再次请求；<br>④ **Deny**（`-25293`）：同 Cancel 粘性行为；<br>⑤ **锁定登录钥匙串**：触发系统钥匙串解锁或进入不可用状态，绝不误报 `missing`、绝不归档或覆写 `credentials.vault` |
+| **Step 4（孤儿保险库演练）** | 停服后删除测试账户下 `featherpost.account.vault-key.v1` KEK 条目并重启 | 账号进入 `needs_credentials` 且 `credentials.vault` 字节原样保留；重新输入并保存凭据后原文件归档为 `credentials.vault.orphaned`，新 Vault 正常读写 |
+
+**阻断放行条件**：二次 ad-hoc 升级弹窗超过 **1 次**、写入本构建 KEK 副本时额外弹窗、取消/拒绝后出现连环弹窗、锁定状态下误报 `missing` 或覆盖 `credentials.vault`、或 `cargo tree` 超过 `464` / `footprint_bench` 出现明显回退，均必须暂停发布并复盘。

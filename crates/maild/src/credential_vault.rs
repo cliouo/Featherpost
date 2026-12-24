@@ -649,6 +649,53 @@ impl<K: KekProvider> VaultStore<K> {
             .map(|s| s.authenticated_keys.clone())
     }
 
+    /// 仅当保险库已在本次会话认证解锁时，以内存缓存 KEK 打开最新镜像并执行批量变更回调：
+    /// - 未解锁、锁存失败或文件缺失时直接返回 `Ok(false)`（绝不解锁 KEK 或弹窗）；
+    /// - 回调返回 `false` 时跳过磁盘写入；返回 `true` 时在单次原子写盘中落定全部变更。
+    pub(crate) fn with_authenticated_snapshot_mut<F>(&self, f: F) -> Result<bool, CredentialError>
+    where
+        F: FnOnce(&mut Vec<VaultRecord>) -> bool,
+    {
+        let _op = self.lock_op();
+        let (cached_kek_id, cached_kek, session_epoch) = {
+            let state = self.lock_state();
+            if state.sticky_failure.is_some() {
+                return Ok(false);
+            }
+            let Some(session) = state.session.as_ref() else {
+                return Ok(false);
+            };
+            (session.kek_id, session.kek.clone(), state.session_epoch)
+        };
+
+        let Some(bytes) = self.read_vault_bytes()? else {
+            return Ok(false);
+        };
+        let header = parse_vault_header(&bytes).map_err(CredentialError::from)?;
+        if header.kek_id != cached_kek_id {
+            return Ok(false);
+        }
+
+        let mut snapshot = open_vault(&cached_kek, &bytes).map_err(CredentialError::from)?;
+        if !f(&mut snapshot.records) {
+            return Ok(false);
+        }
+        let pruned = self.take_applicable_prunes(&mut snapshot.records, None);
+        let next_seq = snapshot
+            .seq
+            .checked_add(1)
+            .ok_or(VaultCodecError::SequenceOverflow)?;
+        self.publish_snapshot(
+            cached_kek_id,
+            &cached_kek,
+            next_seq,
+            &snapshot.records,
+            session_epoch,
+            &pruned,
+        )?;
+        Ok(true)
+    }
+
     /// 清除进程级粘性 KEK 拒绝/取消态（仅由显式用户操作触发）。
     pub fn user_retry(&self) {
         let mut state = self.lock_state();
