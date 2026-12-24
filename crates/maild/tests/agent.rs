@@ -497,7 +497,7 @@ fn agent_inprocess_menu_mounts_and_quit_removes_status_item_with_zero_residue() 
     drop(store);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[test]
 fn headless_daemon_skips_menu_plugin_cleanly_without_panicking() {
     let directory = temporary_directory();

@@ -324,16 +324,23 @@ test_crash() {
 stop_legacy_menu_helper() {
     local bundle=$1
     local helper_prefix="$bundle/Contents/Library/Helpers/"
-    local uid pids pid alive attempt
+    local canon_bundle helper_prefix_canon uid pids pid alive attempt
+    canon_bundle=$(CDPATH= cd -- "$bundle" 2>/dev/null && pwd -P) || canon_bundle=$bundle
+    helper_prefix_canon="$canon_bundle/Contents/Library/Helpers/"
     uid=$(/usr/bin/id -u)
     pids=$(/bin/ps -ww -u "$uid" -o pid=,command= 2>/dev/null |
-        /usr/bin/awk -v prefix="$helper_prefix" '
-            {
-                pid = $1
-                sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
-                if (index($0, prefix) == 1) print pid
-            }
-        ') || true
+        HELPER_PREFIX="$helper_prefix" HELPER_PREFIX_CANON="$helper_prefix_canon" \
+            /usr/bin/awk '
+                BEGIN {
+                    p1 = ENVIRON["HELPER_PREFIX"]
+                    p2 = ENVIRON["HELPER_PREFIX_CANON"]
+                }
+                {
+                    pid = $1
+                    sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+                    if (index($0, p1) == 1 || index($0, p2) == 1) print pid
+                }
+            ') || true
     [ -n "$pids" ] || return 0
     for pid in $pids; do
         /bin/kill -TERM "$pid" >/dev/null 2>&1 || true

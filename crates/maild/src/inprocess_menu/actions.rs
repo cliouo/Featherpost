@@ -303,8 +303,8 @@ fn dispatch_cmd<F>(
             });
         }
         InProcessMenuCmd::Quit => {
-            ctx.emit_agent_stopping();
             if let Some(control) = ctx.get::<ManagedAgentControl>() {
+                ctx.emit_agent_stopping();
                 control.request_stop();
             }
         }

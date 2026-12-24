@@ -141,8 +141,8 @@ macOS 27（Liquid Glass AppKit）上，单个加载 `AppKit` 的进程基础 `ph
 1. **进程内直连 `MenuSummaryHub`（`crates/maild/src/inprocess_menu/`）**：
    - 取消 `MenuSupervisor` 子进程拉起与 UDS 回环；`MenuPlugin::new(ctx.get::<GuiSessionGate>().is_some())` 仅在 `featherpost-agent` GUI 会话（`GuiSessionGate` + `GuiSessionReady`）中挂载进程内菜单栏；
    - 无头 `featherpostd` 配置 `[plugins.menu]` 时经显式守卫安全跳过（返回非致命 `PluginError`，零 AppKit 调用，不 panic、不泄漏状态项）；
-   - `MenuSummaryHub` 通过 `register_in_process_subscriber()` 直接推送不可变 `MenuSnapshot` 并响应 Cordis `MenuSnapshotChanged` / `LocalePreferenceChanged` 事件，经 `dispatch2::DispatchQueue::main().exec_async` 送达主线程更新角标与缓存快照；
-   - 动作分发（标为已读、归档、复制验证码、打开邮件/收件箱/前端、立即同步、退出）经有界 `mpsc::Sender<MenuCommand>` 异步送入既有后台 Tokio 任务执行，主线程 AppKit 回调永不阻塞，并保留 `InflightGuard` 去重。
+   - 通过 `hub.subscribe_guard()` + `hub.snapshot_for_subscribe()` 与 Cordis `MenuSnapshotChanged` / `LocalePreferenceChanged` 监听器直接订阅 `MenuSummaryHub` 的不可变 `MenuSnapshot`，经 `dispatch2::DispatchQueue::main().exec_async` 送达主线程更新角标与缓存快照；
+   - 动作分发（标为已读、归档、复制验证码、打开邮件/收件箱/前端、立即同步、退出）经 `mpsc::unbounded_channel()`（`UnboundedSender<InProcessMenuCmd>`）非阻塞送入既有后台 Tokio 任务执行，主线程 AppKit 回调永不阻塞，并保留 `InflightGuard` 去重。
 2. **所有 ADR-0051 编译期与运行期不变量 100% 保持**：
    - **编译期零窗口/零定时器/零 WebView**：`crates/maild/Cargo.toml` 严格仅增开纯 `NSMenu` / `NSMenuItem` / `NSStatusBar` / `NSStatusItem` / `NSStatusBarButton` / `NSPasteboard` / `NSPasteboardItem` / `NSImage` / `NSFont` 等最小 feature（明确排除 `NSWindow`、`NSPopover`、`NSTimer`），`otool -L` 维持 10 个系统 dylib，零 `WebKit` / `JavaScriptCore` / `SwiftUI`；
    - **纯标准 `NSMenuItem` + VoiceOver + 模板矢量图标 + Bidi/控制字符清洗 + `show_sensitive` 脱敏**全部原样保留，0ms `menuNeedsUpdate:` 与 `menu_is_open` 展开期禁改守卫保持不变；
