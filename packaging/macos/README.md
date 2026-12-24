@@ -251,13 +251,52 @@ packaging/macos/build-preview-dmg.sh \
   --output "$PWD/dist/macos/Featherpost-preview.dmg"
 ```
 
-> **macOS `0x200` 登录钥匙串与 Keychain ACL 说明：**
+> **macOS `0x200` 登录钥匙串、Keychain ACL 与凭据保险库（[ADR-0053](../../docs/decisions/0053-macos-credential-vault-and-single-kek.md)）：**
 > 真实用户目录下的 macOS **`0x200`** 登录钥匙串（`~/Library/Keychains/login.keychain-db`）仅会为**带 Apple
 > Team ID 的 Apple 签发证书**（本地构建使用 `Apple Development`，正式分发使用 `Developer ID Application`）写入
 > 稳定的 `teamid:` `partition_id` ACL，从而支持跨版本更新稳定复用钥匙串授权。**任何不含 Apple Team ID 的本地
-> 自签名证书**在 `0x200` 登录钥匙串上仍会获得 `cdhash:` 分区 ACL——即使证书、Bundle ID 与 Designated Requirement
-> 完全不变，**每次重新构建后依然会再次弹窗（或报 `-25293`）**；请勿把 `/tmp` 下的旧格式 `0x100` 临时钥匙串测试结果
-> 误判为真机登录钥匙串行为。
+> 自签名证书或 ad-hoc 签名**在 `0x200` 登录钥匙串上均获得 `cdhash:` 分区 ACL——每次重新构建后 `cdhash` 变化，
+> 都会触发新构建对旧构建 Keychain 条目的授权检查；请勿把 `/tmp` 下的旧格式 `0x100` 临时钥匙串测试结果误判为真机
+> 登录钥匙串行为。
+>
+> 为将 ad-hoc 预览版升级弹窗从 O(N) 降至 **1 次**，自 ADR-0053 起 macOS 账户凭据采用**单安装 add-only 32 字节
+> KEK（Keychain 服务名 `featherpost.account.vault-key.v1`，按 `<kek_id>/<owner_tag>` 存放、零 `SecItemUpdate`）
+> + 受管私有目录整文件 AEAD 加密 `credentials.vault`（`0600`，线格式 `FPVAULT1`，与 `accounts.toml` 同目录）**。
+
+#### 钥匙串授权弹窗预期表（登录钥匙串已解锁）
+
+| 场景 | 旧版逐条目存储（`v0.6.0-preview.5`） | Vault 架构（[ADR-0053](../../docs/decisions/0053-macos-credential-vault-and-single-kek.md)） |
+| --- | --- | --- |
+| 同版本重启（此前点击「始终允许」） | 0 次 | **0 次** |
+| 同版本重启（此前仅点击「允许」/ Allow Once） | N 次 | **0 次**（解锁后自动写入本构建 KEK 副本） |
+| 首次迁入 Vault 架构的过渡升级（仅一次性） | — | **N 次**（仅针对已启用账号的活跃凭据；含独立 SMTP 密码的账号计 2 条） |
+| 之后每次 ad-hoc 预览版升级 | N 次（最多 64 账号 / 128+ 条） | **1 次**（无论账号数量多少；取消/拒绝锁存进程级粘性失败，不连弹第 2..N 次） |
+| 切入 Apple Team ID / Developer ID 签名 | 首版 N 次，后续 0 次 | 首版 1 次，后续同 Team ID & Designated Requirement 升级 **0 次** |
+
+注：登录钥匙串自身处于锁定状态时，macOS 会额外弹出系统解锁框，应用侧无法绕过。
+
+#### `credentials.vault` 与 `credentials.vault.orphaned` 恢复说明
+
+- **文件与 KEK 服务**：`credentials.vault` 位于受管配置目录（当前品牌 `~/Library/Application Support/featherpost/credentials.vault`，权限 `0600`），由 Keychain 中 `featherpost.account.vault-key.v1` 下的 32B KEK 经 HKDF-SHA256 + AES-256-GCM 保护；`accounts.toml` 保持 `format_version = 3` 不变，旧版 `featherpost.account.credentials.v1` 条目会在**同一 Vault 构建的第 2 次启动**且校验 `legacy_mdat` 未变后自动安全清理。
+- **KEK 丢失 / 孤儿保险库恢复（`credentials.vault.orphaned`）**：若用户重置了 macOS 钥匙串或迁移新 Mac 时只拷贝了应用目录而未带入钥匙串，守护进程在**成功**静默查询确认 `featherpost.account.vault-key.v1` 下对应 `kek_id` 副本数为 `0` 时，**绝不自动生成新 KEK 覆盖旧文件**，而是将账户标记为 `needs_credentials`：
+  1. 若仍保有包含该 KEK 的旧钥匙串/Time Machine 备份，先停服恢复匹配钥匙串后再启动即可直接解锁；
+  2. 若决定重新登录，只需在 Studio 或 `featherpostctl account edit` 重新输入凭据并保存——守护进程会自动将原无法打开的文件归档为同目录 `credentials.vault.orphaned`（仅保留 1 份），再初始化全新 KEK 与 `credentials.vault`。
+  3. 完整恢复细节见 [`../../docs/operations/README.md`](../../docs/operations/README.md#受管账户目录与凭据m37--adr-0053)。
+
+#### 预览版发布硬门禁：独立 macOS 用户账户双升级真机 UI 验收
+
+每次涉及 Vault / Keychain / 迁移链路的预览版发布前，必须在**独立隔离的 macOS 用户账户**（严禁触碰日常用户的
+`/Applications/Featherpost.app`、真实 `login.keychain-db` 或个人邮件库）执行人工真机双升级验收，并核对
+`com.apple.securityd` 与 `SecurityAgent` 统一日志：
+
+1. **基线**：安装 `v0.6.0-preview.5` 并配置 3 个测试账号（覆盖密码与 OAuth/独立 SMTP），确认重启 0 弹窗。
+2. **升级 #1（过渡迁移版）**：覆盖升级到首个 Vault 预览版，确认仅弹一次性 N 次旧条目授权；退出后同版重启第 2 次，确认 **0 弹窗** 且旧 `featherpost.account.credentials.v1` 条目在 `legacy_mdat` 校验通过后完成清理。
+3. **升级 #2（二次 ad-hoc 预览版）**：再次覆盖升级到新的 ad-hoc 构建，逐项验证：
+   - **Always Allow**：全程严格 **1 次**弹窗，同版重启 **0 次**；
+   - **Allow Once（「允许」）**：升级 **1 次**弹窗，同版重启仍为 **0 次**（验证按构建 KEK 副本生效）；
+   - **Cancel / Deny**：严格 **1 次**弹窗即锁存进程级粘性失败（绝不连弹第 2..N 次），直至用户显式重试才重新尝试；
+   - **锁定登录钥匙串**：触发系统解锁或进入不可用状态，绝不误报 `missing` 或归档覆盖 `credentials.vault`。
+4. **静态与资源门禁**：确认 `cargo tree --offline --locked -p maild -e normal | wc -l == 464` 且 ADR-0041 `footprint_bench` / 冷启动延迟零回退。完整测试矩阵见 [`../../docs/testing/README.md`](../../docs/testing/README.md)。
 
 `--output` 缺省为 `dist/macos/${BRAND_PRODUCT_NAME}-preview.dmg`，卷名为 `${BRAND_PRODUCT_NAME} Preview`。
 挂载后把 App 拖到 Applications 链接或 `~/Applications`。当前 macOS 不允许 ad-hoc 签名的 Preview 以内嵌

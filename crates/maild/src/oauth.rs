@@ -1879,7 +1879,11 @@ pub const DEFAULT_STARTUP_CREDENTIAL_STAGGER_TIMEOUT: Duration = Duration::from_
 /// 一旦全部初始账户加载收敛（正常场景仅数毫秒）或有界超时/停机触发，门闩永久放行。
 pub struct StartupCredentialGate {
     pending: Mutex<HashSet<String>>,
+    /// 多账户 OAuth 换票错峰门闩（≤1 个初始账户时直接放行，避免单账户启动延迟）。
     settled: tokio::sync::watch::Sender<bool>,
+    /// 全量初始凭据加载收敛门闩（严格等待全部初始账户完成首次读取，包括单账户场景；
+    /// 供 PR 3 第 2 次启动旧条目清理在保险库完成解锁后再触发）。
+    all_loads_done: tokio::sync::watch::Sender<bool>,
     timeout: Duration,
 }
 
@@ -1887,10 +1891,13 @@ impl StartupCredentialGate {
     pub fn new(initial_accounts: Vec<String>, timeout: Duration) -> Arc<Self> {
         let pending: HashSet<String> = initial_accounts.into_iter().collect();
         let already_settled = pending.len() <= 1;
+        let already_all_done = pending.is_empty();
         let (settled, _) = tokio::sync::watch::channel(already_settled);
+        let (all_loads_done, _) = tokio::sync::watch::channel(already_all_done);
         Arc::new(Self {
             pending: Mutex::new(pending),
             settled,
+            all_loads_done,
             timeout,
         })
     }
@@ -1900,6 +1907,7 @@ impl StartupCredentialGate {
         pending.remove(account_id);
         if pending.is_empty() {
             let _ = self.settled.send_replace(true);
+            let _ = self.all_loads_done.send_replace(true);
         }
     }
 
@@ -1907,6 +1915,7 @@ impl StartupCredentialGate {
         let mut pending = self.pending.lock().unwrap();
         pending.clear();
         let _ = self.settled.send_replace(true);
+        let _ = self.all_loads_done.send_replace(true);
     }
 
     pub fn is_settled(&self) -> bool {
@@ -1918,6 +1927,23 @@ impl StartupCredentialGate {
             return;
         }
         let mut rx = self.settled.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = rx.wait_for(|done| *done) => {}
+            _ = tokio::time::sleep(self.timeout) => {
+                self.release_all();
+            }
+        }
+    }
+
+    /// 等待所有初始已启用账户（含单账户）完成首次凭据读取或有界超时/关停。
+    pub async fn wait_all_initial_loads_done(&self) {
+        if *self.all_loads_done.borrow() {
+            return;
+        }
+        let mut rx = self.all_loads_done.subscribe();
         if *rx.borrow() {
             return;
         }

@@ -468,6 +468,10 @@ enum CredentialJob {
         key: CredentialKey,
         reply: std::sync::mpsc::SyncSender<Result<bool, CredentialError>>,
     },
+    AfterStartupSettled {
+        referenced: HashSet<String>,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 impl CredentialJob {
@@ -485,6 +489,9 @@ impl CredentialJob {
             }
             CredentialJob::DeleteSync { reply, .. } => {
                 let _ = reply.send(Err(err));
+            }
+            CredentialJob::AfterStartupSettled { reply, .. } => {
+                let _ = reply.send(());
             }
         }
     }
@@ -535,6 +542,10 @@ impl CredentialJob {
                     }
                 }
                 let _ = reply.send(res);
+            }
+            CredentialJob::AfterStartupSettled { referenced, reply } => {
+                store.after_startup_settled(&referenced);
+                let _ = reply.send(());
             }
         }
     }
@@ -827,6 +838,19 @@ impl CredentialWorker {
                 "凭据删除工作任务异常中止",
             ))
         })
+    }
+
+    /// 在现有单线程串行凭据工作器上执行启动收敛后的第 2 次启动旧条目清理（PR 3，零新增线程）。
+    pub async fn after_startup_settled_async(&self, referenced: HashSet<String>) {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(
+            CredentialOpPriority::Normal,
+            CredentialJob::AfterStartupSettled {
+                referenced,
+                reply: tx,
+            },
+        );
+        let _ = rx.await;
     }
 }
 

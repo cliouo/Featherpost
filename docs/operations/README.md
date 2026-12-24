@@ -343,32 +343,49 @@ maildctl --socket "/absolute/private/path/maild.sock" --json status
   恢复跟随系统。maildctl 的人读结果与警告随该偏好成文；连不上 daemon 时用系统首选语言。
   `maild backup` / `restore` / `paths` 不连 daemon，成功信息与失败标题按系统首选语言成文，报错详情不翻译。
 
-## 受管账户目录与凭据（M3.7）
+## 受管账户目录与凭据（M3.7 / ADR-0053）
 
 Agent 以平台默认配置运行时（`config_path == maild paths` 的 `config=` 下的
 `maild.toml`），受管账户写入口开放；显式 `--config`、`MAILD_CONFIG` 或开发态 bare
-daemon 继续使用旧 `[[accounts]]`，不会隐式创建新文件。
+daemon 继续使用旧 `[[accounts]]`，不会隐式创建新文件。完整架构与安全契约见
+[ADR-0015](../decisions/0015-m3-7-account-management-and-credentials.md) 与
+[ADR-0053](../decisions/0053-macos-credential-vault-and-single-kek.md)。
 
-- **accounts.toml**：位于配置目录（macOS 为
-  `~/Library/Application Support/maild/accounts.toml`），仅由 Agent 写入。
-  owner 必须是当前用户，普通文件、单硬链接、无符号链接，Unix mode 0600；
-  同目录临时文件 + fsync + 原子 rename + 父目录 fsync 发布。未知
-  `format_version` 在任何凭据或网络副作用前拒绝启动。首次保存账户才创建，
-  空安装不制造状态。
-- **凭据库**：秘密只存 macOS Keychain（generic password item）。service 固定为
-  `maild.account.credentials.v1`，account 属性为 `<acct_id>/<incoming|outgoing>/<revision>`，
-  label 只含 Maild 产品名。密码不落入 TOML、SQLite、日志或 API 响应。
-- **事务顺序**：校验 → 强制 probe → 写 Keychain 新 revision → 原子发布目录 →
-  重挂 runtime → 成功后删除旧 revision。文件发布失败回滚内存目录并清理本次
-  staged item；runtime 构造失败恢复上一版文件并按旧凭据重启。启动时成功解析
-  目录后收敛本 service 下未被任何 profile 引用的孤儿 item；解析失败绝不清理。
-- **移除**：软归档——停 runtime、删凭据、保留非秘密资料；本地邮件一律保留。
+- **accounts.toml**：位于配置目录（macOS 当前品牌为
+  `~/Library/Application Support/featherpost/accounts.toml`），仅由 Agent 写入，保持
+  `format_version = 3`（兼容读 v1–v3，写 v3）。owner 必须是当前用户，普通文件、单硬链接、
+  无符号链接，Unix mode `0600`；由 `atomic_file.rs` 执行同目录临时文件 + `fsync` + 原子
+  `rename` + 父目录 `fsync` 发布。未知 `format_version` 在任何凭据或网络副作用前拒绝启动。
+  首次保存账户才创建，空安装不制造状态。
+- **macOS 凭据保险库（`credentials.vault` + 单根密钥 KEK，ADR-0053）**：
+  - **根密钥 KEK**：每个安装仅在本地用户文件型 Keychain 中保存 32 字节随机根密钥，独立服务名为
+    `featherpost.account.vault-key.v1`（由 `brand.toml` `vault_key_service` 派生），账号属性为
+    `<kek_id>/<owner_tag>`，严格 **add-only（零 `SecItemUpdate`）**，永不同步到 iCloud Keychain，
+    拒绝多条歧义匹配。新构建通过 1 次授权读取上一构建副本后静默写入自身副本，并保留最近 1 份旧副本供单步无弹窗回滚。
+  - **加密保险库 `credentials.vault`**：严格派生于受管 `accounts.toml` 同目录（权限 `0600`，复用 `atomic_file.rs`
+    私有检查与原子发布，受 `CatalogLock` 与单线程 `CredentialWorker` 保护）。线格式为 `FPVAULT1`（v1，上限 **4 MiB**、
+    最多 **384** 条记录，零明文键索引/账户 ID 头部），每次写入使用全新 32B CSPRNG `salt` 经 `HKDF-SHA256` 派生一次性
+    `AES-256-GCM` 密钥并认证完整头部 AAD，明文主体为紧凑二进制零化记录。逻辑键仍沿用
+    `<acct_id>/<incoming|outgoing>/<revision>` 与 `<acct_id>/oauth_refresh/<credential_generation>`。
+  - **内存与隐私边界**：解锁会话期间 32B KEK 驻留在 `CredentialWorker` 可清零内存中，进程退出、显式锁或锁屏/休眠时立即清零；
+    单个账户密码与 OAuth2 refresh token 仍按需解密并立即清零，永不进入 TOML、SQLite、日志或 API 响应。常规 OAuth 令牌轮换在会话已解锁后无需再次访问 Keychain。
+  - **进程级粘性失败**：KEK 解锁遇 `-128`（用户取消）或 `-25293`（拒绝授权）时立即对全进程所有账户锁存失败态，避免第 2..N 次弹窗，直至用户显式触发同步/重连/重授权/编辑凭据（`user_retry()`）才清除。钥匙串锁定（`-25308` / `-25291`）按正常退避重试，绝不误判为 `missing`。
+- **从旧版逐条目 Keychain 迁移与同版本清理**：
+  - 首次迁入 Vault 架构的过渡版本采用懒迁移（`S0 → S1 → S2 → S3`）：已启用账户按需将旧 `featherpost.account.credentials.v1` 条目迁入 `credentials.vault`（一次性 N 次弹窗；部分取消不丢任何已迁移或未迁移条目）。
+  - 旧条目绝不在首次迁移当次启动删除，而是在**同一构建的第 2 次及之后启动**且通过 AEAD 认证读取与 `legacy_mdat` 一致性校验后自动删除；若因曾点 Allow Once 返回 `-25244`，仍被引用的键保留不动，已不再被引用的废弃键执行 1 字节覆写抹密。
+- **授权弹窗预期（登录钥匙串已解锁）**：首次过渡升级 = N 次（一次性）；之后每次 ad-hoc 预览版升级 = **1 次**；同版本重启（含曾点「始终允许」或「允许 / Allow Once」）= **0 次**；采用 Apple Team ID / Developer ID 签名后跨版本升级 = **0 次**（详细对照表见 [`../../packaging/macos/README.md`](../../packaging/macos/README.md)）。
+- **事务顺序**：校验 → 强制 probe → 原子发布包含新 revision 的 `credentials.vault` → 原子发布 `accounts.toml` →
+  重挂 runtime → 成功后清理旧 revision。文件发布失败回滚内存目录并清理本次 staged 条目；runtime 构造失败恢复上一版文件并按旧凭据重启。启动时成功解析目录后收敛孤儿条目（Vault 内孤儿先登记延迟裁剪列表，不在 `mutation_lock` 下主动触发 KEK 解锁，且 `save(key)` 自动豁免同 revision 复用）；目录解析失败绝不清理。
+- **移除**：软归档——停 runtime、从 Vault（及残余 legacy 项）删除凭据、保留非秘密资料；本地邮件一律保留。
   归档记录不引用有效 revision。
-- **故障行为**：目录损坏或未来 `format_version` → 配置停止且绝不清理凭据；
-  凭据丢失（Keychain 项被删）→ profile 保留并进入 `needs_credentials`，重输密码
-  即恢复，不回退 TOML 明文；服务端密码撤销 → 认证失败进入错误/重连，
-  已验证配置不回滚，重输新密码即恢复；目录发布失败 → 删除本次 staged 凭据并
-  回滚内存目录，清除障碍后可直接重试。
+- **故障与恢复操作**：
+  - **目录损坏或未来 `format_version` / 未来 Vault 版本**：fail-closed 停止写入且绝不清理或覆写磁盘文件与 Keychain 项。
+  - **KEK 丢失 / 孤儿保险库（`credentials.vault.orphaned`）**：当 `credentials.vault` 存在但静默查询**成功**确认 `featherpost.account.vault-key.v1` 下无匹配 `kek_id` 副本（如重置钥匙串或仅还原配置目录）时，守护进程**绝不自动生成新 KEK 覆盖旧文件**，而是将账户置为 `needs_credentials`：
+    1. 若有包含原钥匙串的 Time Machine / 系统备份：先正常停止 Agent，同时还原匹配的 `accounts.toml`、`credentials.vault` 与原 `login.keychain-db`，再重启即可恢复；
+    2. 若确认原 KEK 已不可恢复：直接在 Studio 或 `featherpostctl account edit` 重新输入凭据并保存——守护进程会先将旧文件安全归档为同目录 `credentials.vault.orphaned`（保留 1 份），再创建新 KEK 与新 `credentials.vault`；
+    3. 恢复完成后如不再需要旧密文，可手工删除 `credentials.vault.orphaned`。注意：`maild backup` 仅备份 SQLite 邮件库，不包含 `accounts.toml` 与 `credentials.vault`。
+  - **服务端密码撤销**：认证失败进入错误/重连，已验证配置不回滚，重输新密码即恢复；不回退 TOML 明文。
+  - **目录发布失败**：删除本次 staged 凭据并回滚内存目录，清除障碍后可直接重试。
 - **CLI**：`maildctl account list|test|add|provider-test|provider-add|edit|enable|disable|remove`；秘密只在
   TTY 无回显提示或 stdin 管道中输入，绝不进 argv/env。写命令需要 Agent 的
   Unix socket 传输（HTTP/stdio 会因来源门禁被拒）。
@@ -475,6 +492,7 @@ maild restore \
 | SQLite 运行时 | 页缓存约 1 MiB；WAL checkpoint 后截回 ≤ 4 MiB；不使用 mmap |
 | 新邮件通知限流 | 同账户 10 秒窗口 3 封逐封 + 1 条合并；去重记忆 4096 条；跟踪 ≤ 256 个账户 |
 | `rules_state.toml` | 64 KiB；0600 原子写；损坏 fail-closed 不覆盖 |
+| `credentials.vault`（ADR-0053） | 上限 4 MiB、最多 384 条记录（单条密码 ≤ 4 KiB、OAuth RT ≤ 16 KiB）；`0600` 原子写；`FPVAULT1` 零明文头 + HKDF-SHA256 / AES-256-GCM；KEK 缺失不覆盖，用户重存时归档至 `credentials.vault.orphaned` |
 
 SQLite 邮件总量、单封原始邮件大小和长期日志目前没有全局配额；它们属于后续持续质量项。
 生产部署应监控数据库与日志目录，并避免把 API 通知当作可靠队列。

@@ -241,8 +241,88 @@ impl<K: KekProvider, L: LegacyKeychainBackend> CredentialStore for MigratingStor
         self.vault.user_retry();
     }
 
-    fn after_startup_settled(&self, _referenced: &HashSet<String>) {
-        // PR 2 中保持 no-op；PR 3 在此处落地同构建第 2 次启动安全清理（S2 -> S3）。
+    fn after_startup_settled(&self, referenced: &HashSet<String>) {
+        // 仅在本次启动中保险库已通过 AEAD 认证解锁时执行，绝不主动解锁 KEK 或弹窗！
+        if !self.vault.is_unlocked() {
+            return;
+        }
+        let current_launch = self.vault.launch_id();
+        let _ = self.vault.with_authenticated_snapshot_mut(|records| {
+            // 先扫描是否存在由早先启动迁入（migrated_launch != current_launch）且仍带旧条目残余标志的记录。
+            let has_candidates = records.iter().any(|rec| {
+                (rec.flags & RECORD_FLAG_MIGRATED_FROM_LEGACY != 0)
+                    && rec.migrated_launch != current_launch
+            });
+            if !has_candidates {
+                return false;
+            }
+
+            let Ok((legacy_map, complete)) = self.legacy.list_attrs_with_mdat() else {
+                return false;
+            };
+
+            let mut changed = false;
+            for rec in records.iter_mut() {
+                if (rec.flags & RECORD_FLAG_MIGRATED_FROM_LEGACY == 0)
+                    || rec.migrated_launch == current_launch
+                {
+                    continue;
+                }
+                match legacy_map.get(&rec.attr) {
+                    None => {
+                        // 旧条目已不存在（仅在完整枚举下确认清除标志，推进 S2 -> S3）。
+                        if complete {
+                            rec.flags &= !RECORD_FLAG_MIGRATED_FROM_LEGACY;
+                            rec.legacy_mdat = 0;
+                            rec.migrated_launch = [0u8; 16];
+                            changed = true;
+                        }
+                    }
+                    Some(&current_mdat) => {
+                        // 若旧条目 mdat 与迁移快照不一致（尤其 current_mdat > record.legacy_mdat，
+                        // 说明曾回滚旧版并更新了凭据），严禁删除，留待下次读取重新迁入！
+                        if current_mdat != rec.legacy_mdat {
+                            continue;
+                        }
+                        let Some(key) = CredentialKey::parse(&rec.attr)
+                            .filter(|k| k.attr_account() == rec.attr)
+                        else {
+                            continue;
+                        };
+                        match self.legacy.delete_legacy(&key) {
+                            Ok(_) => {
+                                rec.flags &= !RECORD_FLAG_MIGRATED_FROM_LEGACY;
+                                rec.legacy_mdat = 0;
+                                rec.migrated_launch = [0u8; 16];
+                                changed = true;
+                            }
+                            Err(err) if err.kind() == CredentialErrorKind::NotFound => {
+                                rec.flags &= !RECORD_FLAG_MIGRATED_FROM_LEGACY;
+                                rec.legacy_mdat = 0;
+                                rec.migrated_launch = [0u8; 16];
+                                changed = true;
+                            }
+                            Err(err) if err.kind() == CredentialErrorKind::AclBlocked => {
+                                // E6 (-25244)：仍被引用的键严禁覆写，原样保留；
+                                // 仅对不再被任何账户引用的废弃键按 E4 执行 1 字节 [0u8] 覆写抹密。
+                                if !referenced.contains(&rec.attr)
+                                    && self.legacy.scrub_unreferenced_legacy(&key).is_ok()
+                                {
+                                    rec.flags &= !RECORD_FLAG_MIGRATED_FROM_LEGACY;
+                                    rec.legacy_mdat = 0;
+                                    rec.migrated_launch = [0u8; 16];
+                                    changed = true;
+                                }
+                            }
+                            Err(_) => {
+                                // 临时错误（如钥匙串锁定）：保留标志，留待下次启动重试。
+                            }
+                        }
+                    }
+                }
+            }
+            changed
+        });
     }
 
     fn lock_session(&self) {
@@ -1246,5 +1326,489 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    // —— PR 3：同版本第 2 次启动旧条目安全清理（S2 -> S3）回归测试 ——
+
+    #[test]
+    fn pr3_cleanup_never_runs_in_migrating_launch_and_cleans_on_launch_two_in_single_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = private_vault_path(dir.path());
+        let kek = Arc::new(MemoryKekProvider::new("build-v1"));
+        let legacy = Arc::new(MemoryLegacyKeychain::new());
+
+        let k1 = key(&generate_account_id(), CredentialRole::Incoming, 1);
+        let k2 = key(&generate_account_id(), CredentialRole::OAuthRefresh, 1);
+        let k_gone = key(&generate_account_id(), CredentialRole::Outgoing, 1);
+        legacy.seed(&k1, b"pw-1", 1_700_000_100);
+        legacy.seed(&k2, b"rt-2", 1_700_000_200);
+        legacy.seed(&k_gone, b"smtp-3", 1_700_000_300);
+
+        let referenced: HashSet<String> = [k1.attr_account(), k2.attr_account(), k_gone.attr_account()]
+            .into_iter()
+            .collect();
+
+        // Launch #1: lazy migrate all 3 keys into vault (S0 -> S2).
+        let launch1 = MigratingStore::new(
+            vault_path.clone(),
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        );
+        assert_eq!(launch1.load(&k1).unwrap().expose(), b"pw-1");
+        assert_eq!(launch1.load(&k2).unwrap().expose(), b"rt-2");
+        assert_eq!(launch1.load(&k_gone).unwrap().expose(), b"smtp-3");
+        let seq_before_launch1_cleanup = launch1.vault().last_authenticated_seq().unwrap();
+
+        // Calling after_startup_settled in Launch #1 MUST be a complete no-op:
+        // migrated_launch == current_launch_id -> 0 legacy deletes, 0 vault writes!
+        legacy.reset_counters();
+        launch1.after_startup_settled(&referenced);
+        assert_eq!(
+            legacy.delete_count(),
+            0,
+            "cleanup MUST NEVER delete legacy items in the migrating launch"
+        );
+        assert_eq!(
+            legacy.list_count(),
+            0,
+            "cleanup in migrating launch must skip even listing when no prior-launch candidates exist"
+        );
+        assert_eq!(
+            launch1.vault().last_authenticated_seq().unwrap(),
+            seq_before_launch1_cleanup
+        );
+        assert!(legacy.has_attr(&k1.attr_account()));
+        assert!(legacy.has_attr(&k2.attr_account()));
+
+        // Manually remove k_gone from legacy between launches (simulating already-gone legacy item).
+        assert!(legacy.delete_legacy(&k_gone).unwrap());
+
+        // Launch #2 (same build):
+        // First, BEFORE vault is authenticated in Launch #2, after_startup_settled MUST be a no-op!
+        legacy.reset_counters();
+        kek.reset_counters();
+        let launch2 = MigratingStore::new(
+            vault_path,
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        );
+        launch2.after_startup_settled(&referenced);
+        assert_eq!(kek.own_read_count(), 0, "cleanup MUST NEVER unlock KEK");
+        assert_eq!(kek.prompt_count(), 0, "cleanup MUST NEVER prompt KEK");
+        assert_eq!(legacy.delete_count(), 0);
+        assert_eq!(legacy.list_count(), 0);
+
+        // Authenticate vault in Launch #2 by loading k1 (0 prompts on same build).
+        assert_eq!(launch2.load(&k1).unwrap().expose(), b"pw-1");
+        let seq_before_cleanup = launch2.vault().last_authenticated_seq().unwrap();
+
+        // Now after_startup_settled cleans up k1 + k2 AND clears k_gone flag in ONE atomic vault write!
+        launch2.after_startup_settled(&referenced);
+        assert_eq!(legacy.delete_count(), 2);
+        assert!(!legacy.has_attr(&k1.attr_account()));
+        assert!(!legacy.has_attr(&k2.attr_account()));
+        assert_eq!(
+            launch2.vault().last_authenticated_seq().unwrap(),
+            seq_before_cleanup + 1,
+            "ALL FLAG_HAS_LEGACY clears must persist in ONE single atomic vault write"
+        );
+
+        // Verify all 3 records transitioned S2 -> S3 (FLAG_HAS_LEGACY cleared) and secrets intact!
+        for (k, expected) in [
+            (&k1, b"pw-1".as_slice()),
+            (&k2, b"rt-2".as_slice()),
+            (&k_gone, b"smtp-3".as_slice()),
+        ] {
+            let rec = launch2.vault().load_record(k).unwrap();
+            assert_eq!(rec.flags & RECORD_FLAG_MIGRATED_FROM_LEGACY, 0);
+            assert_eq!(&*rec.secret, expected);
+        }
+
+        // Calling after_startup_settled a second time skips disk write completely (seq unchanged, 0 list calls)!
+        legacy.reset_counters();
+        let seq_after_cleanup = launch2.vault().last_authenticated_seq().unwrap();
+        launch2.after_startup_settled(&referenced);
+        assert_eq!(launch2.vault().last_authenticated_seq().unwrap(), seq_after_cleanup);
+        assert_eq!(legacy.list_count(), 0);
+    }
+
+    #[test]
+    fn pr3_cleanup_refuses_delete_when_legacy_mdat_increased_after_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = private_vault_path(dir.path());
+        let kek = Arc::new(MemoryKekProvider::new("build-v1"));
+        let legacy = Arc::new(MemoryLegacyKeychain::new());
+
+        let k_rotated = key(&generate_account_id(), CredentialRole::OAuthRefresh, 1);
+        let k_unchanged = key(&generate_account_id(), CredentialRole::Incoming, 1);
+        legacy.seed(&k_rotated, b"rt-old", 1_700_000_100);
+        legacy.seed(&k_unchanged, b"pw-same", 1_700_000_200);
+
+        let referenced: HashSet<String> = [k_rotated.attr_account(), k_unchanged.attr_account()]
+            .into_iter()
+            .collect();
+
+        // Launch #1: migrate both.
+        let launch1 = MigratingStore::new(
+            vault_path.clone(),
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        );
+        assert_eq!(launch1.load(&k_rotated).unwrap().expose(), b"rt-old");
+        assert_eq!(launch1.load(&k_unchanged).unwrap().expose(), b"pw-same");
+
+        // Between launches, user rolled back to preview.5 which rotated k_rotated in-place (mdat increased!).
+        legacy.update_in_place_as_old_build(&k_rotated, b"rt-fresher-from-old-build", 1_700_000_999);
+
+        // Launch #2: unlock vault via k_unchanged, then run after_startup_settled:
+        // - k_unchanged (mdat == 1_700_000_200) IS deleted and cleared to S3.
+        // - k_rotated (mdat == 1_700_000_999 > 1_700_000_100) MUST NOT be deleted and keeps FLAG_HAS_LEGACY!
+        let launch2 = MigratingStore::new(
+            vault_path,
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        );
+        assert_eq!(launch2.load(&k_unchanged).unwrap().expose(), b"pw-same");
+        launch2.after_startup_settled(&referenced);
+
+        assert!(!legacy.has_attr(&k_unchanged.attr_account()));
+        assert_eq!(
+            legacy.raw_secret(&k_rotated).as_deref(),
+            Some(b"rt-fresher-from-old-build".as_slice()),
+            "newer legacy item MUST NOT be deleted by cleanup"
+        );
+        let rec_rot = launch2.vault().load_record(&k_rotated).unwrap();
+        assert_eq!(
+            rec_rot.flags & RECORD_FLAG_MIGRATED_FROM_LEGACY,
+            RECORD_FLAG_MIGRATED_FROM_LEGACY
+        );
+
+        // Next load of k_rotated detects newer mdat and re-migrates the fresh token into vault!
+        assert_eq!(
+            launch2.load(&k_rotated).unwrap().expose(),
+            b"rt-fresher-from-old-build"
+        );
+        assert_eq!(
+            launch2.vault().load_record(&k_rotated).unwrap().legacy_mdat,
+            1_700_000_999
+        );
+    }
+
+    #[test]
+    fn pr3_cleanup_acl_blocked_preserves_referenced_and_scrubs_only_unreferenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = private_vault_path(dir.path());
+        let kek = Arc::new(MemoryKekProvider::new("build-v1"));
+        let legacy = Arc::new(MemoryLegacyKeychain::new());
+
+        let k_ref = key(&generate_account_id(), CredentialRole::Incoming, 1);
+        let k_unref = key(&generate_account_id(), CredentialRole::Incoming, 2);
+        legacy.seed(&k_ref, b"live-referenced-secret", 1_700_000_100);
+        legacy.seed(&k_unref, b"stale-unreferenced-secret", 1_700_000_200);
+
+        // Launch #1: migrate both into vault.
+        let launch1 = MigratingStore::new(
+            vault_path.clone(),
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        );
+        assert_eq!(launch1.load(&k_ref).unwrap().expose(), b"live-referenced-secret");
+        assert_eq!(
+            launch1.load(&k_unref).unwrap().expose(),
+            b"stale-unreferenced-secret"
+        );
+
+        // Simulate Allow Once / E6 (-25244 AclBlocked) on legacy delete for BOTH keys!
+        legacy.set_delete_fault(None, Some(CredentialErrorKind::AclBlocked));
+        legacy.reset_counters();
+
+        // Only k_ref is referenced by accounts.toml; k_unref is unreferenced (e.g. rotated/removed).
+        let referenced: HashSet<String> = [k_ref.attr_account()].into_iter().collect();
+
+        // Launch #2: unlock vault, then run after_startup_settled.
+        let launch2 = MigratingStore::new(
+            vault_path,
+            SharedMemoryKek(Arc::clone(&kek)),
+            SharedMemoryLegacy(Arc::clone(&legacy)),
+        );
+        assert_eq!(launch2.load(&k_ref).unwrap().expose(), b"live-referenced-secret");
+        let seq_before = launch2.vault().last_authenticated_seq().unwrap();
+
+        launch2.after_startup_settled(&referenced);
+
+        // 1. Referenced key blocked by -25244 MUST stay 100% intact (NEVER scrubbed!) and keep FLAG_HAS_LEGACY.
+        assert_eq!(
+            legacy.raw_secret(&k_ref).as_deref(),
+            Some(b"live-referenced-secret".as_slice()),
+            "referenced legacy secret MUST NEVER be corrupted on -25244"
+        );
+        assert_eq!(
+            launch2.vault().load_record(&k_ref).unwrap().flags & RECORD_FLAG_MIGRATED_FROM_LEGACY,
+            RECORD_FLAG_MIGRATED_FROM_LEGACY
+        );
+
+        // 2. Unreferenced key blocked by -25244 IS 1-byte [0u8] scrubbed and cleared to S3!
+        assert_eq!(legacy.scrub_count(), 1);
+        assert_eq!(
+            legacy.raw_secret(&k_unref).as_deref(),
+            Some([0u8].as_slice()),
+            "unreferenced legacy item blocked by -25244 must be scrubbed to 1-byte [0u8]"
+        );
+        assert_eq!(
+            launch2.vault().load_record(&k_unref).unwrap().flags & RECORD_FLAG_MIGRATED_FROM_LEGACY,
+            0
+        );
+        assert_eq!(launch2.vault().last_authenticated_seq().unwrap(), seq_before + 1);
+
+        // 3. When ONLY referenced -25244 key remains, another after_startup_settled skips vault write!
+        let seq_after = launch2.vault().last_authenticated_seq().unwrap();
+        launch2.after_startup_settled(&referenced);
+        assert_eq!(launch2.vault().last_authenticated_seq().unwrap(), seq_after);
+        assert_eq!(legacy.scrub_count(), 1);
+    }
+
+    /// 隔离临时 `HOME` 真实 macOS `Security.framework` 端到端测试（`MacosKeychainStore` + `MacosKekProvider` + `MigratingStore`）：
+    /// 绝不触碰当前用户的真实 `login.keychain-db`。
+    /// 手动运行：`cargo test --offline --locked -p maild --lib macos_isolated_ -- --ignored --test-threads=1 --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "spawns an isolated temp-HOME macOS keychain via `security` CLI to verify real Security.framework FFI"]
+    fn macos_isolated_migrating_store_real_keychain_e2e() {
+        use std::process::Command;
+
+        let temp_home = tempfile::tempdir().unwrap();
+        let keychains_dir = temp_home.path().join("Library").join("Keychains");
+        let prefs_dir = temp_home.path().join("Library").join("Preferences");
+        fs::create_dir_all(&keychains_dir).unwrap();
+        // 必须先创建 Library/Preferences，确保 `security default-keychain` 写入 temp_home 内的 plist。
+        fs::create_dir_all(&prefs_dir).unwrap();
+        // 避免命名为 login.keychain（macOS 27 securityd 对 login.keychain* 走 dp_login 特判）。
+        let kc_path = keychains_dir.join("vault-test.keychain-db");
+        let kc_pass = "isolated-migrating-test-pass";
+
+        let run_security = |args: &[&str]| {
+            let output = Command::new("/usr/bin/security")
+                .args(args)
+                .env("HOME", temp_home.path())
+                .output()
+                .expect("run /usr/bin/security");
+            assert!(
+                output.status.success(),
+                "security {:?} failed: stdout={} stderr={}",
+                args,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        let kc_str = kc_path.to_str().unwrap();
+        run_security(&["create-keychain", "-p", kc_pass, kc_str]);
+        run_security(&["default-keychain", "-d", "user", "-s", kc_str]);
+        run_security(&["list-keychains", "-d", "user", "-s", kc_str]);
+        run_security(&["unlock-keychain", "-p", kc_pass, kc_str]);
+
+        let exe = std::env::current_exe().unwrap();
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "credential_migrating::tests::macos_isolated_migrating_store_real_keychain_subprocess_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HOME", temp_home.path())
+            .env("MAILD_ISOLATED_MIGRATING_SUBPROCESS", "1")
+            .output()
+            .expect("spawn isolated migrating child process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated migrating child failed or ran 0 tests:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "internal child helper for macos_isolated_migrating_store_real_keychain_e2e"]
+    fn macos_isolated_migrating_store_real_keychain_subprocess_helper() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::credential::MacosKeychainStore;
+        use crate::credential_kek::MacosKekProvider;
+
+        // Guard so direct `--ignored` runs NEVER touch the real user login keychain.
+        if std::env::var_os("MAILD_ISOLATED_MIGRATING_SUBPROCESS").is_none() {
+            return;
+        }
+
+        let temp_home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let vault_path = private_vault_path(&temp_home);
+        let legacy = MacosKeychainStore;
+
+        // 1. Real MacosKeychainStore FFI verification on 3 legacy accounts.
+        let (initial_map, initial_complete) = legacy.list_attrs_with_mdat().unwrap();
+        assert!(initial_complete);
+        assert!(initial_map.is_empty());
+
+        let k1 = key(&generate_account_id(), CredentialRole::Incoming, 1);
+        let k2 = key(&generate_account_id(), CredentialRole::OAuthRefresh, 1);
+        let k3 = key(&generate_account_id(), CredentialRole::Outgoing, 1);
+        let k_absent = key(&generate_account_id(), CredentialRole::Incoming, 9);
+
+        legacy.save(&k1, b"legacy-imap-pw-1").unwrap();
+        legacy.save(&k2, b"legacy-oauth-rt-2").unwrap();
+        legacy.save(&k3, b"legacy-smtp-pw-3").unwrap();
+        legacy
+            .update_existing(&k3, b"legacy-smtp-pw-3-updated")
+            .unwrap();
+        assert_eq!(
+            legacy.load(&k3).unwrap().expose(),
+            b"legacy-smtp-pw-3-updated"
+        );
+        assert!(legacy.contains(&k1).unwrap());
+        assert!(legacy.contains(&k2).unwrap());
+        assert!(legacy.contains(&k3).unwrap());
+        assert!(!legacy.contains(&k_absent).unwrap());
+
+        let (mdat_map, complete) = legacy.list_attrs_with_mdat().unwrap();
+        assert!(complete, "list_attrs_with_mdat must report complete=true");
+        assert_eq!(mdat_map.len(), 3);
+        for (k, expected_secret) in [
+            (&k1, b"legacy-imap-pw-1".as_slice()),
+            (&k2, b"legacy-oauth-rt-2".as_slice()),
+            (&k3, b"legacy-smtp-pw-3-updated".as_slice()),
+        ] {
+            let attr = k.attr_account();
+            let list_mdat = *mdat_map
+                .get(&attr)
+                .expect("account must appear in list_attrs_with_mdat");
+            assert!(
+                list_mdat > 1_700_000_000,
+                "expected valid Unix mdat timestamp, got {list_mdat}"
+            );
+            assert_eq!(legacy.mdat_for(k).unwrap(), Some(list_mdat));
+
+            let (loaded_secret, loaded_mdat) = legacy.load_with_mdat(k).unwrap();
+            assert_eq!(loaded_secret.expose(), expected_secret);
+            assert_eq!(
+                loaded_mdat, list_mdat,
+                "load_with_mdat timestamp must match list_attrs_with_mdat"
+            );
+        }
+        assert_eq!(legacy.mdat_for(&k_absent).unwrap(), None);
+
+        let referenced: HashSet<String> = [k1.attr_account(), k2.attr_account(), k3.attr_account()]
+            .into_iter()
+            .collect();
+
+        // 2. MigratingStore Launch #1: lazy migration S0 -> S1 -> S2; legacy items stay intact.
+        let launch1 = MigratingStore::new(
+            vault_path.clone(),
+            MacosKekProvider::new(),
+            MacosKeychainStore,
+        );
+        assert!(!vault_path.exists());
+        assert_eq!(
+            launch1.contains_presence(&k1).unwrap(),
+            CredentialPresence::Saved
+        );
+        assert_eq!(launch1.load(&k1).unwrap().expose(), b"legacy-imap-pw-1");
+        assert_eq!(launch1.load(&k2).unwrap().expose(), b"legacy-oauth-rt-2");
+        assert_eq!(
+            launch1.load(&k3).unwrap().expose(),
+            b"legacy-smtp-pw-3-updated"
+        );
+
+        let meta = fs::metadata(&vault_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        for k in [&k1, &k2, &k3] {
+            let rec = launch1.vault().load_record(k).unwrap();
+            assert_eq!(
+                rec.flags & RECORD_FLAG_MIGRATED_FROM_LEGACY,
+                RECORD_FLAG_MIGRATED_FROM_LEGACY
+            );
+            assert_eq!(rec.legacy_mdat, mdat_map[&k.attr_account()]);
+            assert_eq!(rec.migrated_launch, launch1.vault().launch_id());
+        }
+
+        // Launch #1 after_startup_settled MUST NOT delete any legacy items!
+        launch1.after_startup_settled(&referenced);
+        let (after_l1_map, after_l1_complete) = legacy.list_attrs_with_mdat().unwrap();
+        assert!(after_l1_complete);
+        assert_eq!(after_l1_map.len(), 3);
+
+        // 3. MigratingStore Launch #2 (new launch_id): loads all 3 from vault + deletes all 3 legacy items (S2 -> S3).
+        let launch2 = MigratingStore::new(
+            vault_path.clone(),
+            MacosKekProvider::new(),
+            MacosKeychainStore,
+        );
+        assert_ne!(launch2.vault().launch_id(), launch1.vault().launch_id());
+
+        // Before vault unlock, after_startup_settled must be a no-op.
+        launch2.after_startup_settled(&referenced);
+        assert_eq!(legacy.list_attrs_with_mdat().unwrap().0.len(), 3);
+
+        assert_eq!(launch2.load(&k1).unwrap().expose(), b"legacy-imap-pw-1");
+        assert_eq!(launch2.load(&k2).unwrap().expose(), b"legacy-oauth-rt-2");
+        assert_eq!(
+            launch2.load(&k3).unwrap().expose(),
+            b"legacy-smtp-pw-3-updated"
+        );
+
+        launch2.after_startup_settled(&referenced);
+        let (after_l2_map, after_l2_complete) = legacy.list_attrs_with_mdat().unwrap();
+        assert!(after_l2_complete);
+        assert!(
+            after_l2_map.is_empty(),
+            "all 3 legacy items must be deleted from real keychain after Launch #2 cleanup, remaining: {after_l2_map:?}"
+        );
+        for (k, expected_secret) in [
+            (&k1, b"legacy-imap-pw-1".as_slice()),
+            (&k2, b"legacy-oauth-rt-2".as_slice()),
+            (&k3, b"legacy-smtp-pw-3-updated".as_slice()),
+        ] {
+            assert!(!legacy.contains(k).unwrap());
+            assert_eq!(
+                legacy.load_with_mdat(k).unwrap_err().kind(),
+                CredentialErrorKind::NotFound
+            );
+            let rec = launch2.vault().load_record(k).unwrap();
+            assert_eq!(rec.flags & RECORD_FLAG_MIGRATED_FROM_LEGACY, 0);
+            assert_eq!(&*rec.secret, expected_secret);
+        }
+
+        // Launch #3 confirms vault-only operation after S3 transition.
+        let launch3 = MigratingStore::new(
+            vault_path,
+            MacosKekProvider::new(),
+            MacosKeychainStore,
+        );
+        assert_eq!(launch3.load(&k1).unwrap().expose(), b"legacy-imap-pw-1");
+        assert_eq!(launch3.load(&k2).unwrap().expose(), b"legacy-oauth-rt-2");
+        assert_eq!(
+            launch3.load(&k3).unwrap().expose(),
+            b"legacy-smtp-pw-3-updated"
+        );
+
+        // 4. scrub_unreferenced_legacy on an isolated unreferenced item overwrites secret to 1-byte [0u8].
+        let k_unref = key(&generate_account_id(), CredentialRole::Incoming, 7);
+        legacy.save(&k_unref, b"stale-unreferenced-secret").unwrap();
+        let (single_map, single_complete) = legacy.list_attrs_with_mdat().unwrap();
+        assert!(single_complete);
+        assert_eq!(single_map.len(), 1);
+        assert!(single_map[&k_unref.attr_account()] > 1_700_000_000);
+        assert_eq!(
+            legacy.load_with_mdat(&k_unref).unwrap().0.expose(),
+            b"stale-unreferenced-secret"
+        );
+        legacy.scrub_unreferenced_legacy(&k_unref).unwrap();
+        assert!(legacy.contains(&k_unref).unwrap());
+        assert_eq!(legacy.load_with_mdat(&k_unref).unwrap().0.expose(), &[0u8]);
+        assert_eq!(legacy.load(&k_unref).unwrap().expose(), &[0u8]);
+        // Scrub on absent key succeeds cleanly (-25300 treated as Ok).
+        legacy.scrub_unreferenced_legacy(&k_absent).unwrap();
+        assert!(legacy.delete(&k_unref).unwrap());
+        assert!(!legacy.delete(&k_unref).unwrap());
     }
 }
