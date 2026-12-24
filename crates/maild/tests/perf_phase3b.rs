@@ -536,8 +536,9 @@ fn keyset_cursor_pagination_has_attachments_and_exclude_trash_spam_zero_dups_zer
             store.insert_messages_batch(&batch).unwrap();
         }
     }
-    // 重新打开以触发生产启动期的 `PRAGMA optimize(0x10002)` 刷新 `sqlite_stat1`。
+    // 重新打开后显式触发启动期后台 `PRAGMA optimize(0x10002)` 刷新 `sqlite_stat1`（冷启动热路径已异步延后）。
     let store = Store::open(db_path.to_str().unwrap()).unwrap();
+    assert!(store.run_startup_optimize());
     assert!(expected_att_all > expected_att_visible && expected_att_visible > 100);
 
     // 1. EXPLAIN QUERY PLAN：全局/单账户 `has_attachments=true + exclude_trash_spam=true` 与 `flagged=true + exclude_trash_spam=true`
@@ -546,7 +547,7 @@ fn keyset_cursor_pagination_has_attachments_and_exclude_trash_spam_zero_dups_zer
         sort_at: 1_700_000_120,
         id: 1000,
     });
-    for (label, filter, expected_idx) in [
+    for (label, filter, expected_count_plan, expected_keyset_idx) in [
         (
             "global-attachments-excl",
             SummaryFilter {
@@ -554,6 +555,7 @@ fn keyset_cursor_pagination_has_attachments_and_exclude_trash_spam_zero_dups_zer
                 exclude_trash_spam: true,
                 ..Default::default()
             },
+            "COVERING INDEX idx_messages_attachments_sort",
             "idx_messages_attachments_sort",
         ),
         (
@@ -564,6 +566,7 @@ fn keyset_cursor_pagination_has_attachments_and_exclude_trash_spam_zero_dups_zer
                 exclude_trash_spam: true,
                 ..Default::default()
             },
+            "COVERING INDEX idx_messages_attachments_sort",
             "idx_messages_attachments_sort",
         ),
         (
@@ -573,6 +576,7 @@ fn keyset_cursor_pagination_has_attachments_and_exclude_trash_spam_zero_dups_zer
                 exclude_trash_spam: true,
                 ..Default::default()
             },
+            "folder_stats",
             "idx_messages_flagged_sort",
         ),
         (
@@ -583,13 +587,14 @@ fn keyset_cursor_pagination_has_attachments_and_exclude_trash_spam_zero_dups_zer
                 exclude_trash_spam: true,
                 ..Default::default()
             },
+            "folder_stats",
             "idx_messages_flagged_sort",
         ),
     ] {
         let count_plan = store.explain_summary_count_plan(&filter).unwrap().join(" | ");
         assert!(
-            count_plan.contains(&format!("COVERING INDEX {expected_idx}")),
-            "{label} COUNT(*) must use COVERING INDEX {expected_idx}, got: {count_plan}"
+            count_plan.contains(expected_count_plan),
+            "{label} COUNT(*) must use {expected_count_plan}, got: {count_plan}"
         );
         for (dir, before, after) in [("before", cursor, None), ("after", None, cursor)] {
             let plan = store
@@ -597,8 +602,8 @@ fn keyset_cursor_pagination_has_attachments_and_exclude_trash_spam_zero_dups_zer
                 .unwrap()
                 .join(" | ");
             assert!(
-                plan.contains(expected_idx),
-                "{label} ({dir}) must use {expected_idx}, got: {plan}"
+                plan.contains(expected_keyset_idx),
+                "{label} ({dir}) must use {expected_keyset_idx}, got: {plan}"
             );
             assert!(
                 !plan.contains("USE TEMP B-TREE"),

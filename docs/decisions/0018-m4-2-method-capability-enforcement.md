@@ -119,3 +119,18 @@ dispatch 入口处对每个方法查一次策略；新增方法时编译期穷�
 - ADR-0017：主体与认证缝（本表在其会话模型上叠加判定）
 - ADR-0014 §10：capability 作为兼容性元数据的原始语义（本 ADR 终止该状态）
 - `docs/plugins/README.md`：manifest 词表与七项 capability 定义
+
+## 补遗（2026-12-23，Phase 1c：`bootstrapSession` 策略归类与降权后逐段授权）
+
+1. **策略表归类**：`bootstrapSession` 在单源 `method_policy` 表中明确归为
+   `MethodPolicy::UserOnly`（与 `revealPluginToken` 同属提权防线）。任何已绑定 `Plugin` 或
+   `Frontend` 主体再次调用一律返回 `-32016 METHOD_NOT_PERMITTED`、累加 `denied_calls` 并立即
+   关闭连接。
+2. **先不可逆降权，后逐段授权**：`bootstrapSession` 必须在将连接主体不可逆切换为
+   `Principal::Frontend(frontend_id)` **之后**，再使用新主体的 `principal_has_capability` 构造
+   应答字段：`principal` / `agentInfo` / `locale` 对应 `Open`；`accounts` 与轻量 `status`
+   （无附件 BLOB 扫描）仅在持有 `messages_read` 时返回，缺权前端彻底省略。绝不以 `User`
+   构造数据后透传，绝不包含代理密码或消费 `OpenIntent`。
+3. **首帧前推送过滤闭环**：本地流式 IPC 连接在首帧完成前处于 `PendingAuth`，彻底堵死
+   「连接 accept 至首帧降权窗口内以 `User` 身份入队完整正文 `message/received` 或未授权事件」
+   的时序缺口。

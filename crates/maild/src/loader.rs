@@ -133,6 +133,43 @@ fn deserialize_config<C: DeserializeOwned>(
     })
 }
 
+/// 一次解析完成的 TOML 根文档（保序），供 daemon/paths/accounts/loader 复用，
+/// 消除启动路径上 21× 重复 `toml::from_str`。
+pub(crate) struct ParsedConfig {
+    root: toml::Value,
+}
+
+impl ParsedConfig {
+    pub(crate) fn parse(toml_text: &str) -> Result<Self, LoadError> {
+        let root: toml::Value = toml::from_str(toml_text).map_err(LoadError::Parse)?;
+        Ok(Self { root })
+    }
+
+    pub(crate) fn root(&self) -> &toml::Value {
+        &self.root
+    }
+
+    /// 从已解析的 TOML 根文档中读取一个启用插件的 typed config；禁用或缺失返回 `None`。
+    pub(crate) fn plugin_config<C: DeserializeOwned>(
+        &self,
+        plugin: &str,
+    ) -> Result<Option<C>, LoadError> {
+        let Some(plugins) = self.root.get("plugins") else {
+            return Ok(None);
+        };
+        let Some(table) = plugins.as_table() else {
+            return Err(LoadError::Structure("`plugins` 必须是表".into()));
+        };
+        let Some(entry) = table.get(plugin) else {
+            return Ok(None);
+        };
+        if entry.get("enabled").and_then(|value| value.as_bool()) == Some(false) {
+            return Ok(None);
+        }
+        deserialize_config(plugin, entry).map(Some)
+    }
+}
+
 /// 从完整 TOML 中读取一个启用插件的 typed config；禁用或缺失返回 `None`。
 ///
 /// 守护进程启动前的安全检查与正式 loader 共用这一解析入口。
@@ -142,34 +179,21 @@ pub fn plugin_config<C: DeserializeOwned>(
     toml_text: &str,
     plugin: &str,
 ) -> Result<Option<C>, LoadError> {
-    let root: toml::Value = toml::from_str(toml_text).map_err(LoadError::Parse)?;
-    let Some(plugins) = root.get("plugins") else {
-        return Ok(None);
-    };
-    let Some(table) = plugins.as_table() else {
-        return Err(LoadError::Structure("`plugins` 必须是表".into()));
-    };
-    let Some(entry) = table.get(plugin) else {
-        return Ok(None);
-    };
-    if entry.get("enabled").and_then(|value| value.as_bool()) == Some(false) {
-        return Ok(None);
-    }
-    deserialize_config(plugin, entry).map(Some)
+    ParsedConfig::parse(toml_text)?.plugin_config(plugin)
 }
 
-/// 从 TOML 文本装配插件（`plugins` 节缺失 → 空装配）。
-///
-/// 返回的 `Assembly` 里 `errors` 为逐插件非致命错误；只有顶层 TOML 语法 /
-/// 结构错误才是 `Err`。
-pub fn load(reg: &Registry, ctx: &Context, toml_text: &str) -> Result<Assembly, LoadError> {
-    let root: toml::Value = toml::from_str(toml_text).map_err(LoadError::Parse)?;
+/// 从已解析的 [`ParsedConfig`] 装配插件（`plugins` 节缺失 → 空装配）。
+pub(crate) fn load_parsed(
+    reg: &Registry,
+    ctx: &Context,
+    parsed: &ParsedConfig,
+) -> Result<Assembly, LoadError> {
     let mut asm = Assembly {
         ctx: ctx.clone(),
         handles: Vec::new(),
         errors: Vec::new(),
     };
-    let Some(plugins) = root.get("plugins") else {
+    let Some(plugins) = parsed.root.get("plugins") else {
         return Ok(asm);
     };
     let Some(table) = plugins.as_table() else {
@@ -189,6 +213,15 @@ pub fn load(reg: &Registry, ctx: &Context, toml_text: &str) -> Result<Assembly, 
         }
     }
     Ok(asm)
+}
+
+/// 从 TOML 文本装配插件（`plugins` 节缺失 → 空装配）。
+///
+/// 返回的 `Assembly` 里 `errors` 为逐插件非致命错误；只有顶层 TOML 语法 /
+/// 结构错误才是 `Err`。
+pub fn load(reg: &Registry, ctx: &Context, toml_text: &str) -> Result<Assembly, LoadError> {
+    let parsed = ParsedConfig::parse(toml_text)?;
+    load_parsed(reg, ctx, &parsed)
 }
 
 /// 声明式插件定义：TOML 配置反序列化为 `C` → `provide` → 构造插件挂载。

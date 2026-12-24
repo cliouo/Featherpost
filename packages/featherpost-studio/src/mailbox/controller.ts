@@ -5,6 +5,7 @@ import type {
   FolderIdentity,
   MailBridge,
   MessageIdentity,
+  UiBootstrapSnapshot,
   UiFolder,
   UiMailboxInvalidation,
   UiMessage,
@@ -312,6 +313,8 @@ export class MailboxController {
   private reconcileTimer: ReturnType<typeof setTimeout> | null = null;
   private reconcileFallbackEnabled = false;
   private lastInvalidationRev = 0;
+  private awaitingBootstrap = false;
+  private preOnlineInvalidations: UiMailboxInvalidation[] = [];
   private pendingInvalidation: {
     allFolders: boolean;
     accounts: Set<string>;
@@ -466,6 +469,8 @@ export class MailboxController {
   }
   stop() {
     this.stopped = true;
+    this.awaitingBootstrap = false;
+    this.preOnlineInvalidations = [];
     this.pendingLocate = null;
     this.cancelBackgroundSyncs();
     this.invalidate();
@@ -475,6 +480,143 @@ export class MailboxController {
     this.refreshTimer = null;
     this.invalidationTimer = null;
     this.reconcileTimer = null;
+  }
+  /** 标记正在等待 `ui_bootstrap` 首帧注水：在此窗口到达的 `maild://mailbox-changed` 会暂存并在注水后回放。 */
+  setAwaitingBootstrap(waiting: boolean) {
+    this.awaitingBootstrap = waiting;
+    if (!waiting) {
+      this.preOnlineInvalidations = [];
+    }
+  }
+  /**
+   * 用单次只读 `ui_bootstrap` 快照直接注水账户资料、全部文件夹与统一收件箱首页，
+   * 避免冷启动再并发 `listAccountProfiles` + `A × listFolders` + `listMessageSummaries`。
+   */
+  hydrateFromBootstrap(boot: UiBootstrapSnapshot, snapshot: UiSnapshot) {
+    if (this.stopped) return;
+    this.awaitingBootstrap = false;
+    const queued = this.preOnlineInvalidations.splice(0);
+    const before = this.state.snapshot;
+    if (snapshot.connection_epoch !== before.connection_epoch) {
+      this.cancelBackgroundSyncs();
+      this.lastInvalidationRev = 0;
+    }
+    this.invalidate(false);
+
+    const beforeAccounts = before.accounts.map((a) => a.account);
+    const nextAccounts = snapshot.accounts.map((a) => a.account);
+    if (
+      beforeAccounts.length !== nextAccounts.length ||
+      beforeAccounts.some((id, i) => id !== nextAccounts[i])
+    ) {
+      this.rows.clear();
+    }
+
+    const patch: Partial<MailboxState> = {
+      snapshot,
+      loadingFolders: false,
+      folderError: null,
+    };
+
+    if (boot.profiles !== undefined && boot.profiles !== null) {
+      patch.profiles = boot.profiles;
+    }
+
+    if (boot.folders !== undefined && boot.folders !== null) {
+      const grouped = new Map<string, UiFolder[]>();
+      for (const account of nextAccounts) {
+        grouped.set(account, []);
+      }
+      for (const folder of boot.folders) {
+        const list = grouped.get(folder.account);
+        if (list) list.push(folder);
+        else grouped.set(folder.account, [folder]);
+      }
+      for (const [account, list] of grouped) {
+        this.folders.set(account, list);
+      }
+      patch.foldersVersion = this.state.foldersVersion + 1;
+      const source =
+        this.state.scope.kind === "unread"
+          ? this.state.scope.base
+          : this.state.scope;
+      if (source.kind === "folder") {
+        const list = this.foldersOf(source.account);
+        patch.folders = list;
+        patch.folder =
+          list.find((f) => f.name === source.folder) ?? this.state.folder;
+      }
+    }
+
+    const isDefaultInboxScope =
+      this.state.scope.kind === "smart" &&
+      this.state.scope.name === "inbox" &&
+      !this.state.scope.group;
+
+    if (boot.inbox !== undefined && boot.inbox !== null) {
+      const inboxPage: LoadedPage = {
+        rows: boot.inbox.messages.map((r) => this.withOpeningRead(r)),
+        prevCursor: boot.inbox.prev_cursor ?? null,
+        nextCursor: boot.inbox.next_cursor ?? null,
+      };
+      const flat = [
+        ...new Map(inboxPage.rows.map((r) => [messageKey(r), r])).values(),
+      ].slice(0, MAX_ROWS);
+      const total = boot.inbox.total;
+      const nextOffset = flat.length;
+      const hasOlder =
+        boot.inbox.has_more !== undefined
+          ? boot.inbox.has_more
+          : nextOffset < total;
+      const inboxScopeKey = scopeKey({ kind: "smart", name: "inbox" });
+      boundedSet(
+        this.rows,
+        inboxScopeKey,
+        {
+          pages: [{ ...inboxPage }],
+          windowStart: 0,
+          rows: flat,
+          total,
+          nextOffset,
+          hasOlder,
+        },
+        32,
+      );
+      if (isDefaultInboxScope) {
+        this.loadedPages = [inboxPage];
+        this.visibleRange = { start: 0, end: PAGE_SIZE };
+        patch.rows = flat;
+        patch.windowStart = 0;
+        patch.total = total;
+        patch.nextOffset = nextOffset;
+        patch.hasOlder = hasOlder;
+        patch.hasNewer = false;
+        patch.loadingRows = false;
+        patch.loadingMore = false;
+        patch.loadingPrevious = false;
+        patch.rowsError = null;
+      }
+    }
+
+    this.patch(patch);
+
+    if (snapshot.phase === "online") {
+      this.scheduleReconcileFallback();
+      if (!isDefaultInboxScope && boot.inbox !== undefined && boot.inbox !== null) {
+        void this.refreshRows("refresh");
+      }
+      if (!this.stopped && this.pendingLocate) {
+        const pending = this.pendingLocate;
+        this.pendingLocate = null;
+        void this.locate(pending.account, pending.uid, pending.folder);
+      }
+      for (const event of queued) {
+        this.acceptInvalidation(event);
+      }
+    } else if (this.reconcileTimer) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
   }
   private invalidate(invalidateNavigation = true) {
     this.cancelReadDwell();
@@ -505,6 +647,10 @@ export class MailboxController {
       snapshot.revision <= before.revision
     )
       return;
+    if (snapshot.phase === "online") {
+      this.awaitingBootstrap = false;
+      this.preOnlineInvalidations = [];
+    }
     const reconnect =
       snapshot.connection_epoch !== before.connection_epoch ||
       before.phase !== "online";
@@ -549,7 +695,23 @@ export class MailboxController {
    * 绝不在 JS 重算智能视图（未读/星标/搜索/多账户）成员关系，而是合并去抖后仅刷新当前可见窗口。
    */
   acceptInvalidation(event: UiMailboxInvalidation) {
-    if (this.stopped || this.state.snapshot.phase !== "online") return;
+    if (this.stopped) return;
+    if (this.state.snapshot.phase !== "online") {
+      if (this.awaitingBootstrap) {
+        if (this.preOnlineInvalidations.length >= 64) {
+          const maxRev = Math.max(
+            event.rev,
+            ...this.preOnlineInvalidations.map((e) => e.rev),
+          );
+          this.preOnlineInvalidations = [
+            { scope: "all", rev: maxRev, lagged: true },
+          ];
+        } else {
+          this.preOnlineInvalidations.push(event);
+        }
+      }
+      return;
+    }
     if (!event.lagged && event.rev > 0 && event.rev <= this.lastInvalidationRev) return;
     if (event.rev > this.lastInvalidationRev) {
       this.lastInvalidationRev = event.rev;

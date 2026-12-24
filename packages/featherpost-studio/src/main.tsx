@@ -1,31 +1,26 @@
 import { m } from "@featherpost/i18n/messages";
 import { createRoot } from "react-dom/client";
 import { startupLocaleReady, tauriBridge } from "./bridge/tauri";
+import { initStartupTrace } from "./bridge/trace";
 import { Host } from "./host/host";
-import { ComposeController } from "./compose/controller";
-import { composeModule } from "./compose/module";
-import { SettingsController } from "./settings/controller";
+import { LazyComposeHandle, lazyComposeModule } from "./compose/lazyModule";
 import { LanguageController } from "./settings/language";
-import { settingsModule, SETTINGS_VIEW } from "./settings/module";
+import { LazySettingsHandle, lazySettingsModule } from "./settings/lazyModule";
 import { ErrorBoundary } from "./app/ErrorBoundary";
 import { studioMailbox } from "./mailbox";
 import { Studio } from "./Shell";
 import { ChoiceRenderer } from "./settings/Choice";
 import { StudioSelect } from "./StudioSelect";
+import { SETTINGS_VIEW } from "./views";
 import "./styles/tokens.css";
 import "./styles/scrollbars.css";
-import "./settings/forms.css";
-import "./compose/compose.css";
 import "./studio.css";
 import "./navigation.css";
-import "./activity.css";
-import "./settings/settings.css";
 import "./select.css";
 import "./contextmenu.css";
-import "./command-palette.css";
-import "./search-filters.css";
-import "./shortcut-help.css";
 import "./tooltip.css";
+
+initStartupTrace();
 
 const webContentRecovery =
   typeof window !== "undefined" &&
@@ -54,15 +49,15 @@ if (webContentRecovery) {
   });
 } else {
 const host = new Host(tauriBridge);
-const composer = new ComposeController(
+const composer = new LazyComposeHandle(
   tauriBridge.compose,
   (id) => host.openView(id),
   (text) => host.notify(text),
 );
-const settings = new SettingsController(tauriBridge.settings, () => {
+const language = new LanguageController(tauriBridge.locale);
+const settings = new LazySettingsHandle(host, language, () => {
   void tauriBridge.refresh().catch(() => {});
 });
-const language = new LanguageController(tauriBridge.locale);
 const openSettingsWith = (action: () => void) => {
   if (host.state.getSnapshot().activeViewId === SETTINGS_VIEW) {
     action();
@@ -92,8 +87,8 @@ const mailbox = studioMailbox(
   openSettingsSection,
 );
 host.registerBuiltin(mailbox.bundle);
-host.registerBuiltin(composeModule(host, composer));
-host.registerBuiltin(settingsModule(host, settings, language));
+host.registerBuiltin(lazyComposeModule(host, composer));
+host.registerBuiltin(lazySettingsModule(host, settings, language));
 composer.setBeforeClose(() => settings.beforeClose());
 composer.store.subscribe(() => {
   if (!composer.store.getSnapshot().closing) settings.releaseClose();

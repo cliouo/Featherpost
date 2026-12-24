@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use maild_client::{
-    connect_stream, Endpoint, Incoming, MenuSnapshot, OpenIntent, RpcClient, ServerNotification,
+    connect_stream, Endpoint, ErrorKind, Incoming, MenuSnapshot, OpenIntent, RpcClient,
+    ServerNotification,
 };
 use tokio::sync::mpsc;
 
@@ -148,6 +149,71 @@ fn jitter_seed(attempt: u32) -> u64 {
     nanos ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
+#[derive(Default)]
+struct CachedEndpointSlot {
+    epoch: u64,
+    endpoint: Option<Endpoint>,
+}
+
+/// Per-connection-epoch endpoint cache so triage clicks (`MarkRead` / `Archive` / `CopyOtp` /
+/// `OpenMessage` / `OpenFrontend` / `SyncNow`) never re-read or re-parse `featherpost.toml`
+/// while connected, while still refreshing cleanly on connection errors, wake, and reconnects.
+struct EndpointCache<E> {
+    provider: E,
+    slot: Mutex<CachedEndpointSlot>,
+}
+
+impl<E> EndpointCache<E>
+where
+    E: Fn() -> Option<Endpoint>,
+{
+    fn new(provider: E) -> Self {
+        Self {
+            provider,
+            slot: Mutex::new(CachedEndpointSlot::default()),
+        }
+    }
+
+    /// Advance the connection epoch and perform one fresh endpoint discovery.
+    fn refresh_for_new_epoch(&self) -> (u64, Option<Endpoint>) {
+        let discovered = (self.provider)();
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.endpoint = discovered.clone();
+        (guard.epoch, discovered)
+    }
+
+    /// Return the cached endpoint for the active epoch, discovering once only on a cold/invalidated slot.
+    fn get_or_discover(&self) -> Option<(u64, Endpoint)> {
+        {
+            let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref ep) = guard.endpoint {
+                return Some((guard.epoch, ep.clone()));
+            }
+        }
+        let discovered = (self.provider)();
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref ep) = guard.endpoint {
+            return Some((guard.epoch, ep.clone()));
+        }
+        if let Some(ep) = discovered {
+            guard.endpoint = Some(ep.clone());
+            Some((guard.epoch, ep))
+        } else {
+            None
+        }
+    }
+
+    /// Invalidate the cached endpoint only if it still belongs to `epoch`, preventing an old
+    /// failing triage task from wiping a newer reconnected epoch.
+    fn invalidate_if_epoch(&self, epoch: u64) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.epoch == epoch {
+            guard.endpoint = None;
+        }
+    }
+}
+
 /// Run the long-lived `menuSubscribe` subscriber loop until `SubscriberCmd::Quit` or channel close.
 pub(crate) async fn run_subscriber<E, F>(
     endpoint_provider: E,
@@ -157,7 +223,7 @@ pub(crate) async fn run_subscriber<E, F>(
     E: Fn() -> Option<Endpoint> + Send + Sync + 'static,
     F: Fn(UiUpdate) + Send + Sync + 'static,
 {
-    let endpoint_provider = Arc::new(endpoint_provider);
+    let endpoint_cache = Arc::new(EndpointCache::new(endpoint_provider));
     let on_update = Arc::new(on_update);
     let inflight: Arc<Mutex<HashSet<InflightKey>>> = Arc::new(Mutex::new(HashSet::new()));
 
@@ -165,11 +231,11 @@ pub(crate) async fn run_subscriber<E, F>(
     let mut online = false;
 
     loop {
-        // 1. Discover endpoint and open a persistent stream + call `menuSubscribe {}`.
-        let endpoint = endpoint_provider();
+        // 1. Discover endpoint once for this connection epoch and open a persistent `menuSubscribe` stream.
+        let (epoch, endpoint) = endpoint_cache.refresh_for_new_epoch();
         let connect_outcome = match endpoint {
             Some(ref ep) => {
-                connect_and_subscribe(ep, &mut cmd_rx, &endpoint_provider, &inflight, &on_update)
+                connect_and_subscribe(ep, &mut cmd_rx, &endpoint_cache, &inflight, &on_update)
                     .await
             }
             None => ConnectOutcome::Failed,
@@ -180,18 +246,28 @@ pub(crate) async fn run_subscriber<E, F>(
             ConnectOutcome::Legacy => {
                 on_update(UiUpdate::LegacyDaemon);
                 // One non-blocking locale refresh so legacy v0.5 daemons keep explicit locale.
-                if let Some(ep) = endpoint_provider() {
+                if let Some((legacy_epoch, ep)) = endpoint_cache.get_or_discover() {
                     let on_update_clone = Arc::clone(&on_update);
+                    let cache_clone = Arc::clone(&endpoint_cache);
                     tokio::spawn(async move {
-                        if let Ok(client) = RpcClient::new(ep) {
-                            if let Ok(Ok(res)) = tokio::time::timeout(
-                                LEGACY_LOCALE_TIMEOUT,
-                                client.locale_preference(),
-                            )
-                            .await
-                            {
-                                on_update_clone(UiUpdate::LocalePreference(res.effective));
+                        match RpcClient::new(ep) {
+                            Ok(client) => {
+                                match tokio::time::timeout(
+                                    LEGACY_LOCALE_TIMEOUT,
+                                    client.locale_preference(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(res)) => {
+                                        on_update_clone(UiUpdate::LocalePreference(res.effective));
+                                    }
+                                    Ok(Err(err)) if err.kind == ErrorKind::Connection => {
+                                        cache_clone.invalidate_if_epoch(legacy_epoch);
+                                    }
+                                    _ => {}
+                                }
                             }
+                            Err(_) => cache_clone.invalidate_if_epoch(legacy_epoch),
                         }
                     });
                 }
@@ -200,12 +276,13 @@ pub(crate) async fn run_subscriber<E, F>(
                     match cmd {
                         SubscriberCmd::Quit => return,
                         SubscriberCmd::Wake => {}
-                        other => dispatch_action(other, &endpoint_provider, &inflight, &on_update),
+                        other => dispatch_action(other, &endpoint_cache, &inflight, &on_update),
                     }
                 }
                 return;
             }
             ConnectOutcome::Failed => {
+                endpoint_cache.invalidate_if_epoch(epoch);
                 if online {
                     online = false;
                     on_update(UiUpdate::Disconnected);
@@ -213,7 +290,7 @@ pub(crate) async fn run_subscriber<E, F>(
                 if !wait_backoff(
                     &mut attempt,
                     &mut cmd_rx,
-                    &endpoint_provider,
+                    &endpoint_cache,
                     &inflight,
                     &on_update,
                 )
@@ -252,6 +329,7 @@ pub(crate) async fn run_subscriber<E, F>(
                         }
                         Ok(_) => {}
                         Err(_) => {
+                            endpoint_cache.invalidate_if_epoch(epoch);
                             if online {
                                 online = false;
                                 on_update(UiUpdate::Disconnected);
@@ -267,12 +345,13 @@ pub(crate) async fn run_subscriber<E, F>(
                             // Immediately re-subscribe on wake so half-open sockets recover fast.
                             // Keep `online = true` until the immediate reconnect succeeds or fails
                             // to avoid needlessly flashing the badge during healthy wakes.
+                            endpoint_cache.invalidate_if_epoch(epoch);
                             wake_resubscribe = true;
                             attempt = 0;
                             break;
                         }
                         Some(action_cmd) => {
-                            dispatch_action(action_cmd, &endpoint_provider, &inflight, &on_update);
+                            dispatch_action(action_cmd, &endpoint_cache, &inflight, &on_update);
                         }
                     }
                 }
@@ -286,7 +365,7 @@ pub(crate) async fn run_subscriber<E, F>(
         if !wait_backoff(
             &mut attempt,
             &mut cmd_rx,
-            &endpoint_provider,
+            &endpoint_cache,
             &inflight,
             &on_update,
         )
@@ -307,7 +386,7 @@ enum ConnectOutcome {
 async fn connect_and_subscribe<E, F>(
     endpoint: &Endpoint,
     cmd_rx: &mut mpsc::UnboundedReceiver<SubscriberCmd>,
-    endpoint_provider: &Arc<E>,
+    endpoint_cache: &Arc<EndpointCache<E>>,
     inflight: &Arc<Mutex<HashSet<InflightKey>>>,
     on_update: &Arc<F>,
 ) -> ConnectOutcome
@@ -340,7 +419,7 @@ where
                         // Already in the middle of connecting/subscribing.
                     }
                     Some(action_cmd) => {
-                        dispatch_action(action_cmd, endpoint_provider, inflight, on_update);
+                        dispatch_action(action_cmd, endpoint_cache, inflight, on_update);
                     }
                 }
             }
@@ -353,7 +432,7 @@ where
 async fn wait_backoff<E, F>(
     attempt: &mut u32,
     cmd_rx: &mut mpsc::UnboundedReceiver<SubscriberCmd>,
-    endpoint_provider: &Arc<E>,
+    endpoint_cache: &Arc<EndpointCache<E>>,
     inflight: &Arc<Mutex<HashSet<InflightKey>>>,
     on_update: &Arc<F>,
 ) -> bool
@@ -377,7 +456,7 @@ where
                         return true;
                     }
                     Some(action_cmd) => {
-                        dispatch_action(action_cmd, endpoint_provider, inflight, on_update);
+                        dispatch_action(action_cmd, endpoint_cache, inflight, on_update);
                     }
                 }
             }
@@ -385,16 +464,31 @@ where
     }
 }
 
+/// Invalidate the cached endpoint on connection errors without replaying triage/OTP/sync actions.
+fn invalidate_on_connection_error<E, T>(
+    res: &Result<T, maild_client::ClientError>,
+    cache: &EndpointCache<E>,
+    epoch: u64,
+) where
+    E: Fn() -> Option<Endpoint>,
+{
+    if let Err(err) = res {
+        if err.kind == ErrorKind::Connection {
+            cache.invalidate_if_epoch(epoch);
+        }
+    }
+}
+
 fn dispatch_action<E, F>(
     cmd: SubscriberCmd,
-    endpoint_provider: &Arc<E>,
+    endpoint_cache: &Arc<EndpointCache<E>>,
     inflight: &Arc<Mutex<HashSet<InflightKey>>>,
     on_update: &Arc<F>,
 ) where
     E: Fn() -> Option<Endpoint> + Send + Sync + 'static,
     F: Fn(UiUpdate) + Send + Sync + 'static,
 {
-    let Some(endpoint) = endpoint_provider() else {
+    let Some((epoch, endpoint)) = endpoint_cache.get_or_discover() else {
         maild_client::diag_log::emit_line("[maild-menu] local API endpoint unavailable");
         return;
     };
@@ -416,6 +510,7 @@ fn dispatch_action<E, F>(
             let Some(guard) = InflightGuard::acquire(inflight, key) else {
                 return;
             };
+            let cache = Arc::clone(endpoint_cache);
             tokio::spawn(async move {
                 let _guard = guard;
                 let res = match RpcClient::new(endpoint) {
@@ -425,6 +520,7 @@ fn dispatch_action<E, F>(
                         .map(|_| ()),
                     Err(err) => Err(err),
                 };
+                invalidate_on_connection_error(&res, &cache, epoch);
                 if res.is_err() {
                     maild_client::diag_log::emit_line("[maild-menu] markMessages failed");
                 }
@@ -449,6 +545,7 @@ fn dispatch_action<E, F>(
             let Some(guard) = InflightGuard::acquire(inflight, key) else {
                 return;
             };
+            let cache = Arc::clone(endpoint_cache);
             tokio::spawn(async move {
                 let _guard = guard;
                 let res = match RpcClient::new(endpoint) {
@@ -458,6 +555,7 @@ fn dispatch_action<E, F>(
                         .map(|_| ()),
                     Err(err) => Err(err),
                 };
+                invalidate_on_connection_error(&res, &cache, epoch);
                 if res.is_err() {
                     maild_client::diag_log::emit_line("[maild-menu] moveMessages failed");
                 }
@@ -479,12 +577,14 @@ fn dispatch_action<E, F>(
                 return;
             };
             let on_update = Arc::clone(on_update);
+            let cache = Arc::clone(endpoint_cache);
             tokio::spawn(async move {
                 let _guard = guard;
                 let res = match RpcClient::new(endpoint) {
                     Ok(client) => client.get_menu_otp_code(&account, &folder, &uid).await,
                     Err(err) => Err(err),
                 };
+                invalidate_on_connection_error(&res, &cache, epoch);
                 match res {
                     Ok(otp) => {
                         if let Some(code) = otp.code.filter(|c| !c.is_empty()) {
@@ -512,6 +612,7 @@ fn dispatch_action<E, F>(
             let Some(guard) = InflightGuard::acquire(inflight, key) else {
                 return;
             };
+            let cache = Arc::clone(endpoint_cache);
             tokio::spawn(async move {
                 let _guard = guard;
                 let intent = OpenIntent::Message {
@@ -523,12 +624,14 @@ fn dispatch_action<E, F>(
                     Ok(client) => client.open_frontend_with(None, &intent).await.map(|_| ()),
                     Err(err) => Err(err),
                 };
+                invalidate_on_connection_error(&res, &cache, epoch);
                 if res.is_err() {
                     maild_client::diag_log::emit_line("[maild-menu] openFrontend message failed");
                 }
             });
         }
         SubscriberCmd::OpenFrontend { frontend, intent } => {
+            let cache = Arc::clone(endpoint_cache);
             tokio::spawn(async move {
                 let res = match RpcClient::new(endpoint) {
                     Ok(client) => client
@@ -537,17 +640,20 @@ fn dispatch_action<E, F>(
                         .map(|_| ()),
                     Err(err) => Err(err),
                 };
+                invalidate_on_connection_error(&res, &cache, epoch);
                 if res.is_err() {
                     maild_client::diag_log::emit_line("[maild-menu] openFrontend failed");
                 }
             });
         }
         SubscriberCmd::SyncNow => {
+            let cache = Arc::clone(endpoint_cache);
             tokio::spawn(async move {
                 let res = match RpcClient::new(endpoint) {
                     Ok(client) => client.sync_messages(None).await.map(|_| ()),
                     Err(err) => Err(err),
                 };
+                invalidate_on_connection_error(&res, &cache, epoch);
                 if res.is_err() {
                     maild_client::diag_log::emit_line("[maild-menu] syncMessages failed");
                 }
@@ -1180,6 +1286,183 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(mark_calls.load(Ordering::SeqCst), 2);
+
+        cmd_tx.send(SubscriberCmd::Quit).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), sub_task)
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn endpoint_cache_reuses_per_epoch_and_invalidates_on_error_without_replaying() {
+        let tmp = TempSocketDir::new("sub-ep-cache");
+        let sock_path = tmp.socket_path();
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+        let mark_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let fail_next_mark = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mark_calls_server = Arc::clone(&mark_calls);
+        let sync_calls_server = Arc::clone(&sync_calls);
+        let fail_next_mark_server = Arc::clone(&fail_next_mark);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mark_calls = Arc::clone(&mark_calls_server);
+                let sync_calls = Arc::clone(&sync_calls_server);
+                let fail_mark = Arc::clone(&fail_next_mark_server);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if let Some(req) = read_request(&mut reader).await {
+                        match req["method"].as_str().unwrap_or("") {
+                            "menuSubscribe" => {
+                                write_frame(
+                                    &mut write_half,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": {
+                                            "unread_count": 1,
+                                            "show_sensitive": true,
+                                            "effective_locales": ["en"],
+                                            "recent_otp": null,
+                                            "messages": [],
+                                            "rev": 1
+                                        }
+                                    }),
+                                )
+                                .await;
+                                let _ = read_request(&mut reader).await;
+                            }
+                            "markMessages" => {
+                                mark_calls.fetch_add(1, Ordering::SeqCst);
+                                if fail_mark.swap(false, Ordering::SeqCst) {
+                                    // Drop connection immediately to trigger ClientError::Connection.
+                                    return;
+                                }
+                                write_frame(
+                                    &mut write_half,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": { "ok": true, "queued": 1, "mode": "flag" }
+                                    }),
+                                )
+                                .await;
+                            }
+                            "syncMessages" => {
+                                sync_calls.fetch_add(1, Ordering::SeqCst);
+                                write_frame(
+                                    &mut write_half,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": { "ok": true }
+                                    }),
+                                )
+                                .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (update_tx, mut update_rx) = mpsc::unbounded_channel();
+        let ep_path = sock_path.clone();
+        let discover_for_provider = Arc::clone(&discover_calls);
+
+        let sub_task = tokio::spawn(run_subscriber(
+            move || {
+                discover_for_provider.fetch_add(1, Ordering::SeqCst);
+                Some(Endpoint::Unix {
+                    path: ep_path.clone(),
+                })
+            },
+            cmd_rx,
+            move |update| {
+                let _ = update_tx.send(update);
+            },
+        ));
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), update_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
+
+        // Multiple triage actions in the same connection epoch MUST reuse the cached Endpoint
+        // without re-discovering `featherpost.toml`.
+        cmd_tx
+            .send(SubscriberCmd::MarkRead {
+                account: "work".into(),
+                folder: "INBOX".into(),
+                uid: "10".into(),
+            })
+            .unwrap();
+        cmd_tx.send(SubscriberCmd::SyncNow).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (mark_calls.load(Ordering::SeqCst) < 1 || sync_calls.load(Ordering::SeqCst) < 1)
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(mark_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            discover_calls.load(Ordering::SeqCst),
+            1,
+            "triage clicks in the same epoch must not re-discover endpoint"
+        );
+
+        // Force a connection error on a triage click: must invalidate cache WITHOUT blindly replaying!
+        fail_next_mark.store(true, Ordering::SeqCst);
+        cmd_tx
+            .send(SubscriberCmd::MarkRead {
+                account: "work".into(),
+                folder: "INBOX".into(),
+                uid: "11".into(),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mark_calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            mark_calls.load(Ordering::SeqCst),
+            2,
+            "failed triage click must NOT be replayed automatically"
+        );
+
+        // Next user-initiated action sees invalidated cache and re-discovers endpoint once.
+        cmd_tx.send(SubscriberCmd::SyncNow).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sync_calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            discover_calls.load(Ordering::SeqCst),
+            2,
+            "connection error must invalidate cache so next action re-discovers once"
+        );
+
+        // Wake forces a new connection epoch -> fresh endpoint discovery.
+        cmd_tx.send(SubscriberCmd::Wake).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), update_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 3);
 
         cmd_tx.send(SubscriberCmd::Quit).unwrap();
         tokio::time::timeout(Duration::from_secs(2), sub_task)

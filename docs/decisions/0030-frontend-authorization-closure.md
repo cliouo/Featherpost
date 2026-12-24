@@ -245,3 +245,24 @@ bug 撞到 daemon 就停；用户能看见每个前端要什么；`mailbox_write
 - ADR-0028：`prepareReply` 的纯读形态与 `sendFromAccount` 的账户绑定
 - [界面扩展设计](../design/tauri/UI-EXTENSIONS.md) §5：宿主代理不得把扩展请求转成宿主请求
 - [交付计划](../design/tauri/IMPLEMENTATION-PLAN.md) G01：本片的输入与验收
+
+### 12. 补遗（2026-12-23，Phase 1c：无令牌单连接 `bootstrapSession` 取代前端启动期 `revealPluginToken`）
+
+决策 6 原先描述的「前端开一条短命 `user` 连接调 `revealPluginToken`（伴随 `plugin_auth.toml`
+双次 `F_FULLFSYNC`）→ 关连接 → 开第二条长连接 `authenticate` → `whoami`」在同用户流式 IPC 上
+引入了多余的二次建连与同步落盘延迟，且在首帧完成前存在 `User` 级推送窗口。Phase 1c 在
+`PROTOCOL_VERSION = 1` 下增补 additive 方法 `bootstrapSession { frontend_id }`：
+
+- **同一诚实信任模型，更紧的收敛形态**：前端不再为常规启动开第二条短命 `user` 连接，也不再
+  经 `revealPluginToken` 轮换/写盘 `plugin_auth.toml`；在唯一同用户流式 IPC 连接的首帧调用
+  `bootstrapSession { frontend_id }`，由服务端 fail-closed 核验权威 `FrontendBroker` 目录与
+  `IdentitySeam`（只读、零落盘写），将本连接**不可逆**降权为 `Principal::Frontend(frontend_id)`，
+  解除 `PendingAuth` 推送门控后，按新主体的有效 capability 构造最小启动元数据应答。
+- **提权防线与吊销契约零放松**：`bootstrapSession` 自身与 `revealPluginToken` 一样属于
+  `MethodPolicy::UserOnly`（且严格限制同用户 Unix socket / Windows named pipe、连接首帧、
+  非通知形态，失败即断连）；绑定完成后一切 `UserOnly` 方法（含 `revealPluginToken`、
+  `repairBuiltinFrontend`、重复 `bootstrapSession`）仍返回 `-32016`。`revealPluginToken`
+  与 `plugin_auth.toml` 的落盘吊销语义完整保留，仅供独立/外部令牌流与老 daemon 兼容路径使用。
+- **严格回退纪律**：前端仅在老 daemon 明确返回顶层 `-32601`（Method not found）时，关闭
+  首条连接并在全新连接上回退决策 6 的旧三步握手；对未安装、停摆、拒绝、主体不符、超时等
+  任何其他错误绝不回退。

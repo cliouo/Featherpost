@@ -313,7 +313,7 @@ async fn data_lane_reports_stream_lagged_under_200_mail_burst_for_user_connectio
     let ctx = Context::new();
     let (client, server) = tokio::io::duplex(256);
     let (s_read, s_write) = tokio::io::split(server);
-    let (c_read, c_write) = tokio::io::split(client);
+    let (c_read, mut c_write) = tokio::io::split(client);
     let task = tokio::spawn(serve_with_shutdown(
         ctx.clone(),
         RequestOrigin::UnixSocket,
@@ -321,7 +321,28 @@ async fn data_lane_reports_stream_lagged_under_200_mail_burst_for_user_connectio
         s_write,
         std::future::pending::<()>(),
     ));
-    tokio::task::yield_now().await;
+    let mut lines = BufReader::new(c_read).lines();
+
+    // Phase 1c：同用户本地流式连接首帧完成前处于 `PendingAuth` 门控态；发送非认证首帧 `whoami`
+    // 确认走 `User` 路径后，常规 `message/received` 与 `account/state` 推送立即激活。
+    let whoami_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "whoami",
+        "params": {}
+    });
+    c_write
+        .write_all(format!("{whoami_req}\n").as_bytes())
+        .await
+        .unwrap();
+    c_write.flush().await.unwrap();
+    let whoami_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .expect("whoami 应答超时")
+        .unwrap()
+        .unwrap();
+    let whoami_val: Value = serde_json::from_str(&whoami_line).unwrap();
+    assert_eq!(whoami_val["result"]["principal"], "user");
 
     for i in 0..200_u32 {
         ctx.emit::<MailFiltered>(MailMessage {
@@ -342,7 +363,6 @@ async fn data_lane_reports_stream_lagged_under_200_mail_burst_for_user_connectio
         crate::events::AccountStateKind::Online,
     ));
 
-    let mut lines = BufReader::new(c_read).lines();
     let mut last_account_state: Option<String> = None;
     let mut lagged_dropped: u64 = 0;
 

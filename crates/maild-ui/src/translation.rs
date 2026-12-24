@@ -85,6 +85,18 @@ impl TranslationStoragePaths {
         cli_url: Option<&str>,
     ) -> Result<Self, String> {
         let app_paths = AppPaths::discover().map_err(|e| e.to_string())?;
+        Self::resolve_with_app_paths(cli_config, cli_socket, cli_pipe, cli_url, &app_paths)
+    }
+
+    /// Same as [`Self::resolve`], reusing caller-discovered [`AppPaths`] to avoid redundant
+    /// platform path discovery during startup.
+    pub fn resolve_with_app_paths(
+        cli_config: Option<&Path>,
+        cli_socket: Option<&Path>,
+        cli_pipe: Option<&str>,
+        cli_url: Option<&str>,
+        app_paths: &AppPaths,
+    ) -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|e| format!("无法获取当前目录: {e}"))?;
         let config_env = std::env::var_os(maild_paths::CONFIG_ENV);
         let endpoint_env = std::env::var_os(maild_client::API_SOCKET_ENV)
@@ -100,7 +112,7 @@ impl TranslationStoragePaths {
             cli_url,
             config_env.as_deref(),
             endpoint_env.as_deref(),
-            &app_paths,
+            app_paths,
             &cwd,
             |p| p.exists(),
         )
@@ -1199,14 +1211,27 @@ struct ActiveManagerJob {
     cancel_notify: Arc<tokio::sync::Notify>,
 }
 
+struct LazyCacheEngine {
+    cache: Arc<TranslationCache>,
+    engine: Arc<TranslationEngine>,
+}
+
 /// Central translation orchestrator owned by `AppState`.
+///
+/// Both `TranslationConfigStore` and `TranslationCache` (`translation_cache.sqlite3`) are
+/// initialized lazily and retryably on first use:
+/// - Construction does ZERO filesystem I/O and opens ZERO SQLite databases on the pre-window
+///   main thread.
+/// - Sessions that never translate an email open ZERO SQLite handles and allocate ZERO
+///   translation cache RAM.
+/// - Transient filesystem or SQLite errors leave the slot uninitialized so subsequent calls retry
+///   cleanly instead of being permanently poisoned.
 pub struct TranslationManager {
     storage_paths: TranslationStoragePaths,
-    config_store: Arc<TranslationConfigStore>,
-    cache: Arc<TranslationCache>,
+    config_store: Mutex<Option<Arc<TranslationConfigStore>>>,
+    cache_engine: Mutex<Option<LazyCacheEngine>>,
     openai: Arc<OpenAiCompatibleProvider>,
     registry: Arc<TranslationRegistry>,
-    engine: Arc<TranslationEngine>,
     daemon: Arc<dyn DaemonTranslationClient>,
     external_budget: Arc<ExternalClientBudget>,
     proxy_sync: Mutex<ProxySyncTracker>,
@@ -1216,6 +1241,39 @@ pub struct TranslationManager {
 }
 
 impl TranslationManager {
+    /// Construct lazily without touching the filesystem or opening SQLite.
+    pub fn new_lazy(
+        storage_paths: TranslationStoragePaths,
+        daemon: Arc<dyn DaemonTranslationClient>,
+    ) -> Self {
+        Self::with_limits_lazy(storage_paths, daemon, OpenAiHttpLimits::default())
+    }
+
+    /// Construct lazily with custom HTTP limits without touching the filesystem or opening SQLite.
+    pub fn with_limits_lazy(
+        storage_paths: TranslationStoragePaths,
+        daemon: Arc<dyn DaemonTranslationClient>,
+        limits: OpenAiHttpLimits,
+    ) -> Self {
+        let openai = Arc::new(OpenAiCompatibleProvider::new(limits));
+        let registry = Arc::new(TranslationRegistry::new());
+        let _ = registry.register_builtin(openai.clone());
+
+        Self {
+            storage_paths,
+            config_store: Mutex::new(None),
+            cache_engine: Mutex::new(None),
+            openai,
+            registry,
+            daemon,
+            external_budget: Arc::new(ExternalClientBudget::new()),
+            proxy_sync: Mutex::new(ProxySyncTracker::default()),
+            external_catalog: RwLock::new(ExternalCatalogState::default()),
+            active_jobs: Mutex::new(HashMap::new()),
+            next_job_seq: AtomicU64::new(1),
+        }
+    }
+
     pub fn new(
         storage_paths: TranslationStoragePaths,
         daemon: Arc<dyn DaemonTranslationClient>,
@@ -1228,32 +1286,7 @@ impl TranslationManager {
         daemon: Arc<dyn DaemonTranslationClient>,
         limits: OpenAiHttpLimits,
     ) -> Result<Self, TranslateError> {
-        ensure_private_dir(&storage_paths.config_dir)?;
-        ensure_private_dir(&storage_paths.cache_dir)?;
-
-        let config_store = Arc::new(TranslationConfigStore::open(&storage_paths.config_dir));
-        let cache = Arc::new(TranslationCache::open(&storage_paths.cache_dir)?);
-        let openai = Arc::new(OpenAiCompatibleProvider::new(limits));
-        openai.set_config(config_store.resolved_openai_config());
-
-        let registry = Arc::new(TranslationRegistry::new());
-        registry.register_builtin(openai.clone())?;
-        let engine = Arc::new(TranslationEngine::new(registry.clone(), cache.clone()));
-
-        Ok(Self {
-            storage_paths,
-            config_store,
-            cache,
-            openai,
-            registry,
-            engine,
-            daemon,
-            external_budget: Arc::new(ExternalClientBudget::new()),
-            proxy_sync: Mutex::new(ProxySyncTracker::default()),
-            external_catalog: RwLock::new(ExternalCatalogState::default()),
-            active_jobs: Mutex::new(HashMap::new()),
-            next_job_seq: AtomicU64::new(1),
-        })
+        Ok(Self::with_limits_lazy(storage_paths, daemon, limits))
     }
 
     pub fn storage_paths(&self) -> &TranslationStoragePaths {
@@ -1268,8 +1301,88 @@ impl TranslationManager {
         &self.registry
     }
 
-    pub fn cache(&self) -> &Arc<TranslationCache> {
-        &self.cache
+    /// Returns whether `translation_preference.toml` has been lazily loaded.
+    pub fn is_config_initialized(&self) -> bool {
+        self.config_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Returns whether `translation_cache.sqlite3` has been lazily opened.
+    pub fn is_cache_initialized(&self) -> bool {
+        self.cache_engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Record a daemon proxy-config fetch failure on the built-in provider so it stays fail-closed.
+    pub fn record_proxy_fetch_failure(&self) {
+        self.openai.record_proxy_fetch_failure();
+    }
+
+    fn ensure_config_store(&self) -> Result<Arc<TranslationConfigStore>, TranslateError> {
+        let mut guard = self
+            .config_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(store) = guard.as_ref() {
+            return Ok(Arc::clone(store));
+        }
+        ensure_private_dir(&self.storage_paths.config_dir)?;
+        let store = Arc::new(TranslationConfigStore::open(&self.storage_paths.config_dir));
+        self.openai.set_config(store.resolved_openai_config());
+        *guard = Some(Arc::clone(&store));
+        Ok(store)
+    }
+
+    fn ensure_cache_engine(
+        &self,
+    ) -> Result<(Arc<TranslationCache>, Arc<TranslationEngine>), TranslateError> {
+        let mut guard = self
+            .cache_engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ce) = guard.as_ref() {
+            return Ok((Arc::clone(&ce.cache), Arc::clone(&ce.engine)));
+        }
+        ensure_private_dir(&self.storage_paths.cache_dir)?;
+        let cache = Arc::new(TranslationCache::open(&self.storage_paths.cache_dir)?);
+        let engine = Arc::new(TranslationEngine::new(
+            Arc::clone(&self.registry),
+            Arc::clone(&cache),
+        ));
+        *guard = Some(LazyCacheEngine {
+            cache: Arc::clone(&cache),
+            engine: Arc::clone(&engine),
+        });
+        Ok((cache, engine))
+    }
+
+    fn preference_view(&self) -> TranslationPreferenceView {
+        match self.ensure_config_store() {
+            Ok(store) => store.view(),
+            Err(_) => TranslationPreferenceView {
+                revision: 0,
+                state_healthy: false,
+                active_provider_id: String::new(),
+                display_mode: maild_translate::DisplayMode::default(),
+                target_lang: "zh-CN".into(),
+                detect_banner_enabled: false,
+                auto_translate: false,
+                auto_translate_provider_id: None,
+                ignored_languages: Vec::new(),
+                openai_compatible: None,
+            },
+        }
+    }
+
+    fn cache_db_exists_on_disk(&self) -> bool {
+        self.storage_paths
+            .cache_dir
+            .join(maild_translate::TRANSLATION_CACHE_FILE)
+            .exists()
     }
 
     /// Apply a validated proxy snapshot to the built-in OpenAI-compatible provider.
@@ -1331,6 +1444,14 @@ impl TranslationManager {
                 );
             }
         }
+    }
+
+    /// Returns whether external translation providers have been synced at least once.
+    pub fn has_synced_external_providers(&self) -> bool {
+        self.external_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .synced
     }
 
     /// Merge an incoming `translation/providers` push or `listTranslationProviders` snapshot by
@@ -1432,7 +1553,7 @@ impl TranslationManager {
     }
 
     pub fn build_providers_response(&self) -> UiTranslationProvidersResponse {
-        let pref = self.config_store.view();
+        let pref = self.preference_view();
         let builtin_meta = self.openai.metadata();
         let builtin_configured = pref.state_healthy && pref.openai_compatible.is_some();
         let builtin_proxy_ready = self.openai.is_proxy_ready();
@@ -1513,18 +1634,20 @@ impl TranslationManager {
     }
 
     pub fn get_preference(&self) -> TranslationPreferenceView {
-        self.config_store.view()
+        self.preference_view()
     }
 
     pub fn save_preference(
         &self,
         update: TranslationPreferenceUpdate,
     ) -> Result<TranslationPreferenceView, UiError> {
-        let view = self
-            .config_store
+        let config_store = self
+            .ensure_config_store()
+            .map_err(translate_error_to_ui)?;
+        let view = config_store
             .save(&update)
             .map_err(translate_error_to_ui)?;
-        self.openai.set_config(self.config_store.resolved_openai_config());
+        self.openai.set_config(config_store.resolved_openai_config());
         Ok(view)
     }
 
@@ -1542,9 +1665,11 @@ impl TranslationManager {
         }
 
         if provider_id == BUILTIN_OPENAI_PROVIDER_ID {
+            let config_store = self
+                .ensure_config_store()
+                .map_err(translate_error_to_ui)?;
             if let Some(draft) = request.draft_openai.as_ref() {
-                let resolved = self
-                    .config_store
+                let resolved = config_store
                     .resolve_draft_openai(draft)
                     .map_err(translate_error_to_ui)?;
                 return Ok(self.openai.probe_config(&resolved, target_lang).await);
@@ -1581,6 +1706,10 @@ impl TranslationManager {
     }
 
     /// Detect language for a controlled sanitized HTML document in [`DocumentStore`].
+    ///
+    /// Fast-paths directly from the bounded visible-text sample collected during `html::prepare`
+    /// so opening an HTML email never triggers a redundant full `lol_html` parse. Falls back to
+    /// `extract_html_blocks` only for synthetic documents constructed without `html::prepare`.
     pub fn detect_language_for_document(
         &self,
         store: &DocumentStore,
@@ -1590,11 +1719,14 @@ impl TranslationManager {
         let doc = store.get(token).ok_or_else(|| {
             UiError::not_found("document_released", "文档已释放或不存在。")
         })?;
+        let subj = (!doc.subject.trim().is_empty()).then_some(doc.subject.as_str());
+        if let Some(sample) = doc.text_sample() {
+            return Ok(self.evaluate_detection(sample, subj));
+        }
         let link_prefix = base.link_prefix(token);
         let extracted = extract_html_blocks(&doc.html, Some(&doc.subject), &link_prefix)
             .map_err(translate_error_to_ui)?;
         let body_sample = extracted.body_text_for_detection();
-        let subj = (!doc.subject.trim().is_empty()).then_some(doc.subject.as_str());
         Ok(self.evaluate_detection(&body_sample, subj))
     }
 
@@ -1611,7 +1743,7 @@ impl TranslationManager {
     }
 
     fn evaluate_detection(&self, body_text: &str, subject: Option<&str>) -> UiLanguageDetection {
-        let pref = self.config_store.view();
+        let pref = self.preference_view();
         let det = detect_language(body_text, subject);
         let matches_target = det.language.matches_target(&pref.target_lang);
         let is_ignored = det.language.is_ignored(&pref.ignored_languages);
@@ -1656,7 +1788,7 @@ impl TranslationManager {
         requested_provider: Option<&str>,
         requested_target: Option<&str>,
     ) -> Result<(String, u64, String), UiError> {
-        let pref = self.config_store.view();
+        let pref = self.preference_view();
         if !pref.state_healthy {
             return Err(translate_error_to_ui(TranslateError::ConfigUnavailable(
                 "config_unhealthy".into(),
@@ -1749,6 +1881,10 @@ impl TranslationManager {
         let detected = detect_language(&body_sample, subj);
         let source_lang = detected.language.as_tag().to_string();
 
+        let (_, engine) = self
+            .ensure_cache_engine()
+            .map_err(translate_error_to_ui)?;
+
         let job_id = self.allocate_job_id();
         let (cancel_flag, cancel_notify, replaced_job_id) =
             doc.begin_translation_job(job_id.clone());
@@ -1780,8 +1916,7 @@ impl TranslationManager {
         let job_id_for_progress = job_id.clone();
         let mut last_completed_batches = 0usize;
         let mut last_total_batches = 0usize;
-        let engine_res = self
-            .engine
+        let engine_res = engine
             .translate_document_with_progress(
                 engine_req,
                 Some(Arc::clone(&cancel_notify)),
@@ -1931,6 +2066,10 @@ impl TranslationManager {
         let detected = detect_language(&body_sample, subj);
         let source_lang = detected.language.as_tag().to_string();
 
+        let (_, engine) = self
+            .ensure_cache_engine()
+            .map_err(translate_error_to_ui)?;
+
         let job_id = self.allocate_job_id();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
@@ -1958,8 +2097,7 @@ impl TranslationManager {
         let job_id_for_progress = job_id.clone();
         let mut last_completed_batches = 0usize;
         let mut last_total_batches = 0usize;
-        let engine_res = self
-            .engine
+        let engine_res = engine
             .translate_document_with_progress(
                 engine_req,
                 Some(Arc::clone(&cancel_notify)),
@@ -2088,15 +2226,42 @@ impl TranslationManager {
     }
 
     pub fn cache_stats(&self) -> Result<CacheStats, UiError> {
-        self.cache.stats().map_err(translate_error_to_ui)
+        if !self.is_cache_initialized() && !self.cache_db_exists_on_disk() {
+            return Ok(empty_cache_stats());
+        }
+        let (cache, _) = self.ensure_cache_engine().map_err(translate_error_to_ui)?;
+        cache.stats().map_err(translate_error_to_ui)
     }
 
     pub async fn clear_cache(&self) -> Result<CacheClearReport, UiError> {
-        let cache = Arc::clone(&self.cache);
+        if !self.is_cache_initialized() && !self.cache_db_exists_on_disk() {
+            return Ok(CacheClearReport {
+                cleared_entries: 0,
+                new_clear_epoch: 0,
+                physical_reclaim_succeeded: true,
+                physical_reclaim_note: None,
+                stats_after: empty_cache_stats(),
+            });
+        }
+        let (cache, _) = self.ensure_cache_engine().map_err(translate_error_to_ui)?;
         tokio::task::spawn_blocking(move || cache.clear())
             .await
             .map_err(|_| translate_error_to_ui(TranslateError::Cache("clear task panicked".into())))?
             .map_err(translate_error_to_ui)
+    }
+}
+
+fn empty_cache_stats() -> CacheStats {
+    CacheStats {
+        entry_count: 0,
+        logical_bytes: 0,
+        max_entries: maild_translate::DEFAULT_CACHE_MAX_ENTRIES as u64,
+        max_logical_bytes: maild_translate::DEFAULT_CACHE_MAX_LOGICAL_BYTES as u64,
+        ttl_days: maild_translate::DEFAULT_CACHE_TTL_DAYS,
+        physical_db_bytes: 0,
+        physical_wal_bytes: 0,
+        physical_shm_bytes: 0,
+        clear_epoch: 0,
     }
 }
 
@@ -2306,5 +2471,149 @@ mod tests {
             &real_permission_denied,
             UiCompat::Compatible
         ));
+    }
+
+    struct DummyDaemon;
+
+    #[async_trait]
+    impl DaemonTranslationClient for DummyDaemon {
+        async fn list_translation_providers(
+            &self,
+        ) -> Result<TranslationProvidersResult, ClientError> {
+            Ok(TranslationProvidersResult {
+                generation: 1,
+                providers: vec![],
+            })
+        }
+
+        async fn invoke_translation(
+            &self,
+            _request: &InvokeTranslationRequest,
+        ) -> Result<InvokeTranslationResult, ClientError> {
+            Err(ClientError::rpc("unused"))
+        }
+
+        async fn cancel_translation(
+            &self,
+            _job_id: &str,
+        ) -> Result<CancelTranslationResult, ClientError> {
+            Err(ClientError::rpc("unused"))
+        }
+
+        async fn test_translation_provider(
+            &self,
+            _request: &TestTranslationProviderRequest,
+        ) -> Result<TestTranslationProviderResult, ClientError> {
+            Err(ClientError::rpc("unused"))
+        }
+
+        fn compat(&self) -> UiCompat {
+            UiCompat::Compatible
+        }
+    }
+
+    #[test]
+    fn lazy_manager_defers_sqlite_when_unused_and_recovers_from_transient_init_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("cfg");
+        let cache_dir = tmp.path().join("cache");
+        let paths = TranslationStoragePaths {
+            config_dir: config_dir.clone(),
+            cache_dir: cache_dir.clone(),
+        };
+        let mgr = TranslationManager::new_lazy(paths, Arc::new(DummyDaemon));
+
+        // 1. Construction performs ZERO disk I/O and opens ZERO SQLite handles.
+        assert!(!mgr.is_config_initialized());
+        assert!(!mgr.is_cache_initialized());
+        assert!(!config_dir.exists());
+        assert!(!cache_dir.exists());
+
+        // 2. Proxy snapshot + preference + provider listing + language detection + empty cache stats
+        //    must NEVER open SQLite or create `translation_cache.sqlite3`.
+        mgr.apply_proxy_snapshot(ProxyConfig::default(), SystemProxySnapshot::default(), 1);
+        let _ = mgr.get_preference();
+        let _ = mgr.build_providers_response();
+        let _ = mgr.detect_language_for_plain_message("Hello", "World email body text");
+        let empty = mgr.cache_stats().unwrap();
+        assert_eq!(empty.entry_count, 0);
+        assert!(mgr.is_config_initialized());
+        assert!(!mgr.is_cache_initialized());
+        assert!(!cache_dir.join(maild_translate::TRANSLATION_CACHE_FILE).exists());
+
+        // 3. Simulate a transient cache_dir failure (a regular file blocking dir creation):
+        //    ensure_cache_engine fails cleanly WITHOUT poisoning the manager.
+        std::fs::write(&cache_dir, b"blocker").unwrap();
+        assert!(mgr.ensure_cache_engine().is_err());
+        assert!(!mgr.is_cache_initialized());
+
+        // 4. After removing the transient blocker, the very next call initializes cleanly!
+        std::fs::remove_file(&cache_dir).unwrap();
+        let (cache, _engine) = mgr.ensure_cache_engine().unwrap();
+        assert!(mgr.is_cache_initialized());
+        assert!(cache_dir.join(maild_translate::TRANSLATION_CACHE_FILE).exists());
+        assert_eq!(cache.stats().unwrap().entry_count, 0);
+    }
+
+    #[test]
+    fn detect_language_for_prepared_document_uses_single_pass_sample() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = TranslationStoragePaths {
+            config_dir: tmp.path().join("cfg"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let mgr = TranslationManager::new_lazy(paths, Arc::new(DummyDaemon));
+        let base = ProtocolBase::unix();
+        let token = crate::documents::new_token();
+        let raw_html = concat!(
+            "<html><head><style>/* 大量中文样式注释不应该干扰英文正文检测 */ body { color: #222; }</style></head>",
+            "<body>",
+            "<p>Hello team, please review the attached quarterly engineering roadmap and release checklist before tomorrow morning.</p>",
+            "<blockquote><p>这是一大段中文历史引用邮件，如果被错误计入检测样本，会导致本封英文邮件被误判为中文。</p></blockquote>",
+            "</body></html>",
+        );
+        let prepared = crate::html::prepare(crate::html::PrepareInput {
+            html: raw_html,
+            token: &token,
+            part_url_prefix: &base.url_prefix,
+            csp_source: &base.csp_source,
+            cid_parts: &HashMap::new(),
+            allow_remote: false,
+        })
+        .expect("prepare html");
+        assert!(!prepared.text_sample.is_empty());
+
+        let store = DocumentStore::new();
+        let meta = crate::documents::DocumentMeta::default();
+        store.insert(
+            token.clone(),
+            crate::documents::Document {
+                identity: crate::documents::DocumentIdentity {
+                    account: "acc".into(),
+                    folder: "INBOX".into(),
+                    uid: "1".into(),
+                },
+                subject: "Quarterly roadmap".into(),
+                html: prepared.html,
+                csp: prepared.csp,
+                links: prepared.links,
+                parts: HashMap::new(),
+                remote_urls: prepared.remote_urls,
+                allow_remote: false,
+                translation: Arc::new(std::sync::RwLock::new(None)),
+                translation_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                active_job: Arc::new(std::sync::Mutex::new(None)),
+                runtime: crate::documents::DocumentRuntime::with_meta_and_text_sample(
+                    meta,
+                    Some(prepared.text_sample),
+                ),
+            },
+        );
+
+        let det = mgr
+            .detect_language_for_document(&store, &base, &token)
+            .expect("detect language from prepared sample");
+        assert_eq!(det.language, DetectedLanguage::En);
+        assert!(det.effective_chars >= 16);
     }
 }

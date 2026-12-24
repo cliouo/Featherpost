@@ -28,6 +28,7 @@
     "core:default",
     "core:window:allow-start-dragging",
     "allow-ui-snapshot",
+    "allow-ui-bootstrap",
     "allow-ui-list-folders",
     "allow-ui-list-messages",
     "allow-ui-get-message",
@@ -98,6 +99,7 @@
     "allow-ui-get-inbox-rules",
     "allow-ui-set-inbox-rules",
     "allow-ui-preview-inbox-rule-backfill",
-    "allow-ui-apply-inbox-rule-backfill"
+    "allow-ui-apply-inbox-rule-backfill",
+    "allow-ui-trace-milestone"
   ]
 }

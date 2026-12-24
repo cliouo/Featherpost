@@ -5,10 +5,12 @@
 //! 插入用 `INSERT OR IGNORE`（(account, uid) 唯一）——receive 重连重放安全。
 
 use std::any::TypeId;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use cordis::{Context, Plugin, PluginError, Service};
+use cordis::{BailEvent, Context, Plugin, PluginError, Service};
 use rusqlite::{params, types::Type, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 
@@ -35,7 +37,8 @@ mod uploads;
 mod draft_send;
 mod mailbox_queries;
 pub use mailbox_queries::{
-    MenuInboxMessageRow, MenuInboxQueryResult, SummaryFilter, WriteReceipt,
+    BootstrapSnapshotReadRequest, BootstrapSnapshotReadResult, MenuInboxMessageRow,
+    MenuInboxQueryResult, SummaryFilter, WriteReceipt,
 };
 
 pub use backup::{backup_database, BackupError};
@@ -110,81 +113,347 @@ pub struct UnsubscribeTarget {
     pub unsubscribed_at: Option<u64>,
 }
 
-/// 写连接与 2 个只读 WAL 连接共享 1,024 KiB 总页缓存预算（512 + 2 × 256 = 1,024 KiB）。
+/// [`Store::get_message_detail`] 在单次只读 WAL 事务内返回的消息详情与可选退订上下文。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageDetail {
+    pub message: MailMessage,
+    pub unsubscribe_target: Option<UnsubscribeTarget>,
+    pub sender_unsubscribed_at: Option<u64>,
+}
+
+/// 写连接与至多 2 个只读 WAL 连接共享严格 1,024 KiB 总页缓存预算：
+/// 写连接 256 KiB + 主读连接 RO#1 512 KiB + 懒加载副读连接 RO#2 256 KiB = 1,024 KiB
+/// （稳态单读仅占 768 KiB，零 `mmap_size`，遵守 ADR-0041）。
 const RO_READER_COUNT: usize = 2;
-const WRITER_CACHE_KIB: i64 = 512;
-const READER_CACHE_KIB: i64 = 256;
+const WRITER_CACHE_KIB: i64 = 256;
+const PRIMARY_READER_CACHE_KIB: i64 = 512;
+const SECONDARY_READER_CACHE_KIB: i64 = 256;
+/// 写连接与只读连接的 prepared-statement LRU 缓存容量（固定 SQL 形状命中，动态 `IN (...)`
+/// 仍走非缓存 `prepare`，避免缓存污染与冷/温切换淘汰抖动）。
+const PREPARED_STMT_CACHE_CAPACITY: usize = 64;
+
+static NEXT_STORE_ID: AtomicUsize = AtomicUsize::new(1);
+
+/// 文件夹批量登记输入项（供 [`Store::upsert_folders_batch`] 在单次 `IMMEDIATE` 事务内原子提交）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderUpsert {
+    pub name: String,
+    pub display_name: String,
+    pub role: Option<FolderRole>,
+}
+
+/// 主收件箱消息已完成权威落库与 `declutter` 编排后的内部提交事件载荷（Phase 1b）。
+///
+/// 由 `receive.rs::commit_and_emit_primary_async` 仅在 `Store::insert_message_returning` 成功提交
+/// 且未被 `declutter` 自动移走之后经 [`emit_committed_primary`] 发出，保留发送方原始 `RealmId`
+/// 作用域，并让对应的 `StorePlugin` 跳过对同一已提交消息的重复 `insert_message`。
+#[derive(Clone)]
+pub struct MailCommittedEvent {
+    store_id: usize,
+    message: Arc<Mutex<Option<MailMessage>>>,
+    emitter: Context,
+}
+
+/// 强类型「主收件箱已提交」内部事件：
+/// - `StorePlugin` 挂载时由其承接并在跳过重复落库的前提下沿原始作用域广播 `MailFiltered`；
+/// - 非 `receive` 生产者或单元测试直接 `ctx.emit::<MailFiltered>` 不走此事件，照常由 `StorePlugin` 落库；
+/// - 写库失败时绝不发出此事件。
+pub struct MailCommitted;
+
+impl BailEvent for MailCommitted {
+    type Args = MailCommittedEvent;
+    type Ret = ();
+}
+
+thread_local! {
+    /// 线程局部 RAII 重入栈：仅在 `StorePlugin` 同步转发 `MailCommitted -> MailFiltered`
+    /// 期间匹配精确的 `(store_id, account, folder, uid)`，防重入、防跨线程误伤、panic 安全。
+    static COMMITTED_EMIT_STACK: RefCell<Vec<(usize, String, String, String)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+struct CommittedEmitGuard;
+
+impl CommittedEmitGuard {
+    fn enter(store_id: usize, account: &str, folder: &str, uid: &str) -> Self {
+        COMMITTED_EMIT_STACK.with(|stack| {
+            stack.borrow_mut().push((
+                store_id,
+                account.to_owned(),
+                folder.to_owned(),
+                uid.to_owned(),
+            ));
+        });
+        Self
+    }
+
+    fn is_active(store_id: usize, account: &str, folder: &str, uid: &str) -> bool {
+        COMMITTED_EMIT_STACK.with(|stack| {
+            stack.borrow().iter().rev().any(|(id, acc, fld, u)| {
+                *id == store_id && acc == account && fld == folder && u == uid
+            })
+        })
+    }
+}
+
+impl Drop for CommittedEmitGuard {
+    fn drop(&mut self) {
+        COMMITTED_EMIT_STACK.with(|stack| {
+            let _ = stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// 在 `Store::insert_message_returning` 成功提交后广播主收件箱消息：
+/// 通过强类型 [`MailCommitted`] 事件通知对应的 `StorePlugin` 跳过重复 `insert_message`；
+/// 若 `StorePlugin` 未挂载（例如单元测试手动 `ctx.provide::<Store>`），则直接广播 `MailFiltered`。
+pub(crate) fn emit_committed_primary(ctx: &Context, store_id: usize, message: MailMessage) {
+    let slot = Arc::new(Mutex::new(Some(message)));
+    let handled = ctx
+        .bail::<MailCommitted>(MailCommittedEvent {
+            store_id,
+            message: Arc::clone(&slot),
+            emitter: ctx.clone(),
+        })
+        .is_some();
+    if !handled {
+        if let Some(msg) = slot.lock().unwrap().take() {
+            ctx.emit::<MailFiltered>(msg);
+        }
+    }
+}
+
+struct ReadConn {
+    conn: Connection,
+    generation: u64,
+    cache_kib: i64,
+    is_primary: bool,
+}
+
+struct ReadPoolState {
+    idle: Vec<ReadConn>,
+    checked_out: usize,
+    opening: usize,
+    primary_assigned: bool,
+    closed: bool,
+}
 
 /// 有界只读 WAL 连接池：与写连接的 `Mutex<Connection>` 解耦，使写入期间读不阻塞。
+///
+/// - **完全懒打开**：`Store::open` 期间零 RO 连接创建（消除启动期 2× schema 解析与 PRAGMA
+///   开销，压低 `Store::open` 至 `<= 0.8 ms`）；
+/// - 首次只读查询在锁外按需打开主读连接 RO#1（512 KiB，64 槽 prepared-statement 缓存）；
+/// - 仅当第 2 个并发只读请求同时到达时在锁外单飞打开副读连接 RO#2（256 KiB）；
+/// - 写连接 256 KiB + RO#1 512 KiB + RO#2 256 KiB = 严格 1,024 KiB 上限，零 `mmap_size`；
+/// - `shrink_all()` 显式关闭全部空闲 RO 连接，释放 SQLite lookaside（~128 KiB/连接）、
+///   解析后 schema 与 statement cache，使无头后台空闲态回到单连接 `<= 6.6 MiB` 占用。
 struct ReadPool {
-    idle: Mutex<Vec<Connection>>,
+    path: std::path::PathBuf,
+    generation: AtomicU64,
+    state: Mutex<ReadPoolState>,
     available: Condvar,
 }
 
 impl ReadPool {
-    fn open(path: &std::path::Path) -> Result<Self, rusqlite::Error> {
+    fn open_one(path: &std::path::Path, cache_kib: i64) -> Result<Connection, rusqlite::Error> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut readers = Vec::with_capacity(RO_READER_COUNT);
-        for _ in 0..RO_READER_COUNT {
-            let conn = Connection::open_with_flags(path, flags)?;
-            migrations::apply_reader_pragmas(&conn, READER_CACHE_KIB)?;
-            assert!(conn.is_autocommit(), "RO WAL 连接打开后必须处于 autocommit");
-            readers.push(conn);
-        }
-        Ok(Self {
-            idle: Mutex::new(readers),
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
+        migrations::apply_reader_pragmas(&conn, cache_kib)?;
+        assert!(conn.is_autocommit(), "RO WAL 连接打开后必须处于 autocommit");
+        Ok(conn)
+    }
+
+    fn new(path: &std::path::Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            generation: AtomicU64::new(0),
+            state: Mutex::new(ReadPoolState {
+                idle: Vec::with_capacity(RO_READER_COUNT),
+                checked_out: 0,
+                opening: 0,
+                primary_assigned: false,
+                closed: false,
+            }),
             available: Condvar::new(),
+        }
+    }
+
+    /// `PRAGMA optimize` 写入新版 `sqlite_stat1` 后递增代次：SQLite 不会自动向既有只读连接
+    /// 重载 `sqlite_stat1`，在下次借出时按代次懒重开即可同步最新统计且不阻塞在途读。
+    fn invalidate_stats(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn checkout(&self) -> Result<ReadLease<'_>, rusqlite::Error> {
+        let mut entry = {
+            let mut state = self.state.lock().unwrap();
+            loop {
+                if let Some(entry) = state.idle.pop() {
+                    state.checked_out += 1;
+                    break entry;
+                }
+                if state.closed {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                if state.idle.len() + state.checked_out + state.opening < RO_READER_COUNT {
+                    let is_primary = !state.primary_assigned;
+                    if is_primary {
+                        state.primary_assigned = true;
+                    }
+                    let cache_kib = if is_primary {
+                        PRIMARY_READER_CACHE_KIB
+                    } else {
+                        SECONDARY_READER_CACHE_KIB
+                    };
+                    state.opening += 1;
+                    let open_gen = self.generation.load(Ordering::Acquire);
+                    drop(state);
+                    let opened = Self::open_one(&self.path, cache_kib);
+                    state = self.state.lock().unwrap();
+                    state.opening -= 1;
+                    match opened {
+                        Ok(conn) if !state.closed => {
+                            state.checked_out += 1;
+                            self.available.notify_one();
+                            break ReadConn {
+                                conn,
+                                generation: open_gen,
+                                cache_kib,
+                                is_primary,
+                            };
+                        }
+                        Ok(conn) => {
+                            if is_primary {
+                                state.primary_assigned = false;
+                            }
+                            self.available.notify_all();
+                            drop(state);
+                            drop(conn);
+                            return Err(rusqlite::Error::InvalidQuery);
+                        }
+                        Err(err) => {
+                            if is_primary {
+                                state.primary_assigned = false;
+                            }
+                            let has_other_live =
+                                !state.idle.is_empty() || state.checked_out > 0 || state.opening > 0;
+                            self.available.notify_one();
+                            if !has_other_live {
+                                return Err(err);
+                            }
+                            state = self.available.wait(state).unwrap();
+                        }
+                    }
+                    continue;
+                }
+                state = self.available.wait(state).unwrap();
+            }
+        };
+        let target_gen = self.generation.load(Ordering::Acquire);
+        if entry.generation != target_gen {
+            if let Ok(fresh) = Self::open_one(&self.path, entry.cache_kib) {
+                entry = ReadConn {
+                    conn: fresh,
+                    generation: target_gen,
+                    cache_kib: entry.cache_kib,
+                    is_primary: entry.is_primary,
+                };
+            }
+        }
+        Ok(ReadLease {
+            pool: self,
+            entry: Some(entry),
         })
     }
 
-    fn checkout(&self) -> ReadLease<'_> {
-        let mut guard = self.idle.lock().unwrap();
-        let conn = loop {
-            if let Some(conn) = guard.pop() {
-                break conn;
-            }
-            guard = self.available.wait(guard).unwrap();
-        };
-        ReadLease {
-            pool: self,
-            conn: Some(conn),
-        }
-    }
-
+    /// 释放全部空闲 RO 连接（在锁外析构），彻底回收其 SQLite lookaside、解析 schema 与
+    /// statement cache，同时不影响任何正在执行的并发只读借出。
     fn shrink_all(&self) {
-        let guard = self.idle.lock().unwrap();
-        for conn in guard.iter() {
-            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        let dropped: Vec<ReadConn> = {
+            let mut state = self.state.lock().unwrap();
+            let dropped: Vec<ReadConn> = state.idle.drain(..).collect();
+            for entry in &dropped {
+                if entry.is_primary {
+                    state.primary_assigned = false;
+                }
+            }
+            if !dropped.is_empty() {
+                self.available.notify_all();
+            }
+            dropped
+        };
+        for entry in &dropped {
             assert!(
-                conn.is_autocommit(),
-                "RO WAL 连接在 shrink_memory 后必须保持 autocommit"
+                entry.conn.is_autocommit(),
+                "RO WAL 连接在 shrink_all 关闭前必须保持 autocommit"
             );
         }
+        drop(dropped);
     }
 
     fn close_all(&self) {
-        let mut guard = self.idle.lock().unwrap();
-        guard.clear();
+        let dropped: Vec<ReadConn> = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            let dropped: Vec<ReadConn> = state.idle.drain(..).collect();
+            for entry in &dropped {
+                if entry.is_primary {
+                    state.primary_assigned = false;
+                }
+            }
+            self.available.notify_all();
+            dropped
+        };
+        drop(dropped);
+    }
+
+    fn has_open_readers(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.idle.is_empty() || state.checked_out > 0 || state.opening > 0
+    }
+
+    #[cfg(test)]
+    fn opened_count(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.idle.len() + state.checked_out
     }
 }
 
 struct ReadLease<'a> {
     pool: &'a ReadPool,
-    conn: Option<Connection>,
+    entry: Option<ReadConn>,
 }
 
 impl Drop for ReadLease<'_> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
+        if let Some(entry) = self.entry.take() {
             if !std::thread::panicking() {
                 assert!(
-                    conn.is_autocommit(),
+                    entry.conn.is_autocommit(),
                     "RO WAL 连接归还池前必须处于 autocommit，严禁泄露读事务导致 WAL checkpoint 饥饿"
                 );
             }
-            let mut guard = self.pool.idle.lock().unwrap();
-            guard.push(conn);
-            self.pool.available.notify_one();
+            let drop_outside = {
+                let mut state = self.pool.state.lock().unwrap();
+                state.checked_out = state.checked_out.saturating_sub(1);
+                if state.closed {
+                    if entry.is_primary {
+                        state.primary_assigned = false;
+                    }
+                    self.pool.available.notify_all();
+                    Some(entry)
+                } else {
+                    state.idle.push(entry);
+                    // 保持较大缓存的 RO#1（512 KiB）位于栈顶，单流读始终优先命中高缓存连接。
+                    if state.idle.len() == 2 && state.idle[0].cache_kib > state.idle[1].cache_kib {
+                        state.idle.swap(0, 1);
+                    }
+                    self.pool.available.notify_one();
+                    None
+                }
+            };
+            drop(drop_outside);
         }
     }
 }
@@ -194,11 +463,29 @@ impl Drop for ReadLease<'_> {
 /// 字段声明序同时定义析构序：`readers` → `conn` → `uploads` → `_database_lock`，
 /// 确保在释放进程文件锁前全部 RO/RW SQLite 句柄均已关闭，不留旧 inode 引用。
 pub struct Store {
+    instance_id: usize,
     readers: Option<ReadPool>,
     conn: Mutex<Connection>,
-    uploads: Arc<Mutex<crate::uploads::Uploads>>,
+    uploads: Arc<Mutex<uploads::UploadRegistry>>,
+    search_backfill_wake: Arc<tokio::sync::Notify>,
+    startup_optimize_done: AtomicBool,
+    #[cfg(test)]
+    shrink_memory_calls: AtomicU64,
+    #[cfg(test)]
+    storage_metrics_calls: AtomicU64,
+    #[cfg(test)]
+    insert_message_calls: AtomicU64,
+    #[cfg(test)]
+    read_checkout_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     _database_lock: Option<DatabaseLock>,
     pub db_path: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StartupOptimizeOutcome {
+    Ran,
+    AlreadyRan,
+    Busy,
 }
 
 impl Drop for Store {
@@ -293,6 +580,10 @@ const MESSAGE_COLUMNS: &str = "m.uid, m.account, m.sender, m.recipient, m.subjec
             WHERE tr.account = m.account AND tr.message_row_id = m.id)";
 
 /// 单文件夹点查列（已预解析 `folder_id` / `name` / `role`，无需 `LEFT JOIN folders`）。
+///
+/// 附带 `u.message_id`/`u.unsubscribed_at`（消除额外的 `lookup_unsubscribe_target` 往返）以及
+/// `CASE WHEN m.has_attachments != 0 THEN 1 ELSE EXISTS(...) END`（经覆盖索引 `idx_attachments_folder_part`
+/// 精准检测内联 CID 与降级兜底附件，无任何附件行时跳过二次 `attachments` 查询）。
 const MESSAGE_DETAIL_BY_FOLDER_ID_SQL: &str = "SELECT \
      m.id, m.uid, m.account, m.sender, m.recipient, m.subject, COALESCE(b.body, ''), \
      m.received_at, m.message_id, m.in_reply_to, m.reference_ids, m.cc, m.bcc, m.reply_to, \
@@ -301,7 +592,12 @@ const MESSAGE_DETAIL_BY_FOLDER_ID_SQL: &str = "SELECT \
      EXISTS(SELECT 1 FROM thread_refs tr \
             JOIN muted_thread_refs tm ON tm.account = tr.account AND tm.ref_id = tr.ref_id \
             WHERE tr.account = m.account AND tr.message_row_id = m.id), \
-     COALESCE(u.https_url, ''), COALESCE(u.mailto_uri, ''), COALESCE(u.one_click, 0) \
+     COALESCE(u.https_url, ''), COALESCE(u.mailto_uri, ''), COALESCE(u.one_click, 0), \
+     u.message_id, u.unsubscribed_at, \
+     CASE WHEN m.has_attachments != 0 THEN 1 \
+          ELSE EXISTS(SELECT 1 FROM attachments a \
+                      WHERE a.account = m.account AND a.folder_id = m.folder_id AND a.uid = m.uid) \
+     END \
      FROM messages m \
      LEFT JOIN message_bodies b ON b.message_id = m.id \
      LEFT JOIN message_unsubscribe u ON u.message_id = m.id \
@@ -321,19 +617,28 @@ const MESSAGE_ORDER: &str = "ORDER BY m.sort_at DESC, m.id DESC";
 /// 乐观移动/删除期间的行对列表与计数不可见（ADR-0027 决策 5）。
 const VISIBLE: &str = "m.pending_removal = 0";
 
-/// 单条 `GROUP BY` 聚合指定账户全部文件夹的可见总数与未读数，消除 `listFolders` N+1。
-const SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT: &str =
-    "SELECT folder_id, COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
-     FROM messages
-     WHERE account = ?1 AND pending_removal = 0
-     GROUP BY folder_id";
+/// 单次 `LEFT JOIN folder_stats` 读取指定账户全部文件夹及 O(1) 物化计数，零扫描 `messages`。
+const SQL_LIST_FOLDERS_WITH_COUNTS_ACCOUNT: &str =
+    "SELECT f.id, f.account, f.name, f.display_name, f.role, f.uid_validity, \
+            f.last_seen_uid, f.synced_at, f.present, \
+            COALESCE(fs.visible_count, 0), COALESCE(fs.unread_count, 0)
+     FROM folders f
+     LEFT JOIN folder_stats fs ON fs.folder_id = f.id
+     WHERE f.account = ?1
+     ORDER BY f.account, f.display_name, f.id";
 
-/// 单条 `GROUP BY` 聚合全库全部文件夹的可见总数与未读数，消除 `listFolders` N+1。
-const SQL_FOLDER_COUNTS_GROUP_BY_ALL: &str =
-    "SELECT folder_id, COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
-     FROM messages
-     WHERE pending_removal = 0
-     GROUP BY folder_id";
+/// 单次 `LEFT JOIN folder_stats` 读取全库全部文件夹及 O(1) 物化计数，零扫描 `messages`。
+const SQL_LIST_FOLDERS_WITH_COUNTS_ALL: &str =
+    "SELECT f.id, f.account, f.name, f.display_name, f.role, f.uid_validity, \
+            f.last_seen_uid, f.synced_at, f.present, \
+            COALESCE(fs.visible_count, 0), COALESCE(fs.unread_count, 0)
+     FROM folders f
+     LEFT JOIN folder_stats fs ON fs.folder_id = f.id
+     ORDER BY f.account, f.display_name, f.id";
+
+/// O(1) 读取单文件夹可见总数与未读数（命中 `folder_stats` 整数主键）。
+const SQL_FOLDER_COUNTS_BY_ID: &str =
+    "SELECT visible_count, unread_count FROM folder_stats WHERE folder_id = ?1";
 
 /// 按 `(account, folder_id, uid)` 点删附件，命中 `idx_attachments_folder_part`。
 const SQL_DELETE_ATTACHMENTS_BY_UID: &str =
@@ -464,10 +769,14 @@ pub enum AttachmentChunkLookup {
 
 // —— 草稿的行编解码与附件引用（ADR-0034）——
 
-/// `drafts` 的读取列。列序即 [`decode_draft_row`] 的下标。
+/// `drafts` 的完整读取列。列序即 [`decode_draft_row`] 的下标。
 const DRAFT_COLUMNS: &str = "d.id, d.account, d.from_address, d.to_addrs, d.cc_addrs, \
      d.bcc_addrs, d.subject, d.body, d.body_html, d.in_reply_to, d.reference_ids, d.version, \
      d.created_at, d.updated_at, d.send_state, d.sent_archive";
+
+/// `drafts` 列表摘要读取列（Schema v13：跳过 `body`/`body_html` 大字段，直读预计算的 `d.snippet`）。
+const DRAFT_SUMMARY_COLUMNS: &str = "d.id, d.account, d.from_address, d.to_addrs, \
+     d.subject, d.snippet, d.version, d.created_at, d.updated_at";
 
 /// 一次草稿写入的结果（ADR-0034 决策 3/5/6）。
 #[derive(Debug)]
@@ -529,6 +838,21 @@ fn decode_draft_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Draft> {
         updated_at: row.get::<_, i64>(13)? as u64,
         send_state: row.get(14)?,
         sent_archive: row.get(15)?,
+    })
+}
+
+fn decode_draft_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftSummary> {
+    Ok(DraftSummary {
+        id: row.get(0)?,
+        account: row.get(1)?,
+        from: row.get(2)?,
+        to: decode_addresses(3, &row.get::<_, String>(3)?)?,
+        subject: row.get(4)?,
+        snippet: row.get(5)?,
+        version: row.get::<_, i64>(6)? as u64,
+        created_at: row.get::<_, i64>(7)? as u64,
+        updated_at: row.get::<_, i64>(8)? as u64,
+        attachment_count: row.get::<_, i64>(9)? as u32,
     })
 }
 
@@ -779,16 +1103,35 @@ pub(super) fn push_folder_filter_clauses(
     }
 }
 
+struct DecodedMessageDetail {
+    row_id: i64,
+    message: MailMessage,
+    unsubscribe_target: Option<UnsubscribeTarget>,
+    has_any_attachment: bool,
+}
+
 fn decode_message_detail_row(
     row: &rusqlite::Row<'_>,
     folder_name: &str,
     folder_role: &str,
-) -> rusqlite::Result<(i64, MailMessage)> {
+) -> rusqlite::Result<DecodedMessageDetail> {
     let row_id: i64 = row.get(0)?;
     let thread_muted: bool = row.get(24)?;
     let unsub_https: String = row.get(25)?;
     let unsub_mailto: String = row.get(26)?;
     let unsub_one_click: bool = row.get(27)?;
+    let unsub_row_id: Option<i64> = row.get(28)?;
+    let unsub_at = row
+        .get::<_, Option<i64>>(29)?
+        .and_then(|v| u64::try_from(v).ok());
+    let has_any_attachment: bool = row.get(30)?;
+    let unsubscribe_target = unsub_row_id.map(|message_id| UnsubscribeTarget {
+        message_id,
+        https_url: unsub_https.clone(),
+        mailto_uri: unsub_mailto.clone(),
+        one_click: unsub_one_click,
+        unsubscribed_at: unsub_at,
+    });
     let unsubscribe = (!unsub_https.is_empty() || !unsub_mailto.is_empty()).then_some(
         mime::UnsubscribeMeta {
             https_url: unsub_https,
@@ -827,7 +1170,108 @@ fn decode_message_detail_row(
         thread_muted,
         declutter_silent: false,
     };
-    Ok((row_id, message))
+    Ok(DecodedMessageDetail {
+        row_id,
+        message,
+        unsubscribe_target,
+        has_any_attachment,
+    })
+}
+
+fn get_message_detail_on_conn(
+    conn: &Connection,
+    account: &str,
+    folder: Option<&str>,
+    uid: &str,
+    load_sender_unsub_history: bool,
+) -> Result<Option<MessageDetail>, rusqlite::Error> {
+    let found = if let Some(folder) = folder {
+        let Some((folder_id, folder_name, folder_role)) =
+            lookup_folder_meta(conn, account, folder)?
+        else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare_cached(MESSAGE_DETAIL_BY_FOLDER_ID_SQL)?;
+        stmt.query_row(params![account, folder_id, uid], |row| {
+            decode_message_detail_row(row, &folder_name, &folder_role)
+        })
+        .optional()?
+        .map(|decoded| (folder_id, decoded))
+    } else {
+        let folders: Vec<(i64, String, String)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, name, role FROM folders WHERE account = ?1
+                 ORDER BY (role = 'inbox') DESC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![account], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut detail_stmt = conn.prepare_cached(MESSAGE_DETAIL_BY_FOLDER_ID_SQL)?;
+        let mut best: Option<(bool, i64, DecodedMessageDetail)> = None;
+        for (folder_id, folder_name, folder_role) in &folders {
+            let is_inbox = folder_role == "inbox";
+            if best
+                .as_ref()
+                .is_some_and(|(best_inbox, _, _)| *best_inbox && !is_inbox)
+            {
+                break;
+            }
+            if let Some(decoded) = detail_stmt
+                .query_row(params![account, *folder_id, uid], |row| {
+                    decode_message_detail_row(row, folder_name, folder_role)
+                })
+                .optional()?
+            {
+                let replace = match &best {
+                    None => true,
+                    Some((best_inbox, _, best_decoded)) => {
+                        (is_inbox && !*best_inbox)
+                            || (is_inbox == *best_inbox && decoded.row_id < best_decoded.row_id)
+                    }
+                };
+                if replace {
+                    best = Some((is_inbox, *folder_id, decoded));
+                }
+            }
+        }
+        best.map(|(_, folder_id, decoded)| (folder_id, decoded))
+    };
+
+    let Some((folder_id, mut decoded)) = found else {
+        return Ok(None);
+    };
+    if decoded.has_any_attachment {
+        decoded.message.attachments = list_attachments_by_folder_id(conn, account, folder_id, uid)?;
+    }
+    let sender_unsubscribed_at = if load_sender_unsub_history && decoded.unsubscribe_target.is_some()
+    {
+        let sender_norm = crate::unsubscribe::normalized_sender_addr(&decoded.message.sender);
+        if sender_norm.is_empty() {
+            None
+        } else {
+            conn.prepare_cached(
+                "SELECT unsubscribed_at FROM unsubscribe_history
+                 WHERE account = ?1 AND sender_addr = ?2",
+            )?
+            .query_row(params![account, sender_norm], |row| {
+                Ok(row.get::<_, i64>(0)?.max(0) as u64)
+            })
+            .optional()?
+        }
+    } else {
+        None
+    };
+    Ok(Some(MessageDetail {
+        message: decoded.message,
+        unsubscribe_target: decoded.unsubscribe_target,
+        sender_unsubscribed_at,
+    }))
 }
 
 fn insert_op(
@@ -1226,6 +1670,13 @@ fn insert_message_in_tx(
          VALUES (?1, ?2, ?3)",
     )?
     .execute(params![row_id, msg.body, msg.body_html])?;
+    let cached_contacts =
+        crate::contacts::encode_message_contacts(&msg.sender, &msg.recipient, &msg.cc);
+    tx.prepare_cached(
+        "INSERT INTO message_contacts (message_row_id, entries)
+         VALUES (?1, ?2)",
+    )?
+    .execute(params![row_id, cached_contacts])?;
     index_message(tx, row_id, msg)?;
     let refs = thread_ref_ids(&msg.message_id, &msg.in_reply_to, &msg.references);
     let thread_id = assign_thread_with_refs(tx, &msg.account, row_id, &refs)?;
@@ -1484,27 +1935,129 @@ impl Store {
             .as_ref()
             .map(|lock| lock.database_path());
         migrations::prepare_with_space_probe(&mut conn, disk_path, space_probe)?;
+        conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
         if database_lock.is_some() {
             // 内存库的页就是数据本身，不能收紧页缓存；只对文件库生效。
-            // 写连接 512 KiB + 2 个只读连接各 256 KiB = 严格 1,024 KiB 总缓存预算。
+            // 写连接 256 KiB + 主读连接 RO#1 512 KiB + 懒加载副读连接 RO#2 256 KiB = 严格 1,024 KiB 总缓存预算。
             migrations::apply_writer_pragmas(&conn, WRITER_CACHE_KIB);
         }
-        migrations::run_optimize(&conn, true);
-        conn.execute(
-            "UPDATE drafts SET send_state='unknown', version=version+1 WHERE send_state='sending'",
+        // ADR-0036：崩溃中断的 `sending` 草稿必须在返回前同步降级为 `unknown`，防止重复投递；
+        // 先走只读 `EXISTS` 快检，稳态（0 条 `sending`）零写事务、零 WAL 写。
+        let has_sending_drafts: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM drafts WHERE send_state = 'sending')",
             [],
+            |row| row.get(0),
         )?;
-        let readers = match database_lock.as_ref() {
-            Some(lock) => Some(ReadPool::open(lock.database_path())?),
-            None => None,
-        };
+        if has_sending_drafts {
+            conn.execute(
+                "UPDATE drafts SET send_state='unknown', version=version+1 WHERE send_state='sending'",
+                [],
+            )?;
+        }
+        let readers = database_lock
+            .as_ref()
+            .map(|lock| ReadPool::new(lock.database_path()));
         Ok(Store {
+            instance_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             readers,
             conn: Mutex::new(conn),
-            uploads: Arc::new(Mutex::new(crate::uploads::Uploads::default())),
+            uploads: Arc::new(Mutex::new(uploads::UploadRegistry::default())),
+            search_backfill_wake: Arc::new(tokio::sync::Notify::new()),
+            startup_optimize_done: AtomicBool::new(false),
+            #[cfg(test)]
+            shrink_memory_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            storage_metrics_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            insert_message_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            read_checkout_hook: Mutex::new(None),
             _database_lock: database_lock,
             db_path,
         })
+    }
+
+    fn finish_startup_optimize(&self, updated: bool) {
+        if updated {
+            if let Some(readers) = &self.readers {
+                readers.invalidate_stats();
+            }
+            // ANALYZE 写入 `sqlite_stat1` 后立刻归还页缓存、截断 WAL 并释放未用堆内存，
+            // 维持 ADR-0041 稳态常驻内存（≤ 7.0 MiB）与 WAL = 0 B。
+            self.shrink_memory();
+            crate::daemon::release_unused_memory();
+        }
+    }
+
+    /// 单飞执行启动期 `PRAGMA optimize(0x10002)`（默认由后台低优先级任务延后触发，不阻塞冷启动）。
+    /// 返回 `true` 表示本次实际执行，`false` 表示此前已执行。
+    pub fn run_startup_optimize(&self) -> bool {
+        if self.startup_optimize_done.load(Ordering::Acquire) {
+            return false;
+        }
+        let conn = self.conn.lock().unwrap();
+        if self
+            .startup_optimize_done
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let updated = migrations::run_optimize(&conn, true);
+        drop(conn);
+        self.finish_startup_optimize(updated);
+        true
+    }
+
+    fn try_run_startup_optimize(&self) -> StartupOptimizeOutcome {
+        if self.startup_optimize_done.load(Ordering::Acquire) {
+            return StartupOptimizeOutcome::AlreadyRan;
+        }
+        let Ok(conn) = self.conn.try_lock() else {
+            return StartupOptimizeOutcome::Busy;
+        };
+        if self
+            .startup_optimize_done
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return StartupOptimizeOutcome::AlreadyRan;
+        }
+        let updated = migrations::run_optimize(&conn, true);
+        drop(conn);
+        self.finish_startup_optimize(updated);
+        StartupOptimizeOutcome::Ran
+    }
+
+    pub(crate) fn instance_id(&self) -> usize {
+        self.instance_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shrink_memory_call_count(&self) -> u64 {
+        self.shrink_memory_calls.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_metrics_call_count(&self) -> u64 {
+        self.storage_metrics_calls.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_message_call_count(&self) -> u64 {
+        self.insert_message_calls.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opened_reader_count(&self) -> usize {
+        self.readers
+            .as_ref()
+            .map_or(0, ReadPool::opened_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_checkout_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.read_checkout_hook.lock().unwrap() = hook;
     }
 
     #[doc(hidden)]
@@ -1522,8 +2075,15 @@ impl Store {
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
         if let Some(pool) = &self.readers {
-            let lease = pool.checkout();
-            let conn = lease.conn.as_ref().expect("lease holds RO connection");
+            let lease = pool.checkout()?;
+            #[cfg(test)]
+            {
+                let hook = self.read_checkout_hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let conn = &lease.entry.as_ref().expect("lease holds RO connection").conn;
             let result = f(conn);
             assert!(
                 conn.is_autocommit(),
@@ -1541,15 +2101,42 @@ impl Store {
         }
     }
 
+    /// 诊断/统计读（`count`、`storage_metrics`）：若 `ReadPool` 当前尚无打开的 RO 连接且写连接
+    /// `try_lock` 立即空闲，直接复用已打开的写连接执行只读查询，避免无头空闲守护进程仅因
+    /// `status` 轮询就拉起整套 RO SQLite 实例（lookaside + 解析 schema + statement cache）；
+    /// 一旦写连接忙或活跃 UI 已打开 RO 连接，立即走 `ReadPool`，零写锁阻塞。
+    fn with_idle_writer_or_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        if let Some(pool) = &self.readers {
+            if !pool.has_open_readers() {
+                if let Ok(conn) = self.conn.try_lock() {
+                    let result = f(&conn);
+                    assert!(
+                        conn.is_autocommit(),
+                        "SQLite 连接结束读查询后必须处于 autocommit"
+                    );
+                    return result;
+                }
+            }
+        }
+        self.with_read_conn(f)
+    }
+
     /// 归还 SQLite 可释放的内存，并做一次不阻塞读写的 WAL checkpoint（ADR-0041 决策 5）。
     ///
     /// 在大批写入（冷启动同步、检索索引回填）结束后调用。尽力而为，失败静默。
     pub fn shrink_memory(&self) {
+        #[cfg(test)]
+        self.shrink_memory_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(readers) = &self.readers {
             readers.shrink_all();
         }
         let conn = self.conn.lock().unwrap();
-        migrations::run_optimize(&conn, false);
+        let updated_stats = migrations::run_optimize(&conn, false);
+        // 清空写连接预编译语句缓存后再调用 `PRAGMA shrink_memory`，彻底释放稳态常驻尾部内存。
+        conn.flush_prepared_statement_cache();
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
         // 先做不阻塞读写的 PASSIVE checkpoint；若全部帧已落盘（busy == 0 && checkpointed == log > 0），
         // 再以零等待（busy_timeout = 0）尝试非阻塞 TRUNCATE：无活跃读者时立即截断 -wal 回收磁盘，
@@ -1576,12 +2163,20 @@ impl Store {
                 }
             }
         }
+        drop(conn);
+        if updated_stats {
+            if let Some(readers) = &self.readers {
+                readers.invalidate_stats();
+            }
+        }
     }
 
     /// 当前数据库的磁盘与内容占用快照。读失败的分量按 0 计（观测接口不该报错）。
     pub fn storage_metrics(&self) -> StoreMetrics {
+        #[cfg(test)]
+        self.storage_metrics_calls.fetch_add(1, Ordering::Relaxed);
         let file_len = |path: &str| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-        self.with_read_conn(|conn| {
+        self.with_idle_writer_or_read_conn(|conn| {
             let count = |sql: &str| -> u64 {
                 conn.query_row(sql, [], |row| row.get::<_, i64>(0))
                     .map(|value| value.max(0) as u64)
@@ -1597,14 +2192,17 @@ impl Store {
                     file_len(&format!("{}-wal", self.db_path)),
                 )
             };
-            Ok(StoreMetrics {
+            let metrics = StoreMetrics {
                 db_bytes,
                 wal_bytes,
                 message_count: count("SELECT COUNT(*) FROM messages"),
                 stored_attachment_bytes: count(
                     "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM attachments WHERE content IS NOT NULL",
                 ),
-            })
+            };
+            // `attachments` 全表扫描会把冷 BLOB 页灌满页缓存：诊断扫描后即刻归还可释放页缓存。
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            Ok(metrics)
         })
         .unwrap_or_default()
     }
@@ -1618,6 +2216,8 @@ impl Store {
         &self,
         msg: &MailMessage,
     ) -> Result<InsertOutcome, rusqlite::Error> {
+        #[cfg(test)]
+        self.insert_message_calls.fetch_add(1, Ordering::Relaxed);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let folder_id = resolve_folder(&tx, &msg.account, &msg.folder)?;
@@ -2211,7 +2811,7 @@ impl Store {
     }
 
     pub fn count(&self) -> Result<i64, rusqlite::Error> {
-        self.with_read_conn(|conn| {
+        self.with_idle_writer_or_read_conn(|conn| {
             conn.prepare_cached("SELECT COUNT(*) FROM messages")?
                 .query_row([], |r| r.get(0))
         })
@@ -2325,69 +2925,28 @@ impl Store {
         uid: &str,
     ) -> Result<Option<MailMessage>, rusqlite::Error> {
         self.with_read_conn(|conn| {
-            if let Some(folder) = folder {
-                let Some((folder_id, folder_name, folder_role)) =
-                    lookup_folder_meta(conn, account, folder)?
-                else {
-                    return Ok(None);
-                };
-                let mut stmt = conn.prepare_cached(MESSAGE_DETAIL_BY_FOLDER_ID_SQL)?;
-                let found = stmt
-                    .query_row(params![account, folder_id, uid], |row| {
-                        decode_message_detail_row(row, &folder_name, &folder_role)
-                    })
-                    .optional()?;
-                let Some((_, mut message)) = found else {
-                    return Ok(None);
-                };
-                message.attachments = list_attachments_by_folder_id(conn, account, folder_id, uid)?;
-                return Ok(Some(message));
-            }
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let detail = get_message_detail_on_conn(&tx, account, folder, uid, false)?;
+            tx.finish()?;
+            Ok(detail.map(|d| d.message))
+        })
+    }
 
-            let folders: Vec<(i64, String, String)> = {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, name, role FROM folders WHERE account = ?1
-                     ORDER BY (role = 'inbox') DESC, id ASC",
-                )?;
-                let rows = stmt.query_map(params![account], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
-            let mut detail_stmt = conn.prepare_cached(MESSAGE_DETAIL_BY_FOLDER_ID_SQL)?;
-            let mut best: Option<(bool, i64, i64, MailMessage)> = None;
-            for (folder_id, folder_name, folder_role) in &folders {
-                let is_inbox = folder_role == "inbox";
-                if best.as_ref().is_some_and(|(best_inbox, _, _, _)| *best_inbox && !is_inbox) {
-                    break;
-                }
-                if let Some((row_id, message)) = detail_stmt
-                    .query_row(params![account, *folder_id, uid], |row| {
-                        decode_message_detail_row(row, folder_name, folder_role)
-                    })
-                    .optional()?
-                {
-                    let replace = match &best {
-                        None => true,
-                        Some((best_inbox, best_id, _, _)) => {
-                            (is_inbox && !*best_inbox)
-                                || (is_inbox == *best_inbox && row_id < *best_id)
-                        }
-                    };
-                    if replace {
-                        best = Some((is_inbox, row_id, *folder_id, message));
-                    }
-                }
-            }
-            let Some((_, _, folder_id, mut message)) = best else {
-                return Ok(None);
-            };
-            message.attachments = list_attachments_by_folder_id(conn, account, folder_id, uid)?;
-            Ok(Some(message))
+    /// 单 `ReadPool` 借出 + 单 `Deferred` 只读事务查询完整消息、附件元数据与退订上下文：
+    /// - 主查询同时带回 `message_unsubscribe` 全部字段，消除额外的 `lookup_unsubscribe_target` 往返；
+    /// - 仅当存在 `message_unsubscribe` 行时在同一只读事务内查 `unsubscribe_history`；
+    /// - 仅当 `has_attachments != 0` 或 `idx_attachments_folder_part` 存在内联/兜底附件行时才查 `attachments`。
+    pub fn get_message_detail(
+        &self,
+        account: &str,
+        folder: Option<&str>,
+        uid: &str,
+    ) -> Result<Option<MessageDetail>, rusqlite::Error> {
+        self.with_read_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let detail = get_message_detail_on_conn(&tx, account, folder, uid, true)?;
+            tx.finish()?;
+            Ok(detail)
         })
     }
 
@@ -2433,10 +2992,11 @@ impl Store {
         })
     }
 
-    /// 联系人检索阶段 1（锁内只取原始头行）：从指定账户拉取有界近期样本与近期已发送样本。
+    /// 联系人检索阶段 1（锁内只取有界样本）：从指定账户拉取近期样本与近期已发送样本。
     ///
     /// ADR-0034：绝不查询 `drafts` 表；仅读取存在且非 spam/trash/drafts 文件夹下的可见未删消息
     /// （`pending_removal = 0 AND deleted = 0`），严格绑定单个 `account`。
+    /// Schema v13 通过主键 `LEFT JOIN message_contacts` 直读预解析缓存；仅对未缓存历史行拉取原始地址头。
     pub fn recent_contact_rows(
         &self,
         account: &str,
@@ -2451,6 +3011,7 @@ impl Store {
                 cc: row.get(3)?,
                 sort_at: row.get::<_, i64>(4)?.max(0) as u64,
                 folder_role: row.get(5)?,
+                cached_contacts: row.get(6)?,
             })
         };
 
@@ -2458,9 +3019,14 @@ impl Store {
             let mut out = Vec::new();
             if recent_limit > 0 {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT m.id, m.sender, m.recipient, m.cc, m.sort_at, f.role
+                    "SELECT m.id,
+                            CASE WHEN mc.entries IS NULL THEN m.sender ELSE '' END,
+                            CASE WHEN mc.entries IS NULL THEN m.recipient ELSE '' END,
+                            CASE WHEN mc.entries IS NULL THEN m.cc ELSE '' END,
+                            m.sort_at, f.role, mc.entries
                      FROM messages m
                      JOIN folders f ON f.id = m.folder_id AND f.account = m.account
+                     LEFT JOIN message_contacts mc ON mc.message_row_id = m.id
                      WHERE m.account = ?1
                        AND m.pending_removal = 0
                        AND m.deleted = 0
@@ -2485,8 +3051,13 @@ impl Store {
                 };
                 if !sent_folder_ids.is_empty() {
                     let mut stmt = conn.prepare_cached(
-                        "SELECT m.id, m.sender, m.recipient, m.cc, m.sort_at, 'sent'
+                        "SELECT m.id,
+                                CASE WHEN mc.entries IS NULL THEN m.sender ELSE '' END,
+                                CASE WHEN mc.entries IS NULL THEN m.recipient ELSE '' END,
+                                CASE WHEN mc.entries IS NULL THEN m.cc ELSE '' END,
+                                m.sort_at, 'sent', mc.entries
                          FROM messages m
+                         LEFT JOIN message_contacts mc ON mc.message_row_id = m.id
                          WHERE m.folder_id = ?1
                            AND m.account = ?2
                            AND m.pending_removal = 0
@@ -2510,7 +3081,7 @@ impl Store {
         })
     }
 
-    /// 联系人检索阶段 2（锁内只取原始头行）：仅在近期样本不足时执行有界转义 FTS5 前缀回退。
+    /// 联系人检索阶段 2（锁内只取有界样本）：仅在近期样本不足时执行有界转义 FTS5 前缀回退。
     ///
     /// `fts_match` 必须已限定 `{sender recipients}` 列并经转义，且 SQL 层再次强约束账户、可见性与文件夹角色。
     pub fn prefix_contact_rows(
@@ -2524,10 +3095,15 @@ impl Store {
         }
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT m.id, m.sender, m.recipient, m.cc, m.sort_at, f.role
+                "SELECT m.id,
+                        CASE WHEN mc.entries IS NULL THEN m.sender ELSE '' END,
+                        CASE WHEN mc.entries IS NULL THEN m.recipient ELSE '' END,
+                        CASE WHEN mc.entries IS NULL THEN m.cc ELSE '' END,
+                        m.sort_at, f.role, mc.entries
                  FROM messages_fts
                  JOIN messages m ON m.id = messages_fts.rowid
                  JOIN folders f ON f.id = m.folder_id AND f.account = m.account
+                 LEFT JOIN message_contacts mc ON mc.message_row_id = m.id
                  WHERE messages_fts MATCH ?1
                    AND m.account = ?2
                    AND m.pending_removal = 0
@@ -2544,14 +3120,58 @@ impl Store {
                     cc: row.get(3)?,
                     sort_at: row.get::<_, i64>(4)?.max(0) as u64,
                     folder_role: row.get(5)?,
+                    cached_contacts: row.get(6)?,
                 })
             })?;
             rows.collect()
         })
     }
 
-    /// 按发件账户检索联系人建议：SQLite 锁仅覆盖有界原始行读取，所有 `mailparse` 解析、
-    /// `validate_send_field` 校验、去重与加权排名均在锁外完成。
+    /// 尽力而为惰性回填未缓存历史行的 `message_contacts`（非阻塞 `try_lock`，并发删行时
+    /// 由 `WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1)` 严防产生任何孤儿行）。
+    fn hydrate_and_cache_contact_rows(&self, rows: &mut [crate::contacts::ContactMessageRow]) {
+        let mut newly_encoded: Vec<(i64, String)> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for row in rows.iter_mut() {
+            if row.cached_contacts.is_none() {
+                let encoded = crate::contacts::encode_message_contacts(
+                    &row.sender,
+                    &row.recipient,
+                    &row.cc,
+                );
+                if seen_ids.insert(row.id) {
+                    newly_encoded.push((row.id, encoded.clone()));
+                }
+                row.cached_contacts = Some(encoded);
+            }
+        }
+        if newly_encoded.is_empty() {
+            return;
+        }
+        let Ok(mut conn) = self.conn.try_lock() else {
+            return;
+        };
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return;
+        };
+        {
+            let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT OR IGNORE INTO message_contacts (message_row_id, entries)
+                 SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1)",
+            ) else {
+                return;
+            };
+            for (row_id, encoded) in &newly_encoded {
+                if stmt.execute(params![row_id, encoded]).is_err() {
+                    return;
+                }
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    /// 按发件账户检索联系人建议：SQLite 锁仅覆盖有界样本读取，所有解析、校验、去重与加权排名
+    /// 均在锁外完成；已缓存消息零 `mailparse` 解析，升级前未缓存行透明回退并惰性回填。
     pub fn search_contacts(
         &self,
         account: &str,
@@ -2565,15 +3185,17 @@ impl Store {
             crate::contacts::RECENT_CONTACT_SAMPLE_LIMIT,
             crate::contacts::SENT_CONTACT_SAMPLE_LIMIT,
         )?;
+        self.hydrate_and_cache_contact_rows(&mut rows);
         let first_pass = crate::contacts::rank_contacts(&rows, query, own_addresses, limit, None);
         if !query.trim().is_empty() && first_pass.len() < limit {
             if let Some(fts_expr) = crate::contacts::build_contact_fts_prefix_expression(query) {
-                let extra = self.prefix_contact_rows(
+                let mut extra = self.prefix_contact_rows(
                     account,
                     &fts_expr,
                     crate::contacts::FALLBACK_PREFIX_ROW_LIMIT,
                 )?;
                 if !extra.is_empty() {
+                    self.hydrate_and_cache_contact_rows(&mut extra);
                     rows.extend(extra);
                     return Ok(crate::contacts::rank_contacts(
                         &rows,
@@ -2675,18 +3297,46 @@ impl Store {
         self.with_read_conn(read_index_progress)
     }
 
+    /// 只读快检 `index_state.done`，不抢占写连接互斥锁，也不开启 `IMMEDIATE` 事务。
+    pub(crate) fn is_search_index_done(&self) -> Result<bool, rusqlite::Error> {
+        self.with_idle_writer_or_read_conn(|conn| Ok(read_index_state(conn)?.1))
+    }
+
     /// 推进一批索引回填（ADR-0029 决策 9）。
     ///
     /// **游标与索引写入在同一个事务里提交**，所以崩溃后从上次提交处续跑，不重复也不遗漏。
     /// 游标从 `MAX(id)` 向下走：最近的邮件最先可搜。
     pub fn backfill_search_index(&self, batch: usize) -> Result<IndexProgress, rusqlite::Error> {
+        self.backfill_search_index_counted(batch)
+            .map(|(progress, _)| progress)
+    }
+
+    fn backfill_search_index_counted(
+        &self,
+        batch: usize,
+    ) -> Result<(IndexProgress, usize), rusqlite::Error> {
+        if self.is_search_index_done()? {
+            return Ok((
+                IndexProgress {
+                    pending: 0,
+                    done: true,
+                },
+                0,
+            ));
+        }
         let batch = batch.max(1);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (cursor, done) = read_index_state(&tx)?;
         if done {
             tx.commit()?;
-            return Ok(IndexProgress { pending: 0, done: true });
+            return Ok((
+                IndexProgress {
+                    pending: 0,
+                    done: true,
+                },
+                0,
+            ));
         }
         let rows: Vec<(i64, MailMessage)> = {
             let mut stmt = tx.prepare_cached(
@@ -2715,6 +3365,7 @@ impl Store {
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
+        let indexed_count = rows.len();
         let mut lowest = cursor;
         for (row_id, message) in &rows {
             index_message(&tx, *row_id, message)?;
@@ -2722,7 +3373,7 @@ impl Store {
             lowest = *row_id;
         }
         // 取不满一批 = 下面已经没有行了，直接收尾；否则继续从这批最小 id 之下走。
-        let next_cursor = if rows.len() < batch { 0 } else { lowest - 1 };
+        let next_cursor = if indexed_count < batch { 0 } else { lowest - 1 };
         let finished = next_cursor <= 0;
         tx.execute(
             "UPDATE index_state SET cursor = ?1, done = ?2 WHERE name = 'search'",
@@ -2730,7 +3381,7 @@ impl Store {
         )?;
         let progress = read_index_progress(&tx)?;
         tx.commit()?;
-        Ok(progress)
+        Ok((progress, indexed_count))
     }
 
     /// 丢弃并重建整个检索索引与线程图。回填游标重置到 `MAX(id)`，由后台任务重新推进。
@@ -2747,7 +3398,9 @@ impl Store {
                FROM messages",
             [],
         )?;
-        tx.commit()
+        tx.commit()?;
+        self.search_backfill_wake.notify_one();
+        Ok(())
     }
 
     /// 最后落库的一条消息（插入序，非排序序；测试断言用）。
@@ -2766,7 +3419,7 @@ impl Store {
 
     /// 该 (account, uid) 是否已发过 otp 通知（持久化去重，重启有效）。
     pub fn is_notified(&self, account: &str, uid: &str) -> Result<bool, rusqlite::Error> {
-        self.with_read_conn(|conn| {
+        self.with_idle_writer_or_read_conn(|conn| {
             let n: i64 = conn
                 .prepare_cached(
                     "SELECT COUNT(*) FROM otp_notifications WHERE account = ?1 AND uid = ?2",
@@ -2809,6 +3462,95 @@ impl Store {
             params![account, name, FolderRole::to_column(role), display_name],
         )?;
         lookup_folder(&conn, account, name)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    /// 在单次 `IMMEDIATE` 事务内原子完成 `mark_absent_folders` 与全量文件夹登记（Phase 1b）：
+    /// - 保持 `PRAGMA synchronous = FULL`；
+    /// - 全批要么全部提交要么全部回滚，绝不提交半批；
+    /// - 既有行 `(role, display_name, present = 1)` 完全未变化时跳过冗余写，稳态重连零写页、零 fsync；
+    /// - 按输入顺序返回各文件夹对应的 `folder_id`。
+    pub fn upsert_folders_batch(
+        &self,
+        account: &str,
+        folders: &[FolderUpsert],
+    ) -> Result<Vec<i64>, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut existing: HashMap<String, (i64, Option<FolderRole>, String, bool)> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, name, role, display_name, present FROM folders WHERE account = ?1",
+            )?;
+            let rows = stmt.query_map(params![account], |row| {
+                let id: i64 = row.get(0)?;
+                let name: String = row.get(1)?;
+                let role_col: String = row.get(2)?;
+                let display_name: String = row.get(3)?;
+                let present: i64 = row.get(4)?;
+                Ok((
+                    id,
+                    name,
+                    FolderRole::parse(&role_col),
+                    display_name,
+                    present != 0,
+                ))
+            })?;
+            for row in rows {
+                let (id, name, role, display_name, present) = row?;
+                existing.insert(name, (id, role, display_name, present));
+            }
+        }
+
+        let present_names: HashSet<&str> = folders.iter().map(|item| item.name.as_str()).collect();
+        let mut absent_ids: Vec<i64> = Vec::new();
+        for (name, (id, _, _, present)) in &existing {
+            if *present && !present_names.contains(name.as_str()) {
+                absent_ids.push(*id);
+            }
+        }
+        if !absent_ids.is_empty() {
+            let mut mark_absent_stmt =
+                tx.prepare_cached("UPDATE folders SET present = 0 WHERE id = ?1")?;
+            for id in absent_ids {
+                mark_absent_stmt.execute(params![id])?;
+            }
+        }
+
+        let mut ids = Vec::with_capacity(folders.len());
+        {
+            let mut upsert_stmt = tx.prepare_cached(
+                "INSERT INTO folders (account, name, role, display_name, present)
+                 VALUES (?1, ?2, ?3, ?4, 1)
+                 ON CONFLICT(account, name) DO UPDATE SET
+                   role = excluded.role,
+                   display_name = excluded.display_name,
+                   present = 1",
+            )?;
+            for item in folders {
+                if let Some((id, role, display_name, present)) = existing.get(&item.name) {
+                    if *present && *role == item.role && display_name == &item.display_name {
+                        ids.push(*id);
+                        continue;
+                    }
+                }
+                upsert_stmt.execute(params![
+                    account,
+                    item.name,
+                    FolderRole::to_column(item.role),
+                    item.display_name,
+                ])?;
+                let id = lookup_folder(&tx, account, &item.name)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                existing.insert(
+                    item.name.clone(),
+                    (id, item.role, item.display_name.clone(), true),
+                );
+                ids.push(id);
+            }
+        }
+
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// 把该账户下**不在**本次 `LIST` 结果里的文件夹标记为缺席。
@@ -2868,12 +3610,27 @@ impl Store {
         })
     }
 
+    /// 同步冷启读取缓存文件夹目录：无活跃 UI 读者且写连接空闲时复用写连接，避免无头启动拉起多余 RO 连接。
+    pub(crate) fn list_folders_for_sync(
+        &self,
+        account: &str,
+    ) -> Result<Vec<FolderRecord>, rusqlite::Error> {
+        self.with_idle_writer_or_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {FOLDER_COLUMNS} FROM folders WHERE account = ?1
+                 ORDER BY account, display_name, id"
+            ))?;
+            let rows = stmt.query_map(params![account], decode_folder_row)?;
+            rows.collect()
+        })
+    }
+
     pub fn folder_by_name(
         &self,
         account: &str,
         name: &str,
     ) -> Result<Option<FolderRecord>, rusqlite::Error> {
-        self.with_read_conn(|conn| {
+        self.with_idle_writer_or_read_conn(|conn| {
             conn.prepare_cached(&format!(
                 "SELECT {FOLDER_COLUMNS} FROM folders WHERE account = ?1 AND name = ?2"
             ))?
@@ -2882,75 +3639,33 @@ impl Store {
         })
     }
 
-    /// 列出文件夹及其可见消息总数/未读数（单次 `GROUP BY` 聚合，消除 N+1 查询，并与列表
-    /// `pending_removal = 0` 可见性口径对齐）。
+    /// 列出文件夹及其可见消息总数/未读数（Schema v13：单次 `LEFT JOIN folder_stats` O(N_folders)，
+    /// 零扫描 `messages`，并与列表 `pending_removal = 0` 可见性口径严格对齐）。
     pub fn list_folders_with_counts(
         &self,
         account: Option<&str>,
     ) -> Result<Vec<(FolderRecord, i64, i64)>, rusqlite::Error> {
+        self.with_read_conn(|conn| list_folders_with_counts_on_conn(conn, account))
+    }
+
+    /// 文件夹内的可见消息总数与未读数（Schema v13：O(1) 主键点查 `folder_stats`）。
+    pub fn folder_counts(&self, folder_id: i64) -> Result<(i64, i64), rusqlite::Error> {
         self.with_read_conn(|conn| {
-            let records = match account {
-                Some(account) => {
-                    let mut stmt = conn.prepare_cached(&format!(
-                        "SELECT {FOLDER_COLUMNS} FROM folders WHERE account = ?1
-                         ORDER BY account, display_name, id"
-                    ))?;
-                    let rows = stmt.query_map(params![account], decode_folder_row)?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                }
-                None => {
-                    let mut stmt = conn.prepare_cached(&format!(
-                        "SELECT {FOLDER_COLUMNS} FROM folders ORDER BY account, display_name, id"
-                    ))?;
-                    let rows = stmt.query_map([], decode_folder_row)?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                }
-            };
-            if records.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut counts: HashMap<i64, (i64, i64)> = HashMap::with_capacity(records.len());
-            match account {
-                Some(account) => {
-                    let mut stmt = conn.prepare_cached(SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT)?;
-                    let rows = stmt.query_map(params![account], |row| {
-                        Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
-                    })?;
-                    for row in rows {
-                        let (folder_id, pair) = row?;
-                        counts.insert(folder_id, pair);
-                    }
-                }
-                None => {
-                    let mut stmt = conn.prepare_cached(SQL_FOLDER_COUNTS_GROUP_BY_ALL)?;
-                    let rows = stmt.query_map([], |row| {
-                        Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
-                    })?;
-                    for row in rows {
-                        let (folder_id, pair) = row?;
-                        counts.insert(folder_id, pair);
-                    }
-                }
-            }
-            Ok(records
-                .into_iter()
-                .map(|record| {
-                    let (total, unseen) = counts.get(&record.id).copied().unwrap_or((0, 0));
-                    (record, total, unseen)
-                })
-                .collect())
+            let row = conn
+                .prepare_cached(SQL_FOLDER_COUNTS_BY_ID)?
+                .query_row(params![folder_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            Ok(row.unwrap_or((0, 0)))
         })
     }
 
-    /// 文件夹内的可见消息总数与未读数（排除 `pending_removal = 1`，命中部分覆盖索引）。
-    pub fn folder_counts(&self, folder_id: i64) -> Result<(i64, i64), rusqlite::Error> {
-        self.with_read_conn(|conn| {
-            conn.prepare_cached(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
-                 FROM messages WHERE folder_id = ?1 AND pending_removal = 0",
-            )?
-            .query_row(params![folder_id], |row| Ok((row.get(0)?, row.get(1)?)))
-        })
+    /// 从 `messages` 离线/显式全量重算 `folder_stats`（原子 `IMMEDIATE` 事务）。
+    pub fn recompute_folder_stats(&self) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        migrations::recompute_folder_stats_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// 推进增量游标。`uid_validity` 一并写入，使「已同步过」这件事有据可查。
@@ -2994,6 +3709,7 @@ impl Store {
             params![folder_id],
         )?;
         let removed = tx.execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?;
+        tx.execute("DELETE FROM folder_stats WHERE folder_id = ?1", params![folder_id])?;
         tx.execute(
             "UPDATE folders SET uid_validity = ?2, last_seen_uid = NULL WHERE id = ?1",
             params![folder_id, uid_validity as i64],
@@ -3762,7 +4478,7 @@ impl Store {
 
     /// 该文件夹上次记录的 `HIGHESTMODSEQ`。
     pub fn folder_modseq(&self, folder_id: i64) -> Result<Option<u64>, rusqlite::Error> {
-        self.with_read_conn(|conn| {
+        self.with_idle_writer_or_read_conn(|conn| {
             conn.prepare_cached("SELECT highest_modseq FROM folders WHERE id = ?1")?
                 .query_row(params![folder_id], |row| row.get::<_, Option<i64>>(0))
                 .map(|value| value.map(|value| value as u64))
@@ -3983,11 +4699,12 @@ impl Store {
             ..Draft::default()
         };
         patch.apply_fields(&mut draft);
+        let snippet = crate::drafts::snippet_of(&draft);
         tx.execute(
             "INSERT INTO drafts (id, account, from_address, to_addrs, cc_addrs, bcc_addrs,
                                  subject, body, body_html, in_reply_to, reference_ids,
-                                 version, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12)",
+                                 version, created_at, updated_at, snippet)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13)",
             params![
                 draft.id,
                 draft.account,
@@ -4001,6 +4718,7 @@ impl Store {
                 draft.in_reply_to,
                 draft.references,
                 now as i64,
+                snippet,
             ],
         )?;
         match write_draft_attachments(&tx, &draft.id, account, patch.attachments.as_deref())? {
@@ -4048,10 +4766,12 @@ impl Store {
         patch.apply_fields(&mut draft);
         draft.version += 1;
         draft.updated_at = now;
+        let snippet = crate::drafts::snippet_of(&draft);
         tx.execute(
             "UPDATE drafts SET from_address = ?2, to_addrs = ?3, cc_addrs = ?4, bcc_addrs = ?5,
                                subject = ?6, body = ?7, body_html = ?8, in_reply_to = ?9,
-                               reference_ids = ?10, version = ?11, updated_at = ?12, account = ?14
+                               reference_ids = ?10, version = ?11, updated_at = ?12, account = ?14,
+                               snippet = ?15
              WHERE id = ?1 AND version = ?13",
             params![
                 draft.id,
@@ -4068,6 +4788,7 @@ impl Store {
                 now as i64,
                 base_version as i64,
                 draft.account,
+                snippet,
             ],
         )?;
         if patch.attachments.is_some() {
@@ -4098,50 +4819,55 @@ impl Store {
         })
     }
 
-    /// 列出草稿摘要，最近更新在前。正文不进列表，只给单行摘要。
+    /// 列出草稿摘要，最近更新在前。Schema v13 直读预计算的 `drafts.snippet`（跳过最高 512 KiB 的
+    /// `body`/`body_html` 列）并走 `prepare_cached` 绑定参数分页。
     pub fn list_drafts(
         &self,
         account: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<DraftSummary>, i64), rusqlite::Error> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
         self.with_read_conn(|conn| {
-            let clause = if account.is_some() { "WHERE d.account = ?1" } else { "" };
-            let binding: Vec<&dyn rusqlite::ToSql> = match &account {
-                Some(account) => vec![account],
-                None => Vec::new(),
+            let total: i64 = match account {
+                Some(account) => conn
+                    .prepare_cached("SELECT COUNT(*) FROM drafts WHERE account = ?1")?
+                    .query_row(params![account], |row| row.get(0))?,
+                None => conn
+                    .prepare_cached("SELECT COUNT(*) FROM drafts")?
+                    .query_row([], |row| row.get(0))?,
             };
-            let total: i64 = conn.query_row(
-                &format!("SELECT COUNT(*) FROM drafts d {clause}"),
-                binding.as_slice(),
-                |row| row.get(0),
-            )?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {DRAFT_COLUMNS},
-                        (SELECT COUNT(*) FROM draft_attachments a WHERE a.draft_id = d.id)
-                 FROM drafts d {clause}
-                 ORDER BY d.updated_at DESC, d.id
-                 LIMIT {limit} OFFSET {offset}"
-            ))?;
-            let rows = stmt.query_map(binding.as_slice(), |row| {
-                let draft = decode_draft_row(row)?;
-                Ok(DraftSummary {
-                    snippet: crate::drafts::snippet_of(&draft),
-                    attachment_count: row.get::<_, i64>(16)? as u32,
-                    id: draft.id,
-                    account: draft.account,
-                    from: draft.from,
-                    to: draft.to,
-                    subject: draft.subject,
-                    version: draft.version,
-                    created_at: draft.created_at,
-                    updated_at: draft.updated_at,
-                })
-            })?;
-            let mut summaries = Vec::new();
-            for row in rows {
-                summaries.push(row?);
+            if total == 0 || limit == 0 {
+                return Ok((Vec::new(), total));
             }
+            let summaries = match account {
+                Some(account) => {
+                    let mut stmt = conn.prepare_cached(&format!(
+                        "SELECT {DRAFT_SUMMARY_COLUMNS},
+                                (SELECT COUNT(*) FROM draft_attachments a WHERE a.draft_id = d.id)
+                         FROM drafts d
+                         WHERE d.account = ?1
+                         ORDER BY d.updated_at DESC, d.id
+                         LIMIT ?2 OFFSET ?3"
+                    ))?;
+                    let rows =
+                        stmt.query_map(params![account, limit_i64, offset_i64], decode_draft_summary_row)?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let mut stmt = conn.prepare_cached(&format!(
+                        "SELECT {DRAFT_SUMMARY_COLUMNS},
+                                (SELECT COUNT(*) FROM draft_attachments a WHERE a.draft_id = d.id)
+                         FROM drafts d
+                         ORDER BY d.updated_at DESC, d.id
+                         LIMIT ?1 OFFSET ?2"
+                    ))?;
+                    let rows =
+                        stmt.query_map(params![limit_i64, offset_i64], decode_draft_summary_row)?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                }
+            };
             Ok((summaries, total))
         })
     }
@@ -4177,10 +4903,77 @@ impl Store {
 
     /// 某账户当前的草稿份数（上限检查与 CLI 用）。
     pub fn count_drafts(&self, account: &str) -> Result<i64, rusqlite::Error> {
-        self.with_read_conn(|conn| {
-            conn.prepare_cached("SELECT COUNT(*) FROM drafts WHERE account = ?1")?
-                .query_row(params![account], |row| row.get(0))
-        })
+        self.with_read_conn(|conn| count_drafts_on_conn(conn, Some(account), None))
+    }
+}
+
+pub(super) fn list_folders_with_counts_on_conn(
+    conn: &Connection,
+    account: Option<&str>,
+) -> Result<Vec<(FolderRecord, i64, i64)>, rusqlite::Error> {
+    let decode = |row: &rusqlite::Row<'_>| {
+        let record = decode_folder_row(row)?;
+        let total: i64 = row.get(9)?;
+        let unseen: i64 = row.get(10)?;
+        Ok((record, total, unseen))
+    };
+    match account {
+        Some(account) => {
+            let mut stmt = conn.prepare_cached(SQL_LIST_FOLDERS_WITH_COUNTS_ACCOUNT)?;
+            let rows = stmt.query_map(params![account], decode)?;
+            rows.collect()
+        }
+        None => {
+            let mut stmt = conn.prepare_cached(SQL_LIST_FOLDERS_WITH_COUNTS_ALL)?;
+            let rows = stmt.query_map([], decode)?;
+            rows.collect()
+        }
+    }
+}
+
+pub(super) fn count_drafts_on_conn(
+    conn: &Connection,
+    account: Option<&str>,
+    accounts: Option<&[String]>,
+) -> Result<i64, rusqlite::Error> {
+    if let Some(list) = accounts {
+        let mut dedup: Vec<&str> = Vec::with_capacity(list.len());
+        for acc in list {
+            if !acc.is_empty() && !dedup.contains(&acc.as_str()) {
+                dedup.push(acc.as_str());
+            }
+        }
+        return match dedup.as_slice() {
+            [] => Ok(0),
+            [single] => conn
+                .prepare_cached("SELECT COUNT(*) FROM drafts WHERE account = ?1")?
+                .query_row(params![*single], |row| row.get(0)),
+            many => {
+                let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(many.len());
+                let mut placeholders = Vec::with_capacity(many.len());
+                for acc in many {
+                    values.push((*acc).to_owned().into());
+                    placeholders.push(format!("?{}", values.len()));
+                }
+                let sql = format!(
+                    "SELECT COUNT(*) FROM drafts WHERE account IN ({})",
+                    placeholders.join(", ")
+                );
+                conn.query_row(
+                    &sql,
+                    rusqlite::params_from_iter(values.iter()),
+                    |row| row.get(0),
+                )
+            }
+        };
+    }
+    match account {
+        Some(account) => conn
+            .prepare_cached("SELECT COUNT(*) FROM drafts WHERE account = ?1")?
+            .query_row(params![account], |row| row.get(0)),
+        None => conn
+            .prepare_cached("SELECT COUNT(*) FROM drafts")?
+            .query_row([], |row| row.get(0)),
     }
 }
 
@@ -4196,16 +4989,108 @@ impl Plugin for StorePlugin {
         let cfg = ctx.get::<StoreConfig>().expect("inject 就绪");
         let store = Arc::new(Store::open(&cfg.db_path)?);
         ctx.provide::<Store>(Arc::clone(&store));
+        spawn_startup_optimize(ctx, &store);
         spawn_search_backfill(ctx, &store);
         uploads::spawn_cleanup(ctx, &store);
+        let store_id = store.instance_id();
+        ctx.on_bail_scoped::<MailCommitted>(move |event| {
+            if event.store_id != store_id {
+                return None;
+            }
+            let msg = event.message.lock().unwrap().take()?;
+            let _guard =
+                CommittedEmitGuard::enter(store_id, &msg.account, &msg.folder, &msg.uid);
+            event.emitter.emit::<MailFiltered>(msg);
+            Some(())
+        });
         let s = store;
         ctx.on_emit_scoped::<MailFiltered>(move |msg| {
+            if CommittedEmitGuard::is_active(store_id, &msg.account, &msg.folder, &msg.uid) {
+                return;
+            }
             if let Err(e) = s.insert_message(&msg) {
                 eprintln!("[maild/store] 落库失败: {e}");
             }
         });
         Ok(())
     }
+}
+
+/// 启动后后台低优先级执行 `PRAGMA optimize(0x10002)` 的初始退让与重试退避。
+const STARTUP_OPTIMIZE_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+const STARTUP_OPTIMIZE_RETRY_BACKOFF: [std::time::Duration; 4] = [
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
+const STARTUP_OPTIMIZE_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 在冷启动热路径之外单飞执行 `PRAGMA optimize(0x10002)`：
+/// - 仅持有 `Weak<Store>`，严禁跨 `.await` 持有 `Arc<Store>`（ADR-0026 决策 11）；
+/// - 遇写锁竞争时通过 `try_lock` 立即退让并异步指数退避，不抢占首屏/同步写路径；
+/// - 卸载时通过 `ctx.effect_async` 有界排干在途 `spawn_blocking`。
+fn spawn_startup_optimize(ctx: &Context, store: &Arc<Store>) {
+    spawn_startup_optimize_with_schedule(
+        ctx,
+        store,
+        STARTUP_OPTIMIZE_INITIAL_DELAY,
+        &STARTUP_OPTIMIZE_RETRY_BACKOFF,
+    );
+}
+
+fn spawn_startup_optimize_with_schedule(
+    ctx: &Context,
+    store: &Arc<Store>,
+    initial_delay: std::time::Duration,
+    retry_backoff: &'static [std::time::Duration],
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let weak = Arc::downgrade(store);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let task = handle.spawn(async move {
+        tokio::select! {
+            _ = tokio::time::sleep(initial_delay) => {}
+            _ = stop_rx.changed() => return,
+        }
+        for attempt in 0..=retry_backoff.len() {
+            if *stop_rx.borrow() {
+                return;
+            }
+            let Some(store) = weak.upgrade() else {
+                return;
+            };
+            let outcome =
+                tokio::task::spawn_blocking(move || store.try_run_startup_optimize()).await;
+            match outcome {
+                Ok(StartupOptimizeOutcome::Ran | StartupOptimizeOutcome::AlreadyRan) | Err(_) => {
+                    return;
+                }
+                Ok(StartupOptimizeOutcome::Busy) => {
+                    let Some(&backoff) = retry_backoff.get(attempt) else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = stop_rx.changed() => return,
+                    }
+                }
+            }
+        }
+    });
+    ctx.effect_async(async move {
+        let _ = stop_tx.send_replace(true);
+        let mut task = task;
+        if tokio::time::timeout(STARTUP_OPTIMIZE_STOP_TIMEOUT, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            eprintln!("[maild/store] 后台 PRAGMA optimize 未在期限内停止，已放弃等待");
+        }
+    });
 }
 
 /// 一批回填的条数与批间停顿。约 1000 封/秒——足够快到升级当天就搜得到，
@@ -4227,32 +5112,70 @@ const SEARCH_BACKFILL_STOP_TIMEOUT: std::time::Duration = std::time::Duration::f
 ///
 /// 没有 Tokio runtime 时（直接 `Store::open` 的单元测试）不启动，回填只在显式调用时推进。
 fn spawn_search_backfill(ctx: &Context, store: &Arc<Store>) {
+    spawn_search_backfill_with_params(ctx, store, SEARCH_BACKFILL_BATCH, SEARCH_BACKFILL_PAUSE);
+}
+
+fn spawn_search_backfill_with_params(
+    ctx: &Context,
+    store: &Arc<Store>,
+    batch: usize,
+    pause: std::time::Duration,
+) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
     let weak = Arc::downgrade(store);
+    let wake = Arc::clone(&store.search_backfill_wake);
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let task = handle.spawn(async move {
+        let mut total_indexed: usize = 0;
         loop {
             if *stop_rx.borrow() {
                 return;
             }
+            // 在 RO 读 `index_state.done` 前先注册通知，防止与运行时 `rebuild_search_index` 交错丢唤醒。
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let Some(store) = weak.upgrade() else {
                 return;
             };
-            let outcome =
-                tokio::task::spawn_blocking(move || store.backfill_search_index(SEARCH_BACKFILL_BATCH))
-                    .await;
-            match outcome {
-                Ok(Ok(progress)) if progress.done => {
-                    // 回填是启动后最大的一段写入：结束时收紧页缓存 / WAL，并把空闲堆页还给内核。
-                    if let Some(store) = weak.upgrade() {
-                        let _ = tokio::task::spawn_blocking(move || store.shrink_memory()).await;
-                    }
-                    crate::daemon::release_unused_memory();
-                    return;
+            let outcome = tokio::task::spawn_blocking(move || {
+                if store.is_search_index_done()? {
+                    return Ok((
+                        IndexProgress {
+                            pending: 0,
+                            done: true,
+                        },
+                        0usize,
+                    ));
                 }
-                Ok(Ok(_)) => {}
+                store.backfill_search_index_counted(batch)
+            })
+            .await;
+            match outcome {
+                Ok(Ok((progress, indexed))) => {
+                    total_indexed = total_indexed.saturating_add(indexed);
+                    if progress.done {
+                        if total_indexed > 0 {
+                            total_indexed = 0;
+                            // 仅在确实写入了索引行时收紧页缓存 / WAL 并归还空闲堆页，
+                            // 稳态 `done=1` 启动绝不破坏刚预热的只读页缓存或触发写事务。
+                            if let Some(store) = weak.upgrade() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || store.shrink_memory())
+                                        .await;
+                            }
+                            crate::daemon::release_unused_memory();
+                        }
+                        // 空闲期零轮询休眠，仅等待运行时 `rebuild_search_index` 唤醒或关闭信号。
+                        tokio::select! {
+                            _ = &mut notified => continue,
+                            _ = stop_rx.changed() => return,
+                        }
+                    }
+                }
                 Ok(Err(error)) => {
                     // 持续性的库错误重试也是同一个结果，停下并留下痕迹。
                     eprintln!("[maild/store] 检索索引回填失败: {error}");
@@ -4261,7 +5184,7 @@ fn spawn_search_backfill(ctx: &Context, store: &Arc<Store>) {
                 Err(_) => return,
             }
             tokio::select! {
-                _ = tokio::time::sleep(SEARCH_BACKFILL_PAUSE) => {}
+                _ = tokio::time::sleep(pause) => {}
                 _ = stop_rx.changed() => return,
             }
         }
@@ -4333,9 +5256,14 @@ mod tests {
         let mut stmt = conn
             .prepare(
                 "EXPLAIN QUERY PLAN
-                 SELECT m.id, m.sender, m.recipient, m.cc, m.sort_at, f.role
+                 SELECT m.id,
+                        CASE WHEN mc.entries IS NULL THEN m.sender ELSE '' END,
+                        CASE WHEN mc.entries IS NULL THEN m.recipient ELSE '' END,
+                        CASE WHEN mc.entries IS NULL THEN m.cc ELSE '' END,
+                        m.sort_at, f.role, mc.entries
                  FROM messages m
                  JOIN folders f ON f.id = m.folder_id AND f.account = m.account
+                 LEFT JOIN message_contacts mc ON mc.message_row_id = m.id
                  WHERE m.account = ?1
                    AND m.pending_removal = 0
                    AND m.deleted = 0
@@ -4353,6 +5281,10 @@ mod tests {
         assert!(
             joined.contains("idx_messages_account_sort"),
             "近期样本查询必须走 idx_messages_account_sort: {joined}"
+        );
+        assert!(
+            joined.contains("SEARCH mc USING INTEGER PRIMARY KEY"),
+            "近期样本查询必须通过主键 LEFT JOIN message_contacts: {joined}"
         );
         assert!(
             !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
@@ -4436,24 +5368,33 @@ mod tests {
             "reconcile_flags UPDATE 必须命中 idx_messages_account_folder_uid: {reconcile_upd}"
         );
 
-        // listFolders 单条 GROUP BY 查询走部分覆盖索引且不产生 TEMP B-TREE
-        let group_acc = explain(SQL_FOLDER_COUNTS_GROUP_BY_ACCOUNT, params!["acc"]);
+        // Schema v13：listFolders 与 folder_counts 直接走 folder_stats 主键点查，零扫描 messages。
+        let fc_by_id = explain(SQL_FOLDER_COUNTS_BY_ID, params![inbox]);
         assert!(
-            group_acc.contains("COVERING INDEX idx_messages_account_folder_sort"),
-            "listFolders(account) 应走覆盖索引 idx_messages_account_folder_sort: {group_acc}"
+            fc_by_id.contains("SEARCH folder_stats USING INTEGER PRIMARY KEY"),
+            "folder_counts 应走 folder_stats 主键点查: {fc_by_id}"
         );
         assert!(
-            !group_acc.contains("TEMP B-TREE"),
-            "listFolders(account) 不得使用 TEMP B-TREE: {group_acc}"
+            !fc_by_id.contains("messages"),
+            "folder_counts 不得扫描 messages: {fc_by_id}"
         );
-        let group_all = explain(SQL_FOLDER_COUNTS_GROUP_BY_ALL, &[]);
+        let list_acc = explain(SQL_LIST_FOLDERS_WITH_COUNTS_ACCOUNT, params!["acc"]);
         assert!(
-            group_all.contains("COVERING INDEX idx_messages_folder_sort"),
-            "listFolders(all) 应走覆盖索引 idx_messages_folder_sort: {group_all}"
+            list_acc.contains("SEARCH fs USING INTEGER PRIMARY KEY"),
+            "listFolders(account) 应走 folder_stats 主键关联: {list_acc}"
         );
         assert!(
-            !group_all.contains("TEMP B-TREE"),
-            "listFolders(all) 不得使用 TEMP B-TREE: {group_all}"
+            !list_acc.contains("messages"),
+            "listFolders(account) 不得扫描 messages: {list_acc}"
+        );
+        let list_all = explain(SQL_LIST_FOLDERS_WITH_COUNTS_ALL, &[]);
+        assert!(
+            list_all.contains("SEARCH fs USING INTEGER PRIMARY KEY"),
+            "listFolders(all) 应走 folder_stats 主键关联: {list_all}"
+        );
+        assert!(
+            !list_all.contains("messages"),
+            "listFolders(all) 不得扫描 messages: {list_all}"
         );
     }
 
@@ -4688,7 +5629,7 @@ mod tests {
         assert_eq!(store.lookup_unread_inbox_sender("acct-a", "Sent", "a_sent").unwrap(), None);
         assert_eq!(store.lookup_unread_inbox_sender("acct-a", "OldInbox", "a_gone").unwrap(), None);
 
-        // EXPLAIN QUERY PLAN 门禁：单账户与多账户 COUNT(*) 均必须命中覆盖索引且零 TEMP B-TREE。
+        // EXPLAIN QUERY PLAN 门禁：Schema v13 单账户与多账户未读总数均走 O(1) `folder_stats` 主键查找，零扫描 messages、零 TEMP B-TREE。
         for (label, query_accounts) in [
             ("single-account", vec!["acct-a".to_string()]),
             ("multi-account", active),
@@ -4696,12 +5637,16 @@ mod tests {
             let plan = store.explain_menu_inbox_count_plan(&query_accounts).unwrap();
             let joined = plan.join(" | ");
             assert!(
-                joined.contains("COVERING INDEX"),
-                "{label} COUNT(*) must use a covering index, got: {joined}"
+                joined.contains("SEARCH folder_stats USING INTEGER PRIMARY KEY"),
+                "{label} unread count must use folder_stats INTEGER PRIMARY KEY, got: {joined}"
+            );
+            assert!(
+                !joined.contains("messages"),
+                "{label} unread count must not scan messages, got: {joined}"
             );
             assert!(
                 !joined.contains("TEMP B-TREE"),
-                "{label} COUNT(*) must not use TEMP B-TREE, got: {joined}"
+                "{label} unread count must not use TEMP B-TREE, got: {joined}"
             );
         }
     }
@@ -5100,5 +6045,663 @@ mod tests {
                 .unwrap(),
             Some(1_700_000_555)
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_search_backfill_skips_shrink_and_write_tx_when_done_and_wakes_on_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("backfill-idle.sqlite3");
+        {
+            let seed = Store::open(db_path.to_str().unwrap()).unwrap();
+            seed.upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+                .unwrap();
+            for i in 1..=5usize {
+                seed.insert_message(&threaded_msg(
+                    "acc",
+                    "INBOX",
+                    &format!("u{i}"),
+                    &format!("bf-{i}@example.test"),
+                    "",
+                    "",
+                    100 + i as u64,
+                ))
+                .unwrap();
+            }
+            assert!(seed.search_index_status().unwrap().done);
+        }
+
+        // 用独立 RO 连接观测 `PRAGMA data_version`，确认后台回填在 `done=1` 时零写事务。
+        let observer = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        let dv_before: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+
+        let ctx = Context::new();
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        spawn_search_backfill_with_params(&ctx, &store, 2, std::time::Duration::from_millis(5));
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            store.shrink_memory_call_count(),
+            0,
+            "稳态 done=1 启动不得调用 shrink_memory()"
+        );
+        let dv_after_idle: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after_idle, dv_before,
+            "稳态 done=1 的 Store::open + spawn_search_backfill 不得产生写事务"
+        );
+
+        // 运行时触发 `rebuild_search_index()`：后台任务必须被唤醒，分 3 批（2+2+1）完成回填并恰好调用一次 shrink_memory()。
+        store.rebuild_search_index().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let status = store.search_index_status().unwrap();
+            if status.done && store.shrink_memory_call_count() >= 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rebuild_search_index 应唤醒后台回填并在完成后执行 shrink_memory"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(store.shrink_memory_call_count(), 1);
+        let (found, total) = store
+            .search_messages(&SearchQuery {
+                text: "body".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(found.len(), 5);
+
+        // 完成后重新休眠，不再重复 shrink_memory()。
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(store.shrink_memory_call_count(), 1);
+
+        // 跨批累计计数回归：删除低位 id 的前 3 条（仅留 id=4,5）并按 batch=2 重建，
+        // 第 1 批索引 2 行（next_cursor=3, done=false），末批查 `id <= 3` 索引 0 行并翻转为 done=1，
+        // 累计 `total_indexed == 2 > 0`，仍必须执行一次 `shrink_memory()`。
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM messages WHERE id <= 3", [])
+                .unwrap();
+        }
+        store.rebuild_search_index().unwrap();
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while store.shrink_memory_call_count() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline2,
+                "末批索引 0 行但前批已索引行时仍应触发 shrink_memory()"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(store.search_index_status().unwrap().done);
+        assert_eq!(store.shrink_memory_call_count(), 2);
+
+        ctx.dispose().await;
+        assert_eq!(Arc::strong_count(&store), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn store_open_defers_optimize_avoids_clean_write_tx_and_recovers_sending_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("open-optimize.sqlite3");
+        {
+            let seed = Store::open(db_path.to_str().unwrap()).unwrap();
+            seed.upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+                .unwrap();
+            for i in 1..=20usize {
+                seed.insert_message(&threaded_msg(
+                    "acc",
+                    "INBOX",
+                    &format!("m{i}"),
+                    &format!("opt-{i}@example.test"),
+                    "",
+                    "",
+                    1_700_000_000 + i as u64,
+                ))
+                .unwrap();
+            }
+        }
+
+        let observer = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        let has_stat1 = |conn: &Connection| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(
+            !has_stat1(&observer),
+            "Store::open 阶段尚未跑 optimize，sqlite_stat1 不应存在"
+        );
+        let dv_before: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+
+        // 1. 稳态重开（0 条 sending 草稿）：不跑同步 optimize，且零写事务。
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        assert!(!has_stat1(&observer));
+        let dv_after_clean_open: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after_clean_open, dv_before,
+            "0 条 sending 草稿的稳态 Store::open 不得产生写事务"
+        );
+
+        // 2. 后台单飞 optimize：写锁被占用时优雅退避，释放后填充 sqlite_stat1，且再次调用单飞跳过。
+        let ctx = Context::new();
+        static TEST_BACKOFF: [std::time::Duration; 4] = [
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+        ];
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_store = Arc::clone(&store);
+        let holder = std::thread::spawn(move || {
+            let _busy_guard = holder_store.conn.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        spawn_startup_optimize_with_schedule(
+            &ctx,
+            &store,
+            std::time::Duration::from_millis(5),
+            &TEST_BACKOFF,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!has_stat1(&observer), "写锁被占用时应退让而不阻塞");
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !has_stat1(&observer) || store.shrink_memory_call_count() < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "写锁释放后后台 PRAGMA optimize(0x10002) 应填充 sqlite_stat1 并执行 shrink_memory()"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            store.shrink_memory_call_count(),
+            1,
+            "ANALYZE 更新 sqlite_stat1 后应恰好触发一次 shrink_memory()"
+        );
+        assert_eq!(
+            store.storage_metrics().wal_bytes,
+            0,
+            "ANALYZE 完成后 shrink_memory() 应将 WAL 截断回 0 B"
+        );
+        assert!(
+            !store.run_startup_optimize(),
+            "单飞保护：后台执行过后不应重复执行"
+        );
+        ctx.dispose().await;
+        assert_eq!(Arc::strong_count(&store), 1);
+
+        // 2b. 已有 sqlite_stat1 的稳态重开：单 Deferred 只读事务零写事务，且 run_startup_optimize
+        //     在无需更新 sqlite_stat1 时不触发 shrink_memory() 也不产生写事务。
+        drop(store);
+        let dv_with_stat1: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        let clean_reopen = Store::open(db_path.to_str().unwrap()).unwrap();
+        let dv_after_reopen: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after_reopen, dv_with_stat1,
+            "已有 sqlite_stat1 的 v12 稳态重开（单 Deferred 事务）不得产生写事务"
+        );
+        assert!(clean_reopen.run_startup_optimize());
+        assert_eq!(
+            clean_reopen.shrink_memory_call_count(),
+            0,
+            "sqlite_stat1 无需更新时 run_startup_optimize 不应调用 shrink_memory()"
+        );
+        let dv_after_noop_opt: i64 = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_after_noop_opt, dv_with_stat1,
+            "无更新的 run_startup_optimize 不得产生写事务"
+        );
+
+        // 3. ADR-0036：存在 `send_state='sending'` 草稿时，Store::open 必须同步降级为 `unknown` 并递增 version。
+        assert!(matches!(
+            clean_reopen
+                .create_draft("sending-1", "acc", &DraftPatch::default(), 100)
+                .unwrap(),
+            DraftWrite::Saved(_)
+        ));
+        {
+            let conn = clean_reopen.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE drafts SET send_state = 'sending' WHERE id = 'sending-1'",
+                [],
+            )
+            .unwrap();
+        }
+        drop(clean_reopen);
+
+        let reopened = Store::open(db_path.to_str().unwrap()).unwrap();
+        let recovered = reopened.get_draft("sending-1").unwrap().unwrap();
+        assert_eq!(recovered.send_state, "unknown");
+        assert_eq!(recovered.version, 2);
+    }
+
+    #[test]
+    fn get_message_detail_single_tx_handles_attachments_inline_cids_and_unsubscribe() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("msg-detail.sqlite3");
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        store
+            .upsert_folder("acc", "Archive", "Archive", Some(FolderRole::Archive))
+            .unwrap();
+
+        // 1. 含退订 + 常规附件
+        let mut with_unsub = threaded_msg("acc", "INBOX", "1", "u1@t", "", "", 100);
+        with_unsub.sender = "News <news@example.com>".into();
+        with_unsub.has_attachments = true;
+        with_unsub.attachments = vec![MailAttachment {
+            part_index: 0,
+            filename: "doc.txt".into(),
+            mime_type: "text/plain".into(),
+            content_id: String::new(),
+            inline: false,
+            size: 5,
+            stored: true,
+            content: Some(b"hello".to_vec()),
+        }];
+        with_unsub.unsubscribe = Some(mime::UnsubscribeMeta {
+            https_url: "https://unsub.example.com/1".into(),
+            mailto_uri: String::new(),
+            one_click: true,
+        });
+        let outcome = store.insert_message_returning(&with_unsub).unwrap();
+        store
+            .record_unsubscribed("acc", "INBOX", "1", "news@example.com", "unsub.example.com", 777)
+            .unwrap();
+
+        // 2. 仅内联 CID 附件（has_attachments = false）
+        let mut inline_only = threaded_msg("acc", "INBOX", "2", "u2@t", "", "", 101);
+        inline_only.has_attachments = false;
+        inline_only.attachments = vec![MailAttachment {
+            part_index: 0,
+            filename: "pixel.png".into(),
+            mime_type: "image/png".into(),
+            content_id: "img1@cid".into(),
+            inline: true,
+            size: 3,
+            stored: true,
+            content: Some(vec![1, 2, 3]),
+        }];
+        store.insert_message(&inline_only).unwrap();
+
+        // 3. 降级兜底 `message.eml`（has_attachments = false 且无 HTML 正文）
+        let mut degraded = threaded_msg("acc", "INBOX", "3", "u3@t", "", "", 102);
+        degraded.has_attachments = false;
+        degraded.attachments = vec![MailAttachment {
+            part_index: 0,
+            filename: "message.eml".into(),
+            mime_type: "message/rfc822".into(),
+            content_id: String::new(),
+            inline: false,
+            size: 4,
+            stored: true,
+            content: Some(b"raw!".to_vec()),
+        }];
+        store.insert_message(&degraded).unwrap();
+
+        // 4. 无附件、无退订（即便同发件人有退订历史，也应跳过 unsubscribe_history 查询返回 None）
+        let mut plain = threaded_msg("acc", "INBOX", "4", "u4@t", "", "", 103);
+        plain.sender = "news@example.com".into();
+        store.insert_message(&plain).unwrap();
+
+        // 5. 同 UID 在 Archive：省略 folder 时应消歧到 INBOX。
+        let arch = threaded_msg("acc", "Archive", "2", "u2-arch@t", "", "", 50);
+        store.insert_message(&arch).unwrap();
+
+        let d1 = store
+            .get_message_detail("acc", Some("INBOX"), "1")
+            .unwrap()
+            .expect("d1 found");
+        assert_eq!(d1.message.attachments.len(), 1);
+        assert_eq!(d1.message.attachments[0].filename, "doc.txt");
+        let target = d1.unsubscribe_target.expect("unsub target");
+        assert_eq!(target.message_id, outcome.row_id);
+        assert_eq!(target.unsubscribed_at, Some(777));
+        assert_eq!(d1.sender_unsubscribed_at, Some(777));
+
+        let d2 = store
+            .get_message_detail("acc", Some("INBOX"), "2")
+            .unwrap()
+            .expect("d2 found");
+        assert!(!d2.message.has_attachments);
+        assert_eq!(d2.message.attachments.len(), 1);
+        assert_eq!(d2.message.attachments[0].content_id, "img1@cid");
+        assert!(d2.unsubscribe_target.is_none());
+        assert!(d2.sender_unsubscribed_at.is_none());
+
+        let d3 = store
+            .get_message_detail("acc", Some("INBOX"), "3")
+            .unwrap()
+            .expect("d3 found");
+        assert!(!d3.message.has_attachments);
+        assert_eq!(d3.message.attachments.len(), 1);
+        assert_eq!(d3.message.attachments[0].filename, "message.eml");
+
+        let d4 = store
+            .get_message_detail("acc", Some("INBOX"), "4")
+            .unwrap()
+            .expect("d4 found");
+        assert!(d4.message.attachments.is_empty());
+        assert!(d4.unsubscribe_target.is_none());
+        assert!(d4.sender_unsubscribed_at.is_none());
+
+        let disambiguated = store
+            .get_message_detail("acc", None, "2")
+            .unwrap()
+            .expect("disambiguated");
+        assert_eq!(disambiguated.message.folder, "INBOX");
+        assert_eq!(disambiguated.message.attachments.len(), 1);
+
+        assert!(store
+            .get_message_detail("acc", Some("INBOX"), "missing")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn upsert_folders_batch_is_atomic_updates_present_and_keeps_synchronous_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("folders-batch.sqlite3");
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+
+        // 严格保持 PRAGMA synchronous = FULL (2) 与 mmap_size = 0。
+        {
+            let conn = store.conn.lock().unwrap();
+            let sync: i64 = conn
+                .pragma_query_value(None, "synchronous", |r| r.get(0))
+                .unwrap();
+            let mmap: i64 = conn
+                .pragma_query_value(None, "mmap_size", |r| r.get(0))
+                .unwrap();
+            assert_eq!(sync, 2, "must keep PRAGMA synchronous = FULL");
+            assert_eq!(mmap, 0, "must keep PRAGMA mmap_size = 0");
+        }
+
+        let batch1 = vec![
+            FolderUpsert {
+                name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: Some(FolderRole::Inbox),
+            },
+            FolderUpsert {
+                name: "Sent".into(),
+                display_name: "Sent".into(),
+                role: Some(FolderRole::Sent),
+            },
+            FolderUpsert {
+                name: "Archive".into(),
+                display_name: "Archive".into(),
+                role: Some(FolderRole::Archive),
+            },
+            FolderUpsert {
+                name: "OldLabel".into(),
+                display_name: "Old Label".into(),
+                role: None,
+            },
+        ];
+        let ids1 = store.upsert_folders_batch("acc", &batch1).unwrap();
+        assert_eq!(ids1.len(), 4);
+
+        // 在 INBOX 上推进游标，验证后续批量更新绝不覆盖既有游标。
+        store
+            .advance_folder_cursor(ids1[0], 42, Some(99), 1_700_000_000)
+            .unwrap();
+
+        // 无变更重放：返回完全相同的 folder_id，零状态漂移。
+        let ids_repeat = store.upsert_folders_batch("acc", &batch1).unwrap();
+        assert_eq!(ids_repeat, ids1);
+
+        // 删除 OldLabel、改名 Archive、新增 Projects、并包含重复 INBOX 条目：单事务原子完成。
+        let batch2 = vec![
+            FolderUpsert {
+                name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: Some(FolderRole::Inbox),
+            },
+            FolderUpsert {
+                name: "Archive".into(),
+                display_name: "All Archive".into(),
+                role: Some(FolderRole::Archive),
+            },
+            FolderUpsert {
+                name: "Projects".into(),
+                display_name: "Projects".into(),
+                role: None,
+            },
+            FolderUpsert {
+                name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: Some(FolderRole::Inbox),
+            },
+        ];
+        let ids2 = store.upsert_folders_batch("acc", &batch2).unwrap();
+        assert_eq!(ids2[0], ids1[0]);
+        assert_eq!(ids2[1], ids1[2]);
+        assert_eq!(ids2[3], ids1[0], "duplicate name resolves to same id");
+
+        let inbox = store.folder_by_name("acc", "INBOX").unwrap().unwrap();
+        assert!(inbox.present);
+        assert_eq!(inbox.uid_validity, Some(42));
+        assert_eq!(inbox.last_seen_uid, Some(99));
+
+        let archive = store.folder_by_name("acc", "Archive").unwrap().unwrap();
+        assert!(archive.present);
+        assert_eq!(archive.display_name, "All Archive");
+
+        let sent = store.folder_by_name("acc", "Sent").unwrap().unwrap();
+        assert!(!sent.present, "absent folder must be marked present=0");
+        let old = store.folder_by_name("acc", "OldLabel").unwrap().unwrap();
+        assert!(!old.present, "absent folder must be marked present=0");
+        let projects = store.folder_by_name("acc", "Projects").unwrap().unwrap();
+        assert!(projects.present);
+        assert_eq!(projects.id, ids2[2]);
+
+        // 空列表将所有在席文件夹标记为缺席。
+        assert!(store.upsert_folders_batch("acc", &[]).unwrap().is_empty());
+        assert!(store
+            .list_folders(Some("acc"))
+            .unwrap()
+            .into_iter()
+            .all(|f| !f.present));
+    }
+
+    #[test]
+    fn lazy_read_pool_opens_on_demand_respects_budget_and_drops_idle_on_shrink() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("lazy-pool.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+
+        assert_eq!(store.reader_pool_size(), 2);
+        assert_eq!(
+            store.opened_reader_count(),
+            0,
+            "Store::open must not eagerly open RO connections"
+        );
+
+        // 验证写连接预算为 256 KiB（256 + 512 + 256 = 1,024 KiB 总上限）。
+        {
+            let conn = store.conn.lock().unwrap();
+            let writer_cache: i64 = conn
+                .pragma_query_value(None, "cache_size", |r| r.get(0))
+                .unwrap();
+            assert_eq!(writer_cache, -WRITER_CACHE_KIB);
+        }
+
+        // 无头空闲态 `count()` / `storage_metrics()` 复用空闲写连接，不拉起多余 RO 连接。
+        assert_eq!(store.count().unwrap(), 0);
+        let _ = store.storage_metrics();
+        assert_eq!(
+            store.opened_reader_count(),
+            0,
+            "headless status diagnostics must not open idle RO connections"
+        );
+
+        // 首次常规只读查询仅懒打开 RO#1（512 KiB）。
+        assert!(store.list_folders(None).unwrap().is_empty());
+        assert_eq!(store.opened_reader_count(), 1);
+        let first_cache: i64 = store
+            .with_read_conn(|conn| conn.pragma_query_value(None, "cache_size", |r| r.get(0)))
+            .unwrap();
+        assert_eq!(first_cache, -PRIMARY_READER_CACHE_KIB);
+
+        // 两个并发只读查询同时借出 RO#1 与懒打开的 RO#2（256 KiB）。
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_hook = Arc::clone(&barrier);
+        store.set_read_checkout_hook(Some(Arc::new(move || {
+            barrier_hook.wait();
+        })));
+        let caches = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let s = Arc::clone(&store);
+            let c = Arc::clone(&caches);
+            handles.push(std::thread::spawn(move || {
+                let sz: i64 = s
+                    .with_read_conn(|conn| {
+                        conn.pragma_query_value(None, "cache_size", |r| r.get(0))
+                    })
+                    .unwrap();
+                c.lock().unwrap().push(sz);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        store.set_read_checkout_hook(None);
+        assert_eq!(store.opened_reader_count(), 2);
+        let mut observed = caches.lock().unwrap().clone();
+        observed.sort_unstable();
+        assert_eq!(
+            observed,
+            vec![-PRIMARY_READER_CACHE_KIB, -SECONDARY_READER_CACHE_KIB],
+            "total cache must be 256 + 512 + 256 = 1,024 KiB"
+        );
+        assert_eq!(
+            WRITER_CACHE_KIB + PRIMARY_READER_CACHE_KIB + SECONDARY_READER_CACHE_KIB,
+            1024
+        );
+
+        // `invalidate_stats` 递增代次后再次读正常重开并保持 autocommit。
+        store.readers.as_ref().unwrap().invalidate_stats();
+        assert!(store.list_folders(None).unwrap().is_empty());
+
+        // `shrink_memory` 必须释放全部空闲 RO 连接，使无头空闲态回归单连接低占用。
+        store.shrink_memory();
+        assert_eq!(
+            store.opened_reader_count(),
+            0,
+            "shrink_memory must drop all idle RO connections"
+        );
+
+        // 空闲释放后下一次常规读按需重新懒打开 RO#1。
+        assert!(store.list_folders(None).unwrap().is_empty());
+        assert_eq!(store.opened_reader_count(), 1);
+    }
+
+    #[test]
+    fn mail_committed_skips_duplicate_store_plugin_insert_while_direct_mail_filtered_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("committed-dedup.sqlite3");
+        let ctx = Context::new();
+        ctx.provide::<StoreConfig>(Arc::new(StoreConfig {
+            db_path: db_path.to_string_lossy().into_owned(),
+        }));
+        StorePlugin.apply(&ctx).unwrap();
+        let store = ctx.get::<Store>().unwrap();
+
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_cb = Arc::clone(&received);
+        let ctx_reentrant = ctx.clone();
+        let _listener = ctx.on_emit::<MailFiltered>(move |msg| {
+            received_cb.lock().unwrap().push(msg.uid.clone());
+            // 模拟在 MailFiltered 回调里重入发出另一封不同消息：必须照常由 StorePlugin 落库。
+            if msg.uid == "1" {
+                ctx_reentrant.emit::<MailFiltered>(MailMessage {
+                    account: "acc".into(),
+                    folder: "INBOX".into(),
+                    uid: "3".into(),
+                    subject: "reentrant".into(),
+                    ..Default::default()
+                });
+            }
+        });
+
+        // 1. 主收件箱权威落库 + 强类型 MailCommitted：StorePlugin 跳过重复落库但照常触发 MailFiltered。
+        let m1 = MailMessage {
+            account: "acc".into(),
+            folder: "INBOX".into(),
+            uid: "1".into(),
+            subject: "primary".into(),
+            ..Default::default()
+        };
+        let outcome = store.insert_message_returning(&m1).unwrap();
+        assert!(outcome.inserted);
+        assert_eq!(store.insert_message_call_count(), 1);
+        emit_committed_primary(&ctx, store.instance_id(), m1);
+        // m1 未重复写库（+0），重入的 m3 正常写库（+1）=> 总计 2。
+        assert_eq!(store.insert_message_call_count(), 2);
+        assert!(store.get_message("acc", Some("INBOX"), "1").unwrap().is_some());
+        assert!(store.get_message("acc", Some("INBOX"), "3").unwrap().is_some());
+
+        // 2. 非 receive 生产者 / 单元测试直接发 MailFiltered：StorePlugin 照常落库。
+        ctx.emit::<MailFiltered>(MailMessage {
+            account: "acc".into(),
+            folder: "INBOX".into(),
+            uid: "2".into(),
+            subject: "direct".into(),
+            ..Default::default()
+        });
+        assert_eq!(store.insert_message_call_count(), 3);
+        assert!(store.get_message("acc", Some("INBOX"), "2").unwrap().is_some());
+        assert_eq!(received.lock().unwrap().as_slice(), &["1", "3", "2"]);
+
+        // 3. 未挂载 StorePlugin 时，`emit_committed_primary` 回退直接广播 `MailFiltered`。
+        let bare_ctx = Context::new();
+        let bare_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bare_seen_cb = Arc::clone(&bare_seen);
+        let _bare_listener = bare_ctx.on_emit::<MailFiltered>(move |m| {
+            bare_seen_cb.lock().unwrap().push(m.uid);
+        });
+        emit_committed_primary(
+            &bare_ctx,
+            store.instance_id(),
+            MailMessage {
+                account: "acc".into(),
+                folder: "INBOX".into(),
+                uid: "9".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(bare_seen.lock().unwrap().as_slice(), &["9"]);
     }
 }

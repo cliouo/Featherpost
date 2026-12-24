@@ -1,10 +1,11 @@
 import { m } from "@featherpost/i18n/messages";
 import { Choice } from "./settings/Choice";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "./app/Icon";
 import { BRAND } from "./brand";
+import type { Host } from "./host/host";
 import { useStore } from "./host/hooks";
-import { folderLabel, uiLocale, useUiLocale } from "./i18n";
+import { folderLabel, useUiLocale } from "./i18n";
 import {
   ActivityController,
   operationDetail,
@@ -19,8 +20,10 @@ import {
   dateOnly,
   fullDate,
   isoDateTime,
+  pluralRules,
 } from "./mailbox/format";
 import type { Operation } from "./mailbox/types";
+import "./activity.css";
 
 const supportedStates = new Set([
   "pending",
@@ -58,9 +61,47 @@ function operationTitle(op: Operation, targetRole?: string | null) {
 }
 
 function plural(count: number, one: () => string, other: () => string) {
-  return new Intl.PluralRules(uiLocale()).select(count) === "one"
-    ? one()
-    : other();
+  return pluralRules().select(count) === "one" ? one() : other();
+}
+
+/**
+ * Self-contained lazy Activity route wrapper that instantiates `ActivityController`
+ * only when the user actually navigates to Background & Storage Activity.
+ */
+export function StudioActivity({
+  host,
+  mailbox,
+  openMailbox,
+}: {
+  host: Host;
+  mailbox: MailboxController;
+  openMailbox: () => void;
+}) {
+  const controllerRef = useRef<ActivityController | null>(null);
+  if (!controllerRef.current) {
+    const controller = new ActivityController(host.bridge.mailbox);
+    const snap = host.state.getSnapshot().snapshot;
+    controller.setConnection(snap.phase === "online", snap.connection_epoch);
+    controllerRef.current = controller;
+  }
+  const controller = controllerRef.current;
+
+  useEffect(() => {
+    const sync = () => {
+      const snap = host.state.getSnapshot().snapshot;
+      controller.setConnection(snap.phase === "online", snap.connection_epoch);
+    };
+    sync();
+    return host.state.subscribe(sync);
+  }, [host, controller]);
+
+  return (
+    <Activity
+      controller={controller}
+      mailbox={mailbox}
+      openMailbox={openMailbox}
+    />
+  );
 }
 
 export function Activity({

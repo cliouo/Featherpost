@@ -11,7 +11,8 @@ import {
   isQuestionMarkShortcut,
   type ShortcutPlatform,
 } from "./shortcuts";
-import { StudioDialog, type StudioDialogProps } from "./ui";
+import { StudioDialog, type StudioDialogProps } from "./ui/Dialog";
+import "./shortcut-help.css";
 
 export interface ShortcutHelpDialogProps {
   open: boolean;

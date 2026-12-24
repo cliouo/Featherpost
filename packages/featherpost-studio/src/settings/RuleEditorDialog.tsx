@@ -24,7 +24,9 @@ import {
 import type { Host } from "../host/host";
 import { useUiLocale } from "../i18n";
 import { plural } from "../mailbox/format";
-import { Checkbox, Select, type SelectOption } from "../ui";
+import { Checkbox } from "../ui/Checkbox";
+import { Select, type SelectOption } from "../ui/Select";
+import "./rule-editor.css";
 
 export interface RuleEditorDialogProps {
   host: Host;

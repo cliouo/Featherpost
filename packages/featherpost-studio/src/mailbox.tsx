@@ -7,18 +7,17 @@ import { bilingualKeywords } from "./i18n";
 import { MailboxController, messageKey } from "./mailbox/controller";
 import type { Scope } from "./mailbox/types";
 import { DocumentController } from "./mailbox/document";
-import { TranslationController } from "./mailbox/translationController";
-import { ActivityController } from "./mailbox/activityController";
+import { LazyTranslationController } from "./mailbox/lazyTranslation";
 import { followMailIntent } from "./mailbox/navigation";
-import type { ComposeController } from "./compose/controller";
+import type { ComposeHandle } from "./compose/lazyModule";
 import { Workspace } from "./Workspace";
 import { MAIL, ACTIVITY } from "./views";
 import { groupedBridge } from "./groupQuery";
 import { STUDIO_SHORTCUT_KEYS } from "./shortcuts";
 export { MAIL, ACTIVITY } from "./views";
 
-const LazyActivity = lazy(() =>
-  import("./Activity").then((mod) => ({ default: mod.Activity })),
+const LazyStudioActivity = lazy(() =>
+  import("./Activity").then((mod) => ({ default: mod.StudioActivity })),
 );
 const LazyReadingPrivacySection = lazy(() =>
   import("./mailbox/ReadingPrivacy").then((mod) => ({
@@ -70,7 +69,7 @@ function summarizeScope(scope: Scope): HostScopeSummary {
 
 export function studioMailbox(
   host: Host,
-  composer: ComposeController,
+  composer: ComposeHandle,
   setup: () => void,
   openSettingsSection?: (sectionId: string) => void,
 ) {
@@ -173,16 +172,14 @@ export function studioMailbox(
     };
   });
   const documents = new DocumentController(host.bridge);
-  const translation = new TranslationController(host.bridge);
-  const activity = new ActivityController(host.bridge.mailbox);
+  const translation = new LazyTranslationController(host.bridge);
   const stopDocuments = documents.bindTo(controller.store);
   const stopTranslation = translation.bindTo(
     controller.store,
     documents.store,
     host.state,
   );
-  void documents.start();
-  void translation.start();
+  host.registerStartupBarrier(documents.start());
   const openTranslationSettings = () => {
     if (openSettingsSection) {
       openSettingsSection("maild.settings.translation");
@@ -218,16 +215,22 @@ export function studioMailbox(
       epoch: s.snapshot.connection_epoch,
     };
     controller.acceptSnapshot(s.snapshot);
-    activity.setConnection(
-      s.snapshot.phase === "online",
-      s.snapshot.connection_epoch,
-    );
   };
   const stopState = host.state.subscribe(sync);
+  if (host.bridge.bootstrap) {
+    controller.setAwaitingBootstrap(true);
+  }
+  const stopBootstrap = host.registerBootstrapConsumer((boot, snap) => {
+    seen = {
+      revision: snap.revision,
+      epoch: snap.connection_epoch,
+    };
+    controller.hydrateFromBootstrap(boot, snap);
+  });
   let invalidationDisposed = false;
   let stopInvalidation: (() => void) | null = null;
   if (host.bridge.mailbox.onInvalidated) {
-    void host.bridge.mailbox
+    const invalidationReady = host.bridge.mailbox
       .onInvalidated((event) => {
         if (!invalidationDisposed) controller.acceptInvalidation(event);
       })
@@ -236,6 +239,7 @@ export function studioMailbox(
         else stopInvalidation = unsub;
       })
       .catch(() => {});
+    host.registerStartupBarrier(invalidationReady);
   }
   controller.enableReconcileFallback();
   const stopIntent = host.onIntent((intent) => {
@@ -730,8 +734,8 @@ export function studioMailbox(
         role: "activity",
         render: () => (
           <Suspense fallback={null}>
-            <LazyActivity
-              controller={activity}
+            <LazyStudioActivity
+              host={host}
               mailbox={controller}
               openMailbox={() => host.openView(MAIL)}
             />
@@ -760,6 +764,7 @@ export function studioMailbox(
       invalidationDisposed = true;
       stopInvalidation?.();
       stopInvalidation = null;
+      stopBootstrap();
       stopContext();
       stopState();
       stopIntent();
@@ -768,7 +773,6 @@ export function studioMailbox(
       translation.stop();
       documents.stop();
       controller.stop();
-      activity.hide();
     },
   };
   return { controller, translation, bundle, setup };

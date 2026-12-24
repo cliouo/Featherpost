@@ -13,14 +13,18 @@ import { useUiLocale } from '../i18n';
  */
 export function ReadingPrivacySection({ host, onChanged }: { host: Host; onChanged: () => void }) {
   useUiLocale();
-  const [policy, setPolicy] = useState<UiReadingPolicy | null>(null);
+  const [policy, setPolicy] = useState<UiReadingPolicy | null>(
+    () => host.state.getSnapshot().readingPolicy,
+  );
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
 
   const load = async () => {
     try {
-      setPolicy(await host.bridge.readingPolicy());
+      const next = await host.bridge.readingPolicy();
+      setPolicy(next);
+      host.setReadingPolicy(next);
       setError(null);
     } catch (fetchError) {
       setError(errorCode(fetchError) === 'denied' ? m.mailbox_reading_error_read_denied() : m.mailbox_reading_error_read_failed());
@@ -34,7 +38,9 @@ export function ReadingPrivacySection({ host, onChanged }: { host: Host; onChang
   const apply = async (patch: UiReadingPolicyPatch) => {
     setBusy(true);
     try {
-      setPolicy(await host.bridge.setReadingPolicy(patch));
+      const updated = await host.bridge.setReadingPolicy(patch);
+      setPolicy(updated);
+      host.setReadingPolicy(updated);
       setError(null);
       onChanged();
     } catch (applyError) {

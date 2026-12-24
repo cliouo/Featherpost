@@ -17,7 +17,7 @@ use crate::api::ApiConfig;
 use crate::config::intercept_config;
 use crate::external::{ExternalConfig, ExternalInstallRoot};
 use crate::frontend::{FrontendConfig, FrontendInstallRoot};
-use crate::loader::{plugin_config, Assembly, LoadError};
+use crate::loader::{Assembly, LoadError, ParsedConfig};
 use crate::store::StoreConfig;
 
 pub fn assemble_with_paths(
@@ -42,7 +42,18 @@ pub fn assemble_with_paths_from(
     legacy_cwd: Option<&Path>,
     config_path: &Path,
 ) -> Result<Assembly, LoadError> {
-    accounts::validate_accounts(toml_text)?;
+    let parsed = ParsedConfig::parse(toml_text)?;
+    assemble_with_paths_parsed(ctx, &parsed, app_paths, legacy_cwd, config_path)
+}
+
+pub(crate) fn assemble_with_paths_parsed(
+    ctx: &Context,
+    parsed: &ParsedConfig,
+    app_paths: &AppPaths,
+    legacy_cwd: Option<&Path>,
+    config_path: &Path,
+) -> Result<Assembly, LoadError> {
+    let account_configs = accounts::validate_accounts_parsed(parsed)?;
     let mut effective = ctx.clone();
 
     // 插件身份缝（ADR-0017）：注册表与活动配置同目录，任何模式都装配。
@@ -81,8 +92,13 @@ pub fn assemble_with_paths_from(
 
     // 跨平台网络切换与系统休眠唤醒监听（macOS IPv4/IPv6 + IOKit + NSWorkspaceDidWakeNotification，
     // Windows NotifyIpInterfaceChange + WM_POWERBROADCAST）：让挂起的 IMAP IDLE 连接在 < 1-2s 内探活/重连。
-    let network_wake = crate::receive::NetworkWakeService::start_system(&effective);
-    effective.provide::<crate::receive::NetworkWakeService>(network_wake);
+    // 当 macOS Agent 与主线程 `NSApplicationLoad()` 并行启动（存在 `GuiSessionGate`）时，延迟到
+    // `loader::load_parsed` 之后、GUI 会话就绪时再挂载，避免 `NSWorkspace::sharedWorkspace()` 与
+    // 主线程 AppKit 初始化并发竞态。
+    if effective.get::<crate::daemon::GuiSessionGate>().is_none() {
+        let network_wake = crate::receive::NetworkWakeService::start_system(&effective);
+        effective.provide::<crate::receive::NetworkWakeService>(network_wake);
+    }
 
     // rules 侧车（ADR-0043）：与 `reading_policy.toml` 同目录、load 之前提供。只有
     // `[plugins.rules.config] persist = true` 时 `RulesPlugin` 才据此打开持久模式；
@@ -99,7 +115,7 @@ pub fn assemble_with_paths_from(
         )),
     ));
 
-    if plugin_config::<FrontendConfig>(toml_text, "frontend")?.is_some() {
+    if parsed.plugin_config::<FrontendConfig>("frontend")?.is_some() {
         if ensure_managed_parent(&app_paths.data_dir, &app_paths.frontend_dir).is_err() {
             eprintln!("[maild/frontend] 前端目录不可安全准备，将仅提供原生修复入口");
             effective.provide(Arc::new(crate::frontend::FrontendDirectoryUnavailable));
@@ -117,7 +133,7 @@ pub fn assemble_with_paths_from(
         }
     }
 
-    if plugin_config::<ExternalConfig>(toml_text, "external")?.is_some() {
+    if parsed.plugin_config::<ExternalConfig>("external")?.is_some() {
         ensure_managed_parent(&app_paths.data_dir, &app_paths.plugin_dir)?;
         ensure_managed_parent(&app_paths.data_dir, &app_paths.plugin_data_dir)?;
         effective.provide::<ExternalInstallRoot>(Arc::new(ExternalInstallRoot {
@@ -127,7 +143,7 @@ pub fn assemble_with_paths_from(
         }));
     }
 
-    if let Some(mut store) = plugin_config::<StoreConfig>(toml_text, "store")? {
+    if let Some(mut store) = parsed.plugin_config::<StoreConfig>("store")? {
         if !store.db_path.is_empty() {
             let configured = Path::new(&store.db_path);
             if configured.is_relative() {
@@ -148,7 +164,7 @@ pub fn assemble_with_paths_from(
         effective = intercept_config(&effective, store);
     }
 
-    if let Some(mut api) = plugin_config::<ApiConfig>(toml_text, "api")? {
+    if let Some(mut api) = parsed.plugin_config::<ApiConfig>("api")? {
         if uses_unix_path(&api.transport) {
             let configured = Path::new(&api.listen);
             if configured.is_relative() {
@@ -178,7 +194,7 @@ pub fn assemble_with_paths_from(
         None
     };
 
-    crate::accounts::assemble_with_options(&effective, toml_text, managed_accounts)
+    crate::accounts::assemble_with_parsed(&effective, parsed, Some(account_configs), managed_accounts)
 }
 
 fn path_to_config_string(path: &Path) -> Result<String, LoadError> {

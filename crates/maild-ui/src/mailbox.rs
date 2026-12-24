@@ -38,7 +38,7 @@ pub struct MailboxQuery {
     #[serde(default)]
     pub after: Option<UiSummaryCursor>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct UiProfile {
     pub id: String,
     pub display_name: String,

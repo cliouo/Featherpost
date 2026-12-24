@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use lol_html::html_content::{ContentType, Element};
-use lol_html::{element, text, RewriteStrSettings};
+use lol_html::{doc_text, element, text, RewriteStrSettings};
 use regex::Regex;
 use serde::Serialize;
 
@@ -33,6 +33,10 @@ pub const LINK_PATH: &str = "link";
 pub const REMOTE_PATH: &str = "remote";
 /// 单封文档去重后的远程图片 URL 上限。超出上限的引用会被中和（不保留原始公网 URL）。
 pub const MAX_REMOTE_URLS: usize = 256;
+/// `prepare` 单遍提取用于语言检测的可见正文文本字节上限（远超检测器 2,000 字符窗口）。
+pub const MAX_TEXT_SAMPLE_BYTES: usize = 16 * 1024;
+const MAX_QUOTED_SAMPLE_BYTES: usize = 4 * 1024;
+const PRIMARY_SAMPLE_SUFFICIENT_BYTES: usize = 64;
 
 /// 受信任的零特指度根字体回退样式标记属性；发件人原文中的同名属性一律剥离。
 pub const BASE_FALLBACK_ATTR: &str = "data-fp-base";
@@ -127,6 +131,9 @@ pub struct Prepared {
     pub dropped_refs: usize,
     pub truncated: bool,
     pub allow_remote: bool,
+    /// `prepare` 单遍同步提取的有界可见正文样本（跳过 `<style>`/`<script>`/隐藏节点与引用噪音），
+    /// 供语言检测直接消费，避免开信时再跑一遍完整 `lol_html` 解析。
+    pub text_sample: String,
 }
 
 /// 文档级 CSP（决策 2 + 全局代理 Phase 3）：永久锁死 `img-src <csp_source> data:`，
@@ -150,12 +157,543 @@ struct State {
     cid_missing: usize,
     dropped_refs: usize,
     saw_head: bool,
+    sampler: TextSampler,
+}
+
+#[derive(Clone, Debug)]
+struct SampleFrame {
+    elem_id: usize,
+    tag: String,
+    skipped: bool,
+    quoted: bool,
+    is_block: bool,
+}
+
+#[derive(Default, Clone)]
+struct TextSampler {
+    open_stack: Vec<SampleFrame>,
+    next_elem_id: usize,
+    text_buf: String,
+    primary: String,
+    quoted: String,
+    primary_needs_sep: bool,
+    quoted_needs_sep: bool,
+}
+
+impl TextSampler {
+    fn is_skipped(&self) -> bool {
+        self.open_stack.iter().any(|frame| frame.skipped)
+    }
+
+    fn is_quoted(&self) -> bool {
+        self.open_stack.iter().any(|frame| frame.quoted)
+    }
+
+    fn primary_full(&self) -> bool {
+        self.primary.len() >= MAX_TEXT_SAMPLE_BYTES
+    }
+
+    fn primary_sufficient(&self) -> bool {
+        self.primary.len() >= PRIMARY_SAMPLE_SUFFICIENT_BYTES
+    }
+
+    fn quoted_full(&self) -> bool {
+        self.quoted.len() >= MAX_QUOTED_SAMPLE_BYTES
+    }
+
+    fn wants_text(&self) -> bool {
+        if self.is_skipped() {
+            return false;
+        }
+        if self.is_quoted() {
+            !self.primary_sufficient() && !self.quoted_full()
+        } else {
+            !self.primary_full()
+        }
+    }
+
+    fn mark_boundary(&mut self) {
+        if !self.primary.is_empty() {
+            self.primary_needs_sep = true;
+        }
+        if !self.quoted.is_empty() {
+            self.quoted_needs_sep = true;
+        }
+    }
+
+    fn apply_implicit_closures(&mut self, incoming_tag: &str) {
+        if !is_sample_head_tag(incoming_tag)
+            && self.open_stack.iter().any(|frame| frame.tag == "head")
+        {
+            self.pop_down_to_any(&["head"], &[]);
+        }
+        match incoming_tag {
+            "li" => {
+                self.pop_down_to_any(&["li"], &["ul", "ol", "table", "td", "th", "html", "body"]);
+            }
+            "dt" | "dd" => {
+                self.pop_down_to_any(&["dt", "dd"], &["dl", "table", "td", "th", "html", "body"]);
+            }
+            "td" | "th" => {
+                self.pop_down_to_any(&["td", "th"], &["tr", "table", "html", "body"]);
+            }
+            "tr" => {
+                self.pop_down_to_any(
+                    &["td", "th", "tr"],
+                    &["table", "thead", "tbody", "tfoot", "html", "body"],
+                );
+            }
+            "thead" | "tbody" | "tfoot" => {
+                self.pop_down_to_any(
+                    &["td", "th", "tr", "thead", "tbody", "tfoot"],
+                    &["table", "html", "body"],
+                );
+            }
+            "colgroup" => {
+                self.pop_down_to_any(&["colgroup"], &["table", "html", "body"]);
+            }
+            "option" => {
+                self.pop_down_to_any(&["option"], &["select", "optgroup", "html", "body"]);
+            }
+            "optgroup" => {
+                self.pop_down_to_any(&["option", "optgroup"], &["select", "html", "body"]);
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.pop_down_to_any(
+                    &["p", "h1", "h2", "h3", "h4", "h5", "h6"],
+                    &["table", "td", "th", "caption", "html", "body"],
+                );
+            }
+            _ => {}
+        }
+        if sample_closes_open_p(incoming_tag) {
+            self.pop_down_to_any(&["p"], &["table", "td", "th", "caption", "html", "body"]);
+        }
+    }
+
+    fn pop_down_to_any(&mut self, targets: &[&str], scope_stop: &[&str]) {
+        let mut found_idx = None;
+        for (idx, frame) in self.open_stack.iter().enumerate().rev() {
+            if targets.contains(&frame.tag.as_str()) {
+                found_idx = Some(idx);
+                break;
+            }
+            if scope_stop.contains(&frame.tag.as_str()) {
+                break;
+            }
+        }
+        if let Some(idx) = found_idx {
+            let mut crossed_block = false;
+            while self.open_stack.len() > idx {
+                if let Some(popped) = self.open_stack.pop() {
+                    if popped.is_block || popped.skipped || popped.quoted {
+                        crossed_block = true;
+                    }
+                }
+            }
+            if crossed_block {
+                self.mark_boundary();
+            }
+        }
+    }
+
+    fn on_explicit_end(&mut self, elem_id: usize) {
+        let Some(pos) = self
+            .open_stack
+            .iter()
+            .rposition(|frame| frame.elem_id == elem_id)
+        else {
+            return;
+        };
+        let mut crossed_block = false;
+        while self.open_stack.len() > pos {
+            if let Some(popped) = self.open_stack.pop() {
+                if popped.is_block || popped.skipped || popped.quoted {
+                    crossed_block = true;
+                }
+            }
+        }
+        if crossed_block {
+            self.mark_boundary();
+        }
+    }
+
+    /// Record an element that will NOT be `el.remove()`'d (returns `Some(elem_id)` when an
+    /// `on_end_tag` handler should be attached to pop this frame).
+    fn enter_kept_element(&mut self, tag: &str, el: &Element) -> Option<usize> {
+        self.apply_implicit_closures(tag);
+        let is_block = is_sample_block_tag(tag);
+        let skipped = is_sample_skip_element(tag, el);
+        let quoted = tag == "blockquote";
+        if is_block || skipped || quoted || tag == "br" {
+            self.mark_boundary();
+        }
+        if !el.can_have_content() || is_sample_void_tag(tag) || el.is_self_closing() {
+            return None;
+        }
+        let elem_id = self.next_elem_id;
+        self.next_elem_id = self.next_elem_id.saturating_add(1);
+        self.open_stack.push(SampleFrame {
+            elem_id,
+            tag: tag.to_string(),
+            skipped,
+            quoted,
+            is_block,
+        });
+        Some(elem_id)
+    }
+
+    /// Record an element removed via `el.remove()`. In `lol_html`, `el.remove()` suppresses output
+    /// emission but still dispatches `doc_text!` for descendants, so non-void removed elements
+    /// must push a `skipped: true` frame and pop on `on_end_tag` to avoid leaking their text.
+    fn enter_removed_element(&mut self, tag: &str, el: &Element) -> Option<usize> {
+        self.apply_implicit_closures(tag);
+        let is_block = is_sample_block_tag(tag);
+        self.mark_boundary();
+        if !el.can_have_content() || is_sample_void_tag(tag) || el.is_self_closing() {
+            return None;
+        }
+        let elem_id = self.next_elem_id;
+        self.next_elem_id = self.next_elem_id.saturating_add(1);
+        self.open_stack.push(SampleFrame {
+            elem_id,
+            tag: tag.to_string(),
+            skipped: true,
+            quoted: false,
+            is_block,
+        });
+        Some(elem_id)
+    }
+
+    /// Record an element unwrapped via `el.remove_and_keep_content()` (e.g. `<form>`), keeping its
+    /// descendant text un-skipped while preserving implicit closures and block boundaries.
+    fn enter_unwrapped_element(&mut self, tag: &str) {
+        self.apply_implicit_closures(tag);
+        if is_sample_block_tag(tag) {
+            self.mark_boundary();
+        }
+    }
+
+    fn push_text_chunk(&mut self, chunk: &str, last_in_node: bool) {
+        if !self.wants_text() {
+            if last_in_node {
+                self.text_buf.clear();
+            }
+            return;
+        }
+        if !chunk.is_empty() {
+            let cap = if self.is_quoted() {
+                MAX_QUOTED_SAMPLE_BYTES
+            } else {
+                MAX_TEXT_SAMPLE_BYTES
+            };
+            // Keep per-text-node decode buffer bounded slightly above the remaining sample budget.
+            let limit = cap.saturating_add(256);
+            if self.text_buf.len() < limit {
+                push_utf8_bounded(&mut self.text_buf, chunk, limit);
+            }
+        }
+        if last_in_node {
+            let raw = std::mem::take(&mut self.text_buf);
+            if raw.is_empty() {
+                return;
+            }
+            let decoded = decode_entities(&raw);
+            let target_quoted = self.is_quoted();
+            if target_quoted {
+                append_normalized_sample(
+                    &mut self.quoted,
+                    &mut self.quoted_needs_sep,
+                    &decoded,
+                    MAX_QUOTED_SAMPLE_BYTES,
+                );
+            } else {
+                append_normalized_sample(
+                    &mut self.primary,
+                    &mut self.primary_needs_sep,
+                    &decoded,
+                    MAX_TEXT_SAMPLE_BYTES,
+                );
+            }
+        }
+    }
+
+    fn finish(self) -> String {
+        let primary = self.primary.trim();
+        let quoted = self.quoted.trim();
+        if primary.len() >= PRIMARY_SAMPLE_SUFFICIENT_BYTES || quoted.is_empty() {
+            primary.to_string()
+        } else if primary.is_empty() {
+            quoted.to_string()
+        } else {
+            let mut combined = String::with_capacity(primary.len() + 1 + quoted.len());
+            combined.push_str(primary);
+            combined.push('\n');
+            push_utf8_bounded(&mut combined, quoted, MAX_TEXT_SAMPLE_BYTES);
+            combined
+        }
+    }
+}
+
+fn push_utf8_bounded(out: &mut String, text: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(out.len());
+    if remaining == 0 {
+        return;
+    }
+    if text.len() <= remaining {
+        out.push_str(text);
+        return;
+    }
+    for ch in text.chars() {
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+}
+
+fn append_normalized_sample(
+    out: &mut String,
+    needs_sep: &mut bool,
+    decoded: &str,
+    max_bytes: usize,
+) {
+    if out.len() >= max_bytes {
+        return;
+    }
+    let mut saw_word = false;
+    for word in decoded.split_whitespace() {
+        if out.len() >= max_bytes {
+            break;
+        }
+        if !out.is_empty() {
+            let sep = if *needs_sep { '\n' } else { ' ' };
+            if out.len().saturating_add(1) > max_bytes {
+                break;
+            }
+            out.push(sep);
+        }
+        *needs_sep = false;
+        let before = out.len();
+        push_utf8_bounded(out, word, max_bytes);
+        if out.len() > before {
+            saw_word = true;
+        } else {
+            break;
+        }
+    }
+    if saw_word {
+        *needs_sep = false;
+    }
+}
+
+fn is_sample_head_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "head" | "title" | "base" | "link" | "meta" | "style" | "script" | "noscript" | "template"
+    )
+}
+
+fn is_sample_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "br"
+            | "col"
+            | "command"
+            | "embed"
+            | "frame"
+            | "hr"
+            | "img"
+            | "input"
+            | "isindex"
+            | "keygen"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_sample_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "caption"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
+fn sample_closes_open_p(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "ul"
+    )
+}
+
+fn is_sample_skip_element(tag: &str, el: &Element) -> bool {
+    if matches!(
+        tag,
+        "head"
+            | "title"
+            | "style"
+            | "script"
+            | "noscript"
+            | "code"
+            | "pre"
+            | "kbd"
+            | "samp"
+            | "var"
+            | "svg"
+            | "math"
+            | "textarea"
+            | "select"
+            | "option"
+            | "template"
+    ) {
+        return true;
+    }
+    if el.get_attribute("hidden").is_some() {
+        return true;
+    }
+    if el
+        .get_attribute("aria-hidden")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if let Some(style) = el.get_attribute("style") {
+        if sample_style_hides_element(&style) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sample_style_hides_element(style: &str) -> bool {
+    for decl in style.split(';') {
+        let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = raw_prop.trim().to_ascii_lowercase();
+        let val = raw_val
+            .split('!')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match prop.as_str() {
+            "display" if val == "none" => return true,
+            "visibility" if val == "hidden" || val == "collapse" => return true,
+            "font-size" if sample_is_zero_css_length(&val) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn sample_is_zero_css_length(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let num_part = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("pt"))
+        .or_else(|| trimmed.strip_suffix("rem"))
+        .or_else(|| trimmed.strip_suffix("em"))
+        .or_else(|| trimmed.strip_suffix('%'))
+        .or_else(|| trimmed.strip_suffix("ex"))
+        .or_else(|| trimmed.strip_suffix("ch"))
+        .unwrap_or(trimmed)
+        .trim();
+    if num_part.is_empty() {
+        return false;
+    }
+    num_part
+        .parse::<f64>()
+        .is_ok_and(|n| n.is_finite() && n == 0.0)
 }
 
 enum Resource {
     Keep,
     Rewrite(String),
     Remove,
+}
+
+enum ElementDisposition {
+    Kept,
+    Removed,
+    Unwrapped,
 }
 
 struct Rewriter<'a> {
@@ -342,15 +880,15 @@ impl Rewriter<'_> {
         let _ = el.set_attribute("href", &target);
     }
 
-    fn rewrite_element(&self, state: &mut State, el: &mut Element) {
+    fn rewrite_element(&self, state: &mut State, el: &mut Element) -> ElementDisposition {
         let tag = el.tag_name().to_ascii_lowercase();
         if REMOVED_ELEMENTS.contains(&tag.as_str()) {
             el.remove();
-            return;
+            return ElementDisposition::Removed;
         }
         if tag == "form" {
             el.remove_and_keep_content();
-            return;
+            return ElementDisposition::Unwrapped;
         }
         let is_link = tag == "a" || tag == "area";
         let is_svg_ref = tag == "image" || tag == "use" || tag == "feimage";
@@ -393,6 +931,7 @@ impl Rewriter<'_> {
                 }
             }
         }
+        ElementDisposition::Kept
     }
 
     fn apply_resource(&self, state: &mut State, el: &mut Element, name: &str, value: &str) {
@@ -626,7 +1165,28 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared, String> {
                 element!("*", {
                     let state = Rc::clone(&state);
                     move |el| {
-                        rewriter_ref.rewrite_element(&mut state.borrow_mut(), el);
+                        let tag = el.tag_name().to_ascii_lowercase();
+                        let disposition =
+                            rewriter_ref.rewrite_element(&mut state.borrow_mut(), el);
+                        let elem_id = match disposition {
+                            ElementDisposition::Kept => {
+                                state.borrow_mut().sampler.enter_kept_element(&tag, el)
+                            }
+                            ElementDisposition::Removed => {
+                                state.borrow_mut().sampler.enter_removed_element(&tag, el)
+                            }
+                            ElementDisposition::Unwrapped => {
+                                state.borrow_mut().sampler.enter_unwrapped_element(&tag);
+                                None
+                            }
+                        };
+                        if let Some(id) = elem_id {
+                            let end_state = Rc::clone(&state);
+                            el.on_end_tag(Box::new(move |_| {
+                                end_state.borrow_mut().sampler.on_explicit_end(id);
+                                Ok(())
+                            }))?;
+                        }
                         Ok(())
                     }
                 }),
@@ -645,6 +1205,16 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared, String> {
                     Ok(())
                 }),
             ],
+            document_content_handlers: vec![doc_text!({
+                let state = Rc::clone(&state);
+                move |chunk| {
+                    state
+                        .borrow_mut()
+                        .sampler
+                        .push_text_chunk(chunk.as_str(), chunk.last_in_text_node());
+                    Ok(())
+                }
+            })],
             ..RewriteStrSettings::new()
         },
     )
@@ -653,6 +1223,7 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared, String> {
     let state = Rc::try_unwrap(state)
         .map(RefCell::into_inner)
         .unwrap_or_else(|shared| shared.borrow().clone_out());
+    let text_sample = state.sampler.finish();
     let html = if state.saw_head {
         output
     } else {
@@ -669,6 +1240,7 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared, String> {
         dropped_refs: state.dropped_refs,
         truncated,
         allow_remote: input.allow_remote,
+        text_sample,
     })
 }
 
@@ -683,6 +1255,7 @@ impl State {
             cid_missing: self.cid_missing,
             dropped_refs: self.dropped_refs,
             saw_head: self.saw_head,
+            sampler: self.sampler.clone(),
         }
     }
 }
@@ -1297,5 +1870,98 @@ mod tests {
             assert!(out.csp.contains("font-src 'none'"));
             assert_eq!(out.remote_refs, 0);
         }
+    }
+
+    #[test]
+    fn prepare_samples_visible_text_skipping_noise_hidden_and_quotes_with_utf8_cap() {
+        let html = concat!(
+            "<html><head><title>Ignored Title 隐藏标题</title>",
+            "<style>.x { color: red; /* 样式注释 */ }</style>",
+            "<script>var secret = '脚本内容';</script>",
+            "<body>",
+            "<div hidden>Hidden attr 隐藏属性</div>",
+            "<span aria-hidden=\"true\">Aria hidden 隐藏</span>",
+            "<div style=\"display:none\">Display none 隐藏</div>",
+            "<div style=\"visibility:hidden\">Visibility hidden 隐藏</div>",
+            "<div style=\"font-size:0px\">Zero font 隐藏</div>",
+            "<pre><code>const fn = () => '代码噪音';</code></pre>",
+            "<p>Hello &amp; welcome to the quarterly product release update for our engineering team.",
+            "<p>Please review the rollout schedule and share feedback before Friday afternoon.",
+            "<blockquote><p>这是引用的历史邮件内容，不应该污染正文的英文语言检测结果，而且字数刻意写得比较长。</p></blockquote>",
+            "</body></html>",
+        );
+        let out = run(html, false);
+        assert!(out.text_sample.contains("Hello & welcome to the quarterly product release"));
+        assert!(out.text_sample.contains("Please review the rollout schedule"));
+        assert!(!out.text_sample.contains("Ignored Title"));
+        assert!(!out.text_sample.contains("color: red"));
+        assert!(!out.text_sample.contains("secret"));
+        assert!(!out.text_sample.contains("Hidden attr"));
+        assert!(!out.text_sample.contains("Aria hidden"));
+        assert!(!out.text_sample.contains("Display none"));
+        assert!(!out.text_sample.contains("Visibility hidden"));
+        assert!(!out.text_sample.contains("Zero font"));
+        assert!(!out.text_sample.contains("代码噪音"));
+        assert!(!out.text_sample.contains("引用的历史邮件"));
+
+        // Purely quoted email falls back to blockquote content instead of returning empty.
+        let quoted_only = "<blockquote><p>Bonjour, voici la mise à jour hebdomadaire du projet.</p></blockquote>";
+        let q_out = run(quoted_only, false);
+        assert!(q_out.text_sample.contains("Bonjour, voici la mise à jour"));
+
+        // Huge CJK body stays strictly capped at MAX_TEXT_SAMPLE_BYTES on valid UTF-8 boundaries.
+        let huge = format!("<p>{}</p>", "中文测试正文段落".repeat(4_000));
+        let h_out = run(&huge, false);
+        assert!(h_out.text_sample.len() <= MAX_TEXT_SAMPLE_BYTES);
+        assert!(h_out.text_sample.len() > MAX_TEXT_SAMPLE_BYTES - 16);
+    }
+
+    #[test]
+    fn prepare_skips_removed_elements_in_body_without_leaking_or_stalling_on_frame() {
+        let html = concat!(
+            "<html><body>",
+            "<script>window.leakScript = '脚本泄露';</script>",
+            "<iframe>iframe-fallback-leak</iframe>",
+            "<object>object-fallback-leak</object>",
+            "<textarea>textarea-leak</textarea>",
+            "<select><option>select-opt-1<option>select-opt-2</select>",
+            "<button>button-label-leak</button>",
+            "<video>video-fallback-leak</video>",
+            "<audio>audio-fallback-leak</audio>",
+            "<frame src=\"https://evil.example/frame\">",
+            "<form><p>Form inner text stays visible</p></form>",
+            "<p>Real body paragraph after removed elements and frame tag.</p>",
+            "</body></html>",
+        );
+        let out = run(html, false);
+        for leaked in [
+            "leakScript",
+            "脚本泄露",
+            "iframe-fallback-leak",
+            "object-fallback-leak",
+            "textarea-leak",
+            "select-opt-1",
+            "select-opt-2",
+            "button-label-leak",
+            "video-fallback-leak",
+            "audio-fallback-leak",
+        ] {
+            assert!(
+                !out.text_sample.contains(leaked),
+                "removed element text `{leaked}` leaked into text_sample: {:?}",
+                out.text_sample
+            );
+        }
+        assert!(
+            out.text_sample.contains("Form inner text stays visible"),
+            "unwrapped <form> text must remain in text_sample: {:?}",
+            out.text_sample
+        );
+        assert!(
+            out.text_sample
+                .contains("Real body paragraph after removed elements and frame tag."),
+            "real body text after <frame> must remain in text_sample: {:?}",
+            out.text_sample
+        );
     }
 }

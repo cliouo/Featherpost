@@ -14,7 +14,7 @@
 use std::any::TypeId;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_imap::Client;
@@ -45,7 +45,38 @@ use crate::mime;
 use crate::parse_guard::{ParseDisposition, ParseGuard};
 use crate::pending::{ObservedFlags, OpKind, OpState, PendingOp};
 use crate::scheduler::{InitialDelay, JitterPolicy, ScheduleError, ScheduleSpec, Scheduler};
-use crate::store::{InsertOutcome, Store};
+use crate::store::{emit_committed_primary, FolderUpsert, InsertOutcome, Store};
+
+/// 同步链路阻塞工作（SQLite 写事务 + MIME 解析 + ParseGuard 原子文件）全局并发上限：
+/// 把重 CPU/磁盘操作全部移出 `current_thread` Tokio 反应堆以保障 UI 只读 RPC 低延迟，
+/// 同时把阻塞线程数控制在 2（1 核解析 MIME + 1 核写 SQLite），避免多账户冷启动时
+/// 派生多余阻塞线程栈与 malloc arena 推高常驻内存（ADR-0041）。
+const MAX_SYNC_BLOCKING_CONCURRENCY: usize = 2;
+
+fn sync_blocking_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_SYNC_BLOCKING_CONCURRENCY)))
+}
+
+async fn run_sync_blocking<T, F>(f: F) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = Arc::clone(sync_blocking_semaphore())
+        .acquire_owned()
+        .await
+        .expect("sync blocking semaphore never closed");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+}
+
+fn blocking_task_error(label: &'static str) -> impl FnOnce(tokio::task::JoinError) -> ReceiveError {
+    move |error| ReceiveError::with_detail(AccountDetailCode::Internal, label, error)
+}
 
 /// async-imap 要求的连接：tokio 异步读写 + Debug（组合 trait 对象）。
 pub(crate) trait ImapIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug {}
@@ -1387,63 +1418,150 @@ async fn run_loop(
         // 钥匙串锁定或 Agent 签名变更时还会弹授权窗。守护进程跑在 tokio
         // current_thread 上，直接在这里调用会把整个运行时钉死——连 API socket
         // 都不再应答（2026-08-28 实测到过一次）。所以同步 fetcher 移出运行时线程；
-        // OAuth2 异步 fetcher 在内部用 spawn_blocking 读 Keychain 并异步执行 HTTPS 刷新。
-        let fetched: Result<SecretBuffer, ReceiveError> = match &credential_source {
-            CredentialSource::Sync(fetch) => {
-                let fetch = Arc::clone(fetch);
-                tokio::task::spawn_blocking(move || fetch())
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(ReceiveError::new(
-                            AccountDetailCode::CredentialUnavailable,
-                            "凭据读取任务失败",
-                        ))
-                    })
-            }
-            CredentialSource::Async(fetch) => fetch().await,
-            CredentialSource::Inline => Ok(SecretBuffer::new(cfg.password.clone().into_bytes())),
-        };
-        let secret: SecretBuffer = match fetched {
-            Ok(secret) => secret,
-            Err(error) => {
-                // OAuth 撤权/需要重新同意：立即挂起自动刷新与手工同步，仅发一次通知，等待重授权或关断。
-                if error.code() == AccountDetailCode::OAuthReauthRequired {
-                    receive.halt_for_reauth(&ctx, &error);
-                    receive.wait_for_shutdown_only().await;
-                    return;
-                }
-                // 其余凭据读取失败（例如钥匙串锁定、429、5xx、网络故障）是可恢复状态：退避后重试。
-                receive.set_offline(&ctx, &error);
-                receive.set_online(false);
-                let mut delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
-                if let Some(retry_after) = error.retry_after() {
-                    delay = delay.max(retry_after);
-                }
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                match receive
-                    .backoff_sleep_with_proxy(delay, &mut proxy_rx, &mut network_rx)
-                    .await
+        // OAuth2 账户冷启/重连时，并发重叠单条 IMAP TCP+TLS 建连与 HTTPS 换票（Scenario 10），
+        // 严格遵守 ADR-0026/0041 每账户单连接与访问令牌纯内存约束。
+        let (secret, preconnected) = match (&cfg.auth, &credential_source) {
+            (AuthMethod::OAuth2, CredentialSource::Async(fetch)) => {
+                let connector = imap_proxy_connector(&ctx, &cfg.account);
+                match overlap_oauth_and_connect(
+                    &receive,
+                    connect_raw_with_proxy(&cfg, &connector),
+                    fetch(),
+                )
+                .await
                 {
-                    BackoffWake::Shutdown => return,
-                    BackoffWake::ReauthRequired => {
+                    Ok((secret, connected)) => (secret, Some(connected)),
+                    Err(OverlapConnectOutcome::Shutdown) => return,
+                    Err(OverlapConnectOutcome::ReauthRequired) => {
                         receive.wait_for_shutdown_only().await;
                         return;
                     }
-                    BackoffWake::ProxyChanged | BackoffWake::NetworkChanged => {
-                        consecutive_failures = 0;
+                    Err(OverlapConnectOutcome::TokenError(error)) => {
+                        if error.code() == AccountDetailCode::OAuthReauthRequired {
+                            receive.halt_for_reauth(&ctx, &error);
+                            receive.wait_for_shutdown_only().await;
+                            return;
+                        }
+                        receive.set_offline(&ctx, &error);
+                        receive.set_online(false);
+                        let mut delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
+                        if let Some(retry_after) = error.retry_after() {
+                            delay = delay.max(retry_after);
+                        }
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        match receive
+                            .backoff_sleep_with_proxy(delay, &mut proxy_rx, &mut network_rx)
+                            .await
+                        {
+                            BackoffWake::Shutdown => return,
+                            BackoffWake::ReauthRequired => {
+                                receive.wait_for_shutdown_only().await;
+                                return;
+                            }
+                            BackoffWake::ProxyChanged | BackoffWake::NetworkChanged => {
+                                consecutive_failures = 0;
+                            }
+                            BackoffWake::Retry => {}
+                        }
+                        continue;
                     }
-                    BackoffWake::Retry => {}
+                    Err(OverlapConnectOutcome::ConnectError(error)) => {
+                        if receive.is_shutdown() {
+                            return;
+                        }
+                        if error.code() == AccountDetailCode::OAuthReauthRequired {
+                            receive.halt_for_reauth(&ctx, &error);
+                            receive.wait_for_shutdown_only().await;
+                            return;
+                        }
+                        if receive.is_online() {
+                            consecutive_failures = 0;
+                        }
+                        receive.set_offline(&ctx, &error);
+                        receive.set_online(false);
+                        eprintln!("[maild/receive] 账户 {}: {error}", cfg.account);
+                        let delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        match receive
+                            .backoff_sleep_with_proxy(delay, &mut proxy_rx, &mut network_rx)
+                            .await
+                        {
+                            BackoffWake::Shutdown => return,
+                            BackoffWake::ReauthRequired => {
+                                receive.wait_for_shutdown_only().await;
+                                return;
+                            }
+                            BackoffWake::ProxyChanged | BackoffWake::NetworkChanged => {
+                                consecutive_failures = 0;
+                            }
+                            BackoffWake::Retry => {}
+                        }
+                        continue;
+                    }
                 }
-                continue;
+            }
+            _ => {
+                let fetched: Result<SecretBuffer, ReceiveError> = match &credential_source {
+                    CredentialSource::Sync(fetch) => {
+                        let fetch = Arc::clone(fetch);
+                        tokio::task::spawn_blocking(move || fetch())
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(ReceiveError::new(
+                                    AccountDetailCode::CredentialUnavailable,
+                                    "凭据读取任务失败",
+                                ))
+                            })
+                    }
+                    CredentialSource::Async(fetch) => fetch().await,
+                    CredentialSource::Inline => {
+                        Ok(SecretBuffer::new(cfg.password.clone().into_bytes()))
+                    }
+                };
+                match fetched {
+                    Ok(secret) => (secret, None),
+                    Err(error) => {
+                        // OAuth 撤权/需要重新同意：立即挂起自动刷新与手工同步，仅发一次通知，等待重授权或关断。
+                        if error.code() == AccountDetailCode::OAuthReauthRequired {
+                            receive.halt_for_reauth(&ctx, &error);
+                            receive.wait_for_shutdown_only().await;
+                            return;
+                        }
+                        // 其余凭据读取失败（例如钥匙串锁定、429、5xx、网络故障）是可恢复状态：退避后重试。
+                        receive.set_offline(&ctx, &error);
+                        receive.set_online(false);
+                        let mut delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
+                        if let Some(retry_after) = error.retry_after() {
+                            delay = delay.max(retry_after);
+                        }
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        match receive
+                            .backoff_sleep_with_proxy(delay, &mut proxy_rx, &mut network_rx)
+                            .await
+                        {
+                            BackoffWake::Shutdown => return,
+                            BackoffWake::ReauthRequired => {
+                                receive.wait_for_shutdown_only().await;
+                                return;
+                            }
+                            BackoffWake::ProxyChanged | BackoffWake::NetworkChanged => {
+                                consecutive_failures = 0;
+                            }
+                            BackoffWake::Retry => {}
+                        }
+                        continue;
+                    }
+                }
             }
         };
 
-        match serve(
+        match serve_with_preconnected(
             &cfg,
             &ctx,
             &receive,
             scheduler.as_ref(),
             secret,
+            preconnected,
             &mut proxy_rx,
             &mut network_rx,
         )
@@ -1692,9 +1810,153 @@ async fn enable_qresync(
     Ok(false)
 }
 
+enum OverlapConnectOutcome {
+    Shutdown,
+    ReauthRequired,
+    TokenError(ReceiveError),
+    ConnectError(ReceiveError),
+}
+
+fn imap_proxy_connector(ctx: &Context, account: &str) -> ProxyConnector {
+    ctx.get::<crate::proxy_preference::ProxyService>()
+        .map(|service| {
+            service.connector_with_context(
+                maild_proxy::ProxyContextDefaults::mail().with_account_id(account),
+            )
+        })
+        .unwrap_or_else(ProxyConnector::direct_only)
+}
+
+/// 并发重叠 OAuth2 令牌刷新与单条 IMAP TCP+TLS 建连（Scenario 10，ADR-0026/0041 严格单连接）：
+/// - biased 优先轮询令牌 future，若账户已撤权或处于 429 退避窗口则零网络建连快失败；
+/// - 若 TCP+TLS 先就绪而 OAuth 刷新失败/停机，显式 `shutdown()` + `drop()` 关闭底层套接字。
+async fn overlap_oauth_and_connect<FConn, FTok>(
+    receive: &Receive,
+    conn_fut: FConn,
+    token_fut: FTok,
+) -> Result<(SecretBuffer, (Client<Conn>, Arc<IoActivity>)), OverlapConnectOutcome>
+where
+    FConn: std::future::Future<Output = Result<(Conn, Arc<IoActivity>), ReceiveError>>,
+    FTok: std::future::Future<Output = Result<SecretBuffer, ReceiveError>>,
+{
+    async fn close_conn(mut conn: Conn) {
+        let _ = tokio::time::timeout(Duration::from_millis(200), conn.shutdown()).await;
+        drop(conn);
+    }
+
+    tokio::pin!(conn_fut);
+    tokio::pin!(token_fut);
+    let mut shutdown_rx = receive.shutdown_rx();
+    let mut reauth_rx = receive.reauth_rx();
+    let mut ready_conn: Option<(Conn, Arc<IoActivity>)> = None;
+    let mut ready_secret: Option<SecretBuffer> = None;
+
+    loop {
+        if receive.is_shutdown() {
+            if let Some((conn, _)) = ready_conn.take() {
+                close_conn(conn).await;
+            }
+            return Err(OverlapConnectOutcome::Shutdown);
+        }
+        if receive.is_reauth_required() {
+            if let Some((conn, _)) = ready_conn.take() {
+                close_conn(conn).await;
+            }
+            return Err(OverlapConnectOutcome::ReauthRequired);
+        }
+        if ready_secret.is_some() && ready_conn.is_some() {
+            let secret = ready_secret.take().expect("ready_secret checked");
+            let (conn, activity) = ready_conn.take().expect("ready_conn checked");
+            return Ok((secret, (Client::new(conn), activity)));
+        }
+
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if let Some((conn, _)) = ready_conn.take() {
+                    close_conn(conn).await;
+                }
+                return Err(OverlapConnectOutcome::Shutdown);
+            }
+            _ = reauth_rx.changed() => {
+                if let Some((conn, _)) = ready_conn.take() {
+                    close_conn(conn).await;
+                }
+                return Err(OverlapConnectOutcome::ReauthRequired);
+            }
+            res = &mut token_fut, if ready_secret.is_none() => {
+                match res {
+                    Ok(secret) => ready_secret = Some(secret),
+                    Err(error) => {
+                        if let Some((conn, _)) = ready_conn.take() {
+                            close_conn(conn).await;
+                        }
+                        return Err(OverlapConnectOutcome::TokenError(error));
+                    }
+                }
+            }
+            res = &mut conn_fut, if ready_conn.is_none() => {
+                match res {
+                    Ok(connected) => ready_conn = Some(connected),
+                    Err(error) => {
+                        return Err(OverlapConnectOutcome::ConnectError(error));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 当本地 `Store` 已有该账户的在席文件夹目录时，构造缓存主收件箱目标供冷启优先同步
+/// （Scenario 10：先同步 `INBOX` 拉到最新邮件，再跑全量 `LIST` 与次级文件夹 sweep）。
+async fn load_cached_primary_target(
+    ctx: &Context,
+    cfg: &ReceiveConfig,
+) -> Option<(SyncTarget, InboxFolders)> {
+    let store = store_of(ctx)?;
+    let account = cfg.account.clone();
+    let mailbox = cfg.mailbox.clone();
+    run_sync_blocking(move || {
+        let records = store.list_folders_for_sync(&account).ok()?;
+        let present: Vec<_> = records.into_iter().filter(|record| record.present).collect();
+        if present.is_empty() {
+            return None;
+        }
+        let inbox_idx = present
+            .iter()
+            .position(|record| record.name.eq_ignore_ascii_case("INBOX"))
+            .or_else(|| {
+                present
+                    .iter()
+                    .position(|record| record.role == Some(FolderRole::Inbox))
+            });
+        let primary_idx = present
+            .iter()
+            .position(|record| record.name.eq_ignore_ascii_case(&mailbox))
+            .or(inbox_idx)?;
+        let primary_rec = &present[primary_idx];
+        let target = SyncTarget {
+            name: primary_rec.name.clone(),
+            display_name: primary_rec.display_name.clone(),
+            role: primary_rec.role,
+            folder_id: Some(primary_rec.id),
+            is_primary: true,
+        };
+        let inboxes = InboxFolders {
+            primary: Some(primary_rec.name.clone()),
+            search: inbox_idx.map(|idx| present[idx].name.clone()),
+        };
+        Some((target, inboxes))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// 一次连接会话：登录 → SELECT → 抓取循环（IDLE 或轮询），直到断线或关断。
 ///
 /// 秘密以短生命周期缓冲传入：认证完成后立即释放，不在会话期间长期驻留。
+#[cfg_attr(not(test), allow(dead_code))]
 async fn serve(
     cfg: &ReceiveConfig,
     ctx: &Context,
@@ -1704,15 +1966,30 @@ async fn serve(
     proxy_rx: &mut Option<watch::Receiver<u64>>,
     network_rx: &mut Option<watch::Receiver<(u64, NetworkPowerEvent)>>,
 ) -> Result<ServeExit, ReceiveError> {
-    let connector = ctx
-        .get::<crate::proxy_preference::ProxyService>()
-        .map(|service| {
-            service.connector_with_context(
-                maild_proxy::ProxyContextDefaults::mail().with_account_id(&cfg.account),
-            )
-        })
-        .unwrap_or_else(ProxyConnector::direct_only);
-    let (client, activity) = connect_client_with_proxy(cfg, &connector).await?;
+    serve_with_preconnected(
+        cfg, ctx, receive, scheduler, secret, None, proxy_rx, network_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_preconnected(
+    cfg: &ReceiveConfig,
+    ctx: &Context,
+    receive: &Receive,
+    scheduler: Option<&Scheduler>,
+    secret: SecretBuffer,
+    preconnected: Option<(Client<Conn>, Arc<IoActivity>)>,
+    proxy_rx: &mut Option<watch::Receiver<u64>>,
+    network_rx: &mut Option<watch::Receiver<(u64, NetworkPowerEvent)>>,
+) -> Result<ServeExit, ReceiveError> {
+    let (client, activity) = match preconnected {
+        Some(connected) => connected,
+        None => {
+            let connector = imap_proxy_connector(ctx, &cfg.account);
+            connect_client_with_proxy(cfg, &connector).await?
+        }
+    };
     let password = std::str::from_utf8(secret.expose()).map_err(fixed(
         AccountDetailCode::CredentialInvalid,
         "账户密码不是有效的 UTF-8 文本",
@@ -1737,52 +2014,37 @@ async fn serve(
     drop(secret);
 
     // 启动与会话同生命周期的并发排空任务，持续消费 `async-imap 0.9.7` 的 `bounded(100)`
-    // 未请求响应通道，防止单条命令期间收到 >100 条响应时读循环死锁（P0-1）。
+    // 未请求响应通道，防止单条命令期间收到 >100 条响应时读循环死锁（P0-1）；
+    // 同时记录同步/写队列间隙收到的非零 `EXISTS`，避免进入 IDLE 前丢掉新邮件到达信号。
     let unsolicited_rx = session.unsolicited_responses.clone();
+    let unsolicited_exists = Arc::new(AtomicBool::new(false));
+    let unsolicited_exists_bg = Arc::clone(&unsolicited_exists);
     let _unsolicited_drain = UnsolicitedDrainGuard(tokio::spawn(async move {
-        while unsolicited_rx.recv().await.is_ok() {}
+        while let Ok(resp) = unsolicited_rx.recv().await {
+            if matches!(resp, async_imap::types::UnsolicitedResponse::Exists(n) if n > 0) {
+                unsolicited_exists_bg.store(true, Ordering::Release);
+            }
+        }
     }));
 
     let capabilities =
         negotiate_capabilities_and_id(&mut session, &cfg.account, &activity, receive).await?;
-    // LIST → 登记文件夹 → 决定本次会话的同步目标。targets[0] 用于挂 IDLE。
-    let mut targets = match discover_folders(&mut session, cfg, ctx, receive, &activity).await {
-        Ok(mut targets) if !targets.is_empty() => {
-            targets.truncate(MAX_SYNCED_FOLDERS);
-            targets
-        }
-        result => {
-            if let Err(error) = result {
-                if receive.is_shutdown() {
-                    return Ok(ServeExit::Shutdown);
-                }
-                if activity.is_poisoned() {
-                    return Err(error);
-                }
-                eprintln!(
-                    "[maild/receive] 账户 {}: LIST 失败，退回单信箱: {error}",
-                    cfg.account
-                );
-            }
-            vec![fallback_target(cfg)]
-        }
-    };
 
     // 上次会话停在 in_flight 的 op 与失联同处境：可重放的回到 pending，
     // 不可重放的落到 unknown 交用户裁决（ADR-0027 决策 2）。
     if let Some(store) = store_of(ctx) {
-        if let Err(error) = store.recover_in_flight_ops(&cfg.account, now_unix()) {
-            eprintln!("[maild/receive] 账户 {}: 收敛在途 op 失败: {error}", cfg.account);
+        let account = cfg.account.clone();
+        let now = now_unix();
+        match run_sync_blocking(move || store.recover_in_flight_ops(&account, now)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                eprintln!("[maild/receive] 账户 {}: 收敛在途 op 失败: {error}", cfg.account);
+            }
+            Err(error) => {
+                eprintln!("[maild/receive] 账户 {}: 收敛在途 op 任务失败: {error}", cfg.account);
+            }
         }
     }
-
-    let mut sync_rx = receive.sync_rx();
-    let mut sweep_rx = receive.sweep_rx();
-    if receive.has_queued_manual_sync() {
-        sync_rx.mark_changed();
-    }
-    receive.set_state(ctx, AccountStateKind::Online);
-    receive.set_online(true);
 
     // 会话内每文件夹状态（游标 / 对账标记 / 有界去重环）：常驻内存 O(folders)，
     // 与挂机时长无关（ADR-0041 决策 2）。跨重启的去重由 (account, folder_id, uid) 唯一索引兜底。
@@ -1797,6 +2059,75 @@ async fn serve(
         selected: None,
         secondary_sweep_done: false,
     };
+
+    // Scenario 10：若本地已缓存文件夹目录，先在单条 IMAP 连接上同步主收件箱（INBOX），
+    // 让新邮件最快到达；随后再执行全量 `LIST` 刷新目录并扫次级文件夹。
+    let cached_primary = load_cached_primary_target(ctx, cfg).await;
+    let mut pre_synced_primary: Option<String> = None;
+    let mut online_announced = false;
+    let mut cached_fallback: Option<SyncTarget> = None;
+    if let Some((cached_target, cached_inboxes)) = cached_primary {
+        *receive.inner.inbox_folders.lock().unwrap() = Some(cached_inboxes);
+        receive.set_state(ctx, AccountStateKind::Online);
+        receive.set_online(true);
+        online_announced = true;
+        unsolicited_exists.store(false, Ordering::Release);
+        match sync.sync_folder(&mut session, &cached_target).await {
+            Ok(()) => {
+                pre_synced_primary = Some(cached_target.name.clone());
+                cached_fallback = Some(cached_target);
+            }
+            Err(error) => {
+                if receive.is_shutdown() {
+                    let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
+                    return Ok(ServeExit::Shutdown);
+                }
+                if activity.is_poisoned() {
+                    return Err(error);
+                }
+                eprintln!(
+                    "[maild/receive] 账户 {}: 缓存主文件夹 {} 优先同步失败，回退 LIST 后重试: {error}",
+                    cfg.account, cached_target.display_name
+                );
+                sync.selected = None;
+            }
+        }
+    }
+
+    // LIST → 单事务登记文件夹 → 决定本次会话的同步目标。targets[0] 用于挂 IDLE。
+    let mut targets = match discover_folders(&mut session, cfg, ctx, receive, &activity).await {
+        Ok(mut targets) if !targets.is_empty() => {
+            targets.truncate(MAX_SYNCED_FOLDERS);
+            targets
+        }
+        result => {
+            if let Err(error) = result {
+                if receive.is_shutdown() {
+                    let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
+                    return Ok(ServeExit::Shutdown);
+                }
+                if activity.is_poisoned() {
+                    return Err(error);
+                }
+                eprintln!(
+                    "[maild/receive] 账户 {}: LIST 失败，退回单信箱: {error}",
+                    cfg.account
+                );
+            }
+            vec![cached_fallback.unwrap_or_else(|| fallback_target(cfg))]
+        }
+    };
+
+    let mut sync_rx = receive.sync_rx();
+    let mut sweep_rx = receive.sweep_rx();
+    if receive.has_queued_manual_sync() {
+        sync_rx.mark_changed();
+    }
+    if !online_announced {
+        receive.set_state(ctx, AccountStateKind::Online);
+        receive.set_online(true);
+    }
+
     let mut shutdown_rx = receive.shutdown_rx();
     let mut reauth_rx = receive.reauth_rx();
     let mut wake_rx = receive.wake_rx();
@@ -1814,7 +2145,10 @@ async fn serve(
                 let _ = tokio::time::timeout(LOGOUT_TIMEOUT, session.logout()).await;
                 return Ok(ServeExit::Shutdown);
             }
-            sync.sync_folder(&mut session, &targets[0]).await?;
+            if pre_synced_primary.take().as_deref() != Some(targets[0].name.as_str()) {
+                unsolicited_exists.store(false, Ordering::Release);
+                sync.sync_folder(&mut session, &targets[0]).await?;
+            }
             if tokio::time::Instant::now() >= next_sweep {
                 sync.sweep_secondary_folders(&mut session, &mut targets, false)
                     .await?;
@@ -1847,6 +2181,10 @@ async fn serve(
             // 唤醒后的 `sync_folder` 绝不能拿 IDLE 之前的旧 `uid_next` 短路跳过同步。
             if let Some(current) = sync.selected.as_mut() {
                 current.uid_next = None;
+            }
+            // 若在同步/写队列间隙收到了新的 `* N EXISTS` 推送，立即补拉一轮再挂 IDLE。
+            if unsolicited_exists.swap(false, Ordering::AcqRel) {
+                continue;
             }
 
             let mut idle = session.idle();
@@ -1964,8 +2302,11 @@ async fn serve(
             }
         }
     } else {
-        // 每次连接先立即抓取一次，之后由共享 scheduler 产生固定延迟 tick。
-        sync.sync_folder(&mut session, &targets[0]).await?;
+        // 每次连接先立即抓取一次（若已通过缓存目录完成 INBOX-first 预同步则跳过重复抓取），
+        // 之后由共享 scheduler 产生固定延迟 tick。
+        if pre_synced_primary.take().as_deref() != Some(targets[0].name.as_str()) {
+            sync.sync_folder(&mut session, &targets[0]).await?;
+        }
         drain_pending_ops(
             &mut session,
             &cfg.account,
@@ -2271,13 +2612,19 @@ async fn run_server_search(
     {
         let fetch = fetch.map_err(|error| format!("服务器检索取头出错: {error}"))?;
         let Some(uid) = fetch.uid else { continue };
-        let header = fetch.header().unwrap_or_default();
+        let header = fetch.header().unwrap_or_default().to_vec();
         let received_at = fetch
             .internal_date()
             .and_then(|dt| u64::try_from(dt.timestamp()).ok())
             .filter(|ts| (mime::EARLIEST_PLAUSIBLE_DATE_SECS..=max_arrival).contains(ts))
             .unwrap_or(0);
-        let mut message = parse_message_at(account, &uid.to_string(), header, received_at);
+        let account_owned = account.to_string();
+        let uid_str = uid.to_string();
+        let mut message = run_sync_blocking(move || {
+            parse_message_at(&account_owned, &uid_str, &header, received_at)
+        })
+        .await
+        .map_err(|error| format!("服务器检索头解析任务失败: {error}"))?;
         message.folder = folder.to_string();
         apply_flags(&mut message, &fetch);
         // 有可信 INTERNALDATE 时按标准 sort_key 锚定；服务器省去 INTERNALDATE 时仍挡住远未来伪造 Date。
@@ -2333,8 +2680,9 @@ async fn reconcile_folder_flags(
         .filter(|current| current.name == target.name)
         .and_then(|current| current.highest_modseq);
     let stored_modseq = match store_of(ctx) {
-        Some(store) => store
-            .folder_modseq(folder_id)
+        Some(store) => run_sync_blocking(move || store.folder_modseq(folder_id))
+            .await
+            .map_err(blocking_task_error("读取 modseq 任务失败"))?
             .map_err(store_stage("读取 modseq 失败"))?,
         None => return Ok(()),
     };
@@ -2374,15 +2722,20 @@ async fn reconcile_folder_flags(
                     let Some(store) = store_of(ctx) else {
                         return Ok(());
                     };
-                    let flag_outcome = store
-                        .reconcile_flags(folder_id, &observed, false, protect_after)
-                        .map_err(store_stage("对账写回失败"))?;
-                    let vanished_outcome = store
-                        .reconcile_vanished_uids(folder_id, &vanished, protect_after)
-                        .map_err(store_stage("QRESYNC VANISHED 写回失败"))?;
-                    store
-                        .set_folder_modseq(folder_id, server_modseq)
-                        .map_err(store_stage("写入 modseq 失败"))?;
+                    let (flag_outcome, vanished_outcome) = run_sync_blocking(move || {
+                        let flag_outcome = store
+                            .reconcile_flags(folder_id, &observed, false, protect_after)
+                            .map_err(store_stage("对账写回失败"))?;
+                        let vanished_outcome = store
+                            .reconcile_vanished_uids(folder_id, &vanished, protect_after)
+                            .map_err(store_stage("QRESYNC VANISHED 写回失败"))?;
+                        store
+                            .set_folder_modseq(folder_id, server_modseq)
+                            .map_err(store_stage("写入 modseq 失败"))?;
+                        Ok::<_, ReceiveError>((flag_outcome, vanished_outcome))
+                    })
+                    .await
+                    .map_err(blocking_task_error("QRESYNC 对账任务失败"))??;
                     let removed = flag_outcome.removed + vanished_outcome.removed;
                     let protected = flag_outcome.protected + vanished_outcome.protected;
                     if flag_outcome.updated > 0 || removed > 0 {
@@ -2451,9 +2804,12 @@ async fn reconcile_folder_flags(
     let Some(store) = store_of(ctx) else {
         return Ok(());
     };
-    let mut outcome = store
-        .reconcile_flags(folder_id, &observed, full, protect_after)
-        .map_err(store_stage("对账写回失败"))?;
+    let mut outcome = run_sync_blocking(move || {
+        store.reconcile_flags(folder_id, &observed, full, protect_after)
+    })
+    .await
+    .map_err(blocking_task_error("对账写回任务失败"))?
+    .map_err(store_stage("对账写回失败"))?;
     let flags_mutated = outcome.updated > 0 || outcome.removed > 0;
     let mut expunge_emitted = false;
     if !full {
@@ -2482,9 +2838,12 @@ async fn reconcile_folder_flags(
             }
         }
     }
-    store
-        .set_folder_modseq(folder_id, server_modseq)
-        .map_err(store_stage("写入 modseq 失败"))?;
+    if let Some(store) = store_of(ctx) {
+        run_sync_blocking(move || store.set_folder_modseq(folder_id, server_modseq))
+            .await
+            .map_err(blocking_task_error("写入 modseq 任务失败"))?
+            .map_err(store_stage("写入 modseq 失败"))?;
+    }
     if outcome.updated > 0 || outcome.removed > 0 {
         eprintln!(
             "[maild/receive] 账户 {account}: 文件夹 {} 对账 更新 {} / 移除 {} / 保护 {}",
@@ -2513,8 +2872,9 @@ async fn reconcile_condstore_expunged(
     let Some(store) = store_of(ctx) else {
         return Ok(crate::pending::ReconcileOutcome::default());
     };
-    let local_uids = store
-        .folder_numeric_uids(folder_id)
+    let local_uids = run_sync_blocking(move || store.folder_numeric_uids(folder_id))
+        .await
+        .map_err(blocking_task_error("读取本地 UID 列表任务失败"))?
         .map_err(store_stage("读取本地 UID 列表失败"))?;
     if local_uids.is_empty() {
         return Ok(crate::pending::ReconcileOutcome::default());
@@ -2525,9 +2885,15 @@ async fn reconcile_condstore_expunged(
         let returned = fetch_uid_list(session, chunk, activity, receive).await?;
         present_uids.extend(returned);
     }
-    let outcome = store
-        .reconcile_expunged_uids(folder_id, &local_uids, &present_uids, protect_after)
-        .map_err(store_stage("清理远端 EXPUNGE 失败"))?;
+    let Some(store) = store_of(ctx) else {
+        return Ok(crate::pending::ReconcileOutcome::default());
+    };
+    let outcome = run_sync_blocking(move || {
+        store.reconcile_expunged_uids(folder_id, &local_uids, &present_uids, protect_after)
+    })
+    .await
+    .map_err(blocking_task_error("清理远端 EXPUNGE 任务失败"))?
+    .map_err(store_stage("清理远端 EXPUNGE 失败"))?;
     if outcome.removed > 0 {
         emit_folder_mailbox_changed(ctx, account, &target.name);
     }
@@ -2773,39 +3139,43 @@ fn format_uid_run(run: &[CoalescedFlagTarget]) -> String {
     }
 }
 
-fn settle_flag_batch(
+async fn settle_flag_batch_async(
     ctx: &Context,
-    settlements: &[(PendingOp, OpState, String)],
-    requeue_unexecuted: &[PendingOp],
+    settlements: Vec<(PendingOp, OpState, String)>,
+    requeue_unexecuted: Vec<PendingOp>,
 ) {
     if settlements.is_empty() && requeue_unexecuted.is_empty() {
         return;
     }
     let Some(store) = store_of(ctx) else { return };
-    let borrowed: Vec<(&PendingOp, OpState, &str)> = settlements
-        .iter()
-        .map(|(op, state, detail)| (op, *state, detail.as_str()))
-        .collect();
-    let requeued: Vec<&PendingOp> = requeue_unexecuted.iter().collect();
-    match store.finish_flag_ops_batch(&borrowed, &requeued, now_unix()) {
-        Ok(settled_states) => {
-            for ((op, _, detail), settled) in settlements.iter().zip(settled_states) {
-                if settled != OpState::Done {
-                    crate::diag_log::emit_line(&format!(
-                        "[maild/receive] 账户 {}: op #{} ({}) → {}: {detail}",
-                        op.account,
-                        op.id,
-                        op.kind.as_str(),
-                        settled.as_str()
-                    ));
+    let now = now_unix();
+    let _ = run_sync_blocking(move || {
+        let borrowed: Vec<(&PendingOp, OpState, &str)> = settlements
+            .iter()
+            .map(|(op, state, detail)| (op, *state, detail.as_str()))
+            .collect();
+        let requeued: Vec<&PendingOp> = requeue_unexecuted.iter().collect();
+        match store.finish_flag_ops_batch(&borrowed, &requeued, now) {
+            Ok(settled_states) => {
+                for ((op, _, detail), settled) in settlements.iter().zip(settled_states) {
+                    if settled != OpState::Done {
+                        crate::diag_log::emit_line(&format!(
+                            "[maild/receive] 账户 {}: op #{} ({}) → {}: {detail}",
+                            op.account,
+                            op.id,
+                            op.kind.as_str(),
+                            settled.as_str()
+                        ));
+                    }
                 }
             }
+            Err(error) => crate::diag_log::emit_line(&format!(
+                "[maild/receive] 批量落定 {} 条 flag op 失败: {error}",
+                settlements.len()
+            )),
         }
-        Err(error) => crate::diag_log::emit_line(&format!(
-            "[maild/receive] 批量落定 {} 条 flag op 失败: {error}",
-            settlements.len()
-        )),
-    }
+    })
+    .await;
 }
 
 /// 批量执行同一 `(account, folder)` 因果波内的幂等 `Flag` op（P1-19）：
@@ -2838,7 +3208,7 @@ async fn execute_flag_wave(
             .into_iter()
             .map(|op| (op, state, detail.clone()))
             .collect();
-        settle_flag_batch(ctx, &settlements, &[]);
+        settle_flag_batch_async(ctx, settlements, Vec::new()).await;
         if let Some(fatal_error) = fatal {
             return Err(fatal_error);
         }
@@ -2873,7 +3243,7 @@ async fn execute_flag_wave(
                             unexecuted.extend(target.ops);
                         }
                     }
-                    settle_flag_batch(ctx, &settlements, &unexecuted);
+                    settle_flag_batch_async(ctx, settlements, unexecuted).await;
                     return Err(fatal_error);
                 }
 
@@ -2917,7 +3287,7 @@ async fn execute_flag_wave(
                                         unexecuted.extend(target.ops);
                                     }
                                 }
-                                settle_flag_batch(ctx, &settlements, &unexecuted);
+                                settle_flag_batch_async(ctx, settlements, unexecuted).await;
                                 return Err(fatal_error);
                             }
                         }
@@ -2927,7 +3297,7 @@ async fn execute_flag_wave(
         }
     }
 
-    settle_flag_batch(ctx, &settlements, &[]);
+    settle_flag_batch_async(ctx, settlements, Vec::new()).await;
     Ok(())
 }
 
@@ -2953,10 +3323,14 @@ async fn drain_pending_ops(
         let Some(store) = store_of(ctx) else {
             return Ok(());
         };
-        let wave = store
-            .claim_next_op_wave(account, MAX_FLAG_OP_WAVE, now_unix())
-            .map_err(store_stage("取出待办失败"))?;
-        drop(store);
+        let account_owned = account.to_string();
+        let now = now_unix();
+        let wave = run_sync_blocking(move || {
+            store.claim_next_op_wave(&account_owned, MAX_FLAG_OP_WAVE, now)
+        })
+        .await
+        .map_err(blocking_task_error("取出待办任务失败"))?
+        .map_err(store_stage("取出待办失败"))?;
         if wave.is_empty() {
             return Ok(());
         }
@@ -2969,12 +3343,12 @@ async fn drain_pending_ops(
 
         let op = wave.into_iter().next().expect("wave len == 1");
         if op.folder.is_empty() {
-            settle_op(ctx, &op, OpState::Failed, "文件夹记录已丢失");
+            settle_op_async(ctx, op, OpState::Failed, "文件夹记录已丢失".to_string()).await;
             continue;
         }
         let (outcome, detail, fatal) =
             execute_op(session, &op, selected, capabilities, activity, receive).await;
-        settle_op(ctx, &op, outcome, &detail);
+        settle_op_async(ctx, op, outcome, detail).await;
         if let Some(error) = fatal {
             return Err(error);
         }
@@ -3025,9 +3399,10 @@ fn op_failure(
     (state, failure.to_string(), fatal.then_some(failure))
 }
 
-fn settle_op(ctx: &Context, op: &PendingOp, outcome: OpState, detail: &str) {
+async fn settle_op_async(ctx: &Context, op: PendingOp, outcome: OpState, detail: String) {
     let Some(store) = store_of(ctx) else { return };
-    match store.finish_op(op, outcome, detail, now_unix()) {
+    let now = now_unix();
+    let _ = run_sync_blocking(move || match store.finish_op(&op, outcome, &detail, now) {
         Ok(settled) => {
             if settled != OpState::Done {
                 crate::diag_log::emit_line(&format!(
@@ -3043,7 +3418,8 @@ fn settle_op(ctx: &Context, op: &PendingOp, outcome: OpState, detail: &str) {
             "[maild/receive] 落定 op #{} 失败: {error}",
             op.id
         )),
-    }
+    })
+    .await;
 }
 
 /// 返回 (终态, 详情, 连接级故障)。连接级故障为 `Some` 时整轮中止、收信循环掉线。
@@ -3242,10 +3618,10 @@ async fn connect_client(cfg: &ReceiveConfig) -> Result<Client<Conn>, ReceiveErro
         .map(|(client, _)| client)
 }
 
-async fn connect_client_with_proxy(
+async fn connect_raw_with_proxy(
     cfg: &ReceiveConfig,
     connector: &ProxyConnector,
-) -> Result<(Client<Conn>, Arc<IoActivity>), ReceiveError> {
+) -> Result<(Conn, Arc<IoActivity>), ReceiveError> {
     let stream = connect_via_proxy(cfg, connector).await?;
     // 握手阶段同样可能撞上半开连接：整体设上限（ADR-0041 决策 3）。
     let conn = tokio::time::timeout(stage_timeouts().handshake, negotiate(cfg, stream))
@@ -3256,6 +3632,14 @@ async fn connect_client_with_proxy(
         inner: conn,
         activity: Arc::clone(&activity),
     });
+    Ok((wrapped, activity))
+}
+
+async fn connect_client_with_proxy(
+    cfg: &ReceiveConfig,
+    connector: &ProxyConnector,
+) -> Result<(Client<Conn>, Arc<IoActivity>), ReceiveError> {
+    let (wrapped, activity) = connect_raw_with_proxy(cfg, connector).await?;
     Ok((Client::new(wrapped), activity))
 }
 
@@ -3764,20 +4148,28 @@ async fn discover_folders(
         ));
     }
 
-    let present: Vec<String> = listed.iter().map(|entry| entry.name.clone()).collect();
     let Some(store) = store_of(ctx) else {
         return Ok(vec![fallback_target(cfg)]);
     };
-    store
-        .mark_absent_folders(&cfg.account, &present)
-        .map_err(store_stage("标记缺席文件夹失败"))?;
+    let upserts: Vec<FolderUpsert> = listed
+        .iter()
+        .map(|entry| FolderUpsert {
+            name: entry.name.clone(),
+            display_name: entry.display_name.clone(),
+            role: entry.role,
+        })
+        .collect();
+    let account = cfg.account.clone();
+    // 网络 `LIST` 已完整结束，此时在单次 `IMMEDIATE` 事务内原子提交全部文件夹（保持 synchronous = FULL，
+    // 绝不跨网络持锁、绝不提交半批）。
+    let folder_ids = run_sync_blocking(move || store.upsert_folders_batch(&account, &upserts))
+        .await
+        .map_err(blocking_task_error("批量登记文件夹任务失败"))?
+        .map_err(store_stage("批量登记文件夹失败"))?;
 
     let mut targets = Vec::new();
     let mut special_use_inbox = None;
-    for entry in listed {
-        let folder_id = store
-            .upsert_folder(&cfg.account, &entry.name, &entry.display_name, entry.role)
-            .map_err(store_stage("登记文件夹失败"))?;
+    for (entry, folder_id) in listed.into_iter().zip(folder_ids) {
         // `\NoSelect` 是纯层级节点：登记但不同步。
         if !entry.selectable {
             continue;
@@ -3793,7 +4185,6 @@ async fn discover_folders(
             is_primary: false,
         });
     }
-    drop(store);
     if targets.is_empty() {
         return Ok(targets);
     }
@@ -4206,7 +4597,7 @@ impl SyncSession<'_> {
             .await
             {
                 Ok((listed, statuses)) => {
-                    self.merge_listed_folders(targets, &listed);
+                    self.merge_listed_folders(targets, &listed).await;
                     status_gate = Some(statuses);
                 }
                 Err(error) => {
@@ -4289,21 +4680,41 @@ impl SyncSession<'_> {
         Ok(first_error)
     }
 
-    /// 把 `LIST-STATUS` 返回的新增/缺席文件夹同步进本地 `Store` 与会话 `targets`。
-    fn merge_listed_folders(&mut self, targets: &mut Vec<SyncTarget>, listed: &[ListedFolder]) {
+    /// 把 `LIST-STATUS` 返回的新增/缺席文件夹在单事务内原子同步进本地 `Store` 与会话 `targets`。
+    async fn merge_listed_folders(&mut self, targets: &mut Vec<SyncTarget>, listed: &[ListedFolder]) {
         if listed.is_empty() {
             return;
         }
-        let present: Vec<String> = listed.iter().map(|entry| entry.name.clone()).collect();
-        let store = store_of(self.ctx);
-        if let Some(store) = store.as_ref() {
-            if let Err(error) = store.mark_absent_folders(self.account, &present) {
-                eprintln!(
-                    "[maild/receive] 账户 {}: 标记缺席文件夹失败（继续）: {error}",
-                    self.account
-                );
+        let folder_ids: Option<Vec<i64>> = if let Some(store) = store_of(self.ctx) {
+            let account = self.account.to_string();
+            let upserts: Vec<FolderUpsert> = listed
+                .iter()
+                .map(|entry| FolderUpsert {
+                    name: entry.name.clone(),
+                    display_name: entry.display_name.clone(),
+                    role: entry.role,
+                })
+                .collect();
+            match run_sync_blocking(move || store.upsert_folders_batch(&account, &upserts)).await {
+                Ok(Ok(ids)) => Some(ids),
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "[maild/receive] 账户 {}: 批量更新文件夹失败（继续）: {error}",
+                        self.account
+                    );
+                    None
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[maild/receive] 账户 {}: 批量更新文件夹任务失败（继续）: {error}",
+                        self.account
+                    );
+                    None
+                }
             }
-        }
+        } else {
+            None
+        };
         // 移除服务端已消失的次级文件夹（保留 targets[0] 主文件夹不动）。
         let selectable_names: std::collections::HashSet<&str> = listed
             .iter()
@@ -4319,16 +4730,8 @@ impl SyncSession<'_> {
                 .retain(|name, _| targets.iter().any(|target| &target.name == name));
         }
         // 登记新发现的可选文件夹并追加到 targets，本轮即会被 SELECT 同步。
-        for entry in listed {
+        for (idx, entry) in listed.iter().enumerate() {
             if !entry.selectable {
-                if let Some(store) = store.as_ref() {
-                    let _ = store.upsert_folder(
-                        self.account,
-                        &entry.name,
-                        &entry.display_name,
-                        entry.role,
-                    );
-                }
                 continue;
             }
             if targets.iter().any(|target| target.name == entry.name) {
@@ -4337,11 +4740,7 @@ impl SyncSession<'_> {
             if targets.len() >= MAX_SYNCED_FOLDERS {
                 break;
             }
-            let folder_id = store.as_ref().and_then(|store| {
-                store
-                    .upsert_folder(self.account, &entry.name, &entry.display_name, entry.role)
-                    .ok()
-            });
+            let folder_id = folder_ids.as_ref().and_then(|ids| ids.get(idx).copied());
             targets.push(SyncTarget {
                 name: entry.name.clone(),
                 display_name: entry.display_name.clone(),
@@ -4404,25 +4803,38 @@ impl SyncSession<'_> {
         let mut rebuilt_this_sync = false;
         let is_cold_start = match (store_of(ctx), target.folder_id) {
             (Some(store), Some(folder_id)) => {
-                let record = store
-                    .folder_by_name(account, &target.name)
-                    .map_err(store_stage("读取文件夹游标失败"))?;
-                let cold = record.as_ref().is_none_or(|r| r.last_seen_uid.is_none());
-                if let Some(record) = record {
-                    if record.uid_validity.is_some_and(|value| value != uid_validity) {
-                        // UIDVALIDITY 翻转 = UID 空间已重编号，旧 UID 与新 UID 没有对应关系。
-                        let removed = store
-                            .rebuild_folder(folder_id, uid_validity)
-                            .map_err(store_stage("重建文件夹失败"))?;
-                        rebuilt_this_sync = true;
-                        self.folder_mut(&target.name).recent.reset();
-                        eprintln!(
-                            "[maild/receive] 账户 {account}: 文件夹 {} UIDVALIDITY 变化，重建 {removed} 行",
-                            target.display_name
-                        );
-                    } else if let Some(last) = record.last_seen_uid {
-                        start_uid = last.saturating_add(1);
+                let account_owned = account.to_string();
+                let folder_name = target.name.clone();
+                let (cold, resolved_start_uid, rebuilt_removed) = run_sync_blocking(move || {
+                    let record = store
+                        .folder_by_name(&account_owned, &folder_name)
+                        .map_err(store_stage("读取文件夹游标失败"))?;
+                    let cold = record.as_ref().is_none_or(|r| r.last_seen_uid.is_none());
+                    let mut next_start = 1u32;
+                    let mut rebuilt_removed = None;
+                    if let Some(record) = record {
+                        if record.uid_validity.is_some_and(|value| value != uid_validity) {
+                            // UIDVALIDITY 翻转 = UID 空间已重编号，旧 UID 与新 UID 没有对应关系。
+                            let removed = store
+                                .rebuild_folder(folder_id, uid_validity)
+                                .map_err(store_stage("重建文件夹失败"))?;
+                            rebuilt_removed = Some(removed);
+                        } else if let Some(last) = record.last_seen_uid {
+                            next_start = last.saturating_add(1);
+                        }
                     }
+                    Ok::<_, ReceiveError>((cold, next_start, rebuilt_removed))
+                })
+                .await
+                .map_err(blocking_task_error("读取或重建文件夹游标任务失败"))??;
+                start_uid = resolved_start_uid;
+                if let Some(removed) = rebuilt_removed {
+                    rebuilt_this_sync = true;
+                    self.folder_mut(&target.name).recent.reset();
+                    eprintln!(
+                        "[maild/receive] 账户 {account}: 文件夹 {} UIDVALIDITY 变化，重建 {removed} 行",
+                        target.display_name
+                    );
                 }
                 cold
             }
@@ -4579,13 +4991,20 @@ impl SyncSession<'_> {
         let last_seen = (highest > 0).then_some(highest);
         match (store_of(ctx), target.folder_id) {
             (Some(store), Some(folder_id)) => {
-                store
-                    .advance_folder_cursor(folder_id, uid_validity, last_seen, now_unix())
-                    .map_err(store_stage("更新文件夹游标失败"))?;
-                if batched {
-                    // 冷启动 / 大批补拉刚把一大段报文流过内存：收紧页缓存与 WAL，再把空闲堆页还给内核。
-                    store.shrink_memory();
-                }
+                let now = now_unix();
+                run_sync_blocking(move || {
+                    store
+                        .advance_folder_cursor(folder_id, uid_validity, last_seen, now)
+                        .map_err(store_stage("更新文件夹游标失败"))?;
+                    if batched {
+                        // 冷启动 / 大批补拉刚把一大段报文流过内存：收紧页缓存与 WAL，再把阻塞线程的空闲堆页还给内核。
+                        store.shrink_memory();
+                        crate::daemon::release_unused_memory();
+                    }
+                    Ok::<_, ReceiveError>(())
+                })
+                .await
+                .map_err(blocking_task_error("更新文件夹游标任务失败"))??;
             }
             _ => {
                 if let Some(last) = last_seen {
@@ -4740,9 +5159,23 @@ impl SyncSession<'_> {
         .map_err(|error| error.to_string())?;
         let role = match targets.iter().find(|target| target.name == folder) {
             Some(target) => target.role,
-            None => store_of(self.ctx)
-                .and_then(|store| store.folder_by_name(self.account, folder).ok().flatten())
-                .and_then(|record| record.role),
+            None => match store_of(self.ctx) {
+                Some(store) => {
+                    let account_owned = self.account.to_string();
+                    let folder_owned = folder.to_string();
+                    run_sync_blocking(move || {
+                        store
+                            .folder_by_name(&account_owned, &folder_owned)
+                            .ok()
+                            .flatten()
+                            .and_then(|record| record.role)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                None => None,
+            },
         };
         let guard = parse_guard_of(self.ctx);
         let now = now_unix();
@@ -4770,43 +5203,67 @@ impl SyncSession<'_> {
                     continue;
                 }
                 let Some(body) = fetch.body() else { continue };
+                let raw = body.to_vec();
                 let received_at = arrival_from_fetch(&fetch, now);
-                let quarantined = guard.as_ref().is_some_and(|g| {
-                    g.begin_parse(self.account, folder, uid) == ParseDisposition::Quarantined
-                });
-                let mut message = if quarantined {
-                    crate::diag_log::health().record_poison_pill_quarantined();
-                    crate::diag_log::emit_line(&format!(
-                        "[maild/receive] 账户 {}: 文件夹 {folder} UID {uid} 命中上次崩溃残留标记，按需拉取已隔离降级解析",
-                        self.account
-                    ));
-                    parse_quarantined_message_at(self.account, &uid.to_string(), body, received_at)
-                } else {
-                    parse_message_at(self.account, &uid.to_string(), body, received_at)
-                };
+                let flags = extract_fetch_flags(&fetch);
+                let guard_bg = guard.clone();
+                let account_owned = self.account.to_string();
+                let folder_owned = folder.to_string();
+                let folder_role = FolderRole::to_column(role).to_string();
+                let (mut message, quarantined) = run_sync_blocking(move || {
+                    let quarantined = guard_bg.as_ref().is_some_and(|g| {
+                        g.begin_parse(&account_owned, &folder_owned, uid)
+                            == ParseDisposition::Quarantined
+                    });
+                    let message = if quarantined {
+                        crate::diag_log::health().record_poison_pill_quarantined();
+                        crate::diag_log::emit_line(&format!(
+                            "[maild/receive] 账户 {account_owned}: 文件夹 {folder_owned} UID {uid} 命中上次崩溃残留标记，按需拉取已隔离降级解析"
+                        ));
+                        parse_quarantined_message_at(
+                            &account_owned,
+                            &uid.to_string(),
+                            &raw,
+                            received_at,
+                        )
+                    } else {
+                        parse_message_at(&account_owned, &uid.to_string(), &raw, received_at)
+                    };
+                    (message, quarantined)
+                })
+                .await
+                .map_err(|error| format!("按需拉取解析任务失败: {error}"))?;
                 message.folder = folder.to_string();
-                message.folder_role = FolderRole::to_column(role).to_string();
-                apply_flags(&mut message, &fetch);
+                message.folder_role = folder_role;
+                apply_observed_flags(&mut message, flags);
                 found = Some((message, quarantined));
             }
         }
         let message = match found {
-            Some((mut message, quarantined)) => {
-                if let Some(store) = store_of(self.ctx) {
-                    let outcome = store
-                        .insert_message_returning(&message)
-                        .map_err(|error| format!("按需拉取落库失败: {error}"))?;
-                    if outcome.inserted {
-                        message.thread_id = outcome.thread_id;
-                        message.thread_muted = outcome.thread_muted;
+            Some((message, quarantined)) => {
+                let store_opt = store_of(self.ctx);
+                let guard_bg = (!quarantined).then_some(guard).flatten();
+                let account_owned = self.account.to_string();
+                let folder_owned = folder.to_string();
+                let stored = run_sync_blocking(move || {
+                    let mut message = message;
+                    if let Some(store) = store_opt {
+                        let outcome = store
+                            .insert_message_returning(&message)
+                            .map_err(|error| format!("按需拉取落库失败: {error}"))?;
+                        if outcome.inserted {
+                            message.thread_id = outcome.thread_id;
+                            message.thread_muted = outcome.thread_muted;
+                        }
                     }
-                }
-                if !quarantined {
-                    if let Some(g) = &guard {
-                        g.finish_parse(self.account, folder, uid);
+                    if let Some(g) = &guard_bg {
+                        g.finish_parse(&account_owned, &folder_owned, uid);
                     }
-                }
-                Some(message)
+                    Ok::<_, String>(message)
+                })
+                .await
+                .map_err(|error| format!("按需拉取落库任务失败: {error}"))??;
+                Some(stored)
             }
             None => None,
         };
@@ -5521,18 +5978,25 @@ async fn try_fetch_oversized_via_bodystructure(
         return SelectiveAttempt::FallbackClean;
     }
 
-    let Some(mut message) = assemble_selective_message(
-        account,
-        uid,
-        received_at,
-        &header_bytes,
-        &plan,
-        &fetched_sections,
-    ) else {
+    let account_owned = account.to_string();
+    let folder_name = target.name.clone();
+    let folder_role = FolderRole::to_column(target.role).to_string();
+    let Ok(Some(mut message)) = run_sync_blocking(move || {
+        assemble_selective_message(
+            &account_owned,
+            uid,
+            received_at,
+            &header_bytes,
+            &plan,
+            &fetched_sections,
+        )
+    })
+    .await
+    else {
         return SelectiveAttempt::FallbackClean;
     };
-    message.folder = target.name.clone();
-    message.folder_role = FolderRole::to_column(target.role).to_string();
+    message.folder = folder_name;
+    message.folder_role = folder_role;
     message.seen = flags.seen;
     message.flagged = flags.flagged;
     message.answered = flags.answered;
@@ -5586,55 +6050,75 @@ fn on_message_stored(
 }
 
 /// 全部 3 条主收件箱投递路径（大邮件选择性抓取 / 常规 IMAP 抓取 / 外部 provider）的唯一权威落库与广播入口：
-/// 1. 严格先完成 `insert_message_returning` 落库；
+/// 1. 严格先在有界阻塞池完成 `insert_message_returning` 落库；
 /// 2. 回填权威 `thread_id` / `thread_muted`；
-/// 3. 在 `MailFiltered` 之前统一执行 `declutter::apply_post_store`；
-/// 4. 若 `auto_moved == true`（已显式发出 `MailboxChanged(scope="account")`），跳过 `MailFiltered`；
-///    否则照常发出 `MailFiltered`（携带已更新的 `seen` / `declutter_silent`）。
+/// 3. 在提交广播之前统一执行 `declutter::apply_post_store`；
+/// 4. 若 `auto_moved == true`（已显式发出 `MailboxChanged(scope="account")`），跳过通知广播；
+///    否则通过强类型 [`crate::store::MailCommitted`] 事件广播（由 `StorePlugin` 跳过重复落库后
+///    沿原始作用域投递 `MailFiltered`），写库失败绝不跳过或误发广播。
 ///
 /// 返回是否成功落库（用于 provider 批次计数）。
-fn commit_and_emit_primary(
+async fn commit_and_emit_primary_async(
     ctx: &Context,
     account: &str,
-    mut message: MailMessage,
+    message: MailMessage,
     is_live_arrival: bool,
     receive: &Receive,
-    error_label: &str,
+    error_label: &'static str,
 ) -> bool {
-    let mut should_emit = true;
-    let committed = match store_of(ctx) {
-        Some(store) => match store.insert_message_returning(&message) {
+    let Some(store) = store_of(ctx) else {
+        ctx.emit::<MailFiltered>(message);
+        return true;
+    };
+    let store_id = store.instance_id();
+    let ctx_bg = ctx.clone();
+    let receive_bg = receive.clone();
+    let account_owned = account.to_string();
+    let now = now_unix();
+    let outcome = run_sync_blocking(move || {
+        let mut message = message;
+        match store.insert_message_returning(&message) {
             Ok(outcome) => {
                 if outcome.inserted {
                     message.thread_id = outcome.thread_id;
                     message.thread_muted = outcome.thread_muted;
                 }
-                on_message_stored(ctx, &message, outcome, is_live_arrival);
+                on_message_stored(&ctx_bg, &message, outcome, is_live_arrival);
                 let declutter = crate::declutter::apply_post_store(
-                    ctx,
+                    &ctx_bg,
                     &store,
                     &mut message,
                     outcome,
                     is_live_arrival,
-                    now_unix(),
-                    Some(receive),
+                    now,
+                    Some(&receive_bg),
                 );
-                should_emit = !declutter.auto_moved;
-                true
+                Some((!declutter.auto_moved, message))
             }
             Err(error) => {
                 crate::diag_log::emit_line(&format!(
-                    "[maild/receive] 账户 {account}: {error_label}: {error}"
+                    "[maild/receive] 账户 {account_owned}: {error_label}: {error}"
                 ));
-                false
+                None
             }
-        },
-        None => true,
-    };
-    if committed && should_emit {
-        ctx.emit::<MailFiltered>(message);
+        }
+    })
+    .await;
+    match outcome {
+        Ok(Some((should_emit, message))) => {
+            if should_emit {
+                emit_committed_primary(ctx, store_id, message);
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(error) => {
+            crate::diag_log::emit_line(&format!(
+                "[maild/receive] 账户 {account}: {error_label}任务失败: {error}"
+            ));
+            false
+        }
     }
-    committed
 }
 
 /// 对 `> 512 KiB` 大邮件尝试 `BODYSTRUCTURE` 选择性抓取（跳过超过 `mime.rs` 上限的大附件，
@@ -5661,7 +6145,7 @@ async fn fetch_oversized_and_deliver(
         .await
     {
         SelectiveAttempt::Delivered(boxed) => {
-            let mut message = *boxed;
+            let message = *boxed;
             *highest = (*highest).max(uid);
             if !state.recent.insert(uid) {
                 return Ok(());
@@ -5673,30 +6157,43 @@ async fn fetch_oversized_and_deliver(
                     })
                     .await;
                 if decision == FilterDecision::Accept {
-                    commit_and_emit_primary(
+                    commit_and_emit_primary_async(
                         ctx,
                         account,
                         message,
                         is_live_arrival,
                         receive,
                         "主文件夹落库失败",
-                    );
+                    )
+                    .await;
                 }
             } else if let Some(store) = store_of(ctx) {
-                match store.insert_message_returning(&message) {
-                    Ok(outcome) => {
-                        if outcome.inserted {
-                            message.thread_id = outcome.thread_id;
-                            message.thread_muted = outcome.thread_muted;
-                            emit_folder_mailbox_changed(ctx, account, &target.name);
+                let account_owned = account.to_string();
+                let folder_name = target.name.clone();
+                let ctx_bg = ctx.clone();
+                let inserted = run_sync_blocking(move || {
+                    let mut message = message;
+                    match store.insert_message_returning(&message) {
+                        Ok(outcome) => {
+                            if outcome.inserted {
+                                message.thread_id = outcome.thread_id;
+                                message.thread_muted = outcome.thread_muted;
+                            }
+                            on_message_stored(&ctx_bg, &message, outcome, is_live_arrival);
+                            outcome.inserted
                         }
-                        on_message_stored(ctx, &message, outcome, is_live_arrival);
+                        Err(error) => {
+                            crate::diag_log::emit_line(&format!(
+                                "[maild/receive] 账户 {account_owned}: 次级文件夹选择性落库失败: {error}"
+                            ));
+                            false
+                        }
                     }
-                    Err(error) => {
-                        crate::diag_log::emit_line(&format!(
-                            "[maild/receive] 账户 {account}: 次级文件夹选择性落库失败: {error}"
-                        ));
-                    }
+                })
+                .await
+                .unwrap_or(false);
+                if inserted {
+                    emit_folder_mailbox_changed(ctx, account, &folder_name);
                 }
             }
             Ok(())
@@ -5723,6 +6220,7 @@ async fn fetch_oversized_and_deliver(
     }
 }
 
+#[cfg(test)]
 fn flush_silent_batch(
     ctx: &Context,
     account: &str,
@@ -5758,6 +6256,73 @@ fn flush_silent_batch(
     }
     batch.clear();
     inserted
+}
+
+async fn flush_silent_batch_async(
+    ctx: &Context,
+    account: &str,
+    folder: &str,
+    is_live_arrival: bool,
+    batch: &mut Vec<MailMessage>,
+) -> usize {
+    if batch.is_empty() {
+        return 0;
+    }
+    let taken = std::mem::take(batch);
+    let Some(store) = store_of(ctx) else {
+        return 0;
+    };
+    let ctx_bg = ctx.clone();
+    let account_owned = account.to_string();
+    let inserted = run_sync_blocking(move || {
+        let mut taken = taken;
+        let mut inserted = 0usize;
+        match store.insert_messages_batch(&taken) {
+            Ok(outcomes) => {
+                for (msg, outcome) in taken.iter_mut().zip(outcomes) {
+                    if outcome.inserted {
+                        inserted += 1;
+                        msg.thread_id = outcome.thread_id;
+                        msg.thread_muted = outcome.thread_muted;
+                    }
+                    on_message_stored(&ctx_bg, msg, outcome, is_live_arrival);
+                }
+            }
+            Err(error) => {
+                crate::diag_log::emit_line(&format!(
+                    "[maild/receive] 账户 {account_owned}: 静默批量落库失败: {error}"
+                ));
+            }
+        }
+        inserted
+    })
+    .await
+    .unwrap_or(0);
+    if inserted > 0 {
+        emit_folder_mailbox_changed(ctx, account, folder);
+    }
+    inserted
+}
+
+fn extract_fetch_flags(fetch: &async_imap::types::Fetch) -> ObservedFlags {
+    let mut flags = ObservedFlags::default();
+    for flag in fetch.flags() {
+        match flag {
+            async_imap::types::Flag::Seen => flags.seen = true,
+            async_imap::types::Flag::Flagged => flags.flagged = true,
+            async_imap::types::Flag::Answered => flags.answered = true,
+            async_imap::types::Flag::Deleted => flags.deleted = true,
+            _ => {}
+        }
+    }
+    flags
+}
+
+fn apply_observed_flags(message: &mut MailMessage, flags: ObservedFlags) {
+    message.seen = flags.seen;
+    message.flagged = flags.flagged;
+    message.answered = flags.answered;
+    message.deleted = flags.deleted;
 }
 
 /// 抓一组 UID 的完整报文并逐封投递。报文以流的形式逐封解析，同一时刻只有一封驻留内存。
@@ -5796,14 +6361,22 @@ async fn fetch_and_deliver(
     while let Some(fetch) = match with_inactivity_timeout(activity, receive, data_timeout, fetches.next()).await {
         Ok(item) => item,
         Err(abort) => {
-            flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
+            flush_silent_batch_async(ctx, account, &target.name, is_live_arrival, &mut silent_batch)
+                .await;
             return Err(fixed(AccountDetailCode::SyncFailed, "FETCH 流超时")(abort));
         }
     } {
         let fetch = match fetch {
             Ok(fetch) => fetch,
             Err(error) => {
-                flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
+                flush_silent_batch_async(
+                    ctx,
+                    account,
+                    &target.name,
+                    is_live_arrival,
+                    &mut silent_batch,
+                )
+                .await;
                 return Err(sync_stage("FETCH 流出错")(error));
             }
         };
@@ -5818,26 +6391,48 @@ async fn fetch_and_deliver(
             continue;
         }
         let Some(body) = fetch.body() else { continue };
+        let raw = body.to_vec();
         let received_at = arrival_from_fetch(&fetch, now);
-        let quarantined = guard.as_ref().is_some_and(|g| {
-            g.begin_parse(account, &target.name, uid) == ParseDisposition::Quarantined
-        });
-        let mut message = if quarantined {
-            crate::diag_log::health().record_poison_pill_quarantined();
-            crate::diag_log::emit_line(&format!(
-                "[maild/receive] 账户 {account}: 文件夹 {} UID {uid} 命中上次崩溃残留标记，已隔离降级解析",
-                target.display_name
-            ));
-            parse_quarantined_message_at(account, &uid.to_string(), body, received_at)
-        } else {
-            parse_message_at(account, &uid.to_string(), body, received_at)
-        };
-        message.folder = target.name.clone();
-        message.folder_role = FolderRole::to_column(target.role).to_string();
-        apply_flags(&mut message, &fetch);
+        let flags = extract_fetch_flags(&fetch);
+        let deliver_primary = target.is_primary && uid >= notify_from;
 
-        if target.is_primary && uid >= notify_from {
-            flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
+        // 无论报文大小（小尺寸深嵌套 MIME 也可能慢），统一下沉有界阻塞池执行
+        // 原子 `ParseGuard` + MIME 解析，保证 `current_thread` Tokio 反应堆零阻塞。
+        let guard_bg = guard.clone();
+        let account_owned = account.to_string();
+        let folder_name = target.name.clone();
+        let display_name = target.display_name.clone();
+        let folder_role = FolderRole::to_column(target.role).to_string();
+        let (mut message, quarantined) = run_sync_blocking(move || {
+            let quarantined = guard_bg.as_ref().is_some_and(|g| {
+                g.begin_parse(&account_owned, &folder_name, uid) == ParseDisposition::Quarantined
+            });
+            let message = if quarantined {
+                crate::diag_log::health().record_poison_pill_quarantined();
+                crate::diag_log::emit_line(&format!(
+                    "[maild/receive] 账户 {account_owned}: 文件夹 {display_name} UID {uid} 命中上次崩溃残留标记，已隔离降级解析"
+                ));
+                parse_quarantined_message_at(&account_owned, &uid.to_string(), &raw, received_at)
+            } else {
+                parse_message_at(&account_owned, &uid.to_string(), &raw, received_at)
+            };
+            // 非主文件夹或冷启动静默回填：解析已完成即清除单条 `in_flight` 标记（原子替换，保留 quarantined 集）。
+            if !deliver_primary && !quarantined {
+                if let Some(g) = &guard_bg {
+                    g.finish_parse(&account_owned, &folder_name, uid);
+                }
+            }
+            (message, quarantined)
+        })
+        .await
+        .map_err(blocking_task_error("MIME 解析任务失败"))?;
+        message.folder = target.name.clone();
+        message.folder_role = folder_role;
+        apply_observed_flags(&mut message, flags);
+
+        if deliver_primary {
+            flush_silent_batch_async(ctx, account, &target.name, is_live_arrival, &mut silent_batch)
+                .await;
             // `mail/received` waterfall 过滤链：绝不跨 `.await` 持有 SQLite 写事务（P1-10）。
             let decision = ctx
                 .waterfall::<MailReceived, _>(message.clone(), |_m| {
@@ -5846,36 +6441,43 @@ async fn fetch_and_deliver(
                 .await;
             if decision == FilterDecision::Accept {
                 // 严格事件顺序不变量（P1-10）+ ADR-0052 落库后整理：
-                // 先完成 SQLite 提交与 declutter 编排，再决定是否发出 `MailFiltered`。
-                commit_and_emit_primary(
+                // 先完成 SQLite 提交与 declutter 编排，再发出强类型已提交事件。
+                commit_and_emit_primary_async(
                     ctx,
                     account,
                     message,
                     is_live_arrival,
                     receive,
                     "主文件夹落库失败",
-                );
+                )
+                .await;
             }
             if !quarantined {
-                if let Some(g) = &guard {
-                    g.finish_parse(account, &target.name, uid);
+                if let Some(g) = guard.clone() {
+                    let account_owned = account.to_string();
+                    let folder_name = target.name.clone();
+                    let _ = run_sync_blocking(move || {
+                        g.finish_parse(&account_owned, &folder_name, uid);
+                    })
+                    .await;
                 }
             }
         } else {
-            // 非主文件夹或冷启动静默回填：解析已完成，先清除单条 `in_flight` 标记，
-            // 再按最多 50 封合 1 次 `synchronous = FULL` 事务批量提交（不跨 `.await`）。
-            if !quarantined {
-                if let Some(g) = &guard {
-                    g.finish_parse(account, &target.name, uid);
-                }
-            }
+            // 非主文件夹或冷启动静默回填：按最多 50 封合 1 次 `synchronous = FULL` 事务批量提交（不跨 `.await`）。
             silent_batch.push(message);
             if silent_batch.len() >= SILENT_INSERT_BATCH_SIZE {
-                flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
+                flush_silent_batch_async(
+                    ctx,
+                    account,
+                    &target.name,
+                    is_live_arrival,
+                    &mut silent_batch,
+                )
+                .await;
             }
         }
     }
-    flush_silent_batch(ctx, account, &target.name, is_live_arrival, &mut silent_batch);
+    flush_silent_batch_async(ctx, account, &target.name, is_live_arrival, &mut silent_batch).await;
     Ok(())
 }
 
@@ -6333,8 +6935,10 @@ async fn provider_drain(
     let store = ctx
         .get::<Store>()
         .ok_or_else(|| ReceiveError::new(AccountDetailCode::Internal, "store 服务未装配"))?;
-    let initial_since = store
-        .max_numeric_uid(&spec.account)
+    let account_owned = spec.account.clone();
+    let initial_since = run_sync_blocking(move || store.max_numeric_uid(&account_owned))
+        .await
+        .map_err(blocking_task_error("游标查询任务失败"))?
         .map_err(store_stage("游标查询失败"))?
         .unwrap_or(0);
     let is_live_arrival = initial_since > 0;
@@ -6376,7 +6980,7 @@ async fn provider_drain(
                 })
                 .await;
             if decision == FilterDecision::Accept
-                && commit_and_emit_primary(
+                && commit_and_emit_primary_async(
                     ctx,
                     &spec.account,
                     msg,
@@ -6384,6 +6988,7 @@ async fn provider_drain(
                     receive,
                     "委托收信落库失败",
                 )
+                .await
             {
                 delivered += 1;
             }
@@ -9174,5 +9779,686 @@ Hello newsletter\r\n";
             .unwrap()
             .iter()
             .any(|e| e.scope == "account" && e.account.as_deref() == Some("acc")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_primary_live_arrival_inserts_once_and_failed_commit_never_emits() {
+        use crate::store::{StoreConfig, StorePlugin};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("primary-single-insert.sqlite3");
+        let ctx = Context::new();
+        ctx.provide::<StoreConfig>(Arc::new(StoreConfig {
+            db_path: db_path.to_string_lossy().into_owned(),
+        }));
+        StorePlugin.apply(&ctx).unwrap();
+        let store = ctx.get::<Store>().unwrap();
+
+        let emitted = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+        let emitted_cb = Arc::clone(&emitted);
+        let _listener = ctx.on_emit::<MailFiltered>(move |msg| {
+            emitted_cb.lock().unwrap().push((msg.uid, msg.thread_id));
+        });
+
+        let receive = Receive::new("acc");
+        let msg = MailMessage {
+            account: "acc".into(),
+            folder: "INBOX".into(),
+            uid: "77".into(),
+            sender: "alice@example.test".into(),
+            subject: "Live primary".into(),
+            body: "hello".into(),
+            message_id: "<m77@example.test>".into(),
+            ..Default::default()
+        };
+        assert!(
+            commit_and_emit_primary_async(
+                &ctx,
+                "acc",
+                msg,
+                true,
+                &receive,
+                "主文件夹落库失败",
+            )
+            .await
+        );
+        assert_eq!(
+            store.insert_message_call_count(),
+            1,
+            "live primary commit must NOT double-insert via StorePlugin::on_emit::<MailFiltered>"
+        );
+        let seen = emitted.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "77");
+        assert!(seen[0].1 > 0, "MailFiltered must carry committed thread_id");
+
+        // 模拟落库失败（触发 SQLite BEFORE INSERT 拒绝）：必须返回 false 且绝不发出 MailFiltered。
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER fail_uid_78 BEFORE INSERT ON messages
+                 WHEN NEW.uid = '78'
+                 BEGIN
+                   SELECT RAISE(ABORT, 'simulated commit failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        let failing = MailMessage {
+            account: "acc".into(),
+            folder: "INBOX".into(),
+            uid: "78".into(),
+            subject: "should fail".into(),
+            ..Default::default()
+        };
+        assert!(
+            !commit_and_emit_primary_async(
+                &ctx,
+                "acc",
+                failing,
+                true,
+                &receive,
+                "主文件夹落库失败",
+            )
+            .await
+        );
+        assert_eq!(
+            emitted.lock().unwrap().len(),
+            1,
+            "failed primary commit must NEVER emit MailFiltered"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_sync_batch_and_mime_offload_keeps_ui_read_rpc_responsive_and_drains_cleanly() {
+        use crate::api::{dispatch, JsonRpcRequest};
+        use crate::store::{StoreConfig, StorePlugin};
+        use tokio::io::AsyncBufReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sync-stress.sqlite3");
+        let ctx = Context::new();
+        ctx.provide::<StoreConfig>(Arc::new(StoreConfig {
+            db_path: db_path.to_string_lossy().into_owned(),
+        }));
+        StorePlugin.apply(&ctx).unwrap();
+        let store = ctx.get::<Store>().unwrap();
+
+        // 预置 20 封收件箱邮件供 UI 并发查询。
+        let inbox_id = store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        let seed: Vec<MailMessage> = (1..=20u32)
+            .map(|uid| MailMessage {
+                account: "acc".into(),
+                folder: "INBOX".into(),
+                uid: uid.to_string(),
+                sender: format!("seed{uid}@example.test"),
+                subject: format!("Seeded {uid}"),
+                body: format!("Seeded body {uid}"),
+                received_at: 1_700_000_000 + uid as u64,
+                sort_at: 1_700_000_000 + uid as u64,
+                ..Default::default()
+            })
+            .collect();
+        store.insert_messages_batch(&seed).unwrap();
+        store
+            .advance_folder_cursor(inbox_id, 1, Some(20), 1_700_000_020)
+            .unwrap();
+
+        // 构造 50 封带嵌套 multipart HTML/Text 正文的原始报文模拟重同步批次。
+        let batch_raw: Arc<Vec<Vec<u8>>> = Arc::new(
+            (1..=50u32)
+                .map(|uid| {
+                    let html_chunk = "<p>Quarterly report row data with styling.</p>".repeat(60);
+                    format!(
+                        "From: Sender {uid} <s{uid}@example.test>\r\n\
+                         To: bob@example.test\r\n\
+                         Subject: Batch sync {uid}\r\n\
+                         Date: Fri, 01 May 2026 10:00:00 +0000\r\n\
+                         Message-ID: <batch-{uid}@example.test>\r\n\
+                         MIME-Version: 1.0\r\n\
+                         Content-Type: multipart/alternative; boundary=\"b{uid}\"\r\n\
+                         \r\n\
+                         --b{uid}\r\n\
+                         Content-Type: text/plain; charset=utf-8\r\n\
+                         \r\n\
+                         Plain body for message {uid}\r\n\
+                         --b{uid}\r\n\
+                         Content-Type: text/html; charset=utf-8\r\n\
+                         \r\n\
+                         <html><body>{html_chunk}</body></html>\r\n\
+                         --b{uid}--\r\n"
+                    )
+                    .into_bytes()
+                })
+                .collect(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payloads = Arc::clone(&batch_raw);
+        let imap_server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (r, mut w) = tokio::io::split(stream);
+            let mut lines = tokio::io::BufReader::new(r).lines();
+            let _ = w.write_all(b"* OK ready\r\n").await;
+            let mut selected = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                let (Some(tag), Some(cmd)) = (parts.first(), parts.get(1)) else {
+                    continue;
+                };
+                match cmd.to_ascii_uppercase().as_str() {
+                    "LOGIN" => {
+                        let _ = w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                    }
+                    "CAPABILITY" => {
+                        let _ = w
+                            .write_all(format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK\r\n").as_bytes())
+                            .await;
+                    }
+                    "LIST" => {
+                        let _ = w
+                            .write_all(
+                                format!(
+                                    "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                                     * LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n\
+                                     {tag} OK LIST\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    }
+                    "SELECT" => {
+                        let mbox = parts
+                            .get(2)
+                            .copied()
+                            .unwrap_or("INBOX")
+                            .trim_matches('"')
+                            .to_string();
+                        selected = mbox.clone();
+                        let (exists, uidnext) = if mbox == "Archive" { (50, 51) } else { (20, 21) };
+                        let _ = w
+                            .write_all(
+                                format!(
+                                    "* {exists} EXISTS\r\n\
+                                     * OK [UIDVALIDITY 1]\r\n\
+                                     * OK [UIDNEXT {uidnext}]\r\n\
+                                     {tag} OK SELECT\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    }
+                    "UID" => {
+                        let upper = line.to_ascii_uppercase();
+                        if selected == "Archive" && upper.contains("BODY.PEEK[]") {
+                            for (idx, raw) in payloads.iter().enumerate() {
+                                let uid = idx + 1;
+                                let header = format!(
+                                    "* {uid} FETCH (UID {uid} FLAGS (\\Seen) BODY[] {{{}}}\r\n",
+                                    raw.len()
+                                );
+                                if w.write_all(header.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                if w.write_all(raw).await.is_err() {
+                                    return;
+                                }
+                                if w.write_all(b")\r\n").await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = w.write_all(format!("{tag} OK FETCH\r\n").as_bytes()).await;
+                        } else if selected == "Archive" && upper.contains("FLAGS") {
+                            let mut resp = String::new();
+                            for uid in 1..=50 {
+                                resp.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS (\\Seen))\r\n"));
+                            }
+                            resp.push_str(&format!("{tag} OK FETCH\r\n"));
+                            let _ = w.write_all(resp.as_bytes()).await;
+                        } else {
+                            let mut resp = String::new();
+                            for uid in 1..=20 {
+                                resp.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS ())\r\n"));
+                            }
+                            resp.push_str(&format!("{tag} OK FETCH\r\n"));
+                            let _ = w.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                    "IDLE" => {
+                        let _ = w.write_all(b"+ idling\r\n").await;
+                        while let Ok(Some(done)) = lines.next_line().await {
+                            if done.eq_ignore_ascii_case("DONE") {
+                                let _ = w.write_all(format!("{tag} OK IDLE\r\n").as_bytes()).await;
+                                break;
+                            }
+                        }
+                    }
+                    "LOGOUT" => {
+                        let _ = w
+                            .write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                            .await;
+                        break;
+                    }
+                    _ => {
+                        let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let cfg = ReceiveConfig {
+            account: "acc".into(),
+            server: "127.0.0.1".into(),
+            port: addr.port(),
+            username: "u".into(),
+            password: "p".into(),
+            mailbox: "INBOX".into(),
+            tls: "none".into(),
+            idle: true,
+            reconnect_secs: 1,
+            initial_sync_limit: 200,
+            ..ReceiveConfig::default()
+        };
+        ctx.provide::<ReceiveConfig>(Arc::new(cfg));
+        ReceivePlugin.apply(&ctx).unwrap();
+
+        // 在 50 封 MIME 解析 + 批量同步在后台运行的同时，于同一 `current_thread` 运行时
+        // 连续执行 UI 只读 RPC（`listMessageSummaries` + `getMessage`），测量响应延迟。
+        let mut rpc_latencies = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while store.count().unwrap_or(0) < 70 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "50-message sync batch did not complete in time; count={}",
+                store.count().unwrap_or(0)
+            );
+            let t0 = std::time::Instant::now();
+            let list_resp = dispatch(
+                &ctx,
+                &JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    method: "listMessageSummaries".into(),
+                    params: serde_json::json!({ "account": "acc", "folder": "INBOX", "limit": 20 }),
+                    id: serde_json::json!(1),
+                },
+            )
+            .await;
+            assert!(list_resp.error.is_none(), "listMessageSummaries error: {list_resp:?}");
+            let msg_resp = dispatch(
+                &ctx,
+                &JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    method: "getMessage".into(),
+                    params: serde_json::json!({ "account": "acc", "folder": "INBOX", "uid": "1" }),
+                    id: serde_json::json!(2),
+                },
+            )
+            .await;
+            assert!(msg_resp.error.is_none(), "getMessage error: {msg_resp:?}");
+            rpc_latencies.push(t0.elapsed());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        assert_eq!(store.count_messages(Some("acc"), Some("Archive")).unwrap(), 50);
+        assert!(
+            !rpc_latencies.is_empty(),
+            "UI RPCs should have executed alongside sync"
+        );
+        // 即使在 debug build 下，单个 UI 读写对也不应被 50 封 MIME/SQLite 整批钉死。
+        rpc_latencies.sort_unstable();
+        let median = rpc_latencies[rpc_latencies.len() / 2];
+        assert!(
+            median < Duration::from_millis(250),
+            "UI RPC median latency too high during sync offload: {median:?}"
+        );
+
+        // 验证 `ctx.dispose().await` 干净排干全部 `ReceivePlugin` + `spawn_blocking` 任务且不泄露 Store。
+        drop(store);
+        ctx.dispose().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), imap_server).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_oauth_imap_overlap_runs_concurrently_and_closes_tcp_on_refresh_failure() {
+        use tokio::io::AsyncReadExt;
+
+        // 子用例 1：IMAP TCP 建连与 OAuth 令牌刷新真正并发重叠（且严格仅建立 1 条 TCP 连接）。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_srv = Arc::clone(&accepted);
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            sock.write_all(b"* OK ready\r\n").await.unwrap();
+            accepted_srv.notify_one();
+            let mut buf = [0u8; 16];
+            let _ = sock.read(&mut buf).await;
+        });
+
+        let cfg = ReceiveConfig {
+            account: "oauth-acc".into(),
+            server: "127.0.0.1".into(),
+            port: addr.port(),
+            username: "u@example.test".into(),
+            // 测试使用明文回环 TCP 模拟底层连接（真实 OAuth2 强制 TLS，由 `negotiate` 拒绝明文）。
+            auth: AuthMethod::Password,
+            tls: "none".into(),
+            ..ReceiveConfig::default()
+        };
+        let receive = Receive::new("oauth-acc");
+        let connector = ProxyConnector::direct_only();
+        let accepted_tok = Arc::clone(&accepted);
+        let (secret, (client, _activity)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            overlap_oauth_and_connect(
+                &receive,
+                connect_raw_with_proxy(&cfg, &connector),
+                async move {
+                    // 仅当 IMAP TCP 连接已被服务端 accept 后才返回令牌——若串行执行必然超时死锁！
+                    accepted_tok.notified().await;
+                    Ok(SecretBuffer::new(b"access-tok-123".to_vec()))
+                },
+            ),
+        )
+        .await
+        .expect("OAuth token refresh and IMAP connect must overlap concurrently")
+        .ok()
+        .expect("overlap must succeed");
+        assert_eq!(secret.expose(), b"access-tok-123");
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "must open strictly 1 IMAP connection per account"
+        );
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+
+        // 子用例 2：IMAP TCP 先完成连接，随后 OAuth 刷新失败 → 必须显式关闭 TCP 套接字（服务端立刻读到 EOF）。
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let (eof_tx, eof_rx) = oneshot::channel::<usize>();
+        let srv2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            sock.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap_or(usize::MAX);
+            let _ = eof_tx.send(n);
+        });
+        let cfg2 = ReceiveConfig {
+            port: addr2.port(),
+            ..cfg.clone()
+        };
+        let (connected_tx, connected_rx) = oneshot::channel::<()>();
+        let outcome = overlap_oauth_and_connect(
+            &receive,
+            async {
+                let conn = connect_raw_with_proxy(&cfg2, &connector).await?;
+                let _ = connected_tx.send(());
+                Ok(conn)
+            },
+            async move {
+                // 等待 TCP+greeting 完成后再返回刷新失败，验证已连上的套接字被干净关闭。
+                let _ = connected_rx.await;
+                Err(ReceiveError::new(
+                    AccountDetailCode::OAuthReauthRequired,
+                    "OAuth 授权已失效",
+                ))
+            },
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(OverlapConnectOutcome::TokenError(ref err))
+                if err.code() == AccountDetailCode::OAuthReauthRequired
+        ));
+        let bytes_read = tokio::time::timeout(Duration::from_secs(2), eof_rx)
+            .await
+            .expect("server must observe TCP EOF immediately after OAuth failure")
+            .unwrap();
+        assert_eq!(bytes_read, 0, "TCP socket must be cleanly closed (EOF)");
+        let _ = srv2.await;
+
+        // 子用例 3：令牌立即返回已撤权错误时 biased 快失败，不等待挂起的 TCP 连接。
+        let fast_outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            overlap_oauth_and_connect(
+                &receive,
+                std::future::pending::<Result<(Conn, Arc<IoActivity>), ReceiveError>>(),
+                std::future::ready(Err(ReceiveError::new(
+                    AccountDetailCode::OAuthReauthRequired,
+                    "revoked",
+                ))),
+            ),
+        )
+        .await
+        .expect("already-revoked token must fail fast without waiting on TCP");
+        assert!(matches!(
+            fast_outcome,
+            Err(OverlapConnectOutcome::TokenError(ref err))
+                if err.code() == AccountDetailCode::OAuthReauthRequired
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_cached_folder_catalog_syncs_inbox_before_list_sweep() {
+        use tokio::io::AsyncBufReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("inbox-first.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        // 预先写入已缓存的本地文件夹目录（模拟冷启/重连场景）。
+        store
+            .upsert_folders_batch(
+                "acc",
+                &[
+                    FolderUpsert {
+                        name: "INBOX".into(),
+                        display_name: "INBOX".into(),
+                        role: Some(FolderRole::Inbox),
+                    },
+                    FolderUpsert {
+                        name: "Archive".into(),
+                        display_name: "Archive".into(),
+                        role: Some(FolderRole::Archive),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+        let receive = Receive::new("acc");
+
+        let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+        let commands_srv = Arc::clone(&commands);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let raw_inbox = b"From: alice@example.test\r\nSubject: Fast Inbox\r\n\r\nhello inbox\r\n";
+        let raw_arch = b"From: bob@example.test\r\nSubject: Old Archive\r\n\r\nhello archive\r\n";
+
+        let srv = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (r, mut w) = tokio::io::split(stream);
+            let mut lines = tokio::io::BufReader::new(r).lines();
+            let _ = w.write_all(b"* OK ready\r\n").await;
+            let mut selected = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                let (Some(tag), Some(cmd)) = (parts.first(), parts.get(1)) else {
+                    continue;
+                };
+                let upper_cmd = cmd.to_ascii_uppercase();
+                if matches!(upper_cmd.as_str(), "SELECT" | "LIST" | "IDLE") {
+                    commands_srv.lock().unwrap().push(line.clone());
+                }
+                match upper_cmd.as_str() {
+                    "LOGIN" => {
+                        let _ = w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                    }
+                    "CAPABILITY" => {
+                        let _ = w
+                            .write_all(format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK\r\n").as_bytes())
+                            .await;
+                    }
+                    "SELECT" => {
+                        selected = parts
+                            .get(2)
+                            .copied()
+                            .unwrap_or("INBOX")
+                            .trim_matches('"')
+                            .to_string();
+                        let _ = w
+                            .write_all(
+                                format!(
+                                    "* 1 EXISTS\r\n\
+                                     * OK [UIDVALIDITY 1]\r\n\
+                                     * OK [UIDNEXT 2]\r\n\
+                                     {tag} OK SELECT\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    }
+                    "LIST" => {
+                        let _ = w
+                            .write_all(
+                                format!(
+                                    "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                                     * LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n\
+                                     {tag} OK LIST\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    }
+                    "UID" => {
+                        let upper = line.to_ascii_uppercase();
+                        if upper.contains("BODY.PEEK[]") {
+                            let body = if selected == "Archive" {
+                                raw_arch.as_slice()
+                            } else {
+                                raw_inbox.as_slice()
+                            };
+                            let hdr = format!(
+                                "* 1 FETCH (UID 1 FLAGS () BODY[] {{{}}}\r\n",
+                                body.len()
+                            );
+                            let _ = w.write_all(hdr.as_bytes()).await;
+                            let _ = w.write_all(body).await;
+                            let _ = w.write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes()).await;
+                        } else {
+                            let _ = w
+                                .write_all(
+                                    format!("* 1 FETCH (UID 1 FLAGS ())\r\n{tag} OK FETCH\r\n")
+                                        .as_bytes(),
+                                )
+                                .await;
+                        }
+                    }
+                    "IDLE" => {
+                        let _ = w.write_all(b"+ idling\r\n").await;
+                        while let Ok(Some(done)) = lines.next_line().await {
+                            if done.eq_ignore_ascii_case("DONE") {
+                                let _ = w.write_all(format!("{tag} OK IDLE\r\n").as_bytes()).await;
+                                break;
+                            }
+                        }
+                    }
+                    "LOGOUT" => {
+                        let _ = w
+                            .write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                            .await;
+                        break;
+                    }
+                    _ => {
+                        let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let cfg = ReceiveConfig {
+            account: "acc".into(),
+            server: "127.0.0.1".into(),
+            port: addr.port(),
+            username: "u".into(),
+            password: "p".into(),
+            mailbox: "INBOX".into(),
+            tls: "none".into(),
+            idle: true,
+            reconnect_secs: 1,
+            initial_sync_limit: 50,
+            ..ReceiveConfig::default()
+        };
+        let ctx_serve = ctx.clone();
+        let recv_serve = receive.clone();
+        let serve_task = tokio::spawn(async move {
+            let mut no_proxy = None;
+            let mut no_net = None;
+            serve(
+                &cfg,
+                &ctx_serve,
+                &recv_serve,
+                None,
+                SecretBuffer::new(b"p".to_vec()),
+                &mut no_proxy,
+                &mut no_net,
+            )
+            .await
+        });
+
+        // 等待进入 IDLE（说明 INBOX 优先同步、LIST 与 Archive sweep 均已完成）。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.to_ascii_uppercase().contains("IDLE"))
+        {
+            assert!(tokio::time::Instant::now() < deadline, "did not reach IDLE");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        receive.shutdown();
+        let exit = tokio::time::timeout(Duration::from_secs(2), serve_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(exit, ServeExit::Shutdown));
+        let _ = srv.await;
+
+        let log = commands.lock().unwrap().clone();
+        let first_select_inbox = log
+            .iter()
+            .position(|c| c.contains("SELECT") && c.contains("INBOX"))
+            .expect("SELECT INBOX recorded");
+        let list_idx = log
+            .iter()
+            .position(|c| c.contains("LIST"))
+            .expect("LIST recorded");
+        let select_archive = log
+            .iter()
+            .position(|c| c.contains("SELECT") && c.contains("Archive"))
+            .expect("SELECT Archive recorded");
+        assert!(
+            first_select_inbox < list_idx,
+            "cached folder catalog must sync INBOX BEFORE LIST: {log:?}"
+        );
+        assert!(
+            list_idx < select_archive,
+            "LIST must precede secondary Archive sweep: {log:?}"
+        );
+        assert!(store.get_message("acc", Some("INBOX"), "1").unwrap().is_some());
+        assert!(store.get_message("acc", Some("Archive"), "1").unwrap().is_some());
     }
 }

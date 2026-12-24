@@ -316,6 +316,29 @@ export interface UiContactSuggestion {
   name?: string | null;
 }
 
+export interface UiAgentInfo {
+  version: string;
+  protocol_version: number;
+  build_rev?: string | null;
+}
+
+/**
+ * 单次只读启动快照（`ui_bootstrap`）：
+ * 绝不含代理密码、凭据、socket/可执行文件路径、`body_html` 或 `OpenIntent`。
+ */
+export interface UiBootstrapSnapshot {
+  snapshot: UiSnapshot;
+  agent_info?: UiAgentInfo | null;
+  locale: UiLocale;
+  locale_preference?: UiLocalePreference | null;
+  reading_policy?: UiReadingPolicy | null;
+  profiles?: import('../mailbox/types').Profile[] | null;
+  folders?: UiFolder[] | null;
+  inbox?: UiPage | null;
+  draft_count?: number | null;
+  supported: boolean;
+}
+
 export interface UiFrontendInfo {
   id: string;
   name: string;
@@ -398,6 +421,8 @@ export interface MailBridge {
   mailbox: MailboxBridge;
   readonly available: boolean;
   snapshot(): Promise<UiSnapshot>;
+  /** 可选：单次只读启动快照（`ui_bootstrap`）；未提供时回落 `snapshot()` + 分步拉取。 */
+  bootstrap?(): Promise<UiBootstrapSnapshot>;
   subscribe(handler: (snapshot: UiSnapshot) => void): Promise<() => void>;
   onIntent(handler: (intent: OpenIntent) => void): Promise<() => void>;
   /** 可选：主动从后端一次性领取一条待处理导航意图（冷启动与唤醒后排空队列，空队列返回 null）。 */

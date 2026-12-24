@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 
 const VARIANT_REVISION: &str = "example-echo-v1";
 const MAX_CONCURRENCY: u32 = 2;
+/// 启动期有界快速建连重试预算：避免 daemon 先拉起插件再绑定 UDS 时直接退出跌入 2,000 ms 退避悬崖。
+const CONNECT_RETRY_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct TranslatorConfig {
@@ -37,7 +39,7 @@ impl Default for TranslatorConfig {
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Err(err) = run().await {
         eprintln!("[example-translator] 退出: {err}");
@@ -72,6 +74,38 @@ async fn run() -> Result<(), String> {
     serve_endpoint(endpoint, &token, config).await
 }
 
+fn connect_retry_delay(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(10),
+        1 => Duration::from_millis(20),
+        _ => Duration::from_millis(50),
+    }
+}
+
+/// 仅对初始 IPC 传输建连（`connect_stream`）做有界快速重试（10→20→50 ms，总上限 `budget`）；
+/// 绝不重试 `authenticate` 认证拒绝或协议错误。
+async fn connect_stream_with_retry(
+    endpoint: &Endpoint,
+    budget: Duration,
+) -> Result<StreamConnection, String> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut attempt = 0usize;
+    loop {
+        match maild_client::connect_stream(endpoint).await {
+            Ok(conn) => return Ok(conn),
+            Err(error) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(format!("连接宿主 IPC 失败: {error}"));
+                }
+                let wait = connect_retry_delay(attempt).min(deadline.saturating_duration_since(now));
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
 async fn serve_endpoint(
     endpoint: Endpoint,
     token: &str,
@@ -80,9 +114,7 @@ async fn serve_endpoint(
     if !endpoint.supports_notifications() {
         return Err("translation_provider 需要本地流式 IPC endpoint（Unix socket / named pipe）".into());
     }
-    let conn = maild_client::connect_stream(&endpoint)
-        .await
-        .map_err(|error| format!("连接宿主 IPC 失败: {error}"))?;
+    let conn = connect_stream_with_retry(&endpoint, CONNECT_RETRY_BUDGET).await?;
     serve_connection(conn, token, config).await
 }
 
@@ -339,5 +371,62 @@ mod tests {
             .expect("cancel must stop in-flight work immediately")
             .unwrap();
         assert!(outcome.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn connect_retry_recovers_from_boot_race_and_never_retries_auth_rejection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let dir = std::env::temp_dir().join(format!(
+            "example-translator-retry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("mail.sock");
+
+        // 1. Delayed listener (80 ms): connect_stream_with_retry succeeds without failing.
+        let server_socket = socket.clone();
+        let auth_attempts = Arc::new(AtomicUsize::new(0));
+        let auth_attempts_server = Arc::clone(&auth_attempts);
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let listener = tokio::net::UnixListener::bind(&server_socket).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "authenticate");
+            auth_attempts_server.fetch_add(1, Ordering::SeqCst);
+            let id = req["id"].clone();
+            let resp = format!(
+                "{{\"jsonrpc\":\"2.0\",\"error\":{{\"code\":-32010,\"message\":\"invalid token\"}},\"id\":{id}}}\n"
+            );
+            write_half.write_all(resp.as_bytes()).await.unwrap();
+            // Keep listener open briefly to prove no second connection is attempted on auth failure.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        });
+
+        let err = serve_endpoint(
+            Endpoint::Unix {
+                path: socket.clone(),
+            },
+            "bad-token",
+            TranslatorConfig::default(),
+        )
+        .await
+        .expect_err("auth rejection must fail");
+        assert!(err.contains("authenticate 失败"), "unexpected error: {err}");
+        server.await.unwrap();
+        assert_eq!(
+            auth_attempts.load(Ordering::SeqCst),
+            1,
+            "authenticate rejection must never be retried"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

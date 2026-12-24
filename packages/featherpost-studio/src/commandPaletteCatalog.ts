@@ -13,6 +13,7 @@ import type {
 import { bilingualKeywords, folderLabel, uiLocale, type UiLocale } from "./i18n";
 import type { StudioView } from "./layout";
 import type { MailboxController } from "./mailbox/controller";
+import { pluralRules } from "./mailbox/format";
 import {
   folderIcon,
   folderNavigationLabels,
@@ -26,7 +27,7 @@ import {
   type LanguageChoice,
   type LanguageController,
 } from "./settings/language";
-import { SETTINGS_VIEW } from "./settings/module";
+import { SETTINGS_VIEW } from "./views";
 import { STUDIO_SHORTCUTS_COMMAND_ID, STUDIO_SHORTCUT_KEYS } from "./shortcuts";
 import { MAIL } from "./views";
 
@@ -196,7 +197,11 @@ function dedupeKeywords(tokens: Iterable<string | undefined>): readonly string[]
   return [...seen];
 }
 
+const splitAliasesCache = new WeakMap<NoArgMessage, readonly string[]>();
+
 function splitAliases(message: NoArgMessage): readonly string[] {
+  const cached = splitAliasesCache.get(message);
+  if (cached) return cached;
   const out: string[] = [];
   for (const locale of ["zh-CN", "en"] as const) {
     for (const part of message({}, { locale }).split(/[,\n]/)) {
@@ -204,7 +209,9 @@ function splitAliases(message: NoArgMessage): readonly string[] {
       if (clean) out.push(clean);
     }
   }
-  return out;
+  const frozen: readonly string[] = Object.freeze(out);
+  splitAliasesCache.set(message, frozen);
+  return frozen;
 }
 
 function truncateText(text: string, maxChars = 48): string {
@@ -214,9 +221,90 @@ function truncateText(text: string, maxChars = 48): string {
 }
 
 function selectionCountLabel(count: number): string {
-  return new Intl.PluralRules(uiLocale()).select(count) === "one"
+  return pluralRules().select(count) === "one"
     ? m.studio_palette_selection_count_one({ count })
     : m.studio_palette_selection_count_other({ count });
+}
+
+interface CachedFolderMeta {
+  folder: UiFolder;
+  id: string;
+  label: string;
+  subtitle: string;
+  keywords: readonly string[];
+  icon: IconName;
+}
+
+const folderMetaCache = new WeakMap<
+  readonly UiFolder[],
+  {
+    locale: UiLocale;
+    accountId: string;
+    accountName: string;
+    address: string;
+    len: number;
+    entries: readonly CachedFolderMeta[];
+  }
+>();
+
+function cachedFolderEntries(
+  allFolders: UiFolder[],
+  accountId: string,
+  accountName: string,
+  address: string,
+): readonly CachedFolderMeta[] {
+  const locale = uiLocale();
+  const cached = folderMetaCache.get(allFolders);
+  if (
+    cached &&
+    cached.locale === locale &&
+    cached.accountId === accountId &&
+    cached.accountName === accountName &&
+    cached.address === address &&
+    cached.len === allFolders.length
+  ) {
+    return cached.entries;
+  }
+  const folderKeywordsBase = splitAliases(m.studio_palette_nav_folder_keywords);
+  const encodedAccount = encodeURIComponent(accountId);
+  const entries: CachedFolderMeta[] = [];
+  for (const { folder, navLabel } of flattenPresentFolders(
+    folderTree(allFolders),
+  )) {
+    const localized = folderLabel(folder);
+    const roleMsg =
+      folder.role &&
+      Object.prototype.hasOwnProperty.call(FOLDER_ROLE_MESSAGES, folder.role)
+        ? FOLDER_ROLE_MESSAGES[folder.role]
+        : undefined;
+    entries.push({
+      folder,
+      id: `studio.palette.folder:${encodedAccount}:${encodeURIComponent(folder.name)}`,
+      label: navLabel,
+      subtitle: `${accountName} / ${folder.name}`,
+      keywords: dedupeKeywords([
+        folder.name,
+        folder.display_name,
+        localized,
+        navLabel,
+        accountName,
+        accountId,
+        address,
+        ...(roleMsg ? bilingualKeywords(roleMsg) : []),
+        ...folderKeywordsBase,
+      ]),
+      icon: folderIcon(folder),
+    });
+  }
+  folderMetaCache.set(allFolders, {
+    locale,
+    accountId,
+    accountName,
+    address,
+    len: allFolders.length,
+    entries,
+  });
+  return entries;
 }
 
 function flattenPresentFolders(
@@ -517,7 +605,6 @@ export function buildCommandPaletteCatalog(
 
   // Dynamic accounts + cached present folders.
   const accountKeywordsBase = splitAliases(m.studio_palette_nav_account_keywords);
-  const folderKeywordsBase = splitAliases(m.studio_palette_nav_folder_keywords);
   const accountItems: PaletteEntry[] = [];
   const folderItems: PaletteEntry[] = [];
 
@@ -552,36 +639,24 @@ export function buildCommandPaletteCatalog(
       },
     });
 
-    for (const { folder, navLabel } of flattenPresentFolders(
-      folderTree(allFolders),
+    for (const meta of cachedFolderEntries(
+      allFolders,
+      accountId,
+      accountName,
+      address,
     )) {
-      const localized = folderLabel(folder);
-      const roleMsg =
-        folder.role &&
-        Object.prototype.hasOwnProperty.call(FOLDER_ROLE_MESSAGES, folder.role)
-          ? FOLDER_ROLE_MESSAGES[folder.role]
-          : undefined;
       folderItems.push({
-        id: `studio.palette.folder:${encodeURIComponent(accountId)}:${encodeURIComponent(folder.name)}`,
-        label: navLabel,
-        subtitle: `${accountName} / ${folder.name}`,
-        keywords: dedupeKeywords([
-          folder.name,
-          folder.display_name,
-          localized,
-          navLabel,
-          accountName,
-          accountId,
-          address,
-          ...(roleMsg ? bilingualKeywords(roleMsg) : []),
-          ...folderKeywordsBase,
-        ]),
-        icon: folderIcon(folder),
+        id: meta.id,
+        label: meta.label,
+        subtitle: meta.subtitle,
+        keywords: meta.keywords,
+        icon: meta.icon,
         active:
-          isMailboxActive && selectedFolder(mailState.scope, accountId, folder.name),
+          isMailboxActive &&
+          selectedFolder(mailState.scope, accountId, meta.folder.name),
         focusHandoff: settingsDirty,
         onSelect: () => {
-          void openMailbox(() => mailbox.selectFolder(folder));
+          void openMailbox(() => mailbox.selectFolder(meta.folder));
         },
       });
     }

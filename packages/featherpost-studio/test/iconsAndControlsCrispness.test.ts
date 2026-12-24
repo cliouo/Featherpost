@@ -122,9 +122,7 @@ describe("PR 3: SVG icon crispness, non-scaling-stroke, icon contrast, checkbox 
   const studioCss = stylesheets["studio.css"]!;
   const syncCountCss = stylesheets["sync-count.css"]!;
   const paletteCss = stylesheets["command-palette.css"]!;
-  const searchFiltersCss = stylesheets["search-filters.css"]!;
   const settingsCss = stylesheets["settings/settings.css"]!;
-  const shortcutHelpCss = stylesheets["shortcut-help.css"]!;
   const activityCss = stylesheets["activity.css"]!;
 
   it("renders data-icon={name} on Icon.tsx <svg> elements so dot-icons like more can be targeted cleanly", () => {
@@ -188,8 +186,8 @@ describe("PR 3: SVG icon crispness, non-scaling-stroke, icon contrast, checkbox 
     expect(studioCss).toMatch(/\.row-extras\s+\.icon\s*\{[^}]*width:\s*12px;[^}]*height:\s*12px;/s);
     expect(studioCss).toMatch(/\.sync-status\s+\.icon\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
     expect(syncCountCss).toMatch(/\.sync-count\s+\.sync-count-spinner\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
-    expect(paletteCss).toMatch(/\.palette-trigger\s+\.icon\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
-    expect(searchFiltersCss).toMatch(/\.studio-search\s*>\s*\.search-filter-trigger\s+\.icon\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
+    expect(studioCss).toMatch(/\.palette-trigger\s+\.icon\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
+    expect(studioCss).toMatch(/\.studio-search\s*>\s*\.search-filter-trigger\s+\.icon\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
     expect(settingsCss).toMatch(/\.studio-settings\s+\.text-button\s+\.icon\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
     expect(settingsCss).toMatch(/\.studio-settings\s+\.account-more\s*>\s*button\s+\.icon\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
     expect(studioCss).toMatch(/\.muted-thread-banner\s+\.icon\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/s);
@@ -244,7 +242,7 @@ describe("PR 3: SVG icon crispness, non-scaling-stroke, icon contrast, checkbox 
     expect(studioCss).toMatch(/\.folder-link\s*>\s*\.icon\s*\{[^}]*stroke-width:\s*1\.4;/s);
     expect(syncCountCss).toMatch(/\.sync-count\s+\.sync-count-spinner\s*\{[^}]*stroke-width:\s*1\.4;/s);
     expect(activityCss).toMatch(/\.studio-activity\s+\.activity-refresh\s+\.icon\s*\{[^}]*stroke-width:\s*1\.4;/);
-    expect(shortcutHelpCss).toMatch(/\.studio-appearance-shortcuts\s+\.secondary\s+\.icon\s*\{[^}]*stroke-width:\s*1\.4;/s);
+    expect(settingsCss).toMatch(/\.studio-appearance-shortcuts\s+\.secondary\s+\.icon\s*\{[^}]*stroke-width:\s*1\.4;/s);
   });
 
   it("lifts interactive and navigation icon defaults to --studio-secondary while keeping .row-extras calm at --studio-muted", () => {
@@ -253,13 +251,13 @@ describe("PR 3: SVG icon crispness, non-scaling-stroke, icon contrast, checkbox 
     expect(studioCss).toMatch(/\.folder-link\s*>\s*\.icon\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
     expect(studioCss).toMatch(/\.icon-button\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
     expect(studioCss).toMatch(/\.attachment-preview-button\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
-    expect(paletteCss).toMatch(/\.palette-trigger\s+\.icon\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
+    expect(studioCss).toMatch(/\.palette-trigger\s+\.icon\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
     expect(paletteCss).toMatch(/\.command-palette-input-icon\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
     expect(paletteCss).toMatch(/\.command-palette-item-icon\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
     expect(paletteCss).toMatch(/\.command-palette-fallback-icon\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
-    expect(searchFiltersCss).toMatch(/\.studio-search\s*>\s*\.search-filter-trigger\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
+    expect(studioCss).toMatch(/\.studio-search\s*>\s*\.search-filter-trigger\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
     expect(settingsCss).toMatch(/\.studio-settings\s+\.account-more\s*>\s*button\s*\{[^}]*color:\s*var\(--studio-secondary\);/);
-    expect(shortcutHelpCss).toMatch(/\.studio-appearance-shortcuts\s+\.secondary\s+\.icon\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
+    expect(settingsCss).toMatch(/\.studio-appearance-shortcuts\s+\.secondary\s+\.icon\s*\{[^}]*color:\s*var\(--studio-secondary\);/s);
 
     // Trailing row metadata stays calm at --studio-muted
     expect(studioCss).toMatch(/\.row-extras\s*\{[^}]*color:\s*var\(--studio-muted\);/s);

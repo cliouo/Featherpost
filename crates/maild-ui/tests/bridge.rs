@@ -2087,3 +2087,582 @@ async fn declutter_bridge_end_to_end_rules_backfill_mute_and_unsubscribe() {
     let _ = shutdown.send(());
     task.await.unwrap().unwrap();
 }
+
+/// Transparent Unix-socket JSON-RPC counting proxy sitting between `Bridge` and a real `maild`
+/// daemon so integration tests can assert exact daemon RPC counts on cold boot without mocking
+/// the daemon.
+async fn spawn_uds_rpc_counting_proxy(
+    upstream: std::path::PathBuf,
+    proxy_socket: std::path::PathBuf,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+
+    let listener = UnixListener::bind(&proxy_socket).unwrap();
+    let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let connects = std::sync::Arc::new(AtomicUsize::new(0));
+    let methods_for_task = std::sync::Arc::clone(&methods);
+    let connects_for_task = std::sync::Arc::clone(&connects);
+    let task = tokio::spawn(async move {
+        while let Ok((client_stream, _)) = listener.accept().await {
+            connects_for_task.fetch_add(1, Ordering::SeqCst);
+            let upstream = upstream.clone();
+            let methods = std::sync::Arc::clone(&methods_for_task);
+            tokio::spawn(async move {
+                let Ok(server_stream) = UnixStream::connect(&upstream).await else {
+                    return;
+                };
+                let (c_read, mut c_write) = client_stream.into_split();
+                let (mut s_read, mut s_write) = server_stream.into_split();
+                let c_to_s = tokio::spawn(async move {
+                    let mut reader = BufReader::new(c_read);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                                    if let Some(m) = v.get("method").and_then(|m| m.as_str()) {
+                                        methods.lock().unwrap().push(m.to_owned());
+                                    }
+                                }
+                                if s_write.write_all(line.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                let _ = s_write.flush().await;
+                            }
+                        }
+                    }
+                });
+                let s_to_c = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut s_read, &mut c_write).await;
+                });
+                let _ = tokio::join!(c_to_s, s_to_c);
+            });
+        }
+    });
+    (methods, connects, task)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bootstrap_prefetch_cuts_boot_rpcs_refreshes_on_reload_and_never_leaks_proxy_secrets() {
+    use maild::account_catalog::*;
+    use maild_ui::settings::{UiCustomProxyUpdate, UiProxyConfigUpdate};
+
+    std::env::set_var("MAILD_TEST_CREDENTIAL_STORE", "memory");
+    let directory = tempfile::tempdir().unwrap();
+    let paths = test_paths(directory.path());
+    write_config(&paths);
+    seed_store(&paths);
+    install_frontend_package(&paths);
+
+    let account_id = generate_account_id();
+    save_catalog(
+        &paths.accounts_file,
+        &AccountCatalog {
+            format_version: CATALOG_FORMAT_VERSION,
+            profiles: vec![AccountProfile {
+                id: account_id.clone(),
+                revision: 1,
+                display_name: "Demo Account".into(),
+                address: "me@example.test".into(),
+                enabled: false,
+                archived_at: None,
+                incoming_credential_revision: None,
+                outgoing_credential_revision: None,
+                oauth: None,
+                incoming: IncomingSettings::Imap {
+                    server: "127.0.0.1".into(),
+                    port: 993,
+                    security: SecurityMode::Implicit,
+                    username: "me@example.test".into(),
+                    mailbox: "INBOX".into(),
+                    idle: false,
+                    poll_secs: 300,
+                    auth: AuthMethod::Password,
+                },
+                outgoing: None,
+            }],
+        },
+    )
+    .unwrap();
+
+    let (mut task, shutdown) = spawn_daemon(&paths);
+    let real_socket = paths.runtime_dir.join("mail.sock");
+    wait_socket_or_fail(&mut task, &real_socket).await;
+
+    // Seed a custom proxy WITH a secret password, a draft, and a queued OpenIntent BEFORE UI boot.
+    let setup_bridge = Bridge::spawn(Endpoint::Unix {
+        path: real_socket.clone(),
+    })
+    .unwrap();
+    wait_for(&setup_bridge, |s| s.phase == "online").await;
+    setup_bridge
+        .set_proxy_config(UiProxyConfigUpdate {
+            mode: "custom".into(),
+            custom: Some(UiCustomProxyUpdate {
+                protocol: "http".into(),
+                host: "127.0.0.1".into(),
+                port: 8888,
+                username: Some("proxy-user".into()),
+                password: Some("top-secret-proxy-password-999".into()),
+                clear_password: false,
+                bypass: vec![],
+            }),
+            clear_password: false,
+        })
+        .await
+        .unwrap();
+    let _draft1 = setup_bridge
+        .new_draft(
+            &account_id,
+            maild_client::DraftPatchInput {
+                subject: Some("Boot draft 1".into()),
+                body: Some("draft body".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    setup_bridge.shutdown().await;
+
+    let user_client = RpcClient::new(Endpoint::Unix {
+        path: real_socket.clone(),
+    })
+    .unwrap();
+    user_client
+        .open_frontend_with(Some(FRONTEND_ID), &OpenIntent::Settings)
+        .await
+        .unwrap();
+
+    // Put a transparent UDS counting proxy in front of the real daemon for cold Studio boot.
+    let proxy_socket = paths.runtime_dir.join("proxy.sock");
+    let (rpc_methods, uds_connects, proxy_task) =
+        spawn_uds_rpc_counting_proxy(real_socket.clone(), proxy_socket.clone()).await;
+
+    let bridge = Bridge::spawn(Endpoint::Unix {
+        path: proxy_socket.clone(),
+    })
+    .unwrap();
+    wait_for(&bridge, |s| s.phase == "online").await;
+
+    // Simulate Studio boot: single `ui_bootstrap` + `check_compat` + single-consumer `claim_intent`.
+    let boot1 = bridge.bootstrap().await;
+    let _ = bridge.check_compat().await;
+    let claimed = bridge.claim_intent().await.unwrap();
+
+    assert!(boot1.supported);
+    assert_eq!(boot1.snapshot.phase, "online");
+    assert_eq!(boot1.snapshot.compat, UiCompat::Compatible);
+    assert!(boot1.agent_info.is_some());
+    assert!(boot1.locale_preference.is_some());
+    assert_eq!(
+        boot1
+            .reading_policy
+            .as_ref()
+            .map(|p| p.remote_content.as_str()),
+        Some("block")
+    );
+    assert_eq!(boot1.folders.as_ref().map(Vec::len), Some(2));
+    assert_eq!(boot1.inbox.as_ref().map(|p| p.total), Some(3));
+    assert_eq!(boot1.draft_count, Some(1));
+    assert_eq!(
+        claimed,
+        Some(OpenIntent::Settings),
+        "ui_bootstrap must NEVER consume OpenIntent; Studio claims it once"
+    );
+
+    // Security check: serialized `UiBootstrapSnapshot` NEVER leaks proxy secrets, socket paths,
+    // executable paths, or raw HTML.
+    let boot1_json = serde_json::to_string(&boot1).unwrap();
+    assert!(!boot1_json.contains("top-secret-proxy-password-999"));
+    assert!(!boot1_json.contains("proxy-user"));
+    assert!(!boot1_json.contains("proxy.sock"));
+    assert!(!boot1_json.contains("executable_path"));
+    assert!(!boot1_json.contains("body_html"));
+
+    // Exact daemon boot RPC budget assertions (Phase 1c: down from 22 -> 8 -> <= 3 RPCs on 1 UDS!).
+    let recorded = rpc_methods.lock().unwrap().clone();
+    let count = |name: &str| recorded.iter().filter(|m| m.as_str() == name).count();
+    assert_eq!(
+        uds_connects.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "Studio cold boot must use exactly 1 UDS socket (zero short-lived reveal socket): {recorded:?}"
+    );
+    assert!(
+        recorded.len() <= 3,
+        "boot RPC count must be <= 3, got {} ({recorded:?})",
+        recorded.len()
+    );
+    assert_eq!(count("bootstrapSession"), 1, "{recorded:?}");
+    assert_eq!(count("revealPluginToken"), 0, "{recorded:?}");
+    assert_eq!(count("authenticate"), 0, "{recorded:?}");
+    assert_eq!(count("whoami"), 0, "{recorded:?}");
+    assert_eq!(count("status"), 0, "{recorded:?}");
+    assert_eq!(count("listAccounts"), 0, "{recorded:?}");
+    assert_eq!(count("getBootstrapSnapshot"), 1, "{recorded:?}");
+    assert_eq!(bridge.bootstrap_snapshot_rpc_count(), 1);
+    assert_eq!(
+        count("getAgentInfo"),
+        0,
+        "compat must reuse bootstrap agentInfo: {recorded:?}"
+    );
+    assert_eq!(count("listFrontends"), 0, "{recorded:?}");
+    assert_eq!(count("listDrafts"), 0, "{recorded:?}");
+    assert_eq!(count("listAddresses"), 0, "{recorded:?}");
+    assert_eq!(count("listFolders"), 0, "{recorded:?}");
+    assert_eq!(count("listAccountProfiles"), 0, "{recorded:?}");
+    assert_eq!(count("listMessageSummaries"), 0, "{recorded:?}");
+    assert_eq!(count("listTranslationProviders"), 0, "{recorded:?}");
+    assert_eq!(count("getProxyConfig"), 0, "{recorded:?}");
+    assert_eq!(
+        count("getLocalePreference"),
+        0,
+        "bootstrapSession + getBootstrapSnapshot eliminate standalone getLocalePreference: {recorded:?}"
+    );
+    assert_eq!(count("claimNextOpenIntent"), 1, "{recorded:?}");
+
+    // WebContent reload / second `ui_bootstrap` in same epoch MUST fetch fresh state (no stale replay).
+    let _draft2 = bridge
+        .new_draft(
+            &account_id,
+            maild_client::DraftPatchInput {
+                subject: Some("After reload draft 2".into()),
+                body: Some("fresh".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    bridge
+        .set_reading_policy(&maild_ui::bridge::UiReadingPolicyPatch {
+            remote_content: Some("allow".into()),
+            trust: vec![],
+            untrust: vec![],
+        })
+        .await
+        .unwrap();
+    let boot2 = bridge.bootstrap().await;
+    assert!(boot2.supported);
+    assert_eq!(bridge.bootstrap_snapshot_rpc_count(), 2);
+    assert_eq!(boot2.draft_count, Some(2));
+    assert_eq!(
+        boot2
+            .reading_policy
+            .as_ref()
+            .map(|p| p.remote_content.as_str()),
+        Some("allow")
+    );
+
+    // WebContent crash before first consume: `invalidate_bootstrap_prefetch` MUST discard the
+    // prefetched snapshot so post-crash `bootstrap()` fetches fresh state.
+    bridge.shutdown().await;
+    let bridge2 = Bridge::spawn(Endpoint::Unix {
+        path: real_socket.clone(),
+    })
+    .unwrap();
+    wait_for(&bridge2, |s| s.phase == "online").await;
+    // Allow initial prefetch to complete, then mutate daemon state and simulate WebContent crash.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    bridge2
+        .set_reading_policy(&maild_ui::bridge::UiReadingPolicyPatch {
+            remote_content: Some("block".into()),
+            trust: vec![],
+            untrust: vec![],
+        })
+        .await
+        .unwrap();
+    bridge2.invalidate_bootstrap_prefetch();
+    let after_crash = bridge2.bootstrap().await;
+    assert_eq!(
+        after_crash
+            .reading_policy
+            .as_ref()
+            .map(|p| p.remote_content.as_str()),
+        Some("block"),
+        "post-crash ui_bootstrap must fetch fresh state rather than replaying pre-crash prefetch"
+    );
+
+    bridge2.shutdown().await;
+    proxy_task.abort();
+    let _ = shutdown.send(());
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bootstrap_gracefully_falls_back_on_legacy_daemon_method_not_found() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("legacy.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let agent_info_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let agent_info_calls_server = std::sync::Arc::clone(&agent_info_calls);
+    let expected_principal = frontend_principal();
+
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let principal = expected_principal.clone();
+            let agent_info_calls = std::sync::Arc::clone(&agent_info_calls_server);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                            let id = req["id"].clone();
+                            let method = req["method"].as_str().unwrap_or("");
+                            let resp = match method {
+                                "revealPluginToken" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "token": "legacy-tok" }
+                                }),
+                                "authenticate" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "ok": true, "principal": principal }
+                                }),
+                                "whoami" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "principal": principal }
+                                }),
+                                "status" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "version": "0.3.0", "accounts": [], "message_count": 0 }
+                                }),
+                                "listAccounts" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "accounts": [] }
+                                }),
+                                "getLocalePreference" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {
+                                        "preference": { "mode": "system", "languages": [] },
+                                        "effective": ["zh-Hans"],
+                                        "persisted": true
+                                    }
+                                }),
+                                "getBootstrapSnapshot" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "error": { "code": -32601, "message": "method not found" }
+                                }),
+                                "getAgentInfo" => {
+                                    agent_info_calls
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0", "id": id,
+                                        "result": {
+                                            "version": "0.3.0",
+                                            "protocol_version": maild_client::PROTOCOL_VERSION,
+                                            "pid": 1,
+                                            "started_at": 1
+                                        }
+                                    })
+                                }
+                                _ => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "error": { "code": -32601, "message": "method not found" }
+                                }),
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            if write_half.write_all(&out).await.is_err() {
+                                break;
+                            }
+                            let _ = write_half.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let bridge = Bridge::spawn(Endpoint::Unix { path: socket }).unwrap();
+    wait_for(&bridge, |s| s.phase == "online").await;
+
+    let boot = bridge.bootstrap().await;
+    assert!(
+        !boot.supported,
+        "legacy -32601 daemon must return supported=false"
+    );
+    assert_eq!(boot.snapshot.phase, "online");
+    assert!(boot.inbox.is_none());
+    assert!(boot.folders.is_none());
+
+    // Compat handshake gracefully falls back to `getAgentInfo` when bootstrap is unsupported.
+    assert!(bridge.check_compat().await);
+    assert_eq!(bridge.snapshot().compat, UiCompat::Compatible);
+    assert_eq!(agent_info_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    bridge.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn senders_fetches_account_aliases_concurrently_preserving_profile_order() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("senders.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let expected_principal = frontend_principal();
+    let list_addr_accounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let list_addr_accounts_srv = std::sync::Arc::clone(&list_addr_accounts);
+
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let principal = expected_principal.clone();
+            let accounts_log = std::sync::Arc::clone(&list_addr_accounts_srv);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                            let id = req["id"].clone();
+                            let method = req["method"].as_str().unwrap_or("");
+                            let resp = match method {
+                                "revealPluginToken" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "token": "tok" }
+                                }),
+                                "authenticate" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "ok": true, "principal": principal }
+                                }),
+                                "whoami" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "principal": principal }
+                                }),
+                                "status" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "version": "0.4.0", "accounts": [], "message_count": 0 }
+                                }),
+                                "listAccounts" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "accounts": [] }
+                                }),
+                                "getLocalePreference" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {
+                                        "preference": { "mode": "system", "languages": [] },
+                                        "effective": ["en"],
+                                        "persisted": true
+                                    }
+                                }),
+                                "getBootstrapSnapshot" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "error": { "code": -32601, "message": "method not found" }
+                                }),
+                                "listAccountProfiles" => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {
+                                        "profiles": [
+                                            {
+                                                "id": "acc1", "revision": 1, "display_name": "First",
+                                                "address": "first@example.test", "enabled": true,
+                                                "source": "managed", "editable": true,
+                                                "incoming": { "kind": "imap", "server": "imap.example.test", "port": 993, "security": "implicit", "username": "first@example.test", "mailbox": "INBOX", "idle": true, "poll_secs": 300 },
+                                                "outgoing": { "kind": "smtp", "server": "smtp.example.test", "port": 465, "security": "implicit", "username": "first@example.test", "credential": "incoming" },
+                                                "credentials": { "incoming": "saved", "outgoing": "shared" },
+                                                "runtime": { "state": "online", "detail": "" }
+                                            },
+                                            {
+                                                "id": "acc2", "revision": 1, "display_name": "Legacy",
+                                                "address": "legacy@example.test", "enabled": true,
+                                                "source": "legacy", "editable": false,
+                                                "incoming": { "kind": "imap", "server": "imap.example.test", "port": 993, "security": "implicit", "username": "legacy@example.test", "mailbox": "INBOX", "idle": true, "poll_secs": 300 },
+                                                "outgoing": { "kind": "smtp", "server": "smtp.example.test", "port": 465, "security": "implicit", "username": "legacy@example.test", "credential": "incoming" },
+                                                "credentials": { "incoming": "saved", "outgoing": "shared" },
+                                                "runtime": { "state": "online", "detail": "" }
+                                            },
+                                            {
+                                                "id": "acc3", "revision": 1, "display_name": "Third",
+                                                "address": "third@example.test", "enabled": true,
+                                                "source": "managed", "editable": true,
+                                                "incoming": { "kind": "plugin", "plugin": "test.provider" },
+                                                "outgoing": { "kind": "plugin", "plugin": "test.provider" },
+                                                "credentials": { "incoming": "none", "outgoing": "none" },
+                                                "runtime": { "state": "online", "detail": "" }
+                                            }
+                                        ]
+                                    }
+                                }),
+                                "listAddresses" => {
+                                    let account = req["params"]["account"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    accounts_log.lock().unwrap().push(account.clone());
+                                    let addresses = match account.as_str() {
+                                        "acc1" => serde_json::json!([
+                                            { "id": "a1", "account": "acc1", "kind": "alias", "address": "support@example.test", "label": "Support", "state": "active" },
+                                            { "id": "a2", "account": "acc1", "kind": "alias", "address": "old@example.test", "label": "Old", "state": "disabled" }
+                                        ]),
+                                        "acc3" => serde_json::json!([
+                                            { "id": "a3", "account": "acc3", "kind": "alias", "address": "billing@example.test", "label": "", "state": "active" }
+                                        ]),
+                                        _ => serde_json::json!([]),
+                                    };
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0", "id": id,
+                                        "result": { "addresses": addresses, "total": addresses.as_array().unwrap().len() }
+                                    })
+                                }
+                                _ => serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "error": { "code": -32601, "message": "method not found" }
+                                }),
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            if write_half.write_all(&out).await.is_err() {
+                                break;
+                            }
+                            let _ = write_half.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let bridge = Bridge::spawn(Endpoint::Unix { path: socket }).unwrap();
+    wait_for(&bridge, |s| s.phase == "online").await;
+
+    let senders = bridge.senders().await.unwrap();
+    let addrs: Vec<&str> = senders.iter().map(|s| s.address.as_str()).collect();
+    assert_eq!(
+        addrs,
+        vec![
+            "first@example.test",
+            "support@example.test",
+            "legacy@example.test",
+            "third@example.test",
+            "billing@example.test",
+        ]
+    );
+    assert_eq!(senders[1].label, "Support");
+    assert_eq!(senders[4].label, "别名");
+    assert!(senders[3].simple && senders[4].simple);
+    let queried = list_addr_accounts.lock().unwrap().clone();
+    assert_eq!(queried.len(), 2, "legacy account must be skipped: {queried:?}");
+
+    bridge.shutdown().await;
+    server.abort();
+}

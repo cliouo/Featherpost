@@ -7,9 +7,10 @@ import { useStore } from "../host/hooks";
 import { clockTime } from "../mailbox/format";
 import { useUiLocale } from "../i18n";
 import { STUDIO_SHORTCUT_KEYS, formatShortcutText } from "../shortcuts";
-import { StudioTooltip } from "../ui";
+import { StudioTooltip } from "../ui/Tooltip";
 import type { ComposeController } from "./controller";
 import { RecipientField } from "./RecipientField";
+import "./compose.css";
 const size = (n: number) =>
   n >= 1048576
     ? `${(n / 1048576).toFixed(1)} MiB`
@@ -47,7 +48,7 @@ export function Editor({
     if (!Object.values(s.errors).some(Boolean)) return;
     root.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
   }, [s.errors, extras]);
-  if (!s.draft || !s.fields)
+  if ((!s.draft && !s.initializing) || !s.fields)
     return (
       <div className="empty">
         <h2>{m.compose_empty_title()}</h2>
@@ -62,12 +63,13 @@ export function Editor({
     );
   const d = s.draft,
     f = s.fields,
+    initializing = s.initializing,
     locked =
       s.busy ||
       s.closing ||
       s.uncertain ||
-      !["editing", "failed"].includes(d.send_state) ||
-      d.has_html;
+      (d !== null &&
+        (!["editing", "failed"].includes(d.send_state) || d.has_html));
   const sender = s.senders.find(
     (v) => v.account === f.account && (v.address === f.from || !f.from),
   );
@@ -75,13 +77,13 @@ export function Editor({
     f.account,
     f.from || sender?.address || "",
   ]);
-  const sent = d.send_state === "sent",
-    unknown = s.uncertain || d.send_state === "unknown",
-    sending = d.send_state === "sending",
-    savedClock = clockTime(d.updated_at);
+  const sent = d?.send_state === "sent",
+    unknown = s.uncertain || d?.send_state === "unknown",
+    sending = d?.send_state === "sending",
+    savedClock = d ? clockTime(d.updated_at) : "";
   const status = s.closing
     ? m.compose_status_closing()
-    : s.saving
+    : initializing || s.saving
       ? m.compose_status_saving()
       : s.revision !== s.savedRevision
         ? m.compose_status_unsaved()
@@ -220,7 +222,7 @@ export function Editor({
       {(!inline || !s.collapsed) && (
         <>
           <div className="compose-scroll">
-            {sent && (
+              {sent && d && (
               <div className="compose-notice success" role="status">
                 <strong>{m.compose_sent_delivered()}</strong>
                 <span>
@@ -247,7 +249,7 @@ export function Editor({
                   >
                     {m.compose_unknown_recheck()}
                   </button>
-                  {d.send_state === "unknown" && (
+                  {d?.send_state === "unknown" && (
                     <button
                       type="button"
                       className="text-button"
@@ -259,12 +261,12 @@ export function Editor({
                 </div>
               </div>
             )}
-            {d.send_state === "failed" && (
+            {d?.send_state === "failed" && (
               <div className="compose-notice warn" role="alert">
                 {m.compose_failed_note()}
               </div>
             )}
-            {d.has_html && (
+            {d?.has_html && (
               <div className="compose-notice warn">
                 <span>{m.compose_html_note()}</span>
                 <button
@@ -317,7 +319,7 @@ export function Editor({
                 <Choice
                   id="compose-from"
                   value={fromValue}
-                  disabled={locked}
+                  disabled={locked || initializing}
                   onValueChange={(value) => controller.setSender(value)}
                   aria-invalid={!!s.errors.from}
                 >
@@ -405,12 +407,12 @@ export function Editor({
                 <span className="field-error">{s.errors.body}</span>
               )}
             </div>
-            {(d.attachments.length > 0 || s.uploads.length > 0) && (
+            {((d?.attachments.length ?? 0) > 0 || s.uploads.length > 0) && (
               <ul
                 className="compose-attachments"
                 aria-label={m.compose_attachments_label()}
               >
-                {d.attachments.map((a, i) => (
+                {(d?.attachments ?? []).map((a, i) => (
                   <li
                     key={
                       a.upload_id ??
@@ -488,13 +490,17 @@ export function Editor({
                 type="submit"
                 className="primary-button"
                 disabled={
-                  locked || s.conflict || !s.online || s.uploads.length > 0
+                  locked ||
+                  initializing ||
+                  s.conflict ||
+                  !s.online ||
+                  s.uploads.length > 0
                 }
               >
                 <Icon name="sent" />
                 {s.busy || sending
                   ? m.compose_send_busy()
-                  : d.send_state === "failed"
+                  : d?.send_state === "failed"
                     ? m.compose_send_retry()
                     : m.compose_send()}
               </button>
@@ -503,7 +509,7 @@ export function Editor({
                   type="button"
                   className="text-button"
                   onClick={() => void controller.pick()}
-                  disabled={locked || !s.online || !!sender?.simple}
+                  disabled={locked || initializing || !s.online || !!sender?.simple}
                 >
                   <Icon name="paperclip" />
                   {m.compose_attach()}
@@ -534,7 +540,7 @@ export function Editor({
                 aria-label={
                   sent ? m.compose_discard_sent() : m.compose_discard()
                 }
-                disabled={s.busy || sending}
+                disabled={s.busy || initializing || sending}
                 onClick={() => controller.confirm("discard")}
               >
                 <Icon name="trash" />

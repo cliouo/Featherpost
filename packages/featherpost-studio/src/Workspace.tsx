@@ -1,6 +1,8 @@
 import { m } from "@featherpost/i18n/messages";
 import {
   Fragment,
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -8,9 +10,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent,
 } from "react";
 import type { Host } from "./host/host";
-import { useStore } from "./host/hooks";
+import { shallowEqual, useStore } from "./host/hooks";
 import { useUiLocale } from "./i18n";
 import { Icon } from "./app/Icon";
 import {
@@ -18,6 +21,7 @@ import {
   messageKey,
   type MailboxController,
 } from "./mailbox/controller";
+import type { UiSummary } from "./bridge/types";
 import type { MailboxQuery } from "./mailbox/types";
 import { createMessageListActions } from "./mailbox/listActions";
 import {
@@ -32,11 +36,12 @@ import {
   DEFAULT_ROW_HEIGHT,
   computeVirtualLayout,
 } from "./mailbox/virtualList";
-import { displayName, pluralRules, shortDate } from "./mailbox/format";
+import { pluralRules } from "./mailbox/format";
 import { BatchActionPill, BatchOverlays } from "./mailbox/Actions";
+import { MessageRow } from "./mailbox/MessageRow";
 import type { DocumentController } from "./mailbox/document";
-import type { TranslationController } from "./mailbox/translationController";
-import type { ComposeController } from "./compose/controller";
+import type { TranslationHandle } from "./mailbox/lazyTranslation";
+import type { ComposeHandle } from "./compose/lazyModule";
 import { ReadingPane } from "./ReadingPane";
 import { applySearchQuery, scopeContext, filterUnread } from "./navigation";
 import {
@@ -55,9 +60,8 @@ import {
   toggleThreadMute,
   type RuleEditorPreset,
 } from "./declutter";
-import { RuleEditorDialog } from "./settings/RuleEditorDialog";
 import { useStudioActions } from "./studioActions";
-import { Checkbox, StudioTooltip } from "./ui";
+import { StudioTooltip } from "./ui/Tooltip";
 import { ShortcutKeys } from "./ShortcutKeys";
 import {
   STUDIO_SHORTCUT_KEYS,
@@ -65,6 +69,13 @@ import {
   isImeEvent,
   isShortcutBlockedTarget,
 } from "./shortcuts";
+import { isTraceEnabled, traceMilestone } from "./bridge/trace";
+
+const LazyRuleEditorDialog = lazy(() =>
+  import("./settings/RuleEditorDialog").then((mod) => ({
+    default: mod.RuleEditorDialog,
+  })),
+);
 
 export { isShortcutBlockedTarget } from "./shortcuts";
 
@@ -74,7 +85,7 @@ const useIsoLayoutEffect =
 /** Menu actions shared by list rows and the reading pane. */
 export function useMailMenu(
   controller: MailboxController,
-  composer: ComposeController,
+  composer: ComposeHandle,
   extra?: Pick<MailMenuDeps, "toggleMute" | "autoDeclutterSender">,
 ): MailMenuDeps {
   const actions = useStudioActions();
@@ -101,18 +112,46 @@ export const Workspace = memo(function Workspace({
   composer,
   setup,
   translation,
+  onMessageRowRender,
 }: {
   host: Host;
   controller: MailboxController;
   documents: DocumentController;
-  composer: ComposeController;
+  composer: ComposeHandle;
   setup(): void;
-  translation?: TranslationController;
+  translation?: TranslationHandle;
+  onMessageRowRender?: (key: string) => void;
 }) {
-  useUiLocale();
-  const s = useStore(controller.store);
+  const locale = useUiLocale();
+  // Granular selector: excludes detail/loadingDetail/detailError/selectedRow/thread*
+  // so opening/loading an email detail never re-renders Workspace or its message rows.
+  const s = useStore(
+    controller.store,
+    (state) => ({
+      snapshotPhase: state.snapshot.phase,
+      accounts: state.snapshot.accounts,
+      scope: state.scope,
+      foldersVersion: state.foldersVersion,
+      profiles: state.profiles,
+      rows: state.rows,
+      windowStart: state.windowStart,
+      total: state.total,
+      loadingRows: state.loadingRows,
+      loadingMore: state.loadingMore,
+      rowsError: state.rowsError,
+      folderError: state.folderError,
+      selected: state.selected,
+      checkedCount: state.checked.length,
+      checkedKeys: state.checkedKeys,
+      busy: state.busy,
+      remote: state.remote,
+      syncNotice: state.syncNotice,
+      syncError: state.syncError,
+    }),
+    shallowEqual,
+  );
   const actions = useStudioActions();
-  const context = scopeContext(controller);
+  const context = scopeContext(controller, s.scope);
   const searching = s.scope.kind === "search" && hasActiveSearch(s.scope.query);
   const unread =
     s.scope.kind === "unread" ||
@@ -157,6 +196,11 @@ export const Workspace = memo(function Workspace({
     () => createMessageListActions(controller),
     [controller],
   );
+  const menuRef = useRef(menu);
+  menuRef.current = menu;
+  const menuDepsRef = useRef(menuDeps);
+  menuDepsRef.current = menuDeps;
+
   const selectedKey = s.selected ? messageKey(s.selected) : null;
   const selectedLocalIndex = useMemo(
     () =>
@@ -175,7 +219,32 @@ export const Workspace = memo(function Workspace({
   const listHasFocusRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
-  const hasBatchPill = s.checked.length > 0;
+  const hasBatchPill = s.checkedCount > 0;
+
+  const handleOpenRow = useCallback(
+    (key: string) => listActions.openByKey(key),
+    [listActions],
+  );
+  const handleCheckRow = useCallback(
+    (key: string, next: boolean, range: boolean) =>
+      listActions.setCheckedByKey(key, next, { range }),
+    [listActions],
+  );
+  const handleFocusRow = useCallback(
+    (globalIndex: number, control: "open" | "check") => {
+      listHasFocusRef.current = true;
+      focusedControlRef.current = control;
+      focusedGlobalIndexRef.current = globalIndex;
+      setFocusedGlobalIndex(globalIndex);
+    },
+    [],
+  );
+  const handleRowContextMenu = useCallback(
+    (e: MouseEvent, row: UiSummary) => {
+      menuRef.current.offer(e, () => messageMenu(row, menuDepsRef.current));
+    },
+    [],
+  );
 
   const todayDateString = new Date().toDateString();
   const day = useCallback(
@@ -222,6 +291,38 @@ export const Workspace = memo(function Workspace({
       day,
     ],
   );
+
+  const hasRenderedRows = layout.items.length > 0;
+  useEffect(() => {
+    if (!hasRenderedRows || !isTraceEnabled()) return;
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden"
+    ) {
+      traceMilestone("first_inbox_row");
+      return;
+    }
+    let emitted = false;
+    const emit = () => {
+      if (emitted) return;
+      emitted = true;
+      traceMilestone("first_inbox_row");
+    };
+    if (typeof requestAnimationFrame === "function") {
+      const rafId = requestAnimationFrame(emit);
+      // macOS WebKit throttles/suspends rAF on occluded background windows even when
+      // visibilityState is not 'hidden'; race with a macrotask fallback when tracing is
+      // active so first_inbox_row stays deterministic in background CI without changing
+      // normal rendering behavior.
+      const timerId = setTimeout(emit, 0);
+      return () => {
+        emitted = true;
+        cancelAnimationFrame(rafId);
+        clearTimeout(timerId);
+      };
+    }
+    emit();
+  }, [hasRenderedRows]);
 
   const prevGeometryRef = useRef({
     scopeKey,
@@ -643,7 +744,7 @@ export const Workspace = memo(function Workspace({
         openActivity={() => host.openView(ACTIVITY)}
       />
       <div
-        className={`mail-columns ${s.selected ? "has-selection" : ""} ${s.snapshot.phase === "online" && !s.snapshot.accounts.length ? "is-onboarding" : ""}`}
+        className={`mail-columns ${s.selected ? "has-selection" : ""} ${s.snapshotPhase === "online" && !s.accounts.length ? "is-onboarding" : ""}`}
       >
         <section
           className={`message-column${hasBatchPill ? " is-selecting" : ""}`}
@@ -871,6 +972,9 @@ export const Workspace = memo(function Workspace({
                   const selected = selectedKey === key;
                   const checked = s.checkedKeys.has(key);
                   const isTabbable = globalIndex === tabbableGlobalIndex;
+                  const accountLabel = !context.account
+                    ? controller.label(row.account)
+                    : null;
                   return (
                     <Fragment key={key}>
                       {groupLabel !== null && (
@@ -878,91 +982,23 @@ export const Workspace = memo(function Workspace({
                           {groupLabel}
                         </div>
                       )}
-                      <article
-                        role="listitem"
-                        aria-setsize={Math.max(s.total, s.windowStart + s.rows.length)}
-                        aria-posinset={globalIndex + 1}
-                        data-index={globalIndex}
-                        className={`message-row ${selected ? "selected" : ""} ${!row.seen ? "unread" : ""} ${checked ? "checked" : ""}`}
-                        onContextMenu={(e) =>
-                          menu.offer(e, () => messageMenu(row, menuDeps))
-                        }
-                      >
-                        <span className="row-marker" aria-hidden="true" />
-                        <Checkbox
-                          className="row-check"
-                          tabIndex={isTabbable ? 0 : -1}
-                          aria-label={
-                            row.subject
-                              ? m.studio_list_select({ subject: row.subject })
-                              : m.studio_list_select_untitled()
-                          }
-                          checked={checked}
-                          disabled={s.busy}
-                          onFocus={() => {
-                            listHasFocusRef.current = true;
-                            focusedControlRef.current = "check";
-                            focusedGlobalIndexRef.current = globalIndex;
-                            setFocusedGlobalIndex(globalIndex);
-                          }}
-                          onCheckedChange={(next, details) =>
-                            listActions.setCheckedByKey(key, next, {
-                              range: details.shiftKey,
-                            })
-                          }
-                        />
-                        <button
-                          className="message-open"
-                          tabIndex={isTabbable ? 0 : -1}
-                          aria-current={selected ? "true" : undefined}
-                          onFocus={() => {
-                            listHasFocusRef.current = true;
-                            focusedControlRef.current = "open";
-                            focusedGlobalIndexRef.current = globalIndex;
-                            setFocusedGlobalIndex(globalIndex);
-                          }}
-                          onClick={() => listActions.openByKey(key)}
-                        >
-                          <span className="row-top">
-                            <strong>{displayName(row.sender) || row.sender}</strong>
-                            {!context.account && (
-                              <span
-                                className="row-account"
-                                title={controller.label(row.account)}
-                              >
-                                {controller.label(row.account)}
-                              </span>
-                            )}
-                            <time>{shortDate(row.sort_at)}</time>
-                          </span>
-                          <span className="row-bottom">
-                            <span className="row-subject">
-                              {row.subject || m.studio_message_no_subject()}
-                            </span>
-                            <span className="row-snippet">{row.snippet}</span>
-                            <span className="row-extras">
-                              {row.thread_muted && (
-                                <StudioTooltip
-                                  label={m.mailbox_mute_badge()}
-                                  roleType="description"
-                                  side="top"
-                                >
-                                  <span
-                                    className="row-muted-badge"
-                                    role="img"
-                                    aria-label={m.mailbox_mute_badge()}
-                                  >
-                                    <Icon name="bell-off" />
-                                  </span>
-                                </StudioTooltip>
-                              )}
-                              {row.has_attachments && <Icon name="paperclip" />}
-                              {row.flagged && <Icon name="star" />}
-                              {row.answered && <Icon name="reply" />}
-                            </span>
-                          </span>
-                        </button>
-                      </article>
+                      <MessageRow
+                        row={row}
+                        rowKey={key}
+                        globalIndex={globalIndex}
+                        setSize={Math.max(s.total, s.windowStart + s.rows.length)}
+                        selected={selected}
+                        checked={checked}
+                        busy={s.busy}
+                        isTabbable={isTabbable}
+                        accountLabel={accountLabel}
+                        locale={locale}
+                        onOpen={handleOpenRow}
+                        onCheckedChange={handleCheckRow}
+                        onRowFocus={handleFocusRow}
+                        onRowContextMenu={handleRowContextMenu}
+                        onRender={onMessageRowRender}
+                      />
                     </Fragment>
                   );
                 })}
@@ -1052,7 +1088,7 @@ export const Workspace = memo(function Workspace({
             </span>
           </footer>
         </section>
-        {s.snapshot.phase === "online" && !s.snapshot.accounts.length ? (
+        {s.snapshotPhase === "online" && !s.accounts.length ? (
           <section className="reader-column welcome-studio">
             <Icon name="inbox" />
             <h2>{m.studio_welcome_title()}</h2>
@@ -1077,31 +1113,33 @@ export const Workspace = memo(function Workspace({
         )}
       </div>
       {rulePreset && (
-        <RuleEditorDialog
-          host={host}
-          accounts={
-            s.profiles.length > 0
-              ? s.profiles.map((p) => ({
-                  id: p.id,
-                  label: controller.label(p.id),
-                }))
-              : s.snapshot.accounts.map((a) => ({
-                  id: a.account,
-                  label: controller.label(a.account),
-                }))
-          }
-          preset={rulePreset}
-          foldersByAccount={
-            rulePreset.account
-              ? {
-                  [rulePreset.account]: controller.foldersOf(
-                    rulePreset.account,
-                  ),
-                }
-              : undefined
-          }
-          onClose={() => setRulePreset(null)}
-        />
+        <Suspense fallback={null}>
+          <LazyRuleEditorDialog
+            host={host}
+            accounts={
+              s.profiles.length > 0
+                ? s.profiles.map((p) => ({
+                    id: p.id,
+                    label: controller.label(p.id),
+                  }))
+                : s.accounts.map((a) => ({
+                    id: a.account,
+                    label: controller.label(a.account),
+                  }))
+            }
+            preset={rulePreset}
+            foldersByAccount={
+              rulePreset.account
+                ? {
+                    [rulePreset.account]: controller.foldersOf(
+                      rulePreset.account,
+                    ),
+                  }
+                : undefined
+            }
+            onClose={() => setRulePreset(null)}
+          />
+        </Suspense>
       )}
     </section>
   );

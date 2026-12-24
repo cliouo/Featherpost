@@ -842,4 +842,47 @@ describe("StudioTooltip & StudioTooltipProvider (@ui-sdk/react/tooltip)", () => 
       dialogLayer.release();
     }
   });
+
+  it("does not re-bind stable child refs across unrelated parent re-renders while preserving unmount cleanup", () => {
+    let attachCount = 0;
+    let detachCount = 0;
+    const stableRef = (el: HTMLButtonElement | null) => {
+      if (el) attachCount += 1;
+      return () => {
+        detachCount += 1;
+      };
+    };
+
+    function RerenderHarness({ tick }: { tick: number }) {
+      return h(
+        StudioTooltipProvider,
+        null,
+        tip(
+          { label: `Tooltip ${tick}` },
+          h(
+            "button",
+            {
+              ref: stableRef,
+              type: "button",
+              className: "stable-btn",
+            },
+            `Count ${tick}`,
+          ),
+        ),
+      );
+    }
+
+    const handle = mount(h(RerenderHarness, { tick: 0 }));
+    expect(attachCount).toBe(1);
+    expect(detachCount).toBe(0);
+
+    for (let i = 1; i <= 10; i += 1) {
+      handle.rerender(h(RerenderHarness, { tick: i }));
+    }
+    expect(attachCount).toBe(1);
+    expect(detachCount).toBe(0);
+
+    handle.unmount();
+    expect(detachCount).toBe(1);
+  });
 });

@@ -193,3 +193,22 @@ daemon 不受影响——壳没有任何停止后台的调用面。macOS 用 `ti
 - ADR-0014 §5/§9（回落规则与 launch.kind v1）
 - [DESIGN.md](../design/tauri/DESIGN.md) §2/§5/§9、[UX-SPEC.md](../design/tauri/UX-SPEC.md) §8/§11、
   [UI-EXTENSIONS.md](../design/tauri/UI-EXTENSIONS.md) §1/§7/§8/§9
+
+## 补遗（2026-12-23，Phase 1c：`maild-app` 单连接零 `fsync` `bootstrapSession` 启动）
+
+决策 3 的身份 bootstrap 现升级为单连接、单 RTT、零令牌落盘：
+
+1. `maild-app` 在建立唯一同用户流式 IPC 连接后的首帧发送 `bootstrapSession { frontend_id }`，
+   一次完成不可逆 `Principal::Frontend(<id>)` 绑定、协议代数核验（`PROTOCOL_VERSION`）、
+   主体一致性核验，并直接取回按降权主体过滤后的 `agentInfo` / `locale` / `accounts` / 轻量
+   `status`（无附件 BLOB 扫描）。对 Studio（`fetch_initial_messages = false`）而言，连接在
+   首帧返回后即进入 `Online`（启动阶段收敛为 **1 条 UDS 连接、0 次 `revealPluginToken`、
+   0 次 `plugin_auth.toml` 落盘 `fsync`、总计 3 次 daemon RPC**：`bootstrapSession` →
+   `getBootstrapSnapshot` → `claimNextOpenIntent`）。
+2. **仅**在老 daemon 明确返回顶层 `-32601` 时，`maild-app` 立即关闭首条连接并在全新连接上
+   回退原决策 3 的 `revealPluginToken → authenticate → whoami → start_snapshot` 序列；
+   任何其他错误（`-32602` / `-32015` / `-32014` / `-32016` / 超时 / 主体或协议不匹配）
+   均绝不回退，并原样映射到四类稳定 `IdentityFailure`（`NotInstalled` / `Unavailable` /
+   `Rejected` / `PrincipalMismatch`）。
+3. 每次断线重连都会在新连接首帧重新执行 `bootstrapSession` 并递增 `connection_epoch`；
+   `HTTP` 端点 + `FrontendIdentity` 仍在 `ConnectionHandle::spawn` 入口即被拒绝。

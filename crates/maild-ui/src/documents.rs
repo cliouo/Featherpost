@@ -432,16 +432,33 @@ struct PartCache {
     total_bytes: usize,
 }
 
-type RenderedViewCache = Arc<Mutex<Option<(DocQuery, Arc<Vec<u8>>)>>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RenderViewKey {
+    view: TranslateView,
+    rev: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct RenderedViewEntry {
+    view_key: RenderViewKey,
+    light: Option<Arc<Vec<u8>>>,
+    dark: Option<Arc<Vec<u8>>>,
+    last_key: DocQuery,
+}
+
+type RenderedViewCache = Arc<Mutex<Option<RenderedViewEntry>>>;
 
 /// 单份文档的运行时缓存与取消状态：
-/// - `rendered_cache`：严格按 `(view, rev, dark)` 缓存且每份文档仅保留**当前 1 个视图**，切换视图即淘汰旧视图；
+/// - `rendered_cache`：严格按当前活跃 `(view, rev)` 缓存轻色与暗黑变体，切换主题瞬间命中，
+///   切换视图/修订号即淘汰旧视图以封顶内存；
+/// - `text_sample`：`html::prepare` 单遍提取的有界可见正文样本（供语言检测直接复用，零重复解析）；
 /// - `part_cache`：有界 `/part/` 字节缓存（≤ 4 MiB / 文档）；
 /// - `cancel_token`：文档淘汰、释放或 WebContent 崩溃时立即取消全部在途远程图片/附件抓取。
 #[derive(Clone, Debug)]
 pub struct DocumentRuntime {
     pub meta: DocumentMeta,
     pub cancel_token: CancelToken,
+    text_sample: Option<String>,
     rendered_cache: RenderedViewCache,
     render_cache_hits: Arc<AtomicU64>,
     part_cache: Arc<Mutex<PartCache>>,
@@ -455,9 +472,14 @@ impl Default for DocumentRuntime {
 
 impl DocumentRuntime {
     pub fn with_meta(meta: DocumentMeta) -> Self {
+        Self::with_meta_and_text_sample(meta, None)
+    }
+
+    pub fn with_meta_and_text_sample(meta: DocumentMeta, text_sample: Option<String>) -> Self {
         Self {
             meta,
             cancel_token: CancelToken::new(),
+            text_sample,
             rendered_cache: Arc::new(Mutex::new(None)),
             render_cache_hits: Arc::new(AtomicU64::new(0)),
             part_cache: Arc::new(Mutex::new(PartCache::default())),
@@ -488,52 +510,132 @@ impl Document {
         self.runtime.cancel_token.clone()
     }
 
+    /// 返回 `html::prepare` 阶段单遍提取的有界可见正文样本（若文档由 `prepare` 构建）。
+    pub fn text_sample(&self) -> Option<&str> {
+        self.runtime.text_sample.as_deref()
+    }
+
     /// 取消本份文档的全部在途工作（远程图片/part 抓取 + 翻译任务）。
     pub fn cancel_all(&self) -> Option<String> {
         self.runtime.cancel_token.cancel();
         self.cancel_active_translation()
     }
 
-    /// 按严格 `(view, rev, dark)` key 读取或生成当前视图字节；仅保留当前这 1 个视图以封顶内存。
-    pub fn rendered_html_bytes(&self, key: DocQuery, raw_html: &str) -> Arc<Vec<u8>> {
-        {
-            let guard = self
-                .runtime
-                .rendered_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((cached_key, cached_bytes)) = guard.as_ref() {
-                if *cached_key == key {
-                    self.runtime.render_cache_hits.fetch_add(1, Ordering::SeqCst);
-                    return Arc::clone(cached_bytes);
+    fn try_get_cached_rendered(&self, key: DocQuery) -> Option<Arc<Vec<u8>>> {
+        let view_key = RenderViewKey {
+            view: key.view,
+            rev: key.rev,
+        };
+        let mut guard = self
+            .runtime
+            .rendered_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.as_mut()?;
+        if entry.view_key != view_key {
+            return None;
+        }
+        let slot = if key.dark {
+            entry.dark.as_ref()
+        } else {
+            entry.light.as_ref()
+        };
+        let hit = slot.map(Arc::clone)?;
+        entry.last_key = key;
+        self.runtime.render_cache_hits.fetch_add(1, Ordering::SeqCst);
+        Some(hit)
+    }
+
+    fn store_cached_rendered(&self, key: DocQuery, bytes: Arc<Vec<u8>>) {
+        let view_key = RenderViewKey {
+            view: key.view,
+            rev: key.rev,
+        };
+        let mut guard = self
+            .runtime
+            .rendered_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(entry) if entry.view_key == view_key => {
+                if key.dark {
+                    entry.dark = Some(bytes);
+                } else {
+                    entry.light = Some(bytes);
                 }
+                entry.last_key = key;
             }
+            _ => {
+                *guard = Some(RenderedViewEntry {
+                    view_key,
+                    light: (!key.dark).then_some(Arc::clone(&bytes)),
+                    dark: key.dark.then_some(bytes),
+                    last_key: key,
+                });
+            }
+        }
+    }
+
+    /// 按严格 `(view, rev, dark)` key 读取或生成当前视图字节；
+    /// 同一 `(view, rev)` 下分别缓存轻色与暗黑变体，切回另一外观瞬间命中；切视图即淘汰旧视图。
+    pub fn rendered_html_bytes(&self, key: DocQuery, raw_html: &str) -> Arc<Vec<u8>> {
+        if let Some(hit) = self.try_get_cached_rendered(key) {
+            return hit;
         }
         let bytes = Arc::new(if key.dark {
             crate::html::dark_reading_html(raw_html).into_bytes()
         } else {
             raw_html.as_bytes().to_vec()
         });
-        let mut guard = self
-            .runtime
-            .rendered_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some((key, Arc::clone(&bytes)));
+        self.store_cached_rendered(key, Arc::clone(&bytes));
         bytes
     }
 
-    /// 返回当前缓存的唯一渲染视图 key（诊断与单测断言用）。
+    /// 异步版 [`Self::rendered_html_bytes`]：深色阅读重写（`dark_reading_html`）固定卸载到
+    /// `tokio::task::spawn_blocking`，防止大型 HTML 邮件（如 500 KB）阻塞 Tokio 异步工作线程；
+    /// 若阻塞任务失败则安全回落到已净化的 `raw_html`（绝不回落未净化原文）。
+    pub async fn rendered_html_bytes_async(
+        &self,
+        key: DocQuery,
+        raw_html: String,
+    ) -> Arc<Vec<u8>> {
+        if let Some(hit) = self.try_get_cached_rendered(key) {
+            return hit;
+        }
+        let bytes = if key.dark {
+            let fallback = raw_html.clone();
+            let adapted = tokio::task::spawn_blocking(move || {
+                crate::html::dark_reading_html(&raw_html)
+            })
+            .await
+            .unwrap_or(fallback);
+            Arc::new(adapted.into_bytes())
+        } else {
+            Arc::new(raw_html.into_bytes())
+        };
+        let rev_still_current = match key.view {
+            TranslateView::Original => true,
+            TranslateView::Bilingual | TranslateView::Translated => self
+                .current_translation()
+                .is_some_and(|snapshot| Some(snapshot.rev) == key.rev),
+        };
+        if rev_still_current {
+            self.store_cached_rendered(key, Arc::clone(&bytes));
+        }
+        bytes
+    }
+
+    /// 返回当前缓存最近命中的渲染视图 key（诊断与单测断言用）。
     pub fn cached_render_key(&self) -> Option<DocQuery> {
         self.runtime
             .rendered_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|(key, _)| *key)
+            .map(|entry| entry.last_key)
     }
 
-    /// 当前文档缓存的渲染视图数（始终为 0 或 1）。
+    /// 当前文档缓存的活跃 `(view, rev)` 视图数（始终为 0 或 1）。
     pub fn cached_render_count(&self) -> usize {
         usize::from(self.cached_render_key().is_some())
     }
@@ -1021,6 +1123,40 @@ pub fn document_response_for_query(
     }
 }
 
+/// 异步版 [`document_response_for_query`]：在自定义协议异步处理器中调用，将深色阅读模式
+/// `dark_reading_html` 卸载至 `tokio::task::spawn_blocking`，避免阻塞异步工作线程。
+pub async fn document_response_for_query_async(
+    document: &Document,
+    query: Option<&str>,
+) -> Response<Vec<u8>> {
+    let Ok(parsed) = parse_doc_query(query) else {
+        return not_found();
+    };
+    let raw_html = match parsed.view {
+        TranslateView::Original => document.html.clone(),
+        TranslateView::Bilingual => {
+            let Some(requested_rev) = parsed.rev else {
+                return not_found();
+            };
+            match document.current_translation() {
+                Some(snapshot) if snapshot.rev == requested_rev => snapshot.bilingual_html,
+                _ => return not_found(),
+            }
+        }
+        TranslateView::Translated => {
+            let Some(requested_rev) = parsed.rev else {
+                return not_found();
+            };
+            match document.current_translation() {
+                Some(snapshot) if snapshot.rev == requested_rev => snapshot.translated_html,
+                _ => return not_found(),
+            }
+        }
+    };
+    let bytes = document.rendered_html_bytes_async(parsed, raw_html).await;
+    build_html_response_from_bytes((*bytes).clone(), &document.csp)
+}
+
 fn build_html_response_from_bytes(body: Vec<u8>, csp: &str) -> Response<Vec<u8>> {
     Response::builder()
         .status(StatusCode::OK)
@@ -1496,5 +1632,66 @@ mod tests {
         let _ = store.clear_all();
         assert!(surviving_cancel.is_cancelled());
         assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn async_dark_response_offloads_and_caches_light_dark_variants_per_view_rev() {
+        let mut doc = document("dark-async");
+        doc.html = concat!(
+            "<html><head></head><body>",
+            "<p style=\"color:#111\">Sanitized body</p>",
+            "<span class=\"fp-tr-block\" data-fp-tr=\"1\" style=\"color:#374151\">Translated line</span>",
+            "</body></html>",
+        )
+        .into();
+
+        // First dark render populates dark slot via spawn_blocking and keeps isolation headers.
+        let dark_first = document_response_for_query_async(&doc, Some("appearance=dark")).await;
+        assert_eq!(dark_first.status(), StatusCode::OK);
+        assert_eq!(dark_first.headers()[header::CONTENT_SECURITY_POLICY], "default-src 'none'");
+        assert_eq!(dark_first.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(dark_first.headers()[header::CACHE_CONTROL], "no-store");
+        let dark_body = String::from_utf8_lossy(dark_first.body());
+        assert!(dark_body.contains(crate::html::DARK_SURFACE_BG));
+        assert!(dark_body.contains("#cfd6e6!important"), "trusted data-fp-tr dark style intact");
+        assert!(doc.html.contains("color:#111"), "original sanitized html remains untouched");
+
+        // Toggling to light and back to dark on the same (view, rev) hits the cached dark variant!
+        let light = document_response_for_query_async(&doc, Some("appearance=light")).await;
+        assert_eq!(light.status(), StatusCode::OK);
+        assert!(!String::from_utf8_lossy(light.body()).contains(crate::html::DARK_SURFACE_BG));
+
+        let hits_before = doc.render_cache_hits();
+        let dark_second = document_response_for_query_async(&doc, Some("appearance=dark")).await;
+        assert_eq!(dark_second.body(), dark_first.body());
+        assert_eq!(
+            doc.render_cache_hits(),
+            hits_before + 1,
+            "toggling dark -> light -> dark on same (view, rev) must hit cache"
+        );
+        assert_eq!(doc.cached_render_count(), 1);
+
+        // Switching to a different view evicts the old (view, rev) entry cleanly.
+        let (_flag, _notify, _) = doc.begin_translation_job("job-async".into());
+        let rev = doc
+            .commit_translation(
+                "job-async",
+                "builtin-openai".into(),
+                1,
+                "en".into(),
+                "zh-CN".into(),
+                None,
+                "<p>BILINGUAL</p>".into(),
+                "<p>TRANSLATED</p>".into(),
+            )
+            .expect("commit");
+        let bilingual_dark = document_response_for_query_async(
+            &doc,
+            Some(&format!("translate=bilingual&rev={rev}&appearance=dark")),
+        )
+        .await;
+        assert_eq!(bilingual_dark.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(bilingual_dark.body()).contains("BILINGUAL"));
+        assert_eq!(doc.cached_render_count(), 1);
     }
 }

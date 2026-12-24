@@ -16,6 +16,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -73,6 +74,10 @@ const MAX_COALESCED_MAILBOX_SCOPES: usize = 16;
 const MAX_QUERY_ACCOUNTS: usize = 256;
 /// 单条流式连接允许并发在途的白名单慢网络 RPC 上限。
 const MAX_INFLIGHT_LONG_TASKS: usize = 32;
+/// 单条流式连接允许并发在途的纯只读 RPC 上限（Phase 1b，严格受双向 RYOW 屏障约束）。
+const MAX_INFLIGHT_READ_TASKS: usize = 4;
+/// 跨全部流式会话允许并发在途的纯只读 RPC 全局上限（与 `MAX_RESPONSE_BYTES` 共同封顶并发读响应内存）。
+const MAX_GLOBAL_INFLIGHT_READ_TASKS: usize = 16;
 const OUTPUT_QUEUE_CAPACITY: usize = 32;
 /// 写端单帧写出超时：防止永久挂起的慢连接无限占用 writer_task。
 const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -219,6 +224,232 @@ impl JsonRpcResponse {
     /// 序列化为一行（stdio 传输用）。
     pub fn to_line(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+/// JSON-RPC 2.0 强类型成功应答信封：跳过 `serde_json::Value` DOM 树构造，直接将热路径结构体
+/// 序列化为目标 JSON 字节流（零双次分配）。字段序与 [`JsonRpcResponse`] 保持严格一致。
+#[derive(Serialize)]
+struct TypedJsonRpcOk<'a, T: Serialize> {
+    jsonrpc: &'static str,
+    result: &'a T,
+    id: &'a Value,
+}
+
+/// `getMessage` 强类型响应载荷：与历史 `json!({ "message", "remote_content", "thread_muted", "unsubscribe"? })`
+/// 线协议形状、字段名与省略语义逐字节一致。
+#[derive(Serialize)]
+struct MessageDetailPayload {
+    message: MailMessage,
+    remote_content: RemoteContentDecision,
+    thread_muted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsubscribe: Option<crate::unsubscribe::UnsubscribeView>,
+}
+
+/// `listMessageSummaries` / `getBootstrapSnapshot.inbox` 强类型分页响应载荷。
+#[derive(Serialize)]
+struct SummaryPagePayload {
+    messages: Vec<crate::events::MessageSummary>,
+    total: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<SummaryCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prev_cursor: Option<SummaryCursor>,
+    has_more: bool,
+}
+
+impl SummaryPagePayload {
+    fn from_page(page: crate::events::SummaryPage, scope: Option<&'static str>) -> Self {
+        Self {
+            messages: page.messages,
+            total: page.total,
+            scope,
+            next_cursor: page.next_cursor,
+            prev_cursor: page.prev_cursor,
+            has_more: page.has_more,
+        }
+    }
+}
+
+/// `listFolders` / `getBootstrapSnapshot.folders` 单条文件夹载荷。
+#[derive(Serialize)]
+struct FolderPayload {
+    account: String,
+    name: String,
+    display_name: String,
+    role: &'static str,
+    present: bool,
+    total: i64,
+    unseen: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_primary: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_search_inbox: Option<bool>,
+}
+
+/// `getAgentInfo` / `getBootstrapSnapshot.agentInfo` 载荷。
+#[derive(Serialize)]
+struct AgentInfoPayload {
+    version: &'static str,
+    protocol_version: u64,
+    pid: u32,
+    started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_rev: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    executable_path: Option<String>,
+}
+
+/// `getReadingPolicy` / `getBootstrapSnapshot.readingPolicy` 载荷。
+#[derive(Serialize)]
+struct ReadingPolicyPayload {
+    policy: crate::reading_policy::PolicySnapshot,
+    persisted: bool,
+}
+
+/// `getBootstrapSnapshot` 强类型只读启动快照载荷：
+/// - 绝不消费 `OpenIntent`（保持只读）；
+/// - 绝不包含任何代理密码或凭据秘密；
+/// - 每个受保护分段按绑定主体 capability 严格过滤，未授权分段彻底省略。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapSnapshotPayload {
+    agent_info: AgentInfoPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locale: Option<crate::locale_preference::LocaleView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reading_policy: Option<ReadingPolicyPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts: Option<Vec<AccountStateInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profiles: Option<Vec<crate::accounts::ProfileView>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folders: Option<Vec<FolderPayload>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inbox: Option<SummaryPagePayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translation_providers: Option<maild_client::TranslationProvidersResult>,
+}
+
+/// `bootstrapSession` 轻量状态分段（不含 `runtime` / 附件全表扫描）。
+#[derive(Serialize)]
+struct BootstrapSessionStatusPayload {
+    version: &'static str,
+    accounts: Vec<AccountStateInfo>,
+    message_count: i64,
+}
+
+/// `bootstrapSession` 强类型应答载荷（Phase 1c）：
+/// 严格在会话不可逆降权为 `Principal::Frontend(frontend_id)` **之后**，
+/// 按新主体的有效 capability 逐段构造：
+/// - `principal` / `agentInfo` / `locale`：对应 `Open` 策略（任何主体可见，无敏感数据）；
+/// - `accounts` / `status`：仅在持有 `messages_read` 时返回，否则彻底省略（绝不以 `User` 构造后透传）；
+/// - 绝不含代理密码、凭据秘密、`OpenIntent`（不消费意图）或附件全表扫描。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapSessionPayload {
+    principal: String,
+    agent_info: AgentInfoPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locale: Option<crate::locale_preference::LocaleView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts: Option<Vec<AccountStateInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<BootstrapSessionStatusPayload>,
+}
+
+/// 热路径免 `Value` DOM 构造的强类型结果变体。
+enum DirectResult {
+    MessageDetail(Box<MessageDetailPayload>),
+    SummaryPage(SummaryPagePayload),
+    BootstrapSnapshot(Box<BootstrapSnapshotPayload>),
+    BootstrapSession(Box<BootstrapSessionPayload>),
+}
+
+/// 内部统一分发应答：传输层直接序列化 [`DispatchResponse::Direct`] 为 JSON 字节，
+/// 公开 [`dispatch_with_session`] 按需物化为 [`JsonRpcResponse`] 保持 100% 向后兼容。
+enum DispatchResponse {
+    Value(JsonRpcResponse),
+    Direct { id: Value, result: DirectResult },
+}
+
+impl DispatchResponse {
+    fn ok_direct(id: Value, result: DirectResult) -> Self {
+        Self::Direct { id, result }
+    }
+
+    fn err(id: Value, error: JsonRpcError) -> Self {
+        Self::Value(JsonRpcResponse::err(id, error))
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Value(response) => bounded_response_bytes(response),
+            Self::Direct { id, result } => match result {
+                DirectResult::MessageDetail(payload) => bounded_serialized_bytes(
+                    &id,
+                    &TypedJsonRpcOk {
+                        jsonrpc: "2.0",
+                        result: payload.as_ref(),
+                        id: &id,
+                    },
+                ),
+                DirectResult::SummaryPage(payload) => bounded_serialized_bytes(
+                    &id,
+                    &TypedJsonRpcOk {
+                        jsonrpc: "2.0",
+                        result: &payload,
+                        id: &id,
+                    },
+                ),
+                DirectResult::BootstrapSnapshot(payload) => bounded_serialized_bytes(
+                    &id,
+                    &TypedJsonRpcOk {
+                        jsonrpc: "2.0",
+                        result: payload.as_ref(),
+                        id: &id,
+                    },
+                ),
+                DirectResult::BootstrapSession(payload) => bounded_serialized_bytes(
+                    &id,
+                    &TypedJsonRpcOk {
+                        jsonrpc: "2.0",
+                        result: payload.as_ref(),
+                        id: &id,
+                    },
+                ),
+            },
+        }
+    }
+
+    fn into_line(self) -> String {
+        // `serde_json::to_vec` 保证产出合法 UTF-8。
+        String::from_utf8(self.into_bytes()).unwrap_or_else(|_| "{}".into())
+    }
+
+    fn into_json_rpc_response(self) -> JsonRpcResponse {
+        match self {
+            Self::Value(response) => response,
+            Self::Direct { id, result } => {
+                let encoded = match result {
+                    DirectResult::MessageDetail(payload) => serde_json::to_value(*payload),
+                    DirectResult::SummaryPage(payload) => serde_json::to_value(payload),
+                    DirectResult::BootstrapSnapshot(payload) => serde_json::to_value(*payload),
+                    DirectResult::BootstrapSession(payload) => serde_json::to_value(*payload),
+                };
+                match encoded {
+                    Ok(value) => JsonRpcResponse::ok(id, value),
+                    Err(error) => {
+                        JsonRpcResponse::err(id, internal(format!("响应序列化失败: {error}")))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -515,30 +746,51 @@ pub async fn dispatch_with_origin(
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 流式会话事件推送模式（v0.6 P2-PR1）。
+/// 流式会话事件推送模式（v0.6 P2-PR1 + Phase 1c `PendingAuth` 推送门控）。
 ///
-/// - `Default`（0）：常规流式连接，接收全量已授权事件，不接收 `menu/snapshot`；
-/// - `MenuCompanion`（1）：经 `menuSubscribe` 切换后的菜单栏伴侣模式，仅接收
+/// - `PendingAuth`（0）：本地流式 IPC（Unix socket / Windows named pipe）首帧完成前的待判定态；
+///   抑制一切 `User` 级敏感数据推送（`MailFiltered` / `MailboxChanged` / `AccountState` /
+///   `DraftStateChanged` / `TranslationProvidersChanged` / `FrontendIntentQueued` /
+///   `AgentStoppingEvent` / `MenuSnapshotChanged`），确保首帧走 `bootstrapSession` 或
+///   `authenticate` 的前端在降权前绝不入队或收到 `User` 级完整正文 `message/received`；
+///   仅放行 `Open` 非敏感偏好通知（`preferences/locale`、`preferences/proxy`）；
+/// - `Default`（1）：常规流式连接，主体已确定，按主体 capability 接收已授权事件，不接收 `menu/snapshot`；
+/// - `MenuCompanion`（2）：经 `menuSubscribe` 切换后的菜单栏伴侣模式，仅接收
 ///   `menu/snapshot` 与 `preferences/locale`，抑制其余高噪音事件。
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionEventMode {
-    Default = 0,
-    MenuCompanion = 1,
+    PendingAuth = 0,
+    Default = 1,
+    MenuCompanion = 2,
+}
+
+fn event_mode_of(event_mode: &AtomicU8) -> SessionEventMode {
+    match event_mode.load(Ordering::Acquire) {
+        0 => SessionEventMode::PendingAuth,
+        2 => SessionEventMode::MenuCompanion,
+        _ => SessionEventMode::Default,
+    }
+}
+
+fn is_default_event_mode(event_mode: &AtomicU8) -> bool {
+    event_mode_of(event_mode) == SessionEventMode::Default
 }
 
 fn is_menu_companion_mode(event_mode: &AtomicU8) -> bool {
-    event_mode.load(Ordering::Acquire) == SessionEventMode::MenuCompanion as u8
+    event_mode_of(event_mode) == SessionEventMode::MenuCompanion
 }
 
-/// 会话级认证状态（ADR-0017）。每个连接一份，由 serve 循环持有；
-/// `authenticate` 成功后主体绑定且连接内不可变；`AUTH_REJECTED` 应答后关闭连接。
+/// 会话级认证状态（ADR-0017 / Phase 1c）。每个连接一份，由 serve 循环持有；
+/// `authenticate` / `bootstrapSession` 成功后主体不可逆绑定且连接内不可变；
+/// `AUTH_REJECTED` 或任何 `bootstrapSession` 失败应答后立即关闭连接。
 /// 主体存于 [`SharedPrincipal`]：推送监听器持同一句柄做投递前过滤（ADR-0018）。
 pub struct SessionAuth {
     session_id: u64,
     principal: SharedPrincipal,
     event_mode: Arc<AtomicU8>,
     menu_subscriber: Option<MenuSubscriberGuard>,
+    first_frame_consumed: bool,
     close_after_reply: bool,
     /// 会话输出句柄（providerRegister / translationProviderRegister 借给端点写反向请求帧）。
     outbound: Option<tokio::sync::mpsc::Sender<String>>,
@@ -554,12 +806,19 @@ pub struct SessionAuth {
 }
 
 impl SessionAuth {
-    fn new(_origin: RequestOrigin) -> Self {
+    fn new(origin: RequestOrigin) -> Self {
+        // 仅同用户本地流式 IPC（UnixSocket / NamedPipe）允许首帧身份降权，
+        // 故默认以 `PendingAuth` 门控敏感推送；stdio 恒为 `User`（保持被动订阅契约）。
+        let initial_mode = match origin {
+            RequestOrigin::UnixSocket | RequestOrigin::NamedPipe => SessionEventMode::PendingAuth,
+            RequestOrigin::Stdio | RequestOrigin::Http => SessionEventMode::Default,
+        };
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             principal: SharedPrincipal::new(),
-            event_mode: Arc::new(AtomicU8::new(SessionEventMode::Default as u8)),
+            event_mode: Arc::new(AtomicU8::new(initial_mode as u8)),
             menu_subscriber: None,
+            first_frame_consumed: false,
             close_after_reply: false,
             outbound: None,
             calls: crate::provider::SessionCallState::new(),
@@ -572,6 +831,16 @@ impl SessionAuth {
         self.session_id
     }
 
+    /// 消费并回报是否为本连接首帧（最外层读循环与直接 dispatch 共享同一状态，绝不可重置）。
+    fn consume_first_frame(&mut self) -> bool {
+        if self.first_frame_consumed {
+            false
+        } else {
+            self.first_frame_consumed = true;
+            true
+        }
+    }
+
     /// 当前会话主体的共享句柄（推送过滤用）。
     pub fn shared_principal(&self) -> SharedPrincipal {
         self.principal.clone()
@@ -580,6 +849,17 @@ impl SessionAuth {
     /// 当前会话事件推送模式的共享句柄（推送监听器快速过滤用）。
     pub fn shared_event_mode(&self) -> Arc<AtomicU8> {
         Arc::clone(&self.event_mode)
+    }
+
+    /// 退出 `PendingAuth` 并切入 `Default` 推送模式（释放前防卫性清空所有敏感控制队列；
+    /// `Ordering::Release` 与监听器的 `Ordering::Acquire` 构成 happens-before，确保监听器
+    /// 一旦观察到 `Default` 必见已写入的最新主体）。
+    fn activate_default_pushes_if_pending(&self, control: &ControlLane) {
+        if event_mode_of(&self.event_mode) == SessionEventMode::PendingAuth {
+            control.clear_sensitive_pending();
+            self.event_mode
+                .store(SessionEventMode::Default as u8, Ordering::Release);
+        }
     }
 
     /// 切换为 `MenuCompanion` 推送模式并登记活跃订阅者计数（幂等；连接断开自动释放）。
@@ -672,6 +952,9 @@ enum MethodPolicy {
 fn method_policy(method: &str) -> MethodPolicy {
     match method {
         "authenticate" | "whoami" | "getAgentInfo" => MethodPolicy::Open,
+        // Phase 1a：只读启动快照对任何主体开放入口，但每个受保护分段在 handler 内按绑定主体
+        // capability 严格过滤（未授权分段彻底省略），绝不消费 OpenIntent，绝不返回代理密码。
+        "getBootstrapSnapshot" => MethodPolicy::Open,
         // ADR-0048 决策 2：语言偏好不敏感，后台插件也可能要按用户语言渲染自己的文字，
         // 与 `getAgentInfo` 同级；改偏好与 setSettings / setReadingPolicy 同属应用级开关域，
         // 不新增授权词。
@@ -776,8 +1059,10 @@ fn method_policy(method: &str) -> MethodPolicy {
         // 提权防线（ADR-0018 决策 1，ADR-0030 决策 6 保留并加强）：持有一份凭证的主体不得
         // 铸造凭证，否则声明上限可以自己给自己改。ADR-0039 另保留原生恢复维护例外。
         // v0.6 P2-PR1：`getMenuOtpCode` 按需提取明文一次性验证码，严格限定用户主体（拒绝 Plugin/Frontend）。
-        "revealPluginToken" | "repairBuiltinFrontend" | "resyncBuiltinFrontend"
-        | "stopManagedAgent" | "getMenuOtpCode" => MethodPolicy::UserOnly,
+        // Phase 1c：`bootstrapSession` 仅限未降权 User 主体在同用户流式 IPC 首帧发起单向降权；
+        // 已降权主体再次调用一律 `-32016` 拒绝并关闭连接。
+        "bootstrapSession" | "revealPluginToken" | "repairBuiltinFrontend"
+        | "resyncBuiltinFrontend" | "stopManagedAgent" | "getMenuOtpCode" => MethodPolicy::UserOnly,
         // fail-closed 默认：未登记的方法对插件主体一律拒绝。
         _ => MethodPolicy::UserOnly,
     }
@@ -850,6 +1135,21 @@ pub async fn dispatch_with_session(
     session: &mut SessionAuth,
     request: &JsonRpcRequest,
 ) -> JsonRpcResponse {
+    dispatch_response_with_session(ctx, origin, session, request)
+        .await
+        .into_json_rpc_response()
+}
+
+async fn dispatch_response_with_session(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session: &mut SessionAuth,
+    request: &JsonRpcRequest,
+) -> DispatchResponse {
+    let is_first_frame = session.consume_first_frame();
+    if request.method == "bootstrapSession" {
+        return bootstrap_session_rpc(ctx, origin, session, None, request, is_first_frame).await;
+    }
     if request.jsonrpc != "2.0"
         || request.method.is_empty()
         || !matches!(
@@ -858,7 +1158,7 @@ pub async fn dispatch_with_session(
         )
         || !valid_request_id(&request.id)
     {
-        return JsonRpcResponse::err(
+        return DispatchResponse::err(
             Value::Null,
             JsonRpcError {
                 code: INVALID_REQUEST,
@@ -869,7 +1169,7 @@ pub async fn dispatch_with_session(
     }
     // 方法级授权（ADR-0018）：先于参数与依赖校验——无权的主体连参数都不必给。
     if let Err(error) = ensure_principal_allowed(ctx, session, &request.method) {
-        return JsonRpcResponse::err(request.id.clone(), error);
+        return DispatchResponse::err(request.id.clone(), error);
     }
     if matches!(request.method.as_str(), "send" | "sendFromAccount")
         && request
@@ -879,7 +1179,7 @@ pub async fn dispatch_with_session(
             .is_some_and(|items| items.iter().any(|v| v.get("upload_id").is_some()))
         && !principal_has_capability(ctx, &session.principal(), "drafts_read")
     {
-        return JsonRpcResponse::err(
+        return DispatchResponse::err(
             request.id.clone(),
             JsonRpcError {
                 code: METHOD_NOT_PERMITTED,
@@ -892,7 +1192,7 @@ pub async fn dispatch_with_session(
         && (!principal_has_capability(ctx, &session.principal(), "drafts_read")
             || !principal_has_capability(ctx, &session.principal(), "drafts_write"))
     {
-        return JsonRpcResponse::err(
+        return DispatchResponse::err(
             request.id.clone(),
             JsonRpcError {
                 code: METHOD_NOT_PERMITTED,
@@ -910,7 +1210,7 @@ pub async fn dispatch_with_session(
         if let Some(seam) = ctx.get::<IdentitySeam>() {
             seam.record_denial(&session.principal().as_str());
         }
-        return JsonRpcResponse::err(
+        return DispatchResponse::err(
             request.id.clone(),
             JsonRpcError {
                 code: METHOD_NOT_PERMITTED,
@@ -919,13 +1219,46 @@ pub async fn dispatch_with_session(
             },
         );
     }
+    // 热路径强类型直接序列化：跳过 `serde_json::Value` DOM 树构造，直接编码为线协议字节。
+    match request.method.as_str() {
+        "getMessage" => {
+            return match get_message_typed(ctx, &request.params).await {
+                Ok(payload) => DispatchResponse::ok_direct(
+                    request.id.clone(),
+                    DirectResult::MessageDetail(Box::new(payload)),
+                ),
+                Err(error) => DispatchResponse::err(request.id.clone(), error),
+            };
+        }
+        "listMessageSummaries" => {
+            return match list_message_summaries_typed(ctx, &request.params).await {
+                Ok(payload) => DispatchResponse::ok_direct(
+                    request.id.clone(),
+                    DirectResult::SummaryPage(payload),
+                ),
+                Err(error) => DispatchResponse::err(request.id.clone(), error),
+            };
+        }
+        "getBootstrapSnapshot" => {
+            return match get_bootstrap_snapshot_typed(ctx, session.principal(), &request.params)
+                .await
+            {
+                Ok(payload) => DispatchResponse::ok_direct(
+                    request.id.clone(),
+                    DirectResult::BootstrapSnapshot(Box::new(payload)),
+                ),
+                Err(error) => DispatchResponse::err(request.id.clone(), error),
+            };
+        }
+        _ => {}
+    }
     let result = match request.method.as_str() {
         "authenticate" => {
             authenticate_session(ctx, origin, session, &request.params, request.id.is_null())
         }
         "whoami" => whoami_session(session, &request.params).await,
         "revealPluginToken" => reveal_plugin_token(ctx, origin, &request.params).await,
-        "status" => status(ctx).await,
+        "status" => status(ctx, &request.params).await,
         "menuSubscribe" => menu_subscribe(ctx, session, &request.params).await,
         "getMenuOtpCode" => get_menu_otp_code(ctx, &request.params).await,
         "syncMessages" => sync_messages(ctx, &request.params).await,
@@ -934,9 +1267,7 @@ pub async fn dispatch_with_session(
         "listEmailPresets" => list_email_presets(&request.params),
         "listAccounts" => list_accounts(ctx).await,
         "listFolders" => list_folders(ctx, &request.params).await,
-        "listMessageSummaries" => list_message_summaries(ctx, &request.params).await,
         "listMessages" => list_messages(ctx, &request.params).await,
-        "getMessage" => get_message(ctx, &request.params).await,
         "readAttachment" => read_attachment(ctx, &request.params).await,
         "getReadingPolicy" => get_reading_policy(ctx).await,
         "setReadingPolicy" => set_reading_policy(ctx, &request.params).await,
@@ -1028,10 +1359,10 @@ pub async fn dispatch_with_session(
             data: None,
         }),
     };
-    match result {
+    DispatchResponse::Value(match result {
         Ok(v) => JsonRpcResponse::ok(request.id.clone(), v),
         Err(e) => JsonRpcResponse::err(request.id.clone(), e),
-    }
+    })
 }
 
 fn parse_request(frame: &[u8]) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
@@ -1090,8 +1421,37 @@ fn parse_request(frame: &[u8]) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
 /// `status`：守护进程版本 + 账户状态 + 落库消息数。
 ///
 /// ADR-0041 决策 6 的观测面以 additive `runtime` 对象附加：既有三个字段逐字不变。
-/// 平台拿不到的口径给 `null`（例如 Linux 没有 `phys_footprint`、未装配 store）。
-async fn status(ctx: &Context) -> HandlerResult {
+/// 默认 `include_runtime = true`（兼容 `maildctl` 与既有调用方）；显式传
+/// `{"include_runtime": false}` 时跳过 `store.storage_metrics()`（避免冷启动全扫
+/// `attachments` BLOB 列及重复计数）并省略 `runtime`。
+async fn status(ctx: &Context, params: &Value) -> HandlerResult {
+    let include_runtime = match params {
+        Value::Null => true,
+        Value::Object(object) => {
+            if object.keys().any(|key| key != "include_runtime") {
+                return Err(invalid_params("未知 status 参数"));
+            }
+            match object.get("include_runtime") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err(invalid_params("`include_runtime` 必须是布尔值")),
+            }
+        }
+        _ => return Err(invalid_params("status 参数必须是对象")),
+    };
+    if !include_runtime {
+        let message_count = match ctx.get::<Store>() {
+            Some(store) => tokio::task::spawn_blocking(move || store.count().unwrap_or(0))
+                .await
+                .unwrap_or(0),
+            None => 0,
+        };
+        return Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "accounts": account_states(ctx),
+            "message_count": message_count,
+        }));
+    }
     let (message_count, metrics) = match ctx.get::<Store>() {
         Some(store) => tokio::task::spawn_blocking(move || {
             (store.count().unwrap_or(0), Some(store.storage_metrics()))
@@ -1333,29 +1693,26 @@ fn list_email_presets(params: &Value) -> HandlerResult {
     Ok(json!({ "presets": crate::autodiscover::list_presets() }))
 }
 
+fn build_agent_info_payload() -> AgentInfoPayload {
+    AgentInfoPayload {
+        version: env!("CARGO_PKG_VERSION"),
+        protocol_version: maild_client::PROTOCOL_VERSION,
+        pid: std::process::id(),
+        started_at: started_at_epoch_millis(),
+        // 打包脚本注入 MAILD_BUILD_REV 时才出现；开发构建省略。
+        build_rev: option_env!("MAILD_BUILD_REV"),
+        executable_path: std::env::current_exe()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned()),
+    }
+}
+
 /// 内核身份与协议代数（ADR-0016）。判定只依据 `protocol_version`；其余字段仅诊断展示，
 /// 客户端不得让其参与逻辑。方法名是全新的：旧内核的 -32601 应答本身就是遗留判定信号。
 async fn get_agent_info(params: &Value) -> HandlerResult {
     require_empty_params(params)?;
-    let mut info = serde_json::Map::new();
-    info.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
-    info.insert(
-        "protocol_version".into(),
-        json!(maild_client::PROTOCOL_VERSION),
-    );
-    info.insert("pid".into(), json!(std::process::id()));
-    info.insert("started_at".into(), json!(started_at_epoch_millis()));
-    // 打包脚本注入 MAILD_BUILD_REV 时才出现；开发构建省略。
-    if let Some(rev) = option_env!("MAILD_BUILD_REV") {
-        info.insert("build_rev".into(), json!(rev));
-    }
-    if let Ok(path) = std::env::current_exe() {
-        info.insert(
-            "executable_path".into(),
-            json!(path.to_string_lossy().into_owned()),
-        );
-    }
-    Ok(Value::Object(info))
+    serde_json::to_value(build_agent_info_payload())
+        .map_err(|error| internal(format!("agentInfo 序列化失败: {error}")))
 }
 
 /// 进程级启动时刻（epoch 毫秒）。api 插件装配时初始化；测试环境回退为首次查询时刻。
@@ -1500,15 +1857,22 @@ async fn list_accounts(ctx: &Context) -> HandlerResult {
 }
 
 /// 账户状态列表（无账户 → 空数组）。
-fn account_states(ctx: &Context) -> Vec<Value> {
+fn account_states_typed(ctx: &Context) -> Vec<AccountStateInfo> {
     match ctx.get::<Accounts>() {
         Some(accounts) => accounts
             .snapshot()
             .iter()
-            .map(|(_, _, rx)| serde_json::to_value(rx.state()).unwrap_or(Value::Null))
+            .map(|(_, _, rx)| rx.state())
             .collect(),
         None => Vec::new(),
     }
+}
+
+fn account_states(ctx: &Context) -> Vec<Value> {
+    account_states_typed(ctx)
+        .into_iter()
+        .map(|state| serde_json::to_value(state).unwrap_or(Value::Null))
+        .collect()
 }
 
 /// `listMessages`：分页（`limit` 默认 50 上限 500，`offset` 默认 0，最近在前）。
@@ -1623,7 +1987,10 @@ fn summary_page_response(page: crate::events::SummaryPage, scope: Option<&str>) 
 }
 
 /// `listMessageSummaries`：按账户/多账户可选过滤的轻量分页列表，支持 keyset 游标与兼容 offset，不返回正文。
-async fn list_message_summaries(ctx: &Context, params: &Value) -> HandlerResult {
+async fn list_message_summaries_typed(
+    ctx: &Context,
+    params: &Value,
+) -> Result<SummaryPagePayload, JsonRpcError> {
     let object = match params {
         Value::Null => None,
         Value::Object(object) => Some(object),
@@ -1732,7 +2099,198 @@ async fn list_message_summaries(ctx: &Context, params: &Value) -> HandlerResult 
     .await
     .map_err(|error| internal(format!("查询任务失败: {error}")))?
     .map_err(|error| internal(format!("查询失败: {error}")))?;
-    Ok(summary_page_response(page, None))
+    Ok(SummaryPagePayload::from_page(page, None))
+}
+
+/// `getBootstrapSnapshot`（Phase 1a）：单次只读启动快照 RPC。
+///
+/// 安全不变量：
+/// - 绝不消费 `OpenIntent`（与 mutating `claimNextOpenIntent` 严格隔离）；
+/// - 绝不接受或暴露代理密码（未知字段含 `include_secret` 一律 `-32602`）；
+/// - 每个分段均按会话绑定主体的 capability 严格过滤，未授权分段彻底省略；
+/// - 文件夹及计数、初始列表页（Form B `UNION ALL` `MERGE`）与草稿总数在单次 `ReadPool` 借出 +
+///   单个 `TransactionBehavior::Deferred` 只读事务内读取，并在序列化 JSON 之前释放读连接。
+async fn get_bootstrap_snapshot_typed(
+    ctx: &Context,
+    principal: Principal,
+    params: &Value,
+) -> Result<BootstrapSnapshotPayload, JsonRpcError> {
+    let object = match params {
+        Value::Null => None,
+        Value::Object(object) => Some(object),
+        _ => return Err(invalid_params("参数必须是对象")),
+    };
+    const ALLOWED_KEYS: &[&str] = &[
+        "account",
+        "accounts",
+        "folder",
+        "role",
+        "seen",
+        "flagged",
+        "hasAttachments",
+        "excludeTrashSpam",
+        "limit",
+        "includeInbox",
+        "includeProfiles",
+        "includeArchivedProfiles",
+        "includeTranslationProviders",
+    ];
+    if object.is_some_and(|object| {
+        object
+            .keys()
+            .any(|key| !ALLOWED_KEYS.contains(&key.as_str()))
+    }) {
+        return Err(invalid_params("getBootstrapSnapshot 包含未知参数"));
+    }
+    let account = match object.and_then(|object| object.get("account")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+        Some(_) => return Err(invalid_params("`account` 必须是非空字符串或 null")),
+    };
+    let accounts = match object {
+        Some(object) => optional_accounts_list(object, "accounts")?,
+        None => None,
+    };
+    if account.is_some() && accounts.is_some() {
+        return Err(invalid_params("`account` 与 `accounts` 不能同时指定"));
+    }
+    let folder = match object.and_then(|object| object.get("folder")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.is_empty() && value.len() <= MAX_FOLDER_NAME_BYTES => {
+            Some(value.clone())
+        }
+        Some(_) => return Err(invalid_params("`folder` 必须是非空字符串或 null")),
+    };
+    let role = match object.and_then(|o| o.get("role")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v))
+            if ["inbox", "sent", "drafts", "archive", "trash", "spam"].contains(&v.as_str()) =>
+        {
+            Some(v.clone())
+        }
+        _ => return Err(invalid_params("role 必须是已知文件夹角色")),
+    };
+    let limit = match object.and_then(|object| object.get("limit")) {
+        None | Some(Value::Null) => 50,
+        Some(value) => value
+            .as_u64()
+            .filter(|limit| (1..=500).contains(limit))
+            .ok_or_else(|| invalid_params("`limit` 必须是 1 到 500 的整数"))?,
+    } as usize;
+    let opt_bool = |key: &str| match object.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(v)) => Ok(Some(*v)),
+        _ => Err(invalid_params(&format!("`{key}` 必须是布尔值或 null"))),
+    };
+    let seen = opt_bool("seen")?;
+    let flagged = opt_bool("flagged")?;
+    let has_attachments = opt_bool("hasAttachments")?;
+    let exclude_trash_spam = opt_bool("excludeTrashSpam")?.unwrap_or(false);
+    let include_inbox = opt_bool("includeInbox")?.unwrap_or(true);
+    let include_profiles = opt_bool("includeProfiles")?.unwrap_or(true);
+    let include_archived_profiles = opt_bool("includeArchivedProfiles")?.unwrap_or(false);
+    let include_translation_providers = opt_bool("includeTranslationProviders")?.unwrap_or(false);
+
+    let can_read_messages = principal_has_capability(ctx, &principal, "messages_read");
+    let can_read_settings = principal_has_capability(ctx, &principal, "settings_read");
+    let can_manage_accounts = principal_has_capability(ctx, &principal, "accounts_manage");
+    let can_read_drafts = principal_has_capability(ctx, &principal, "drafts_read");
+    let can_manage_plugins = principal_has_capability(ctx, &principal, "plugins_manage");
+
+    let agent_info = build_agent_info_payload();
+    let locale = ctx.get::<LocalePreference>().map(|pref| pref.view());
+    let reading_policy = if can_read_settings {
+        ctx.get::<ReadingPolicy>().map(|policy| ReadingPolicyPayload {
+            policy: policy.snapshot(),
+            persisted: policy.is_ready(),
+        })
+    } else {
+        None
+    };
+    let accounts_view = can_read_messages.then(|| account_states_typed(ctx));
+    let profiles = if can_manage_accounts && include_profiles {
+        ctx.get::<crate::accounts::AccountManager>()
+            .map(|manager| manager.profiles_view(include_archived_profiles))
+    } else {
+        None
+    };
+    let translation_providers = if can_manage_plugins && include_translation_providers {
+        match (
+            ctx.get::<crate::external::ExternalPluginManager>(),
+            ctx.get::<crate::translation_provider::TranslationProviderRegistry>(),
+        ) {
+            (Some(manager), Some(registry)) => Some(registry.snapshot_providers(
+                manager.translation_provider_packages(),
+                registry.catalog_generation(),
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let (folders, inbox, draft_count) = if (can_read_messages || can_read_drafts)
+        && ctx.get::<Store>().is_some()
+    {
+        let store = ctx.get::<Store>().expect("Store presence checked");
+        let inbox_folders = if can_read_messages {
+            collect_inbox_folders(ctx)
+        } else {
+            std::collections::HashMap::new()
+        };
+        let effective_role = if folder.is_none() && role.is_none() {
+            Some("inbox".to_owned())
+        } else {
+            role
+        };
+        let read_req = crate::store::BootstrapSnapshotReadRequest {
+            include_folders: can_read_messages,
+            folders_account: account.clone(),
+            inbox_filter: (can_read_messages && include_inbox).then(|| {
+                (
+                    crate::store::SummaryFilter {
+                        account: account.clone(),
+                        accounts: accounts.clone(),
+                        folder,
+                        role: effective_role,
+                        seen,
+                        flagged,
+                        has_attachments,
+                        exclude_trash_spam,
+                    },
+                    limit,
+                )
+            }),
+            include_draft_count: can_read_drafts,
+            draft_account: account,
+            draft_accounts: accounts,
+        };
+        let snapshot = tokio::task::spawn_blocking(move || store.bootstrap_snapshot_read(&read_req))
+            .await
+            .map_err(|error| internal(format!("查询任务失败: {error}")))?
+            .map_err(|error| internal(format!("查询失败: {error}")))?;
+        let folders = snapshot
+            .folders
+            .map(|records| build_folder_payloads(records, &inbox_folders));
+        let inbox = snapshot
+            .inbox
+            .map(|page| SummaryPagePayload::from_page(page, None));
+        (folders, inbox, snapshot.draft_count)
+    } else {
+        (None, None, None)
+    };
+
+    Ok(BootstrapSnapshotPayload {
+        agent_info,
+        locale,
+        reading_policy,
+        accounts: accounts_view,
+        profiles,
+        folders,
+        inbox,
+        draft_count,
+        translation_providers,
+    })
 }
 
 /// IMAP mailbox 名的协议上限。RFC 3501 没有硬性规定，这里取一个宽松但有界的值。
@@ -2155,6 +2713,53 @@ async fn search_index_status(ctx: &Context, params: &Value) -> HandlerResult {
     Ok(json!({ "pending": progress.pending, "done": progress.done }))
 }
 
+fn collect_inbox_folders(
+    ctx: &Context,
+) -> std::collections::HashMap<String, crate::receive::InboxFolders> {
+    ctx.get::<Accounts>()
+        .map(|accounts| {
+            accounts
+                .snapshot()
+                .into_iter()
+                .filter_map(|(name, _, receive)| {
+                    receive.inbox_folders().map(|folders| (name, folders))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_folder_payloads(
+    records: Vec<(crate::folders::FolderRecord, i64, i64)>,
+    inbox_folders: &std::collections::HashMap<String, crate::receive::InboxFolders>,
+) -> Vec<FolderPayload> {
+    let mut out = Vec::with_capacity(records.len());
+    for (record, total, unseen) in records {
+        let (is_primary, is_search_inbox) = match inbox_folders.get(&record.account) {
+            Some(inboxes) => {
+                let name = Some(record.name.as_str());
+                (
+                    Some(inboxes.primary.as_deref() == name),
+                    Some(inboxes.search.as_deref() == name),
+                )
+            }
+            None => (None, None),
+        };
+        out.push(FolderPayload {
+            account: record.account,
+            name: record.name,
+            display_name: record.display_name,
+            role: record.role.map(|role| role.as_str()).unwrap_or(""),
+            present: record.present,
+            total,
+            unseen,
+            is_primary,
+            is_search_inbox,
+        });
+    }
+    out
+}
+
 /// `listFolders`：按账户可选过滤的文件夹清单（ADR-0026）。
 ///
 /// `present` 为 false 表示它不在服务器最近一次 `LIST` 里——不再同步，但消息保留。
@@ -2173,37 +2778,10 @@ async fn list_folders(ctx: &Context, params: &Value) -> HandlerResult {
         Some(_) => return Err(invalid_params("`account` 必须是非空字符串或 null")),
     };
     let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
-    let inbox_folders: std::collections::HashMap<_, _> = ctx
-        .get::<Accounts>()
-        .map(|accounts| {
-            accounts
-                .snapshot()
-                .into_iter()
-                .filter_map(|(name, _, receive)| receive.inbox_folders().map(|folders| (name, folders)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let inbox_folders = collect_inbox_folders(ctx);
     let folders = tokio::task::spawn_blocking(move || {
         let records = store.list_folders_with_counts(account.as_deref())?;
-        let mut out = Vec::with_capacity(records.len());
-        for (record, total, unseen) in records {
-            let mut folder = json!({
-                "account": record.account,
-                "name": record.name,
-                "display_name": record.display_name,
-                "role": record.role.map(|role| role.as_str()).unwrap_or(""),
-                "present": record.present,
-                "total": total,
-                "unseen": unseen,
-            });
-            if let Some(inboxes) = inbox_folders.get(&record.account) {
-                let name = Some(record.name.as_str());
-                folder["is_primary"] = json!(inboxes.primary.as_deref() == name);
-                folder["is_search_inbox"] = json!(inboxes.search.as_deref() == name);
-            }
-            out.push(folder);
-        }
-        Ok::<_, rusqlite::Error>(out)
+        Ok::<_, rusqlite::Error>(build_folder_payloads(records, &inbox_folders))
     })
     .await
     .map_err(|error| internal(format!("查询任务失败: {error}")))?
@@ -2211,8 +2789,12 @@ async fn list_folders(ctx: &Context, params: &Value) -> HandlerResult {
     Ok(json!({ "folders": folders }))
 }
 
-/// `getMessage`：按账户和 UID 查询完整持久化消息。
-async fn get_message(ctx: &Context, params: &Value) -> HandlerResult {
+/// `getMessage`：按账户和 UID 查询完整持久化消息（单 ReadPool 借出 + 单 Deferred 只读事务，
+/// 归还读连接后再直接按强类型结构体序列化为 JSON 线帧）。
+async fn get_message_typed(
+    ctx: &Context,
+    params: &Value,
+) -> Result<MessageDetailPayload, JsonRpcError> {
     let store = ctx.get::<Store>().ok_or_else(|| unavailable("store"))?;
     let object = params
         .as_object()
@@ -2238,12 +2820,8 @@ async fn get_message(ctx: &Context, params: &Value) -> HandlerResult {
     };
     let account = account.to_owned();
     let uid = uid.to_owned();
-    let (message, unsubscribe) = tokio::task::spawn_blocking(move || {
-        let Some(message) = store.get_message(&account, folder.as_deref(), &uid)? else {
-            return Ok::<_, rusqlite::Error>(None);
-        };
-        let unsubscribe = load_unsubscribe_view(&store, &message)?;
-        Ok(Some((message, unsubscribe)))
+    let detail = tokio::task::spawn_blocking(move || {
+        store.get_message_detail(&account, folder.as_deref(), &uid)
     })
     .await
     .map_err(|e| internal(format!("查询任务失败: {e}")))?
@@ -2253,13 +2831,25 @@ async fn get_message(ctx: &Context, params: &Value) -> HandlerResult {
         message: "message not found".into(),
         data: None,
     })?;
+    let unsubscribe = detail
+        .unsubscribe_target
+        .as_ref()
+        .and_then(|target| {
+            crate::unsubscribe::build_unsubscribe_view(target, detail.sender_unsubscribed_at)
+        });
     // ADR-0032 决策 5：策略结论放在 `message` 的同级——它不是这封信的事实，是此刻的策略。
     // 服务未装配时给与缺省策略一致的结论，消费者永远能读到这个键。
     let remote_content = ctx
         .get::<ReadingPolicy>()
-        .map(|policy| policy.decide(&message.sender))
+        .map(|policy| policy.decide(&detail.message.sender))
         .unwrap_or(RemoteContentDecision::FALLBACK);
-    build_message_detail_payload(message, remote_content, unsubscribe)
+    let thread_muted = detail.message.thread_muted;
+    Ok(MessageDetailPayload {
+        message: detail.message,
+        remote_content,
+        thread_muted,
+        unsubscribe,
+    })
 }
 
 fn load_unsubscribe_view(
@@ -2289,16 +2879,13 @@ fn build_message_detail_payload(
     unsubscribe: Option<crate::unsubscribe::UnsubscribeView>,
 ) -> HandlerResult {
     let thread_muted = message.thread_muted;
-    let mut payload = json!({
-        "message": message,
-        "remote_content": remote_content,
-        "thread_muted": thread_muted,
-    });
-    if let Some(unsub) = unsubscribe {
-        payload["unsubscribe"] = serde_json::to_value(unsub)
-            .map_err(|e| internal(format!("序列化退订元数据失败: {e}")))?;
-    }
-    Ok(payload)
+    serde_json::to_value(MessageDetailPayload {
+        message,
+        remote_content,
+        thread_muted,
+        unsubscribe,
+    })
+    .map_err(|e| internal(format!("序列化消息详情失败: {e}")))
 }
 
 /// `unsubscribeMessage`：执行 RFC 8058 One-Click 退订或记录手动退订（v0.6 P3-PR3）。
@@ -4338,7 +4925,14 @@ fn authenticate_session(
     };
     match seam.verify(&params.token) {
         Ok(principal) => {
-            session.principal.set(principal);
+            if !session.principal.bind_once(principal) {
+                session.close_after_reply = true;
+                return Err(JsonRpcError {
+                    code: AUTH_REJECTED,
+                    message: "会话已认证，不能重复 authenticate".into(),
+                    data: None,
+                });
+            }
             eprintln!(
                 "[maild/auth] 会话绑定主体 {}（origin={}）",
                 session.principal().as_str(),
@@ -4373,6 +4967,212 @@ fn authenticate_session(
 async fn whoami_session(session: &SessionAuth, params: &Value) -> HandlerResult {
     require_empty_params(params)?;
     Ok(json!({ "principal": session.principal().as_str() }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootstrapSessionParams {
+    frontend_id: String,
+}
+
+fn valid_bootstrap_frontend_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !value.is_empty()
+        && value.len() <= 128
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !value.contains("..")
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// Phase 1c：连接级无令牌前端身份绑定（`bootstrapSession { frontend_id }`）。
+///
+/// 严格安全不变量（Claude B3 / Codex B2）：
+/// - 仅限同用户流式 IPC（Unix socket / Windows named pipe，`ensure_plugin_secret_origin`），
+///   严禁 HTTP 与 stdio；
+/// - 仅限连接首帧、禁止通知形态（必须非空 `id`）、禁止非 `User` 主体或重复调用；
+/// - 任意失败一律置 `session.close_after_reply = true` 立即关闭连接，绝不回落 `User`；
+/// - 零令牌发放、零 `plugin_auth.toml` 写入与 `fsync`，完整保留 `revealPluginToken` 吊销语义；
+/// - fail-closed 核验权威 `FrontendBroker` 与 `IdentitySeam`，不可逆降权为
+///   `Principal::Frontend(frontend_id)` 并解除 `PendingAuth` 推送门控后，才按新主体有效
+///   capability 构造过滤后的最小启动元数据（绝不以 `User` 构造后透传，绝不含代理密码或消费 `OpenIntent`）。
+async fn bootstrap_session_rpc(
+    ctx: &Context,
+    origin: RequestOrigin,
+    session: &mut SessionAuth,
+    control: Option<&ControlLane>,
+    request: &JsonRpcRequest,
+    is_first_frame: bool,
+) -> DispatchResponse {
+    let reply_id = if valid_request_id(&request.id) {
+        request.id.clone()
+    } else {
+        Value::Null
+    };
+    let fail = |session: &mut SessionAuth, error: JsonRpcError| {
+        session.close_after_reply = true;
+        DispatchResponse::err(reply_id.clone(), error)
+    };
+
+    // 1. 禁止通知形态（缺 id 或 id=null）与非法 JSON-RPC 2.0 形态。
+    if request.id.is_null() || !validate_request_shape(request) {
+        return fail(
+            session,
+            JsonRpcError {
+                code: INVALID_REQUEST,
+                message: "bootstrapSession 必须是带非空 id 的合法 JSON-RPC 2.0 请求（禁止通知形态）"
+                    .into(),
+                data: None,
+            },
+        );
+    }
+
+    // 2. MethodPolicy::UserOnly：已降权主体（重复调用 / authenticate 后调用）返回 -32016、记拒并关闭。
+    if let Err(error) = ensure_principal_allowed(ctx, session, "bootstrapSession") {
+        return fail(session, error);
+    }
+
+    // 3. 严格首帧门禁（在读循环最外层与 SessionAuth 双重约束）。
+    if !is_first_frame {
+        eprintln!(
+            "[maild/auth] 拒绝非首帧 bootstrapSession（origin={}）",
+            origin.as_str()
+        );
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_REJECTED,
+                message: "bootstrapSession 仅允许作为连接首帧请求".into(),
+                data: None,
+            },
+        );
+    }
+
+    // 4. 来源门禁：仅同用户 Unix socket / Windows named pipe；严格拒绝 HTTP 与 stdio。
+    if let Err(error) = ensure_plugin_secret_origin(origin) {
+        return fail(session, error);
+    }
+
+    // 5. 严格参数校验（deny_unknown_fields；拒绝非法 id 与内置恢复 id）。
+    let params: BootstrapSessionParams = match serde_json::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(_) => return fail(session, invalid_params("bootstrapSession 参数无效")),
+    };
+    if !valid_bootstrap_frontend_id(&params.frontend_id)
+        || is_builtin_frontend(&params.frontend_id)
+    {
+        return fail(
+            session,
+            invalid_params("bootstrapSession frontend_id 无效或不可绑定"),
+        );
+    }
+
+    // 6. 权威前端目录 fail-closed 核验：目录停摆/非权威 → -32015；未安装/已移除/损坏 → -32602。
+    let Some(broker) = ctx.get::<crate::frontend::FrontendBroker>() else {
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_UNSUPPORTED_ORIGIN,
+                message: "前端目录服务未装配".into(),
+                data: None,
+            },
+        );
+    };
+    if !broker.permits_package_mutation() {
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_UNSUPPORTED_ORIGIN,
+                message: "前端目录不可用，拒绝 bootstrapSession".into(),
+                data: None,
+            },
+        );
+    }
+    if broker.api_capabilities_of(&params.frontend_id).is_none() {
+        return fail(session, invalid_params("前端包未安装或不在权威目录中"));
+    }
+
+    // 7. 权威身份缝只读 fail-closed 核验（零盘写、零 fsync、不改动 plugin_auth.toml）。
+    let Some(seam) = ctx.get::<IdentitySeam>() else {
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_UNSUPPORTED_ORIGIN,
+                message: "插件身份缝未装配".into(),
+                data: None,
+            },
+        );
+    };
+    if let Err(error) = seam.verify_registered(PluginKind::Frontend, &params.frontend_id) {
+        return match error {
+            RotateError::UnknownId => fail(session, invalid_params("前端包未安装或没有身份条目")),
+            RotateError::Unavailable => fail(
+                session,
+                JsonRpcError {
+                    code: AUTH_UNSUPPORTED_ORIGIN,
+                    message: "插件身份缝停摆".into(),
+                    data: None,
+                },
+            ),
+        };
+    }
+
+    // 8. 原子、不可逆降权：Principal::User → Principal::Frontend(frontend_id)。
+    let bound_principal = Principal::Frontend(params.frontend_id.clone());
+    if !session.principal.bind_once(bound_principal.clone()) {
+        return fail(
+            session,
+            JsonRpcError {
+                code: AUTH_REJECTED,
+                message: "会话已绑定主体，不能重复 bootstrapSession".into(),
+                data: None,
+            },
+        );
+    }
+    // 严格在主体不可逆写入之后，清空预降权敏感队列并开启按新主体 capability 过滤的常规推送。
+    if let Some(control) = control {
+        session.activate_default_pushes_if_pending(control);
+    }
+    eprintln!(
+        "[maild/auth] 会话经 bootstrapSession 绑定主体 {}（origin={}）",
+        bound_principal.as_str(),
+        origin.as_str()
+    );
+
+    // 9. 严格在降权之后，按新主体有效 capability 逐段构造响应（绝不以 User 构造）。
+    let can_read_messages = principal_has_capability(ctx, &bound_principal, "messages_read");
+    let agent_info = build_agent_info_payload();
+    let locale = ctx.get::<LocalePreference>().map(|pref| pref.view());
+    let (accounts, status) = if can_read_messages {
+        let accounts_vec = account_states_typed(ctx);
+        let message_count = match ctx.get::<Store>() {
+            Some(store) => tokio::task::spawn_blocking(move || store.count().unwrap_or(0))
+                .await
+                .unwrap_or(0),
+            None => 0,
+        };
+        let status_payload = BootstrapSessionStatusPayload {
+            version: env!("CARGO_PKG_VERSION"),
+            accounts: accounts_vec.clone(),
+            message_count,
+        };
+        (Some(accounts_vec), Some(status_payload))
+    } else {
+        (None, None)
+    };
+
+    DispatchResponse::ok_direct(
+        reply_id,
+        DirectResult::BootstrapSession(Box::new(BootstrapSessionPayload {
+            principal: bound_principal.as_str(),
+            agent_info,
+            locale,
+            accounts,
+            status,
+        })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -6220,16 +7020,15 @@ fn notification(method: &str, params: Value) -> String {
 }
 
 /// 单次序列化并校检 1 MiB 帧预算：测量与发送复用同一份字节缓冲，彻底消除二次 `to_string`（Phase 1'A）。
-fn bounded_response_bytes(response: JsonRpcResponse) -> Vec<u8> {
-    let id = response.id.clone();
+fn bounded_serialized_bytes<T: Serialize>(id: &Value, envelope: &T) -> Vec<u8> {
     // 计入行协议末尾的 `\n`，确保整帧不超过 1 MiB 预算。
-    if let Ok(bytes) = serde_json::to_vec(&response) {
+    if let Ok(bytes) = serde_json::to_vec(envelope) {
         if bytes.len().saturating_add(1) <= MAX_RESPONSE_BYTES {
             return bytes;
         }
     }
     let fallback = JsonRpcResponse::err(
-        id,
+        id.clone(),
         internal(format!(
             "response too large (max {MAX_RESPONSE_BYTES} bytes); reduce page size"
         )),
@@ -6246,6 +7045,10 @@ fn bounded_response_bytes(response: JsonRpcResponse) -> Vec<u8> {
         )),
     ))
     .unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn bounded_response_bytes(response: JsonRpcResponse) -> Vec<u8> {
+    bounded_serialized_bytes(&response.id, &response)
 }
 
 fn response_line(response: JsonRpcResponse) -> String {
@@ -6455,6 +7258,31 @@ impl ControlLane {
         self.inner.1.notify_one();
     }
 
+    /// 退出 `PendingAuth` 前防卫性清空所有敏感控制队列，确保绝不向降权后的前端投递预降权残留帧。
+    fn clear_sensitive_pending(&self) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.agent_stopping = None;
+        state.account_states.clear();
+        state.draft_states.clear();
+        state.frontend_intent = None;
+        state.translation_providers = None;
+        state.mailbox_changes.clear();
+        state.lagged_dropped = 0;
+    }
+
+    /// 进入 `MenuCompanion` 时清理所有非菜单伴侣控制事件（仅保留 `menu_snapshot` 与 `locale`）。
+    fn clear_non_menu_pending(&self) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.agent_stopping = None;
+        state.account_states.clear();
+        state.draft_states.clear();
+        state.frontend_intent = None;
+        state.proxy = None;
+        state.translation_providers = None;
+        state.mailbox_changes.clear();
+        state.lagged_dropped = 0;
+    }
+
     fn close(&self) {
         let mut state = self.inner.0.lock().unwrap();
         state.closed = true;
@@ -6541,7 +7369,7 @@ fn agent_stopping_listener_with_mode(
     event_mode: Arc<AtomicU8>,
 ) -> ListenerGuard {
     ListenerGuard::new(ctx.on_agent_stopping(move |_| {
-        if is_menu_companion_mode(&event_mode) {
+        if !is_default_event_mode(&event_mode) {
             return;
         }
         if let Some(line) = agent_stopping_notification(&principal.get()) {
@@ -6591,6 +7419,142 @@ fn mailbox_changed_notification(event: MailboxChangedEvent) -> String {
         "mailbox/changed",
         serde_json::to_value(event).expect("MailboxChangedEvent is serializable"),
     )
+}
+
+fn global_read_rpc_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_INFLIGHT_READ_TASKS)))
+}
+
+fn validate_request_shape(request: &JsonRpcRequest) -> bool {
+    request.jsonrpc == "2.0"
+        && !request.method.is_empty()
+        && matches!(
+            request.params,
+            Value::Null | Value::Array(_) | Value::Object(_)
+        )
+        && valid_request_id(&request.id)
+}
+
+/// Phase 1b 严格正白名单纯只读 RPC：
+/// - 绝不修改 `&mut SessionAuth`、绝不写 SQLite、绝不消费 `OpenIntent`、绝不依赖反向 provider 应答；
+/// - 在读循环同步完成请求形态校验与 `ensure_principal_allowed` 后，派发到有界 `read_tasks`
+///   在 `ReadPool` 上并发执行；
+/// - 认证（`authenticate` / `revealPluginToken` / `whoami`）、订阅（`menuSubscribe`）、
+///   消费/写操作（`claimNextOpenIntent` / 写库 / OAuth / `openFrontend`）及反向调用注册
+///   一律走串行路径，且到达时先排干全部在途 `read_tasks`（双向 RYOW 屏障）。
+fn is_pure_read_rpc(request: &JsonRpcRequest) -> bool {
+    match request.method.as_str() {
+        "getAgentInfo"
+        | "status"
+        | "listAccounts"
+        | "listAccountProfiles"
+        | "listFolders"
+        | "listMessageSummaries"
+        | "getMessage"
+        | "getThread"
+        | "searchContacts"
+        | "listDrafts"
+        | "getSettings"
+        | "getReadingPolicy"
+        | "getLocalePreference"
+        | "getInboxRules"
+        | "getBootstrapSnapshot"
+        | "listFrontends"
+        | "listTranslationProviders"
+        | "getProxyConfig" => true,
+        "searchMessages" => {
+            request
+                .params
+                .get("scope")
+                .and_then(Value::as_str)
+                != Some("server")
+        }
+        _ => false,
+    }
+}
+
+async fn execute_pure_read_rpc(
+    ctx: &Context,
+    origin: RequestOrigin,
+    principal: Principal,
+    id: Value,
+    method: &str,
+    params: &Value,
+) -> DispatchResponse {
+    match method {
+        "getMessage" => match get_message_typed(ctx, params).await {
+            Ok(payload) => {
+                DispatchResponse::ok_direct(id, DirectResult::MessageDetail(Box::new(payload)))
+            }
+            Err(error) => DispatchResponse::err(id, error),
+        },
+        "listMessageSummaries" => match list_message_summaries_typed(ctx, params).await {
+            Ok(payload) => DispatchResponse::ok_direct(id, DirectResult::SummaryPage(payload)),
+            Err(error) => DispatchResponse::err(id, error),
+        },
+        "getBootstrapSnapshot" => {
+            match get_bootstrap_snapshot_typed(ctx, principal, params).await {
+                Ok(payload) => DispatchResponse::ok_direct(
+                    id,
+                    DirectResult::BootstrapSnapshot(Box::new(payload)),
+                ),
+                Err(error) => DispatchResponse::err(id, error),
+            }
+        }
+        _ => {
+            let result = match method {
+                "getAgentInfo" => get_agent_info(params).await,
+                "status" => status(ctx, params).await,
+                "listAccounts" => list_accounts(ctx).await,
+                "listAccountProfiles" => list_account_profiles(ctx, params).await,
+                "listFolders" => list_folders(ctx, params).await,
+                "getThread" => get_thread(ctx, params).await,
+                "searchMessages" => search_messages(ctx, params).await,
+                "searchContacts" => search_contacts(ctx, params).await,
+                "listDrafts" => list_drafts(ctx, params).await,
+                "getSettings" => get_settings(ctx).await,
+                "getReadingPolicy" => get_reading_policy(ctx).await,
+                "getLocalePreference" => get_locale_preference(ctx, params).await,
+                "getInboxRules" => get_inbox_rules(ctx, params).await,
+                "listFrontends" => list_frontends(ctx, params).await,
+                "listTranslationProviders" => list_translation_providers(ctx, params).await,
+                "getProxyConfig" => get_proxy_config(ctx, origin, params).await,
+                _ => Err(JsonRpcError {
+                    code: METHOD_NOT_FOUND,
+                    message: format!("method not found: {method}"),
+                    data: None,
+                }),
+            };
+            DispatchResponse::Value(match result {
+                Ok(v) => JsonRpcResponse::ok(id, v),
+                Err(e) => JsonRpcResponse::err(id, e),
+            })
+        }
+    }
+}
+
+/// 双向 RYOW 屏障（Codex B3）：
+/// 在任何非纯只读 RPC 执行之前，排干本会话全部在途 `read_tasks`（`R_before`），
+/// 随后由单读循环同步执行 `W` 直至 SQLite `COMMIT` 才继续读取后续帧（`R_after`），
+/// 严格保证 `W` 不超车 `R_before` 且 `R_after` 必见 `W` 的已提交状态。
+/// 纯只读任务绝不依赖反向 provider 应答，因此排干不会与反向调用死锁。
+async fn drain_read_tasks<F>(
+    read_tasks: &mut tokio::task::JoinSet<()>,
+    writer_done_rx: &mut oneshot::Receiver<()>,
+    shutdown: &mut Pin<&mut F>,
+) -> bool
+where
+    F: Future<Output = ()>,
+{
+    while !read_tasks.is_empty() {
+        tokio::select! {
+            _ = read_tasks.join_next() => {}
+            _ = &mut *writer_done_rx => return false,
+            _ = shutdown.as_mut() => return false,
+        }
+    }
+    true
 }
 
 /// P1-9 白名单慢网络 RPC：不触碰 `&mut session`、不改变本地 Store 串行 RYOW 语义，
@@ -6767,6 +7731,9 @@ async fn serve_with_shutdown<R, W, F>(
     session.attach_output(tx.clone());
 
     // 订阅事件 → 服务端推送（scope=ROOT：见所有账户）；按主体 capability 与会话模式过滤。
+    // Phase 1c：敏感数据推送（MailFiltered/MailboxChanged/AccountState/FrontendIntent/
+    // TranslationProviders/DraftState/AgentStopping）仅在 `SessionEventMode::Default` 下入队，
+    // `PendingAuth`（同用户本地流式连接首帧完成前）与 `MenuCompanion` 一律抑制。
     let message_listener = {
         let data_tx = data_tx.clone();
         let control = control.clone();
@@ -6774,7 +7741,7 @@ async fn serve_with_shutdown<R, W, F>(
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<MailFiltered>(move |msg| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             let current_principal = principal.get();
@@ -6810,7 +7777,7 @@ async fn serve_with_shutdown<R, W, F>(
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<MailboxChanged>(move |event| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
@@ -6825,7 +7792,7 @@ async fn serve_with_shutdown<R, W, F>(
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<AccountState>(move |info| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if !principal_has_capability(&filter_ctx, &principal.get(), EVENT_CAPABILITY) {
@@ -6842,7 +7809,7 @@ async fn serve_with_shutdown<R, W, F>(
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<FrontendIntentQueued>(move |frontend| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if let Some(line) = frontend_intent_notification(&principal.get(), &frontend) {
@@ -6873,7 +7840,7 @@ async fn serve_with_shutdown<R, W, F>(
             control.push_menu_snapshot(menu_snapshot_notification(snapshot));
         }))
     };
-    // 全局代理偏好/系统代理变化 → 仅常规流式连接（MenuCompanion 抑制）。
+    // 全局代理偏好/系统代理变化 → 仅常规流式连接（Open 无秘密摘要；MenuCompanion 抑制）。
     let proxy_listener = {
         let control = control.clone();
         let event_mode = session.shared_event_mode();
@@ -6884,14 +7851,14 @@ async fn serve_with_shutdown<R, W, F>(
             control.push_proxy(proxy_notification(event));
         }))
     };
-    // ADR-0050：外部翻译 provider 注册/状态变化 → 按 `plugins_manage` 权限过滤推送（MenuCompanion 抑制）。
+    // ADR-0050：外部翻译 provider 注册/状态变化 → 按 `plugins_manage` 权限过滤推送（PendingAuth / MenuCompanion 抑制）。
     let translation_providers_listener = {
         let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<TranslationProvidersChanged>(move |event| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if !principal_has_capability(&filter_ctx, &principal.get(), "plugins_manage") {
@@ -6900,21 +7867,21 @@ async fn serve_with_shutdown<R, W, F>(
             control.push_translation_providers(translation_providers_notification(event));
         }))
     };
-    // 用户请求整体停机 → 已认证前端在排空窗口内刷盘草稿、撤下 Dock 图标后自行退出（MenuCompanion 抑制）。
+    // 用户请求整体停机 → 已认证前端在排空窗口内刷盘草稿、撤下 Dock 图标后自行退出（PendingAuth / MenuCompanion 抑制）。
     let stopping_listener = agent_stopping_listener_with_mode(
         &ctx,
         control.clone(),
         session.shared_principal(),
         session.shared_event_mode(),
     );
-    // P0-2：后台草稿投递状态变迁（sending → sent/failed/unknown）按 `drafts_read` 过滤推送（MenuCompanion 抑制）。
+    // P0-2：后台草稿投递状态变迁（sending → sent/failed/unknown）按 `drafts_read` 过滤推送（PendingAuth / MenuCompanion 抑制）。
     let draft_listener = {
         let control = control.clone();
         let filter_ctx = ctx.clone();
         let principal = session.shared_principal();
         let event_mode = session.shared_event_mode();
         ListenerGuard::new(ctx.on_emit::<DraftStateChanged>(move |event| {
-            if is_menu_companion_mode(&event_mode) {
+            if !is_default_event_mode(&event_mode) {
                 return;
             }
             if !principal_has_capability(&filter_ctx, &principal.get(), "drafts_read") {
@@ -6969,15 +7936,17 @@ async fn serve_with_shutdown<R, W, F>(
         let _ = writer_done_tx.send(());
     }));
 
-    // 已鉴权的翻译长任务（invokeTranslation / testTranslationProvider）脱离读循环并发执行，
-    // 确保慢翻译期间同一条连接仍可立即处理 cancelTranslation、getMessage 等后续请求。
+    // 已鉴权的翻译长任务（invokeTranslation / testTranslationProvider）与慢网络白名单任务脱离读循环并发执行；
+    // 纯只读白名单任务走独立有界 `read_tasks`（<= MAX_INFLIGHT_READ_TASKS），受双向 RYOW 屏障保护。
     let mut long_tasks = tokio::task::JoinSet::<()>::new();
+    let mut read_tasks = tokio::task::JoinSet::<()>::new();
 
     // 读端：逐行解析 → 分发 → 响应。会话状态（ADR-0017 主体绑定）随连接存续。
     let mut reader = reader;
     tokio::pin!(shutdown);
-    loop {
+    'read_loop: loop {
         while long_tasks.try_join_next().is_some() {}
+        while read_tasks.try_join_next().is_some() {}
         let next_frame = tokio::select! {
             result = read_frame(&mut reader) => result,
             _ = &mut writer_done_rx => break,
@@ -6986,6 +7955,7 @@ async fn serve_with_shutdown<R, W, F>(
         let frame = match next_frame {
             Ok(Some(Ok(frame))) => frame,
             Ok(Some(Err(()))) => {
+                let _ = session.consume_first_frame();
                 let resp = JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError {
@@ -7002,6 +7972,9 @@ async fn serve_with_shutdown<R, W, F>(
         if frame.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
+        // Phase 1c 最外层首帧门禁：凡非空帧（含坏帧、伪造反向应答、通知、并发读、重复认证）
+        // 均在此立即消费首帧资格，彻底堵死一切旁路。
+        let is_first_frame = session.consume_first_frame();
         // ADR-0021 / ADR-0050：按帧形状区分反向应答与普通请求；已命中与迟到丢弃的应答
         // 均直接 continue，绝不落回 parse_request 误发错误帧。
         if may_be_provider_response(&frame) {
@@ -7014,14 +7987,109 @@ async fn serve_with_shutdown<R, W, F>(
         let request = match parse_request(&frame) {
             Ok(req) => req,
             Err(resp) => {
-                if tx.send(response_line(*resp)).await.is_err() {
+                let is_malformed_bootstrap = serde_json::from_slice::<Value>(&frame)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .map(|method| method == "bootstrapSession")
+                    })
+                    .unwrap_or(false);
+                if tx.send(response_line(*resp)).await.is_err() || is_malformed_bootstrap {
                     break;
                 }
                 continue;
             }
         };
+        // Phase 1c：`bootstrapSession` 必须在最外层读循环拦截（绝不进入纯只读并发池、
+        // 慢网络池或静默通知分支），校验首帧、非通知、来源、权威目录与身份缝；任意失败立即关闭连接。
+        if request.method == "bootstrapSession" {
+            if !drain_read_tasks(&mut read_tasks, &mut writer_done_rx, &mut shutdown).await {
+                break;
+            }
+            let resp = bootstrap_session_rpc(
+                &ctx,
+                origin,
+                &mut session,
+                Some(&control),
+                &request,
+                is_first_frame,
+            )
+            .await;
+            let send_ok = tx.send(resp.into_line()).await.is_ok();
+            if !send_ok || session.close_after_reply() {
+                break;
+            }
+            continue;
+        }
+        // 非认证/非 menuSubscribe 的合法首帧：若会话仍处于 `PendingAuth`，切入 `Default`
+        // 放行常规 `User` 推送契约（保持 CLI / 外部脚本被动监听行为不变）。
+        if request.method != "authenticate" && request.method != "menuSubscribe" {
+            session.activate_default_pushes_if_pending(&control);
+        }
+        // Phase 1b：严格正白名单纯只读 RPC（并发走 `ReadPool`，单会话 <= 4、全局 <= 16）。
+        if !request.id.is_null() && is_pure_read_rpc(&request) {
+            if !validate_request_shape(&request) {
+                let resp = JsonRpcResponse::err(
+                    Value::Null,
+                    JsonRpcError {
+                        code: INVALID_REQUEST,
+                        message: "invalid JSON-RPC 2.0 request".into(),
+                        data: None,
+                    },
+                );
+                if tx.send(response_line(resp)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            if let Err(error) = ensure_principal_allowed(&ctx, &session, &request.method) {
+                let resp = JsonRpcResponse::err(request.id.clone(), error);
+                if tx.send(response_line(resp)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            while read_tasks.len() >= MAX_INFLIGHT_READ_TASKS {
+                tokio::select! {
+                    _ = read_tasks.join_next() => {}
+                    _ = &mut writer_done_rx => break 'read_loop,
+                    _ = &mut shutdown => break 'read_loop,
+                }
+            }
+            let global_permit = tokio::select! {
+                permit = Arc::clone(global_read_rpc_semaphore()).acquire_owned() => {
+                    match permit {
+                        Ok(permit) => permit,
+                        Err(_) => break 'read_loop,
+                    }
+                }
+                _ = &mut writer_done_rx => break 'read_loop,
+                _ = &mut shutdown => break 'read_loop,
+            };
+            let req_id = request.id.clone();
+            let method = request.method.clone();
+            let params = request.params.clone();
+            let tx_reply = tx.clone();
+            let task_ctx = ctx.clone();
+            let principal = session.principal();
+            read_tasks.spawn(async move {
+                let _permit = global_permit;
+                let resp =
+                    execute_pure_read_rpc(&task_ctx, origin, principal, req_id, &method, &params)
+                        .await;
+                let _ = tx_reply.send(resp.into_line()).await;
+            });
+            continue;
+        }
+        // 双向 RYOW 屏障（Codex B3）：任意非纯只读请求执行前，先排干全部在途 `read_tasks`（`R_before`），
+        // 且后续帧（`R_after`）在当前串行写/认证/订阅完成前不会进入读循环。
+        if !drain_read_tasks(&mut read_tasks, &mut writer_done_rx, &mut shutdown).await {
+            break;
+        }
         if request.id.is_null() {
-            let _ = dispatch_with_session(&ctx, origin, &mut session, &request).await;
+            let _ = dispatch_response_with_session(&ctx, origin, &mut session, &request).await;
             continue; // JSON-RPC 通知：执行，但不响应。
         }
         // ADR-0050：已鉴权的翻译长任务在读循环同步完成鉴权/参数/并发槽预留，随后异步派发。
@@ -7087,14 +8155,7 @@ async fn serve_with_shutdown<R, W, F>(
         }
         // P1-9：白名单慢网络 RPC（不碰 `&mut session`，本地 Store 读写保持严格串行 RYOW）。
         if is_whitelisted_network_rpc(&request) {
-            if request.jsonrpc != "2.0"
-                || request.method.is_empty()
-                || !matches!(
-                    request.params,
-                    Value::Null | Value::Array(_) | Value::Object(_)
-                )
-                || !valid_request_id(&request.id)
-            {
+            if !validate_request_shape(&request) {
                 let resp = JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError {
@@ -7161,8 +8222,15 @@ async fn serve_with_shutdown<R, W, F>(
             });
             continue;
         }
-        let resp = dispatch_with_session(&ctx, origin, &mut session, &request).await;
-        if tx.send(response_line(resp)).await.is_err() {
+        let resp = dispatch_response_with_session(&ctx, origin, &mut session, &request).await;
+        if request.method == "authenticate" && session.principal() != Principal::User {
+            session.activate_default_pushes_if_pending(&control);
+        } else if request.method == "menuSubscribe"
+            && is_menu_companion_mode(&session.shared_event_mode())
+        {
+            control.clear_non_menu_pending();
+        }
+        if tx.send(resp.into_line()).await.is_err() {
             break;
         }
         if session.close_after_reply() {
@@ -7188,6 +8256,15 @@ async fn serve_with_shutdown<R, W, F>(
     // OAuth2（PR 2）：IPC 会话断开 → 立即取消该会话活跃授权流程、关闭回环监听并丢弃未消费句柄。
     if let Some(manager) = ctx.get::<crate::accounts::AccountManager>() {
         manager.oauth_flows().cancel_session(session.session_id());
+    }
+    if tokio::time::timeout(Duration::from_millis(200), async {
+        while read_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        read_tasks.abort_all();
+        while read_tasks.join_next().await.is_some() {}
     }
     if tokio::time::timeout(Duration::from_millis(500), async {
         while long_tasks.join_next().await.is_some() {}
@@ -7769,13 +8846,17 @@ async fn require_bearer(
         .into_response()
 }
 
-fn bounded_http_response(response: JsonRpcResponse) -> Response {
+fn bounded_http_bytes(bytes: Vec<u8>) -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
-        bounded_response_bytes(response),
+        bytes,
     )
         .into_response()
+}
+
+fn bounded_http_response(response: JsonRpcResponse) -> Response {
+    bounded_http_bytes(bounded_response_bytes(response))
 }
 
 async fn http_rpc(State(state): State<HttpState>, body: Bytes) -> Response {
@@ -7785,12 +8866,17 @@ async fn http_rpc(State(state): State<HttpState>, body: Bytes) -> Response {
             return bounded_http_response(*response);
         }
     };
+    let mut session = SessionAuth::new(RequestOrigin::Http);
     if request.id.is_null() {
-        let _ = dispatch_with_origin(&state.ctx, RequestOrigin::Http, &request).await;
+        let _ =
+            dispatch_response_with_session(&state.ctx, RequestOrigin::Http, &mut session, &request)
+                .await;
         return StatusCode::NO_CONTENT.into_response();
     }
-    let response = dispatch_with_origin(&state.ctx, RequestOrigin::Http, &request).await;
-    bounded_http_response(response)
+    let response =
+        dispatch_response_with_session(&state.ctx, RequestOrigin::Http, &mut session, &request)
+            .await;
+    bounded_http_bytes(response.into_bytes())
 }
 
 fn http_router(ctx: Context, token: String) -> Router {
@@ -8027,6 +9113,7 @@ mod tests {
             ("authenticate", Open),
             ("whoami", Open),
             ("getAgentInfo", Open),
+            ("getBootstrapSnapshot", Open),
             // ADR-0048 决策 2：读偏好任何主体可用；写偏好与 setSettings 同域，不新增授权词。
             ("getLocalePreference", Open),
             ("setLocalePreference", Capability("settings_write")),
@@ -8120,8 +9207,9 @@ mod tests {
             ("invokeTranslation", Capability("messages_read")),
             ("cancelTranslation", Capability("messages_read")),
             ("testTranslationProvider", Capability("settings_read")),
-            // 提权防线（决策 6），另有 ADR-0039 原生维护例外。持证者不得铸证，否则声明上限
-            // 可以自己给自己改。
+            // 提权防线（决策 6），另有 ADR-0039 原生维护例外与 Phase 1c 首帧降权入口。
+            // 持证者不得铸证或再次降权，否则声明上限可以自己给自己改。
+            ("bootstrapSession", UserOnly),
             ("revealPluginToken", UserOnly),
             ("repairBuiltinFrontend", UserOnly),
             ("resyncBuiltinFrontend", UserOnly),
@@ -8339,6 +9427,94 @@ mod tests {
         assert_eq!(r["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(r["message_count"], 0);
         assert_eq!(r["accounts"].as_array().unwrap().len(), 0);
+        assert!(r["runtime"].is_object());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn status_include_runtime_false_skips_storage_metrics_and_default_preserves_runtime() {
+        let ctx = Context::new();
+        let store = Arc::new(Store::open("").unwrap());
+        let mut msg = MailMessage {
+            account: "acc1".into(),
+            folder: "INBOX".into(),
+            uid: "1".into(),
+            sender: "alice@example.test".into(),
+            recipient: "me@example.test".into(),
+            subject: "with attachment".into(),
+            body: "hello".into(),
+            received_at: 100,
+            has_attachments: true,
+            attachments: vec![crate::events::MailAttachment {
+                part_index: 0,
+                filename: "report.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                content_id: String::new(),
+                inline: false,
+                size: 4096,
+                stored: true,
+                content: Some(vec![0xAB; 4096]),
+            }],
+            ..Default::default()
+        };
+        store.insert_message(&msg).unwrap();
+        msg.uid = "2".into();
+        msg.has_attachments = false;
+        msg.attachments.clear();
+        store.insert_message(&msg).unwrap();
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        // 1. `include_runtime: false` 不调用 `storage_metrics()`（零 `SCAN attachments`），省略 `runtime`。
+        let light_resp = dispatch(
+            &ctx,
+            &request("status", json!({ "include_runtime": false }), json!(10)),
+        )
+        .await;
+        let light = light_resp.result.expect("include_runtime=false 应成功");
+        assert_eq!(store.storage_metrics_call_count(), 0);
+        assert_eq!(light["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(light["message_count"], 2);
+        assert_eq!(light["accounts"].as_array().unwrap().len(), 0);
+        assert!(light.get("runtime").is_none());
+        let typed_light: maild_client::StatusResult =
+            serde_json::from_value(light).expect("反序列化为 StatusResult");
+        assert_eq!(typed_light.message_count, 2);
+        assert_eq!(typed_light.runtime, None);
+
+        // 2. 缺省 `{}`、`null`、`{"include_runtime": null}` 与 `{"include_runtime": true}` 保持完整 `runtime`。
+        for (idx, params) in [
+            json!({}),
+            Value::Null,
+            json!({ "include_runtime": null }),
+            json!({ "include_runtime": true }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = dispatch(&ctx, &request("status", params, json!(20 + idx))).await;
+            let full = resp.result.expect("默认/true status 应成功");
+            assert_eq!(full["message_count"], 2);
+            assert_eq!(full["runtime"]["stored_messages"], 2);
+            assert_eq!(full["runtime"]["stored_attachment_bytes"], 4096);
+            let typed_full: maild_client::StatusResult =
+                serde_json::from_value(full).expect("反序列化完整 StatusResult");
+            let runtime = typed_full.runtime.expect("runtime 必须存在");
+            assert_eq!(runtime.stored_messages, Some(2));
+            assert_eq!(runtime.stored_attachment_bytes, Some(4096));
+        }
+        assert_eq!(store.storage_metrics_call_count(), 4);
+
+        // 3. 非法参数返回 INVALID_PARAMS。
+        for bad in [
+            json!({ "include_runtime": "false" }),
+            json!({ "unknown_key": true }),
+            json!([]),
+        ] {
+            let err = dispatch(&ctx, &request("status", bad, json!(99)))
+                .await
+                .error
+                .expect("非法参数应报错");
+            assert_eq!(err.code, INVALID_PARAMS);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -12275,6 +13451,1302 @@ mod tests {
         .expect("getMessage after unmute");
         assert_eq!(after["thread_muted"], json!(false));
         assert!(after["message"].get("thread_muted").is_none());
+    }
+
+    fn write_test_frontend_manifest(
+        root: &std::path::Path,
+        id: &str,
+        capabilities: &[&str],
+        permissions: &[&str],
+    ) {
+        let package = root.join(id);
+        std::fs::create_dir_all(&package).unwrap();
+        let caps_toml = capabilities
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let perms_toml = permissions
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let manifest_path = package.join("frontend.toml");
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "schema_version = 2\n\
+                 protocol_version = 1\n\
+                 id = \"{id}\"\n\
+                 name = \"Test {id}\"\n\
+                 version = \"0.1.0\"\n\
+                 lifecycle = \"independent\"\n\
+                 capabilities = [{caps_toml}]\n\
+                 permissions = [{perms_toml}]\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_bootstrap_snapshot_matches_individual_rpcs_and_preserves_open_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bootstrap.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+
+        for acc in ["acc1", "acc2"] {
+            store
+                .upsert_folder(acc, "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+                .unwrap();
+            store
+                .upsert_folder(acc, "Sent", "Sent", Some(crate::folders::FolderRole::Sent))
+                .unwrap();
+        }
+        for i in 1..=6u64 {
+            let acc = if i % 2 == 0 { "acc1" } else { "acc2" };
+            let mut msg = unsub_test_message(
+                acc,
+                &format!("u{i}"),
+                &format!("sender{i}@example.test"),
+                &format!("Subject {i}"),
+                &format!("Body {i}"),
+                1_700_000_000 + i,
+            );
+            msg.message_id = format!("boot-{i}@example.test");
+            msg.seen = i % 3 == 0;
+            store.insert_message(&msg).unwrap();
+        }
+        store
+            .mute_thread("acc1", "INBOX", "u6", 1_700_000_999)
+            .unwrap();
+        store
+            .create_draft(
+                "draft-1",
+                "acc1",
+                &crate::drafts::DraftPatch {
+                    subject: Some("Draft 1".into()),
+                    ..Default::default()
+                },
+                100,
+            )
+            .unwrap();
+        store
+            .create_draft(
+                "draft-2",
+                "acc2",
+                &crate::drafts::DraftPatch {
+                    subject: Some("Draft 2".into()),
+                    ..Default::default()
+                },
+                101,
+            )
+            .unwrap();
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+        ctx.provide::<Accounts>(Arc::new(Accounts::with_entries(vec![
+            ("acc1".into(), ctx.alloc_realm(), crate::receive::Receive::new("acc1")),
+            ("acc2".into(), ctx.alloc_realm(), crate::receive::Receive::new("acc2")),
+        ])));
+        mount_account_manager(&ctx);
+
+        let locale_service = Arc::new(LocalePreference::open_with_system(
+            dir.path().join("locale_preference.toml"),
+            || vec!["en-US".into(), "zh-Hans".into()],
+        ));
+        ctx.provide::<LocalePreference>(locale_service);
+
+        let reading_policy = Arc::new(ReadingPolicy::open(dir.path().join("reading_policy.toml")));
+        reading_policy
+            .apply(
+                &PolicyPatch {
+                    remote_content: Some(crate::reading_policy::RemoteContent::Block),
+                    trust: vec!["trusted@example.test".into()],
+                    untrust: Vec::new(),
+                },
+                1_700_000_500,
+            )
+            .unwrap();
+        ctx.provide::<ReadingPolicy>(reading_policy);
+
+        // 装配代理服务并写入密码，验证 getBootstrapSnapshot 绝不暴露代理密码且拒收 include_secret。
+        let proxy_service = Arc::new(ProxyService::open_with_system(
+            dir.path().join("proxy.toml"),
+            maild_proxy::SystemProxySnapshot::default,
+        ));
+        proxy_service
+            .set(&ProxyConfigUpdate {
+                mode: maild_proxy::ProxyMode::Custom,
+                custom: Some(crate::proxy_preference::CustomProxyUpdate {
+                    protocol: maild_proxy::ProxyProtocol::Http,
+                    host: "127.0.0.1".into(),
+                    port: 8888,
+                    username: Some("proxy-user".into()),
+                    password: Some("TOP-SECRET-PROXY-PASS".into()),
+                    clear_password: false,
+                    bypass: Vec::new(),
+                }),
+                clear_password: false,
+            })
+            .unwrap();
+        ctx.provide::<ProxyService>(proxy_service);
+
+        ctx.provide::<crate::external::ExternalPluginManager>(Arc::new(
+            crate::external::ExternalPluginManager::empty(),
+        ));
+        ctx.provide::<crate::translation_provider::TranslationProviderRegistry>(
+            crate::translation_provider::TranslationProviderRegistry::new(),
+        );
+
+        let fe_root = dir.path().join("frontends");
+        std::fs::create_dir_all(&fe_root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fe_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_test_frontend_manifest(
+            &fe_root,
+            "test.studio",
+            &["inbox", "message", "compose", "settings"],
+            &["drafts_read", "accounts_manage", "plugins_manage"],
+        );
+        let broker = Arc::new(
+            crate::frontend::FrontendBroker::with_install_root(
+                &crate::frontend::FrontendConfig {
+                    default: "test.studio".into(),
+                },
+                Some(&fe_root),
+            )
+            .unwrap(),
+        );
+        let queued_intent = maild_client::OpenIntent::Message {
+            account: "acc1".into(),
+            folder: Some("INBOX".into()),
+            uid: "u6".into(),
+        };
+        broker
+            .open_for(Some("test.studio"), queued_intent.clone())
+            .unwrap();
+        ctx.provide::<crate::frontend::FrontendBroker>(broker);
+
+        // 1. 直接序列化路径（零 Value DOM）输出合法 JSON-RPC 帧并反序列化为 maild_client::BootstrapSnapshotResult。
+        let mut user_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        let snap_req = request(
+            "getBootstrapSnapshot",
+            json!({ "includeTranslationProviders": true }),
+            json!("boot-1"),
+        );
+        let direct_line = dispatch_response_with_session(
+            &ctx,
+            RequestOrigin::UnixSocket,
+            &mut user_session,
+            &snap_req,
+        )
+        .await
+        .into_line();
+        assert!(
+            !direct_line.contains("TOP-SECRET-PROXY-PASS"),
+            "getBootstrapSnapshot must never leak proxy secrets"
+        );
+        let envelope: Value = serde_json::from_str(&direct_line).unwrap();
+        assert_eq!(envelope["jsonrpc"], "2.0");
+        assert_eq!(envelope["id"], "boot-1");
+        let snap_val = envelope["result"].clone();
+        let typed_snap: maild_client::BootstrapSnapshotResult =
+            serde_json::from_value(snap_val.clone()).unwrap();
+
+        // 2. 逐项对账各独立只读 RPC：确保 100% 字段与数值一致。
+        let expected_agent = dispatch(&ctx, &request("getAgentInfo", json!({}), json!(1)))
+            .await
+            .result
+            .unwrap();
+        let expected_locale =
+            dispatch(&ctx, &request("getLocalePreference", json!({}), json!(2)))
+                .await
+                .result
+                .unwrap();
+        let expected_policy = dispatch(&ctx, &request("getReadingPolicy", json!({}), json!(3)))
+            .await
+            .result
+            .unwrap();
+        let expected_accounts = dispatch(&ctx, &request("listAccounts", json!({}), json!(4)))
+            .await
+            .result
+            .unwrap();
+        let expected_profiles =
+            dispatch(&ctx, &request("listAccountProfiles", json!({}), json!(5)))
+                .await
+                .result
+                .unwrap();
+        let expected_folders = dispatch(&ctx, &request("listFolders", json!({}), json!(6)))
+            .await
+            .result
+            .unwrap();
+        let expected_inbox = dispatch(
+            &ctx,
+            &request(
+                "listMessageSummaries",
+                json!({ "role": "inbox", "limit": 50 }),
+                json!(7),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let expected_drafts = dispatch(&ctx, &request("listDrafts", json!({}), json!(8)))
+            .await
+            .result
+            .unwrap();
+        let expected_tr = dispatch(
+            &ctx,
+            &request("listTranslationProviders", json!({}), json!(9)),
+        )
+        .await
+        .result
+        .unwrap();
+
+        assert_eq!(snap_val["agentInfo"], expected_agent);
+        assert_eq!(snap_val["locale"], expected_locale);
+        assert_eq!(snap_val["locale"]["preference"]["mode"], "system");
+        assert_eq!(snap_val["locale"]["effective"], json!(["en-US", "zh-Hans"]));
+        assert_eq!(snap_val["readingPolicy"], expected_policy);
+        assert_eq!(snap_val["accounts"], expected_accounts["accounts"]);
+        assert_eq!(snap_val["profiles"], expected_profiles["profiles"]);
+        assert_eq!(snap_val["folders"], expected_folders["folders"]);
+        assert_eq!(snap_val["inbox"], expected_inbox);
+        assert_eq!(snap_val["draftCount"], expected_drafts["total"]);
+        assert_eq!(snap_val["draftCount"], json!(2));
+        assert_eq!(snap_val["translationProviders"], expected_tr);
+        assert_eq!(typed_snap.draft_count, Some(2));
+        assert_eq!(typed_snap.inbox.as_ref().unwrap().messages.len(), 6);
+        assert!(typed_snap.inbox.as_ref().unwrap().messages[0].thread_muted);
+
+        // 3. OpenIntent 严禁被 getBootstrapSnapshot 消费：随后的 claimNextOpenIntent 仍须完整取回。
+        let claimed = dispatch(
+            &ctx,
+            &request(
+                "claimNextOpenIntent",
+                json!({ "frontend": "test.studio" }),
+                json!(10),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let claimed_result: maild_client::OpenIntentResult =
+            serde_json::from_value(claimed).unwrap();
+        assert_eq!(claimed_result.intent, Some(queued_intent));
+
+        // 4. 严禁接受 include_secret / includeSecret 或任何未知字段。
+        for bad_params in [
+            json!({ "include_secret": true }),
+            json!({ "includeSecret": true }),
+            json!({ "unknownField": 1 }),
+            json!({ "account": "acc1", "accounts": ["acc1"] }),
+        ] {
+            let err = dispatch_with_session(
+                &ctx,
+                RequestOrigin::UnixSocket,
+                &mut user_session,
+                &request("getBootstrapSnapshot", bad_params, json!(11)),
+            )
+            .await
+            .error
+            .expect("invalid params must fail");
+            assert_eq!(err.code, INVALID_PARAMS);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_bootstrap_snapshot_enforces_strict_per_capability_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bootstrap-caps.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+        store
+            .insert_message(&unsub_test_message(
+                "acc",
+                "1",
+                "alice@example.test",
+                "Private mail",
+                "Confidential body",
+                1_700_000_001,
+            ))
+            .unwrap();
+        store
+            .create_draft(
+                "d1",
+                "acc",
+                &crate::drafts::DraftPatch {
+                    subject: Some("Secret draft".into()),
+                    ..Default::default()
+                },
+                100,
+            )
+            .unwrap();
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(store);
+        ctx.provide::<Accounts>(Arc::new(Accounts::with_entries(vec![(
+            "acc".into(),
+            ctx.alloc_realm(),
+            crate::receive::Receive::new("acc"),
+        )])));
+        mount_account_manager(&ctx);
+        ctx.provide::<LocalePreference>(Arc::new(LocalePreference::open_with_system(
+            dir.path().join("locale.toml"),
+            || vec!["zh-Hans".into()],
+        )));
+        ctx.provide::<ReadingPolicy>(Arc::new(ReadingPolicy::open(
+            dir.path().join("policy.toml"),
+        )));
+        ctx.provide::<crate::external::ExternalPluginManager>(Arc::new(
+            crate::external::ExternalPluginManager::empty(),
+        ));
+        ctx.provide::<crate::translation_provider::TranslationProviderRegistry>(
+            crate::translation_provider::TranslationProviderRegistry::new(),
+        );
+
+        let fe_root = dir.path().join("frontends");
+        std::fs::create_dir_all(&fe_root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fe_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_test_frontend_manifest(
+            &fe_root,
+            "test.compose_settings",
+            &["compose", "settings"],
+            &[],
+        );
+        write_test_frontend_manifest(&fe_root, "test.inbox_only", &["inbox"], &[]);
+        write_test_frontend_manifest(
+            &fe_root,
+            "test.studio_full",
+            &["inbox", "message", "compose", "settings"],
+            &["drafts_read", "accounts_manage", "plugins_manage"],
+        );
+        let broker = Arc::new(
+            crate::frontend::FrontendBroker::with_install_root(
+                &crate::frontend::FrontendConfig {
+                    default: "test.studio_full".into(),
+                },
+                Some(&fe_root),
+            )
+            .unwrap(),
+        );
+        ctx.provide::<crate::frontend::FrontendBroker>(broker);
+
+        let req = request(
+            "getBootstrapSnapshot",
+            json!({ "includeTranslationProviders": true }),
+            json!(1),
+        );
+
+        // 1. 仅具备 Compose + Settings 能力的前端（无 messages_read / accounts_manage / drafts_read / plugins_manage）：
+        //    只能获得 agentInfo + locale + readingPolicy，严禁泄露邮件/文件夹/账户/profile/草稿数/翻译插件。
+        let mut compose_settings_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        compose_settings_session
+            .principal
+            .set(Principal::Frontend("test.compose_settings".into()));
+        let cs_val = dispatch_with_session(
+            &ctx,
+            RequestOrigin::UnixSocket,
+            &mut compose_settings_session,
+            &req,
+        )
+        .await
+        .result
+        .expect("compose+settings frontend should receive authorized subset");
+        assert!(cs_val.get("agentInfo").is_some());
+        assert!(cs_val.get("locale").is_some());
+        assert!(cs_val.get("readingPolicy").is_some());
+        for forbidden in [
+            "accounts",
+            "profiles",
+            "folders",
+            "inbox",
+            "draftCount",
+            "translationProviders",
+        ] {
+            assert!(
+                cs_val.get(forbidden).is_none(),
+                "Compose/Settings frontend must NOT receive `{forbidden}`, got: {cs_val}"
+            );
+        }
+
+        // 2. 仅具备 Inbox 能力的前端（只有 messages_read，无 settings_read / accounts_manage / drafts_read / plugins_manage）。
+        let mut inbox_only_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        inbox_only_session
+            .principal
+            .set(Principal::Frontend("test.inbox_only".into()));
+        let io_val = dispatch_with_session(
+            &ctx,
+            RequestOrigin::UnixSocket,
+            &mut inbox_only_session,
+            &req,
+        )
+        .await
+        .result
+        .expect("inbox-only frontend should succeed");
+        assert!(io_val.get("agentInfo").is_some());
+        assert!(io_val.get("locale").is_some());
+        assert!(io_val.get("accounts").is_some());
+        assert!(io_val.get("folders").is_some());
+        assert!(io_val.get("inbox").is_some());
+        for forbidden in ["readingPolicy", "profiles", "draftCount", "translationProviders"] {
+            assert!(
+                io_val.get(forbidden).is_none(),
+                "Inbox-only frontend must NOT receive `{forbidden}`, got: {io_val}"
+            );
+        }
+
+        // 3. 无权限插件主体：只获得 Open 字段（agentInfo + locale）。
+        let mut plugin_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        plugin_session
+            .principal
+            .set(Principal::Plugin("org.example.unprivileged".into()));
+        let plugin_val = dispatch_with_session(
+            &ctx,
+            RequestOrigin::UnixSocket,
+            &mut plugin_session,
+            &req,
+        )
+        .await
+        .result
+        .expect("unprivileged plugin should only get Open sections");
+        assert!(plugin_val.get("agentInfo").is_some());
+        assert!(plugin_val.get("locale").is_some());
+        for forbidden in [
+            "readingPolicy",
+            "accounts",
+            "profiles",
+            "folders",
+            "inbox",
+            "draftCount",
+            "translationProviders",
+        ] {
+            assert!(
+                plugin_val.get(forbidden).is_none(),
+                "Unprivileged plugin must NOT receive `{forbidden}`"
+            );
+        }
+
+        // 4. 全能力 Studio 前端：获得全部已装配分段。
+        let mut studio_session = SessionAuth::new(RequestOrigin::UnixSocket);
+        studio_session
+            .principal
+            .set(Principal::Frontend("test.studio_full".into()));
+        let studio_val = dispatch_with_session(
+            &ctx,
+            RequestOrigin::UnixSocket,
+            &mut studio_session,
+            &req,
+        )
+        .await
+        .result
+        .expect("full studio frontend should succeed");
+        for expected in [
+            "agentInfo",
+            "locale",
+            "readingPolicy",
+            "accounts",
+            "profiles",
+            "folders",
+            "inbox",
+            "draftCount",
+            "translationProviders",
+        ] {
+            assert!(
+                studio_val.get(expected).is_some(),
+                "Full studio frontend should receive `{expected}`"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_message_direct_serialization_matches_legacy_wire_shape_and_preserves_inline_cids()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("get-msg-direct.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+        store
+            .upsert_folder(
+                "acc",
+                "Archive",
+                "Archive",
+                Some(crate::folders::FolderRole::Archive),
+            )
+            .unwrap();
+
+        // 1. 含退订 + 发件人历史 + 常规附件
+        let mut m_full = unsub_test_message(
+            "acc",
+            "10",
+            "Newsletter <news@example.com>",
+            "Full mail",
+            "Hello plain",
+            1_700_000_010,
+        );
+        m_full.body_html = "<p>Hello <b>HTML</b></p>".into();
+        m_full.has_attachments = true;
+        m_full.attachments = vec![crate::events::MailAttachment {
+            part_index: 0,
+            filename: "report.pdf".into(),
+            mime_type: "application/pdf".into(),
+            content_id: String::new(),
+            inline: false,
+            size: 12,
+            stored: true,
+            content: Some(b"%PDF-1.4-doc".to_vec()),
+        }];
+        m_full.unsubscribe = Some(crate::mime::UnsubscribeMeta {
+            https_url: "https://unsub.example.com/u/10".into(),
+            mailto_uri: "mailto:leave@example.com?subject=Bye".into(),
+            one_click: true,
+        });
+        store.insert_message(&m_full).unwrap();
+        store
+            .record_unsubscribed("acc", "INBOX", "10", "news@example.com", "unsub.example.com", 1_700_000_555)
+            .unwrap();
+
+        // 2. 仅含内联 CID 附件（has_attachments = false！）——严禁漏掉内联附件！
+        let mut m_inline = unsub_test_message(
+            "acc",
+            "20",
+            "Brand <brand@example.com>",
+            "Inline logo",
+            "See logo",
+            1_700_000_020,
+        );
+        m_inline.body_html = "<img src=\"cid:logo@brand\">".into();
+        m_inline.has_attachments = false;
+        m_inline.attachments = vec![crate::events::MailAttachment {
+            part_index: 0,
+            filename: "logo.png".into(),
+            mime_type: "image/png".into(),
+            content_id: "logo@brand".into(),
+            inline: true,
+            size: 4,
+            stored: true,
+            content: Some(vec![0x89, b'P', b'N', b'G']),
+        }];
+        store.insert_message(&m_inline).unwrap();
+
+        // 3. 无附件、无退订纯文本邮件（即使同发件人曾在 unsubscribe_history 有记录也不得附加 unsubscribe）。
+        let m_plain = unsub_test_message(
+            "acc",
+            "30",
+            "news@example.com",
+            "Plain follow-up",
+            "Just text",
+            1_700_000_030,
+        );
+        store.insert_message(&m_plain).unwrap();
+
+        // 4. 降级兜底 `message.eml`（has_attachments = false 且 body_html 为空！）——严禁漏掉附件！
+        let mut m_degraded = unsub_test_message(
+            "acc",
+            "40",
+            "degraded@example.com",
+            "Degraded plain",
+            "Fallback plain",
+            1_700_000_040,
+        );
+        m_degraded.has_attachments = false;
+        m_degraded.attachments = vec![crate::events::MailAttachment {
+            part_index: 0,
+            filename: "message.eml".into(),
+            mime_type: "message/rfc822".into(),
+            content_id: String::new(),
+            inline: false,
+            size: 16,
+            stored: true,
+            content: Some(b"From: a\r\n\r\nhi".to_vec()),
+        }];
+        store.insert_message(&m_degraded).unwrap();
+
+        // 5. 同 UID 同时在 Archive 与 INBOX：省略 folder 时应消歧到 INBOX。
+        let mut m_arch = unsub_test_message(
+            "acc",
+            "20",
+            "arch@example.com",
+            "Archive copy",
+            "Arch body",
+            1_700_000_001,
+        );
+        m_arch.folder = "Archive".into();
+        m_arch.folder_role = "archive".into();
+        store.insert_message(&m_arch).unwrap();
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+        let policy = Arc::new(ReadingPolicy::open(dir.path().join("reading_policy.toml")));
+        ctx.provide::<ReadingPolicy>(Arc::clone(&policy));
+
+        let mut session = SessionAuth::new(RequestOrigin::UnixSocket);
+        for (params, id) in [
+            (json!({ "account": "acc", "folder": "INBOX", "uid": "10" }), json!(101)),
+            (json!({ "account": "acc", "folder": "INBOX", "uid": "20" }), json!("str-id-20")),
+            (json!({ "account": "acc", "folder": "INBOX", "uid": "30" }), json!(303)),
+            (json!({ "account": "acc", "folder": "INBOX", "uid": "40" }), json!(404)),
+            (json!({ "account": "acc", "uid": "20" }), json!(505)),
+        ] {
+            let req = request("getMessage", params.clone(), id.clone());
+            let direct_line = dispatch_response_with_session(
+                &ctx,
+                RequestOrigin::UnixSocket,
+                &mut session,
+                &req,
+            )
+            .await
+            .into_line();
+            let direct_env: Value = serde_json::from_str(&direct_line).unwrap();
+
+            // 构造历史 `serde_json::json!` 参考载荷做逐字段等价断言。
+            let folder_arg = params.get("folder").and_then(Value::as_str);
+            let uid_arg = params["uid"].as_str().unwrap();
+            let legacy_msg = store.get_message("acc", folder_arg, uid_arg).unwrap().unwrap();
+            let legacy_unsub = load_unsubscribe_view(&store, &legacy_msg).unwrap();
+            let legacy_rc = policy.decide(&legacy_msg.sender);
+            let mut legacy_result = json!({
+                "message": legacy_msg,
+                "remote_content": legacy_rc,
+                "thread_muted": legacy_msg.thread_muted,
+            });
+            if let Some(u) = legacy_unsub {
+                legacy_result["unsubscribe"] = serde_json::to_value(u).unwrap();
+            }
+            let legacy_line = response_line(JsonRpcResponse::ok(id.clone(), legacy_result));
+            let legacy_env: Value = serde_json::from_str(&legacy_line).unwrap();
+
+            assert_eq!(direct_env, legacy_env, "wire JSON parity mismatch for params={params}");
+            let direct_typed: maild_client::MessageResult =
+                serde_json::from_value(direct_env["result"].clone()).unwrap();
+            let legacy_typed: maild_client::MessageResult =
+                serde_json::from_value(legacy_env["result"].clone()).unwrap();
+            assert_eq!(direct_typed, legacy_typed);
+        }
+
+        // 显式核对内联 CID 与降级兜底附件均完整保留、无退订消息不含 unsubscribe。
+        let inline_res = dispatch(
+            &ctx,
+            &request("getMessage", json!({ "account": "acc", "folder": "INBOX", "uid": "20" }), json!(1)),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(inline_res["message"]["has_attachments"], json!(false));
+        assert_eq!(inline_res["message"]["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(inline_res["message"]["attachments"][0]["content_id"], "logo@brand");
+        assert_eq!(inline_res["message"]["attachments"][0]["inline"], json!(true));
+
+        let degraded_res = dispatch(
+            &ctx,
+            &request("getMessage", json!({ "account": "acc", "folder": "INBOX", "uid": "40" }), json!(2)),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(degraded_res["message"]["has_attachments"], json!(false));
+        assert_eq!(degraded_res["message"]["attachments"][0]["filename"], "message.eml");
+
+        let plain_res = dispatch(
+            &ctx,
+            &request("getMessage", json!({ "account": "acc", "folder": "INBOX", "uid": "30" }), json!(3)),
+        )
+        .await
+        .result
+        .unwrap();
+        assert!(plain_res.get("unsubscribe").is_none());
+        assert!(plain_res["message"].get("attachments").is_none());
+
+        // 帧上限护栏：超大 DirectResult 仍返回相同 `-32603` 错误信封并保留原 id。
+        let huge = DispatchResponse::ok_direct(
+            json!("oversized-1"),
+            DirectResult::MessageDetail(Box::new(MessageDetailPayload {
+                message: MailMessage {
+                    account: "acc".into(),
+                    uid: "99".into(),
+                    body: "x".repeat(MAX_RESPONSE_BYTES + 1024),
+                    ..Default::default()
+                },
+                remote_content: RemoteContentDecision::FALLBACK,
+                thread_muted: false,
+                unsubscribe: None,
+            })),
+        );
+        let huge_line = huge.into_line();
+        assert!(huge_line.len() < MAX_RESPONSE_BYTES);
+        let huge_env: Value = serde_json::from_str(&huge_line).unwrap();
+        assert_eq!(huge_env["id"], "oversized-1");
+        assert_eq!(huge_env["error"]["code"], INTERNAL_ERROR);
+        assert!(huge_env["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("response too large"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_pure_read_allowlist_and_concurrent_read_pool_overlap() {
+        // 1. 验证严格正白名单：19 个纯只读方法允许并发（含 local searchMessages），
+        //    其余认证、订阅、写操作、意图消费、server search 与反向注册一律串行/非纯读。
+        for method in [
+            "getAgentInfo",
+            "status",
+            "listAccounts",
+            "listAccountProfiles",
+            "listFolders",
+            "listMessageSummaries",
+            "getMessage",
+            "getThread",
+            "searchContacts",
+            "listDrafts",
+            "getSettings",
+            "getReadingPolicy",
+            "getLocalePreference",
+            "getInboxRules",
+            "getBootstrapSnapshot",
+            "listFrontends",
+            "listTranslationProviders",
+            "getProxyConfig",
+        ] {
+            assert!(
+                is_pure_read_rpc(&request(method, json!({}), json!(1))),
+                "{method} must be in pure-read allowlist"
+            );
+        }
+        assert!(is_pure_read_rpc(&request(
+            "searchMessages",
+            json!({ "query": "hi", "scope": "local" }),
+            json!(1)
+        )));
+        assert!(is_pure_read_rpc(&request(
+            "searchMessages",
+            json!({ "query": "hi" }),
+            json!(1)
+        )));
+        assert!(!is_pure_read_rpc(&request(
+            "searchMessages",
+            json!({ "query": "hi", "scope": "server" }),
+            json!(1)
+        )));
+        for non_read in [
+            "bootstrapSession",
+            "authenticate",
+            "revealPluginToken",
+            "whoami",
+            "menuSubscribe",
+            "claimNextOpenIntent",
+            "markMessages",
+            "moveMessages",
+            "deleteMessages",
+            "createDraft",
+            "updateDraft",
+            "setSettings",
+            "oauthStart",
+            "openFrontend",
+            "providerRegister",
+            "translationProviderRegister",
+        ] {
+            assert!(
+                !is_pure_read_rpc(&request(non_read, json!({}), json!(1))),
+                "{non_read} must NEVER be in pure-read allowlist"
+            );
+        }
+
+        // 2. 确定性并发重叠证明：在 ReadPool 借出钩子上放 2 线程 Barrier；
+        //    两条纯只读 RPC（getMessage + listMessageSummaries）经单条流式连接管线化发送，
+        //    若串行执行必然死锁，只有同时占用 RO#1 与懒打开 RO#2 才能双双通过 Barrier。
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("concurrent-reads.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        assert_eq!(store.opened_reader_count(), 0);
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+        store
+            .insert_message(&MailMessage {
+                account: "acc".into(),
+                folder: "INBOX".into(),
+                uid: "1".into(),
+                sender: "alice@example.test".into(),
+                subject: "Overlap".into(),
+                body: "hello".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_hook = Arc::clone(&barrier);
+        store.set_read_checkout_hook(Some(Arc::new(move || {
+            barrier_hook.wait();
+        })));
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_shutdown(
+            ctx.clone(),
+            RequestOrigin::Stdio,
+            BufReader::new(server_read),
+            server_write,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut lines = BufReader::new(client_read).lines();
+        let r1 = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "getMessage",
+            "params": { "account": "acc", "folder": "INBOX", "uid": "1" }
+        });
+        let r2 = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "listMessageSummaries",
+            "params": { "account": "acc", "folder": "INBOX", "limit": 10 }
+        });
+        client_write
+            .write_all(format!("{r1}\n{r2}\n").as_bytes())
+            .await
+            .unwrap();
+
+        let resp_a: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("two pure reads must overlap on 2 ReadPool connections without deadlock")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let resp_b: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("second concurrent read must finish")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let mut ids = vec![
+            resp_a["id"].as_i64().unwrap(),
+            resp_b["id"].as_i64().unwrap(),
+        ];
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 11]);
+        assert!(resp_a.get("error").is_none(), "{resp_a}");
+        assert!(resp_b.get("error").is_none(), "{resp_b}");
+        assert_eq!(
+            store.opened_reader_count(),
+            2,
+            "lazy RO#2 must have opened on demand for concurrent pure reads"
+        );
+
+        store.set_read_checkout_hook(None);
+        let _ = stop_tx.send(());
+        drop(client_write);
+        drop(lines);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_bidirectional_ryow_barrier_orders_r1_w_r2_strictly() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ryow-barrier.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+        store
+            .insert_message(&MailMessage {
+                account: "acc".into(),
+                folder: "INBOX".into(),
+                uid: "1".into(),
+                sender: "alice@example.test".into(),
+                subject: "RYOW".into(),
+                seen: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 钩子精确卡住第 1 次 ReadPool 借出（R1），直到测试主动放行。
+        let checkout_count = Arc::new(AtomicUsize::new(0));
+        let (r1_entered_tx, r1_entered_rx) = oneshot::channel::<()>();
+        let r1_entered_slot = Arc::new(std::sync::Mutex::new(Some(r1_entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let hook_count = Arc::clone(&checkout_count);
+        let hook_entered = Arc::clone(&r1_entered_slot);
+        let hook_release = Arc::clone(&release_rx);
+        store.set_read_checkout_hook(Some(Arc::new(move || {
+            let idx = hook_count.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                if let Some(tx) = hook_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = hook_release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }
+        })));
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_shutdown(
+            ctx.clone(),
+            RequestOrigin::Stdio,
+            BufReader::new(server_read),
+            server_write,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut lines = BufReader::new(client_read).lines();
+
+        // 连续管线化发送 R1 → W(markMessages seen=true) → R2。
+        let r1 = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getMessage",
+            "params": { "account": "acc", "folder": "INBOX", "uid": "1" }
+        });
+        let w = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "markMessages",
+            "params": {
+                "account": "acc",
+                "folder": "INBOX",
+                "uids": ["1"],
+                "flag": "seen",
+                "value": true
+            }
+        });
+        let r2 = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "getMessage",
+            "params": { "account": "acc", "folder": "INBOX", "uid": "1" }
+        });
+        client_write
+            .write_all(format!("{r1}\n{w}\n{r2}\n").as_bytes())
+            .await
+            .unwrap();
+
+        // 确认 R1 已进入 ReadPool。
+        tokio::time::timeout(Duration::from_secs(2), r1_entered_rx)
+            .await
+            .expect("R1 must enter ReadPool")
+            .unwrap();
+
+        // 停顿 50ms 核验：在 R1 完成前，W 绝不得超车执行、R2 也不得进入 ReadPool！
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            checkout_count.load(Ordering::SeqCst),
+            1,
+            "R2 must NOT enter ReadPool before W commits"
+        );
+        {
+            let direct = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let seen_val: i64 = direct
+                .query_row("SELECT seen FROM messages WHERE uid = '1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                seen_val, 0,
+                "W must wait for in-flight R1 to drain before mutating SQLite"
+            );
+        }
+
+        // 放行 R1 → 应依次完成 R1(seen=false) → W(commit) → R2(seen=true)。
+        release_tx.send(()).unwrap();
+
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                .await
+                .expect("RYOW response must arrive")
+                .unwrap()
+                .unwrap();
+            let val: Value = serde_json::from_str(&line).unwrap();
+            // 跳过 markMessages 附带的 mailbox/changed 通知帧（若有）。
+            if val.get("id").is_some() {
+                replies.push(val);
+            } else {
+                let extra = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                replies.push(serde_json::from_str(&extra).unwrap());
+            }
+        }
+        // 严格顺序：R1 (id=1) 先完成，再 W (id=2)，最后 R2 (id=3)。
+        assert_eq!(replies[0]["id"], 1);
+        assert_eq!(replies[0]["result"]["message"]["seen"], json!(false));
+        assert_eq!(replies[1]["id"], 2);
+        assert!(replies[1].get("error").is_none(), "{:?}", replies[1]);
+        assert_eq!(replies[2]["id"], 3);
+        assert_eq!(
+            replies[2]["result"]["message"]["seen"],
+            json!(true),
+            "R2 after W MUST observe W's committed state (RYOW)"
+        );
+
+        store.set_read_checkout_hook(None);
+        let _ = stop_tx.send(());
+        drop(client_write);
+        drop(lines);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase1b_shutdown_and_disconnect_drain_inflight_reads_without_leaking_tasks_or_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("read-drain.sqlite3");
+        let store = Arc::new(Store::open(db_path.to_str().unwrap()).unwrap());
+        store
+            .upsert_folder("acc", "INBOX", "INBOX", Some(crate::folders::FolderRole::Inbox))
+            .unwrap();
+
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (both_entered_tx, both_entered_rx) = oneshot::channel::<()>();
+        let both_slot = Arc::new(std::sync::Mutex::new(Some(both_entered_tx)));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+        let entered_hook = Arc::clone(&entered);
+        let both_hook = Arc::clone(&both_slot);
+        let release_hook = release_rx.clone();
+        store.set_read_checkout_hook(Some(Arc::new(move || {
+            if entered_hook.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                if let Some(tx) = both_hook.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !*release_hook.borrow() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::clone(&store));
+        let baseline_refs = Arc::strong_count(&store);
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_shutdown(
+            ctx.clone(),
+            RequestOrigin::Stdio,
+            BufReader::new(server_read),
+            server_write,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let (_client_read, mut client_write) = tokio::io::split(client);
+        let r1 = json!({ "jsonrpc": "2.0", "id": 1, "method": "listFolders", "params": {} });
+        let r2 = json!({ "jsonrpc": "2.0", "id": 2, "method": "listDrafts", "params": {} });
+        client_write
+            .write_all(format!("{r1}\n{r2}\n").as_bytes())
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), both_entered_rx)
+            .await
+            .expect("both reads must enter ReadPool")
+            .unwrap();
+
+        // 触发断连与关断，同时放行阻塞读：服务端必须迅速排干全部在途读任务并归还 Store 引用。
+        drop(client_write);
+        drop(_client_read);
+        let _ = stop_tx.send(());
+        let _ = release_tx.send(true);
+
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("serve_with_shutdown must exit cleanly on disconnect/shutdown")
+            .unwrap();
+
+        // 等待阻塞线程池释放最后一帧 closure 中的 Arc<Store>。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&store) > baseline_refs {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Arc<Store> leaked after read_tasks teardown: refs={} baseline={}",
+                Arc::strong_count(&store),
+                baseline_refs
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        store.set_read_checkout_hook(None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bootstrap_session_cross_platform_named_pipe_origin_and_first_frame_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let frontends_root = dir.path().join("frontends");
+        let pkg_dir = frontends_root.join("org.example.winui");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("frontend.toml"),
+            "schema_version = 2\nprotocol_version = 1\nid = \"org.example.winui\"\nname = \"Win UI\"\nversion = \"1.0.0\"\nlifecycle = \"independent\"\ncapabilities = [\"compose\", \"settings\"]\npermissions = []\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&frontends_root, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(&pkg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(
+                pkg_dir.join("frontend.toml"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let ctx = Context::new();
+        let broker = Arc::new(
+            crate::frontend::FrontendBroker::with_install_root(
+                &crate::frontend::FrontendConfig {
+                    default: "org.example.winui".into(),
+                },
+                Some(&frontends_root),
+            )
+            .unwrap(),
+        );
+        ctx.provide::<crate::frontend::FrontendBroker>(broker);
+        let seam = IdentitySeam::open(dir.path().join("plugin_auth.toml"));
+        seam.reconcile(PluginKind::Frontend, &["org.example.winui"])
+            .unwrap();
+        ctx.provide::<IdentitySeam>(seam);
+
+        let bs_req = request(
+            "bootstrapSession",
+            json!({ "frontend_id": "org.example.winui" }),
+            json!(1),
+        );
+
+        // 1. NamedPipe first frame succeeds, downgrades irreversibly, and filters out messages_read fields.
+        let mut pipe_session = SessionAuth::new(RequestOrigin::NamedPipe);
+        assert_eq!(
+            event_mode_of(&pipe_session.shared_event_mode()),
+            SessionEventMode::PendingAuth
+        );
+        let resp =
+            dispatch_with_session(&ctx, RequestOrigin::NamedPipe, &mut pipe_session, &bs_req)
+                .await;
+        let result = resp.result.expect("NamedPipe bootstrapSession succeeds");
+        assert_eq!(result["principal"], "frontend:org.example.winui");
+        assert!(result.get("accounts").is_none());
+        assert!(result.get("status").is_none());
+        assert!(!pipe_session.close_after_reply());
+        assert_eq!(
+            pipe_session.principal(),
+            Principal::Frontend("org.example.winui".into())
+        );
+
+        // Repeat call on downgraded session fails with -32016 and sets close_after_reply.
+        let repeat =
+            dispatch_with_session(&ctx, RequestOrigin::NamedPipe, &mut pipe_session, &bs_req)
+                .await;
+        assert_eq!(
+            repeat.error.as_ref().map(|e| e.code),
+            Some(METHOD_NOT_PERMITTED)
+        );
+        assert!(pipe_session.close_after_reply());
+
+        // 2. Notification form (id: null) fails with -32600 and sets close_after_reply.
+        let mut notif_session = SessionAuth::new(RequestOrigin::NamedPipe);
+        let notif_req = request(
+            "bootstrapSession",
+            json!({ "frontend_id": "org.example.winui" }),
+            Value::Null,
+        );
+        let notif_resp = dispatch_with_session(
+            &ctx,
+            RequestOrigin::NamedPipe,
+            &mut notif_session,
+            &notif_req,
+        )
+        .await;
+        assert_eq!(
+            notif_resp.error.as_ref().map(|e| e.code),
+            Some(INVALID_REQUEST)
+        );
+        assert!(notif_session.close_after_reply());
+        assert_eq!(notif_session.principal(), Principal::User);
+
+        // 3. Non-first frame fails with -32014 and sets close_after_reply.
+        let mut second_session = SessionAuth::new(RequestOrigin::NamedPipe);
+        let whoami_req = request("whoami", json!({}), json!(1));
+        let _ = dispatch_with_session(
+            &ctx,
+            RequestOrigin::NamedPipe,
+            &mut second_session,
+            &whoami_req,
+        )
+        .await;
+        let late_resp = dispatch_with_session(
+            &ctx,
+            RequestOrigin::NamedPipe,
+            &mut second_session,
+            &bs_req,
+        )
+        .await;
+        assert_eq!(late_resp.error.as_ref().map(|e| e.code), Some(AUTH_REJECTED));
+        assert!(second_session.close_after_reply());
+
+        // 4. HTTP and Stdio origins rejected with -32600 and set close_after_reply.
+        for origin in [RequestOrigin::Http, RequestOrigin::Stdio] {
+            let mut s = SessionAuth::new(origin);
+            let r = dispatch_with_session(&ctx, origin, &mut s, &bs_req).await;
+            assert_eq!(r.error.as_ref().map(|e| e.code), Some(INVALID_REQUEST));
+            assert!(s.close_after_reply());
+            assert_eq!(s.principal(), Principal::User);
+        }
     }
 
     #[cfg(windows)]

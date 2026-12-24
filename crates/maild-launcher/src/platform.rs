@@ -63,10 +63,13 @@ mod implementation {
     pub(super) fn launches_through_workspace() -> bool {
         system_home()
     }
-    /// Open the embedded Agent app (`maild_brand::AGENT_BUNDLE_NAME`) as an independent background app (`activates = false`, no new
-    /// instance). Waits briefly for LaunchServices' answer; an unanswered request is left to the
-    /// caller's bounded online wait rather than reported as a failure.
-    pub(super) fn open_agent_app(app: &std::path::Path) -> Result<(), &'static str> {
+    /// Start opening the embedded Agent app (`maild_brand::AGENT_BUNDLE_NAME`) via LaunchServices
+    /// without blocking on the completion callback (`activates = false`, no new instance).
+    /// Callers on the cold-launch critical path poll the daemon socket concurrently with the
+    /// returned receiver, while failing fast if LaunchServices delivers `Ok(false)`.
+    pub(super) fn open_agent_app_async(
+        app: &std::path::Path,
+    ) -> Result<std::sync::mpsc::Receiver<bool>, &'static str> {
         use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
         use objc2_foundation::{NSError, NSURL};
         let text = app
@@ -87,6 +90,12 @@ mod implementation {
             &configuration,
             Some(&completion),
         );
+        Ok(receiver)
+    }
+
+    /// Blocking wrapper used by the native recovery UI's explicit "Start once" button.
+    pub(super) fn open_agent_app(app: &std::path::Path) -> Result<(), &'static str> {
+        let receiver = open_agent_app_async(app)?;
         match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(false) => Err(crate::l10n::text().error_agent_launch_failed),
             Ok(true) | Err(_) => Ok(()),
@@ -113,6 +122,11 @@ mod implementation {
     }
     pub(super) fn launches_through_workspace() -> bool {
         false
+    }
+    pub(super) fn open_agent_app_async(
+        _app: &std::path::Path,
+    ) -> Result<std::sync::mpsc::Receiver<bool>, &'static str> {
+        Err(crate::l10n::text().error_agent_launch_unsupported)
     }
     pub(super) fn open_agent_app(_app: &std::path::Path) -> Result<(), &'static str> {
         Err(crate::l10n::text().error_agent_launch_unsupported)
@@ -202,7 +216,7 @@ fn find_main_window_pid(
 pub(crate) fn dialog(
     title: &str,
     body: &str,
-    level: rfd::MessageLevel,
+    level: crate::ui::DialogLevel,
     labels: &[&str],
 ) -> Option<usize> {
     use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle};
@@ -210,9 +224,9 @@ pub(crate) fn dialog(
     let marker = MainThreadMarker::new()?;
     let alert = NSAlert::new(marker);
     let style = match level {
-        rfd::MessageLevel::Info => NSAlertStyle::Informational,
-        rfd::MessageLevel::Warning => NSAlertStyle::Warning,
-        rfd::MessageLevel::Error => NSAlertStyle::Critical,
+        crate::ui::DialogLevel::Info => NSAlertStyle::Informational,
+        crate::ui::DialogLevel::Warning => NSAlertStyle::Warning,
+        crate::ui::DialogLevel::Error => NSAlertStyle::Critical,
     };
     alert.setAlertStyle(style);
     alert.setMessageText(&NSString::from_str(title));
@@ -248,6 +262,11 @@ pub(crate) fn uses_preview_agent() -> bool {
 }
 pub(crate) fn launches_through_workspace() -> bool {
     implementation::launches_through_workspace()
+}
+pub(crate) fn open_agent_app_async(
+    app: &std::path::Path,
+) -> Result<std::sync::mpsc::Receiver<bool>, &'static str> {
+    implementation::open_agent_app_async(app)
 }
 pub(crate) fn open_agent_app(app: &std::path::Path) -> Result<(), &'static str> {
     implementation::open_agent_app(app)

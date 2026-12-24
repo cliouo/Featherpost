@@ -562,6 +562,32 @@ describe("Phase 1'B Studio Performance & Resilience Regressions", () => {
     expect(indexHtml).toBeDefined();
     expect(indexHtml).not.toMatch(/https?:\/\//);
 
+    // Inline static 3-pane skeleton & CSP compliance: zero inline <script> or on*= handlers,
+    // light/dark color-scheme + dark media query, and external stylesheet relocated into <body>
+    // after #root so skeleton FCP is never render-blocked.
+    const headMatch = indexHtml!.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
+    const bodyMatch = indexHtml!.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+    expect(headMatch).not.toBeNull();
+    expect(bodyMatch).not.toBeNull();
+    const headHtml = headMatch![1]!;
+    const bodyHtml = bodyMatch![1]!;
+
+    expect(headHtml).toContain('name="color-scheme" content="light dark"');
+    expect(headHtml).toContain("color-scheme: light dark");
+    expect(headHtml).toContain("@media (prefers-color-scheme: dark)");
+    expect(headHtml).not.toMatch(/<link\b[^>]*rel=["']stylesheet["']/i);
+    expect(indexHtml).not.toMatch(/<script\b(?![^>]*\bsrc=)[^>]*>/i);
+    expect(indexHtml).not.toMatch(/\son[a-z]+\s*=/i);
+    // Lazy chunks must NEVER be emitted as <link rel="modulepreload"> on frame 1.
+    expect(indexHtml).not.toMatch(/<link\b[^>]*rel=["']modulepreload["']/i);
+
+    const skeletonStartIdx = bodyHtml.indexOf('<div class="fp-boot"');
+    const skeletonTailIdx = bodyHtml.indexOf('<div class="fp-boot-read"></div>');
+    const sheetIdx = bodyHtml.search(/<link\b[^>]*rel=["']stylesheet["']/i);
+    expect(skeletonStartIdx).toBeGreaterThan(-1);
+    expect(skeletonTailIdx).toBeGreaterThan(skeletonStartIdx);
+    expect(sheetIdx).toBeGreaterThan(skeletonTailIdx);
+
     const files = Object.keys(assetModules).map((p) => p.split("/").pop() ?? p);
     for (const prefix of [
       "Accounts-",
@@ -571,11 +597,223 @@ describe("Phase 1'B Studio Performance & Resilience Regressions", () => {
       "ShortcutHelpDialog-",
       "Translation-",
       "NetworkProxy-",
+      "RuleEditorDialog-",
+      "SearchFilterForm-",
+      "translationController-",
+      "TranslationBanner-",
     ]) {
       expect(
         files.some((f) => f.startsWith(prefix) && f.endsWith(".js")),
         `expected split chunk starting with ${prefix} in dist/assets/`,
       ).toBe(true);
+    }
+
+    const cssModules = import.meta.glob<string>("../dist/assets/*.css", {
+      eager: true,
+      query: "?raw",
+      import: "default",
+    });
+    const cssEntries = Object.entries(cssModules).map(([p, content]) => [
+      p.split("/").pop() ?? p,
+      content,
+    ] as const);
+    const entryCss = cssEntries.find(([name]) => name.startsWith("index-"));
+    expect(entryCss).toBeDefined();
+    expect(new TextEncoder().encode(entryCss![1]).length).toBeLessThanOrEqual(85 * 1024);
+    for (const prefix of [
+      "Activity-",
+      "CommandPalette-",
+      "ShortcutHelpDialog-",
+      "SearchFilterForm-",
+      "Editor-",
+    ]) {
+      expect(
+        cssEntries.some(([name]) => name.startsWith(prefix) && name.endsWith(".css")),
+        `expected lazy CSS chunk starting with ${prefix} in dist/assets/`,
+      ).toBe(true);
+    }
+  });
+
+  it("causes ZERO re-renders on unrelated .message-row items during selection, detail load, and checkbox toggle", async () => {
+    const bridge = new FakeBridge();
+    const host = new Host(bridge);
+    const composer = new ComposeController(bridge.compose, () => {}, () => {});
+    const mailbox = studioMailbox(host, composer, () => {});
+    const docs = new (await import("../src/mailbox/document")).DocumentController(
+      bridge,
+    );
+    const rows = Array.from({ length: 10 }, (_, idx) =>
+      summary("INBOX", String(idx + 1), `Message ${idx + 1}`),
+    );
+    mailbox.controller.store.patch({
+      snapshot: online,
+      rows,
+      total: rows.length,
+    });
+
+    const rowRenders = new Map<string, number>();
+    const onMessageRowRender = (key: string) => {
+      rowRenders.set(key, (rowRenders.get(key) ?? 0) + 1);
+    };
+    let workspaceCommits = 0;
+
+    mount(
+      h(
+        StudioActionsContext.Provider,
+        { value: { search: () => {}, copy: () => {} } },
+        h(ContextMenuHost, {
+          selection: () => [],
+          children: h(
+            "div",
+            { className: "studio" },
+            h(
+              Profiler,
+              {
+                id: "workspace-row-isolation",
+                onRender: () => {
+                  workspaceCommits += 1;
+                },
+              },
+              h(Workspace, {
+                host,
+                controller: mailbox.controller,
+                documents: docs,
+                composer,
+                setup: () => {},
+                onMessageRowRender,
+              }),
+            ),
+          ),
+        }),
+      ),
+    );
+
+    try {
+      const keys = rows.map(messageKey);
+      expect(rowRenders.size).toBe(10);
+
+      // 1. Select row #2 (was no selection, tabbable defaulted to row #0):
+      //    only row #0 (lost tabbable) and row #2 (gained selected+tabbable) may re-render;
+      //    all 8 unrelated rows MUST have ZERO re-renders.
+      rowRenders.clear();
+      act(() => {
+        mailbox.controller.selectMessage(rows[2]!);
+      });
+      for (let i = 0; i < 10; i++) {
+        if (i === 0 || i === 2) continue;
+        expect(rowRenders.get(keys[i]!) ?? 0, `unrelated row #${i} re-rendered`).toBe(0);
+      }
+
+      // 2. Resolving detail payload MUST cause ZERO Workspace commits and ZERO .message-row re-renders.
+      rowRenders.clear();
+      const wsBeforeDetail = workspaceCommits;
+      act(() => {
+        bridge.detailRequests.at(-1)?.d.resolve({
+          ...rows[2]!,
+          body: "Loaded body text",
+          cc: "",
+          reply_to: "",
+          attachments: [],
+          has_html: false,
+          html_bytes: 0,
+          remote_content: { decision: "block", reason: "default" },
+          thread_id: 1,
+        });
+      });
+      await act(async () => {
+        await flush();
+      });
+      expect(workspaceCommits).toBe(wsBeforeDetail);
+      expect(rowRenders.size).toBe(0);
+
+      // 3. Switch selection from row #2 -> row #5: ONLY row #2 and row #5 may re-render.
+      rowRenders.clear();
+      act(() => {
+        mailbox.controller.selectMessage(rows[5]!);
+      });
+      expect(rowRenders.get(keys[2]!)).toBe(1);
+      expect(rowRenders.get(keys[5]!)).toBe(1);
+      for (let i = 0; i < 10; i++) {
+        if (i === 2 || i === 5) continue;
+        expect(rowRenders.get(keys[i]!) ?? 0, `unrelated row #${i} re-rendered`).toBe(0);
+      }
+
+      // 4. Toggle checkbox on row #4: ONLY row #4 may re-render.
+      rowRenders.clear();
+      const listActions = createMessageListActions(mailbox.controller);
+      act(() => {
+        listActions.setCheckedByKey(keys[4]!, true);
+      });
+      expect(rowRenders.get(keys[4]!)).toBe(1);
+      for (let i = 0; i < 10; i++) {
+        if (i === 4) continue;
+        expect(rowRenders.get(keys[i]!) ?? 0, `unrelated row #${i} re-rendered`).toBe(0);
+      }
+    } finally {
+      docs.stop();
+      mailbox.bundle.dispose?.();
+      composer.stop();
+      host.stop();
+    }
+  });
+
+  it("emits first_inbox_row trace milestone deterministically even when requestAnimationFrame is stalled (occluded window)", async () => {
+    const trace = await import("../src/bridge/trace");
+    const spy = vi.spyOn(trace, "traceMilestone").mockImplementation(() => {});
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    (window as { __FEATHERPOST_TRACE_ENABLED__?: boolean }).__FEATHERPOST_TRACE_ENABLED__ = true;
+    // Simulate macOS occluded WebKit window where rAF never fires.
+    globalThis.requestAnimationFrame = () => 12345;
+    globalThis.cancelAnimationFrame = () => {};
+
+    const bridge = new FakeBridge();
+    const host = new Host(bridge);
+    const composer = new ComposeController(bridge.compose, () => {}, () => {});
+    const mailbox = studioMailbox(host, composer, () => {});
+    const docs = new (await import("../src/mailbox/document")).DocumentController(
+      bridge,
+    );
+    mailbox.controller.store.patch({
+      snapshot: online,
+      rows: [summary("INBOX", "1", "Visible row")],
+      total: 1,
+    });
+
+    try {
+      mount(
+        h(
+          StudioActionsContext.Provider,
+          { value: { search: () => {}, copy: () => {} } },
+          h(ContextMenuHost, {
+            selection: () => [],
+            children: h(
+              "div",
+              { className: "studio" },
+              h(Workspace, {
+                host,
+                controller: mailbox.controller,
+                documents: docs,
+                composer,
+                setup: () => {},
+              }),
+            ),
+          }),
+        ),
+      );
+
+      await act(async () => {
+        await flush();
+      });
+      expect(spy).toHaveBeenCalledWith("first_inbox_row");
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancelRaf;
+      delete (window as { __FEATHERPOST_TRACE_ENABLED__?: boolean }).__FEATHERPOST_TRACE_ENABLED__;
+      docs.stop();
+      mailbox.bundle.dispose?.();
+      composer.stop();
+      host.stop();
     }
   });
 });

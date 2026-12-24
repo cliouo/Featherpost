@@ -75,12 +75,19 @@ pub struct NativeController {
 
 impl NativeController {
     pub fn discover() -> Result<Self, &'static str> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+        let overrides = NativeAppLayout::has_custom_connection();
+        let layout = NativeAppLayout::discover();
+        Self::discover_with_layout(overrides, layout)
+    }
+
+    pub(crate) fn discover_with_layout(
+        overrides: bool,
+        discovered_layout: Result<Option<NativeAppLayout>, &'static str>,
+    ) -> Result<Self, &'static str> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| text().error_connection_setup)?;
-        let overrides = NativeAppLayout::has_custom_connection();
         let client = if overrides {
             None
         } else {
@@ -89,7 +96,7 @@ impl NativeController {
                 .filter(|endpoint| !matches!(endpoint, Endpoint::Http { .. }))
                 .and_then(|endpoint| RpcClient::new(endpoint).ok())
         };
-        let layout = NativeAppLayout::discover().map_err(|_| text().error_app_incomplete)?;
+        let layout = discovered_layout.map_err(|_| text().error_app_incomplete)?;
         Ok(Self {
             runtime,
             client,
@@ -145,17 +152,121 @@ impl NativeController {
             .is_ok()
     }
 
-    fn wait_online(&self, budget: Duration) -> bool {
+    /// Connect once and fetch both `getAgentInfo` and `listFrontends` on the same stream,
+    /// avoiding redundant UDS reconnects on every app open.
+    fn fetch_agent_and_catalog(&self) -> Option<(Value, Value)> {
+        let client = self.client.as_ref()?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut connection = client.connect_stream().await.ok()?;
+                let info = connection
+                    .call_with_timeout("getAgentInfo", json!({}), Duration::from_secs(2), |_| {})
+                    .await
+                    .ok()?;
+                let catalog = connection
+                    .call_with_timeout("listFrontends", json!({}), Duration::from_secs(2), |_| {})
+                    .await
+                    .ok()?;
+                Some((info, catalog))
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    }
+
+    /// Fast bounded polling loop (5→10→15 ms) running concurrently with non-blocking
+    /// `NSWorkspace::openApplicationAtURL`. Fails fast if LaunchServices reports `Ok(false)`.
+    fn wait_online_and_catalog(
+        &self,
+        budget: Duration,
+        launch_rx: Option<&std::sync::mpsc::Receiver<bool>>,
+    ) -> Option<(Value, Value)> {
         let deadline = std::time::Instant::now() + budget;
+        let mut attempt = 0usize;
         loop {
-            if self.online() {
-                return true;
+            if let Some(rx) = launch_rx {
+                if matches!(rx.try_recv(), Ok(false)) {
+                    return None;
+                }
             }
-            if std::time::Instant::now() >= deadline {
-                return false;
+            if let Some(pair) = self.fetch_agent_and_catalog() {
+                return Some(pair);
             }
-            std::thread::sleep(Duration::from_millis(200));
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let step = wait_online_backoff(attempt).min(deadline.saturating_duration_since(now));
+            attempt = attempt.saturating_add(1);
+            std::thread::sleep(step);
         }
+    }
+
+    /// Shared Agent start helper:
+    /// - `check_online = false` avoids a redundant 2nd offline UDS probe when `open_on_launch`
+    ///   just proved the daemon is down;
+    /// - `wait_workspace = false` returns the LaunchServices completion channel immediately so
+    ///   `wait_online_and_catalog` polls the socket concurrently with `NSWorkspace`.
+    fn start_agent_once(
+        &self,
+        check_online: bool,
+        wait_workspace: bool,
+    ) -> Result<(&'static str, Option<std::sync::mpsc::Receiver<bool>>), &'static str> {
+        let (exe, agent_app) = {
+            let layout = self.managed()?;
+            let incomplete = |error: &str| {
+                eprintln!("{}: {error}", maild_brand::LAUNCHER_BIN);
+                text().error_app_incomplete
+            };
+            (
+                layout.agent_executable().map_err(incomplete)?,
+                layout.agent_app_bundle().map_err(incomplete)?,
+            )
+        };
+        if check_online && self.online() {
+            return Ok((text().result_background_connected, None));
+        }
+        let paths = maild_paths::AppPaths::discover()
+            .map_err(|_| text().error_platform_dirs_unavailable)?;
+        let managed = if paths.runtime_dir.starts_with(&paths.data_dir) {
+            &paths.data_dir
+        } else {
+            &paths.runtime_dir
+        };
+        match maild::agent_lifecycle::AgentLifecycleLock::probe(managed, &paths.runtime_dir) {
+            Ok(maild::agent_lifecycle::AgentLifecycleStatus::Idle) => {}
+            _ => return Err(text().error_background_busy),
+        }
+        if self.client.is_none() {
+            return Err(text().error_background_config_unavailable);
+        }
+        // ADR-0044: in the real user session, LaunchServices owns the Agent as its own
+        // `LSUIElement` app, outside this process's coalition, so the product Dock icon
+        // goes dark as soon as the window closes. Isolated HOME trials keep a direct,
+        // environment-preserving child (LaunchServices would use the real home).
+        maild::daemon::launch_trace::emit("launcher", "nsworkspace_launch");
+        if super::platform::launches_through_workspace() {
+            if wait_workspace {
+                super::platform::open_agent_app(&agent_app)?;
+                return Ok((text().result_start_requested, None));
+            }
+            let rx = super::platform::open_agent_app_async(&agent_app)?;
+            return Ok((text().result_start_requested, Some(rx)));
+        }
+        let mut command = maild_client::native_child_command(&exe);
+        maild::daemon::launch_trace::propagate_env(&mut command);
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|_| text().error_start_failed)?;
+        // Intentionally independent of the recovery/reader window lifetime (ADR-0039).
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok((text().result_start_requested, None))
     }
 
     /// Normal app-bundle open: ensure a background exists, then route the mailbox (ADR-0044):
@@ -167,46 +278,54 @@ impl NativeController {
         if self.client.is_none() {
             return LaunchOutcome::Recovery;
         }
-        if !self.online() {
-            if self.layout.is_none() || self.overrides {
-                return LaunchOutcome::Recovery;
-            }
-            // Signed builds use the user-registered login item; only the unsigned Preview starts
-            // its embedded Agent on open (ADR-0039). Neither registers anything implicitly.
-            if super::platform::uses_preview_agent() {
-                if self.perform(Operation::StartOnce).is_err() {
+        let (agent_info, catalog) = match self.fetch_agent_and_catalog() {
+            Some(pair) => pair,
+            None => {
+                if self.layout.is_none() || self.overrides {
                     return LaunchOutcome::Recovery;
                 }
-            } else if !super::platform::login_enabled() {
-                return LaunchOutcome::Recovery;
+                // Signed builds use the user-registered login item; only the unsigned Preview starts
+                // its embedded Agent on open (ADR-0039). Neither registers anything implicitly.
+                let launch_rx = if super::platform::uses_preview_agent() {
+                    match self.start_agent_once(false, false) {
+                        Ok((_, rx)) => rx,
+                        Err(_) => return LaunchOutcome::Recovery,
+                    }
+                } else if !super::platform::login_enabled() {
+                    return LaunchOutcome::Recovery;
+                } else {
+                    None
+                };
+                match self.wait_online_and_catalog(Duration::from_secs(10), launch_rx.as_ref()) {
+                    Some(pair) => pair,
+                    None => return LaunchOutcome::Recovery,
+                }
             }
-            if !self.wait_online(Duration::from_secs(10)) {
-                return LaunchOutcome::Recovery;
-            }
-        }
-        let Ok(catalog) = self.call("listFrontends", json!({}), Duration::from_secs(2)) else {
-            return LaunchOutcome::Recovery;
         };
         let mut in_place = None;
-        match launch_route(&catalog, |frontend_id| {
-            let (check, exe) = self.in_place_ui(frontend_id);
-            in_place = exe;
-            check
-        }) {
-            LaunchRoute::InPlace(target) => {
-                // ADR-0045：窗口已在运行（`.main-ui.lock` 有主），它可能正原生最小化在 Dock，
-                // 而 Reopen 不一定送达。入队一条针对实际目标前端的收件箱意图——Agent 随即经认证
-                // 长连接推 `frontend/intent`，窗口自己回到前台——再按 PID 聚焦，本进程退出。
-                if let Some(pid) = super::platform::main_window_pid_for(&target.id) {
-                    let _ = self.request_mailbox(&target);
-                    if let Some(pid) = pid {
-                        super::platform::focus(pid);
-                    }
-                    return LaunchOutcome::Focused;
+        match resolve_launch_route(
+            &catalog,
+            super::platform::main_window_pid_for,
+            |frontend_id| {
+                let (check, exe) = self.in_place_ui(frontend_id, Some(&agent_info));
+                in_place = exe;
+                check
+            },
+        ) {
+            ResolvedLaunchRoute::FocusExisting(target, pid) => {
+                // ADR-0045：窗口已在运行（`.main-ui.lock` 有主），先于 `in_place_ui` 校验聚焦，
+                // 避免唤醒已有窗口时重复做 18.86 MiB SHA-256；且仅在确定默认前端为内置前端后执行，
+                // 绝不劫持第三方默认前端。
+                let _ = self.request_mailbox(&target);
+                if let Some(pid) = pid {
+                    super::platform::focus(pid);
                 }
+                LaunchOutcome::Focused
+            }
+            ResolvedLaunchRoute::InPlace(_target) => {
                 in_place.map_or(LaunchOutcome::Recovery, LaunchOutcome::InPlace)
             }
-            LaunchRoute::Frontend(target) => {
+            ResolvedLaunchRoute::Frontend(target) => {
                 before_request();
                 // No redundant inbox intent for the in-place path: it would supersede a queued
                 // notification/menu intent, and the bundled UI shows the inbox when nothing is queued.
@@ -219,7 +338,7 @@ impl NativeController {
                     LaunchOutcome::Recovery
                 }
             }
-            LaunchRoute::Recovery => LaunchOutcome::Recovery,
+            ResolvedLaunchRoute::Recovery => LaunchOutcome::Recovery,
         }
     }
 
@@ -229,7 +348,7 @@ impl NativeController {
     /// same-version bundled `recovery.sha256`, so damage keeps routing to native recovery
     /// (ADR-0039/0040). A different installed standalone version falls back to
     /// `InPlace::Unavailable` so the Agent activates that managed bundle instead.
-    fn in_place_ui(&self, frontend_id: &str) -> (InPlace, Option<PathBuf>) {
+    fn in_place_ui(&self, frontend_id: &str, cached_agent_info: Option<&Value>) -> (InPlace, Option<PathBuf>) {
         if frontend_id != maild::recovery::BUNDLED_FRONTEND_ID {
             return (InPlace::Unavailable, None);
         }
@@ -247,7 +366,7 @@ impl NativeController {
         let mut check =
             maild::frontend::inspect_installed_frontend(frontend_id, &installed, &payload);
         if matches!(check, Ok(maild::frontend::InstalledFrontendMatch::Stale))
-            && self.resync_stale_bundled_frontend(layout, frontend_id)
+            && self.resync_stale_bundled_frontend(layout, frontend_id, cached_agent_info)
         {
             check = maild::frontend::inspect_installed_frontend(frontend_id, &installed, &payload);
         }
@@ -259,9 +378,22 @@ impl NativeController {
     /// refresh, but only when it runs from this very app bundle, whose payload the check compares.
     /// Agents that predate `resyncBuiltinFrontend` fall back to `repairBuiltinFrontend`, which
     /// also persists the bundled frontend as default (it already is the default on this route).
-    fn resync_stale_bundled_frontend(&self, layout: &NativeAppLayout, frontend_id: &str) -> bool {
-        let Ok(info) = self.call("getAgentInfo", json!({}), Duration::from_secs(2)) else {
-            return false;
+    fn resync_stale_bundled_frontend(
+        &self,
+        layout: &NativeAppLayout,
+        frontend_id: &str,
+        cached_agent_info: Option<&Value>,
+    ) -> bool {
+        let fetched;
+        let info = match cached_agent_info {
+            Some(info) => info,
+            None => {
+                let Ok(value) = self.call("getAgentInfo", json!({}), Duration::from_secs(2)) else {
+                    return false;
+                };
+                fetched = value;
+                &fetched
+            }
         };
         let same_bundle = info["executable_path"]
             .as_str()
@@ -317,11 +449,55 @@ enum InPlace {
     Damaged,
 }
 
+fn wait_online_backoff(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(5),
+        1 => Duration::from_millis(10),
+        _ => Duration::from_millis(15),
+    }
+}
+
 #[derive(Debug)]
+#[allow(dead_code)]
 enum LaunchRoute {
     InPlace(MailboxTarget),
     Frontend(MailboxTarget),
     Recovery,
+}
+
+#[derive(Debug)]
+enum ResolvedLaunchRoute {
+    FocusExisting(MailboxTarget, Option<i32>),
+    InPlace(MailboxTarget),
+    Frontend(MailboxTarget),
+    Recovery,
+}
+
+/// Normal-launch routing (ADR-0044/0045/0049):
+/// 1. Resolve the catalogued default frontend FIRST (`mailbox_target`).
+/// 2. Third-party defaults go straight to `Frontend` without ever touching `main_window_pid`
+///    or `in_place` (preventing hijacking of third-party frontends).
+/// 3. For the bundled default, check `main_window_pid` BEFORE `in_place` so waking an already
+///    running window skips the full-binary SHA-256 check completely.
+fn resolve_launch_route(
+    catalog: &Value,
+    main_window_pid: impl FnOnce(&str) -> Option<Option<i32>>,
+    in_place: impl FnOnce(&str) -> InPlace,
+) -> ResolvedLaunchRoute {
+    let Some(target) = mailbox_target(catalog) else {
+        return ResolvedLaunchRoute::Recovery;
+    };
+    if !is_in_place_candidate(&target.id) {
+        return ResolvedLaunchRoute::Frontend(target);
+    }
+    if let Some(pid) = main_window_pid(&target.id) {
+        return ResolvedLaunchRoute::FocusExisting(target, pid);
+    }
+    match in_place(&target.id) {
+        InPlace::Ready => ResolvedLaunchRoute::InPlace(target),
+        InPlace::Unavailable => ResolvedLaunchRoute::Frontend(target),
+        InPlace::Damaged => ResolvedLaunchRoute::Recovery,
+    }
 }
 
 fn is_in_place_candidate(id: &str) -> bool {
@@ -440,7 +616,7 @@ impl Controller for NativeController {
     fn mailbox_host(&mut self) -> Result<Option<PathBuf>, &'static str> {
         let catalog = self.call("listFrontends", json!({}), Duration::from_secs(2))?;
         recovery_mailbox_host(&catalog, super::platform::main_window_running(), |frontend_id| {
-            self.in_place_ui(frontend_id)
+            self.in_place_ui(frontend_id, None)
         })
     }
 
@@ -483,58 +659,7 @@ impl Controller for NativeController {
                     Ok(text().result_repaired_offline)
                 }
             }
-            Operation::StartOnce => {
-                let (exe, agent_app) = {
-                    let layout = self.managed()?;
-                    // maild-client's path checks are untranslated diagnostics: log them and show
-                    // the localized "incomplete app" message instead.
-                    let incomplete = |error: &str| {
-                        eprintln!("{}: {error}", maild_brand::LAUNCHER_BIN);
-                        text().error_app_incomplete
-                    };
-                    (
-                        layout.agent_executable().map_err(incomplete)?,
-                        layout.agent_app_bundle().map_err(incomplete)?,
-                    )
-                };
-                if self.status().online {
-                    return Ok(text().result_background_connected);
-                }
-                let paths = maild_paths::AppPaths::discover()
-                    .map_err(|_| text().error_platform_dirs_unavailable)?;
-                let managed = if paths.runtime_dir.starts_with(&paths.data_dir) {
-                    &paths.data_dir
-                } else {
-                    &paths.runtime_dir
-                };
-                match maild::agent_lifecycle::AgentLifecycleLock::probe(managed, &paths.runtime_dir)
-                {
-                    Ok(maild::agent_lifecycle::AgentLifecycleStatus::Idle) => {}
-                    _ => return Err(text().error_background_busy),
-                }
-                if self.client.is_none() {
-                    return Err(text().error_background_config_unavailable);
-                }
-                // ADR-0044: in the real user session, LaunchServices owns the Agent as its own
-                // `LSUIElement` app, outside this process's coalition, so the product Dock icon
-                // goes dark as soon as the window closes. Isolated HOME trials keep a direct,
-                // environment-preserving child (LaunchServices would use the real home).
-                if super::platform::launches_through_workspace() {
-                    super::platform::open_agent_app(&agent_app)?;
-                    return Ok(text().result_start_requested);
-                }
-                let mut child = maild_client::native_child_command(&exe)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|_| text().error_start_failed)?;
-                // Intentionally independent of the recovery/reader window lifetime (ADR-0039).
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                Ok(text().result_start_requested)
-            }
+            Operation::StartOnce => self.start_agent_once(true, true).map(|(msg, _)| msg),
             Operation::Stop => {
                 self.managed()?;
                 let response = self.call("stopManagedAgent", json!({}), Duration::from_secs(5))?;
@@ -774,5 +899,53 @@ mod tests {
             "id": "org.example.third-party"
         })));
         assert!(!repair_response_confirmed(&json!({})));
+    }
+
+    #[test]
+    fn resolve_launch_route_checks_running_window_before_in_place_and_never_hijacks_third_party() {
+        // Running bundled main window skips `in_place_ui` (no SHA-256 on focus wakeup).
+        let route = resolve_launch_route(
+            &catalog(maild_brand::BUNDLED_FRONTEND_ID),
+            |id| {
+                assert_eq!(id, maild_brand::BUNDLED_FRONTEND_ID);
+                Some(Some(4242))
+            },
+            |_| panic!("in_place_ui must not run when main window is already running"),
+        );
+        assert!(matches!(
+            route,
+            ResolvedLaunchRoute::FocusExisting(target, Some(4242))
+                if target.id == maild_brand::BUNDLED_FRONTEND_ID
+        ));
+
+        // Third-party default frontend NEVER queries `main_window_pid_for` or `in_place_ui`.
+        let route = resolve_launch_route(
+            &catalog("org.example.reader"),
+            |_| panic!("third-party default must never probe bundled main window lock"),
+            |_| panic!("third-party default must never run in_place_ui"),
+        );
+        assert!(matches!(
+            route,
+            ResolvedLaunchRoute::Frontend(target) if target.id == "org.example.reader"
+        ));
+
+        // Bundled default with no running window proceeds to `in_place_ui`.
+        let route = resolve_launch_route(
+            &catalog(maild_brand::BUNDLED_FRONTEND_ID),
+            |_| None,
+            |_| InPlace::Ready,
+        );
+        assert!(matches!(
+            route,
+            ResolvedLaunchRoute::InPlace(target) if target.id == maild_brand::BUNDLED_FRONTEND_ID
+        ));
+    }
+
+    #[test]
+    fn wait_online_backoff_is_fast_and_bounded() {
+        assert_eq!(wait_online_backoff(0), Duration::from_millis(5));
+        assert_eq!(wait_online_backoff(1), Duration::from_millis(10));
+        assert_eq!(wait_online_backoff(2), Duration::from_millis(15));
+        assert_eq!(wait_online_backoff(50), Duration::from_millis(15));
     }
 }

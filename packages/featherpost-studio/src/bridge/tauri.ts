@@ -28,6 +28,7 @@ import type {
   TestProxyResult,
   UiBackfillPreview,
   UiBackfillResult,
+  UiBootstrapSnapshot,
   UiContactSuggestion,
   UiError,
   UiInboxRule,
@@ -251,6 +252,7 @@ export const tauriBridge: MailBridge = {
   },
   available: isTauri(),
   snapshot: () => call<UiSnapshot>('ui_snapshot'),
+  bootstrap: () => call<UiBootstrapSnapshot>('ui_bootstrap'),
   subscribe: async (handler) => {
     if (!isTauri()) return () => {};
     return listen<UiSnapshot>(STATE_EVENT, (event) => handler(event.payload));

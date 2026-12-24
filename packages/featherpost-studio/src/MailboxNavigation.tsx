@@ -34,7 +34,8 @@ import { useStudioActions } from "./studioActions";
 import { matchingFolderNames } from "./navigation";
 import { ShortcutKeys } from "./ShortcutKeys";
 import { STUDIO_SHORTCUT_KEYS } from "./shortcuts";
-import { StudioTooltip } from "./ui";
+import { pluralRules } from "./mailbox/format";
+import { StudioTooltip } from "./ui/Tooltip";
 
 export interface NavigationHandle {
   focus(): void;
@@ -43,7 +44,7 @@ type Navigate = (action: () => void) => void | Promise<unknown>;
 
 /** 「N 个邮箱」：按当前界面语言的复数类别选消息（中文只有 other）。 */
 function mailboxCount(count: number): string {
-  return new Intl.PluralRules(uiLocale()).select(count) === "one"
+  return pluralRules().select(count) === "one"
     ? m.studio_mailbox_count_one({ count })
     : m.studio_mailbox_count_other({ count });
 }

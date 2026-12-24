@@ -25,13 +25,22 @@ struct Cli {
 }
 
 fn main() {
+    maild_ui::trace::record("main");
     let cli = Cli::parse();
     let custom = cli.config.is_some() || cli.url.is_some() || cli.socket.is_some() || cli.pipe.is_some();
-    let storage_paths = match maild_ui::translation::TranslationStoragePaths::resolve(
+    let app_paths = match maild_paths::AppPaths::discover() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("maild-ui: {error}");
+            std::process::exit(2);
+        }
+    };
+    let storage_paths = match maild_ui::translation::TranslationStoragePaths::resolve_with_app_paths(
         cli.config.as_deref(),
         cli.socket.as_deref(),
         cli.pipe.as_deref(),
         cli.url.as_deref(),
+        &app_paths,
     ) {
         Ok(paths) => paths,
         Err(error) => {
@@ -54,12 +63,16 @@ fn main() {
     };
     // Angle 2A：用户直接打开独立前端包（如曾固定在 Dock 的 Featherpost Studio.app）且后台离线时，
     // 在获取单实例锁之前移交顶层 Featherpost.app（由启动器拉起后台并单 Dock 承载），避免锁竞态与假离线空窗。
-    if maild_ui::standalone_handoff::maybe_handoff_to_host_app(custom, &endpoint) {
+    if maild_ui::standalone_handoff::maybe_handoff_to_host_app_with_paths(
+        custom,
+        &endpoint,
+        &app_paths,
+    ) {
         std::process::exit(0);
     }
     // ADR-0044：同一平台 runtime 只有一个主邮件窗口。后到者把已有窗口带到前台后退出；
     // 锁守卫活到 `main` 结束（进程退出即释放）。
-    let _instance = match maild_ui::instance_lock::claim(custom) {
+    let _instance = match maild_ui::instance_lock::claim_with_paths(custom, &app_paths) {
         maild_ui::instance_lock::InstanceClaim::Owner(lock) => lock,
         maild_ui::instance_lock::InstanceClaim::Focused => std::process::exit(0),
     };
@@ -80,6 +93,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    maild_ui::trace::record("bridge_spawned");
     let launch = maild_ui::LaunchOptions {
         custom_connection: custom,
         translation_paths: storage_paths,

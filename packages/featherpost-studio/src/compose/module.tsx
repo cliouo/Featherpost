@@ -13,6 +13,7 @@ import {
   isImeEvent,
 } from "../shortcuts";
 import { MAIL } from "../views";
+import "./compose.css";
 
 const LazyEditor = lazy(() =>
   import("./Editor").then((mod) => ({ default: mod.Editor })),

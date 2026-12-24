@@ -2,7 +2,7 @@ import { m } from "@featherpost/i18n/messages";
 import { useUiLocale } from "@featherpost/i18n/react";
 import { Children, Fragment, isValidElement, type ReactNode } from "react";
 import type { ChoiceProps } from "./settings/Choice";
-import { Select, type SelectOption } from "./ui";
+import { Select, type SelectOption } from "./ui/Select";
 
 function textOf(node: ReactNode): string {
   return Children.toArray(node)

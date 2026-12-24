@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(test)]
 use std::time::Duration;
 
 use maild_client::{
-    ClientError, ErrorKind, IncomingRaw, JsonRpcError, RpcClient, ServerNotification,
-    StreamConnection, StreamWriter,
+    BootstrapSessionResult, BootstrapSessionStatus, ClientError, ErrorKind, IncomingRaw,
+    JsonRpcError, Notification, RpcClient, ServerNotification, StreamConnection, StreamWriter,
 };
 use serde_json::{json, value::RawValue, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -16,6 +15,98 @@ use crate::{
     AccountsResult, ActorOptions, AppEvent, ConnectionPhase, IdentityFailure,
     MessageSummariesResult, MessageSummary, StatusResult, ViewState,
 };
+
+/// 启动期快速建连窗口：仅在首次 `connect_stream()` 尚未成功前的 2s 内生效，
+/// 使用 5ms → 8ms 有界轮询避免错过 Agent 监听后直接跌入 `ReconnectPolicy` 250ms 退避格。
+const BOOT_CONNECT_WINDOW: Duration = Duration::from_secs(2);
+const BOOT_CONNECT_INITIAL_DELAY: Duration = Duration::from_millis(5);
+const BOOT_CONNECT_STEP_DELAY: Duration = Duration::from_millis(8);
+
+/// 跨进程统一冷启动 `launch_id` 追踪钩子（`FEATHERPOST_TRACE_FILE` 未设置时零开销）。
+mod launch_trace {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    const TRACE_FILE_ENV: &str = "FEATHERPOST_TRACE_FILE";
+    const LAUNCH_ID_ENV: &str = "FEATHERPOST_LAUNCH_ID";
+
+    struct TraceSink {
+        path: PathBuf,
+        launch_id: String,
+    }
+
+    static SINK: OnceLock<Option<TraceSink>> = OnceLock::new();
+
+    fn sink() -> Option<&'static TraceSink> {
+        SINK.get_or_init(|| {
+            let path = std::env::var_os(TRACE_FILE_ENV).filter(|v| !v.is_empty())?;
+            let launch_id = std::env::var(LAUNCH_ID_ENV)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+            Some(TraceSink {
+                path: PathBuf::from(path),
+                launch_id,
+            })
+        })
+        .as_ref()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn mono_ns() -> u64 {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: std::ffi::c_long,
+            tv_nsec: std::ffi::c_long,
+        }
+        #[cfg(target_os = "macos")]
+        const CLOCK_ID: std::ffi::c_int = 8; // CLOCK_UPTIME_RAW
+        #[cfg(target_os = "linux")]
+        const CLOCK_ID: std::ffi::c_int = 1; // CLOCK_MONOTONIC
+        extern "C" {
+            fn clock_gettime(clk_id: std::ffi::c_int, tp: *mut Timespec) -> std::ffi::c_int;
+        }
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid mutable pointer to `Timespec`.
+        let rc = unsafe { clock_gettime(CLOCK_ID, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+        0
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn mono_ns() -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let start = START.get_or_init(std::time::Instant::now);
+        u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    pub(super) fn emit(stage: &str) {
+        let Some(sink) = sink() else {
+            return;
+        };
+        if let Ok(mut line) = serde_json::to_string(&serde_json::json!({
+            "launch_id": sink.launch_id,
+            "proc": "app",
+            "stage": stage,
+            "mono_ns": mono_ns(),
+        })) {
+            line.push('\n');
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&sink.path) {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+    }
+}
 
 const MAX_BUFFERED_NOTIFICATIONS: usize = 256;
 const MAX_BUFFERED_NOTIFICATION_BYTES: usize = 2 * 1024 * 1024;
@@ -77,6 +168,23 @@ enum SessionExit {
         synchronized: bool,
     },
     Stop,
+}
+
+enum IdentityBindOutcome {
+    /// 现代 daemon：单连接首帧 `bootstrapSession` 零令牌/零 fsync 完成降权并返回最小启动元数据。
+    Bootstrapped {
+        result: Box<BootstrapSessionResult>,
+        early_notifications: Vec<Notification>,
+    },
+    /// 老 daemon（仅明确顶层 `-32601`）：在全新连接上完成旧三步握手。
+    Legacy { principal: String },
+}
+
+enum InitialBootstrap {
+    Bootstrapped {
+        result: Box<BootstrapSessionResult>,
+        early_notifications: Vec<Notification>,
+    },
 }
 
 enum PendingKind {
@@ -234,6 +342,8 @@ impl Actor {
 
     async fn run_ipc(&mut self) {
         let mut attempt = 0_u32;
+        let mut reconnect_attempt = 0_u32;
+        let mut boot_deadline = Some(Instant::now() + BOOT_CONNECT_WINDOW);
         loop {
             self.set_phase(ConnectionPhase::Connecting { attempt });
             let client = self.client.clone();
@@ -256,28 +366,57 @@ impl Actor {
             let Some(connection) = connection else {
                 return;
             };
-            let mut connection = match connection {
-                Ok(connection) => connection,
+            let connection = match connection {
+                Ok(connection) => {
+                    // 一旦成功建立首次连接即关闭启动期快连窗口，后续重连全部走 `ReconnectPolicy`。
+                    let first_connect = boot_deadline.take().is_some();
+                    if first_connect {
+                        launch_trace::emit("app_connect");
+                    }
+                    connection
+                }
                 Err(error) => {
                     self.set_error(&error);
                     attempt = attempt.saturating_add(1);
-                    if matches!(self.wait_retry(attempt).await, LoopControl::Stop) {
+                    let delay = if let Some(deadline) = boot_deadline {
+                        let now = Instant::now();
+                        if now < deadline {
+                            let step = if attempt == 1 {
+                                BOOT_CONNECT_INITIAL_DELAY
+                            } else {
+                                BOOT_CONNECT_STEP_DELAY
+                            };
+                            step.min(deadline.saturating_duration_since(now))
+                        } else {
+                            boot_deadline = None;
+                            reconnect_attempt = reconnect_attempt.saturating_add(1);
+                            self.options.reconnect.delay(reconnect_attempt)
+                        }
+                    } else {
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        self.options.reconnect.delay(reconnect_attempt)
+                    };
+                    if matches!(self.wait_retry_delay(attempt, delay).await, LoopControl::Stop) {
                         return;
                     }
                     continue;
                 }
             };
 
-            // ADR-0030 决策 6：身份绑定发生在连接建立后、第一个领域请求前。失败按连接失败
-            // 退避——用户可能正在安装前端包——但原因单独落 identity_failure，UI 据此给出
-            // 「去安装」而不是「等网络」。
+            // Phase 1c / ADR-0030 决策 6：身份绑定发生在同用户流式 IPC 建连后的首帧。
+            // 优先在单条连接首帧走零令牌、零 fsync 的 `bootstrapSession`；仅当老 daemon 明确返回
+            // 顶层 `-32601` 时关闭首条连接并在全新连接上回退旧三步握手。失败按连接失败退避，
+            // 原因单独落 `identity_failure` / `identity_failure_code`。
+            let mut initial_bootstrap = None;
+            let mut connection = connection;
             if let Some(identity) = self.options.identity.clone() {
                 let mut shutdown = self.shutdown.clone();
+                let timeout = self.options.request_timeout;
                 let bound = await_or_shutdown(
                     &mut shutdown,
                     tokio::time::timeout(
-                        self.options.request_timeout,
-                        bind_identity(&client, &mut connection, &identity),
+                        timeout,
+                        bootstrap_or_bind_identity(&client, connection, &identity, timeout),
                     ),
                 )
                 .await;
@@ -293,7 +432,24 @@ impl Actor {
                     })
                     .and_then(|result| result);
                 match bound {
-                    Ok(principal) => {
+                    Ok((
+                        bound_connection,
+                        IdentityBindOutcome::Bootstrapped {
+                            result,
+                            early_notifications,
+                        },
+                    )) => {
+                        connection = bound_connection;
+                        self.state.principal = Some(result.principal.clone());
+                        self.state.identity_failure = None;
+                        self.state.identity_failure_code = None;
+                        initial_bootstrap = Some(InitialBootstrap::Bootstrapped {
+                            result,
+                            early_notifications,
+                        });
+                    }
+                    Ok((bound_connection, IdentityBindOutcome::Legacy { principal })) => {
+                        connection = bound_connection;
                         self.state.principal = Some(principal);
                         self.state.identity_failure = None;
                         self.state.identity_failure_code = None;
@@ -305,7 +461,9 @@ impl Actor {
                         self.state.identity_failure_code = Some(code);
                         self.set_error(&error);
                         attempt = attempt.saturating_add(1);
-                        if matches!(self.wait_retry(attempt).await, LoopControl::Stop) {
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        let delay = self.options.reconnect.delay(reconnect_attempt);
+                        if matches!(self.wait_retry_delay(attempt, delay).await, LoopControl::Stop) {
                             return;
                         }
                         continue;
@@ -313,7 +471,7 @@ impl Actor {
                 }
             }
 
-            match self.run_ipc_session(connection).await {
+            match self.run_ipc_session_with_bootstrap(connection, initial_bootstrap).await {
                 SessionExit::Stop => return,
                 SessionExit::Disconnected {
                     error,
@@ -324,9 +482,12 @@ impl Actor {
                     self.set_error(&error);
                     if synchronized {
                         attempt = 0;
+                        reconnect_attempt = 0;
                     }
                     attempt = attempt.saturating_add(1);
-                    if matches!(self.wait_retry(attempt).await, LoopControl::Stop) {
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    let delay = self.options.reconnect.delay(reconnect_attempt);
+                    if matches!(self.wait_retry_delay(attempt, delay).await, LoopControl::Stop) {
                         return;
                     }
                 }
@@ -334,23 +495,76 @@ impl Actor {
         }
     }
 
+    #[cfg(test)]
     async fn run_ipc_session(&mut self, connection: StreamConnection) -> SessionExit {
+        self.run_ipc_session_with_bootstrap(connection, None).await
+    }
+
+    async fn run_ipc_session_with_bootstrap(
+        &mut self,
+        connection: StreamConnection,
+        initial_bootstrap: Option<InitialBootstrap>,
+    ) -> SessionExit {
         let (mut reader, mut writer) = connection.into_split();
         let mut pending = BTreeMap::new();
         let mut snapshot = None;
         let mut synchronized = false;
         let mut immediate_refreshes = 0_usize;
-        if let Err(error) = self
-            .start_snapshot(&mut writer, &mut pending, &mut snapshot, None, Vec::new())
-            .await
-        {
-            if self.shutdown_requested() {
-                return SessionExit::Stop;
+        match initial_bootstrap {
+            Some(InitialBootstrap::Bootstrapped {
+                result,
+                early_notifications,
+            }) => {
+                if !self.options.fetch_initial_messages || result.status.is_none() {
+                    self.apply_bootstrap_session_online(*result);
+                    synchronized = true;
+                } else if let Err(error) = self
+                    .start_bootstrap_messages_snapshot(
+                        &mut writer,
+                        &mut pending,
+                        &mut snapshot,
+                        *result,
+                    )
+                    .await
+                {
+                    if self.shutdown_requested() {
+                        return SessionExit::Stop;
+                    }
+                    return SessionExit::Disconnected {
+                        error,
+                        synchronized,
+                    };
+                }
+                for notification in early_notifications {
+                    if let Err(error) = self.handle_incoming(
+                        IncomingRaw::Notification(notification),
+                        &mut pending,
+                        &mut snapshot,
+                        &mut synchronized,
+                        immediate_refreshes < MAX_IMMEDIATE_REFRESHES,
+                    ) {
+                        fail_pending(&mut pending, &mut snapshot, &error);
+                        return SessionExit::Disconnected {
+                            error,
+                            synchronized,
+                        };
+                    }
+                }
             }
-            return SessionExit::Disconnected {
-                error,
-                synchronized,
-            };
+            None => {
+                if let Err(error) = self
+                    .start_snapshot(&mut writer, &mut pending, &mut snapshot, None, Vec::new())
+                    .await
+                {
+                    if self.shutdown_requested() {
+                        return SessionExit::Stop;
+                    }
+                    return SessionExit::Disconnected {
+                        error,
+                        synchronized,
+                    };
+                }
+            }
         }
         // 仅在 `pending` 非空时动态挂接 `sleep_until(min_deadline)`，空闲期间彻底消除 10 Hz 定时唤醒（Phase 1'A）。
         loop {
@@ -638,7 +852,13 @@ impl Actor {
         tracker.waiters = waiters;
         *snapshot = Some(tracker);
         let mut requests = Vec::with_capacity(required_slots);
-        requests.push((SnapshotPart::Status, "status", json!({})));
+        // Phase 0：启动快照无需 `runtime` 磁盘/附件字节统计，传入 `include_runtime: false`
+        // 跳过 340 ms 真冷盘 `attachments` 全表扫描（兼容旧 daemon 忽略多余字段）。
+        requests.push((
+            SnapshotPart::Status,
+            "status",
+            json!({ "include_runtime": false }),
+        ));
         requests.push((SnapshotPart::Accounts, "listAccounts", json!({})));
         if include_messages {
             requests.push((
@@ -670,6 +890,115 @@ impl Actor {
                 },
             );
         }
+        Ok(())
+    }
+
+    /// 将 `bootstrapSession` 返回的已鉴权最小启动元数据直接落地为 `ConnectionPhase::Online`，
+    /// 避免 `fetch_initial_messages == false`（如 Studio）在建连后再发 `status` / `listAccounts` / `getLocalePreference`。
+    fn apply_bootstrap_session_online(&mut self, result: BootstrapSessionResult) {
+        let version = result
+            .status
+            .as_ref()
+            .map(|status| status.version.clone())
+            .unwrap_or_else(|| result.agent_info.version.clone());
+        let accounts = result
+            .accounts
+            .or_else(|| result.status.as_ref().map(|status| status.accounts.clone()))
+            .unwrap_or_default();
+        let total_messages = result
+            .status
+            .as_ref()
+            .map(|status| status.message_count)
+            .unwrap_or(0);
+        self.state.principal = Some(result.principal);
+        self.state.identity_failure = None;
+        self.state.identity_failure_code = None;
+        self.state.version = Some(version);
+        self.state.accounts = accounts;
+        self.state.messages.clear();
+        self.state.total_messages = total_messages;
+        match result.locale {
+            Some(locale) => {
+                if validate_locale(&locale.effective).is_ok() {
+                    self.state.locale = Some(locale.effective);
+                }
+            }
+            None => self.state.locale = None,
+        }
+        self.state.partial_snapshot = false;
+        self.state.last_error = None;
+        self.state.phase = ConnectionPhase::Online;
+        self.state.connection_epoch = self.state.connection_epoch.saturating_add(1);
+        if self.state.connection_epoch == 1 {
+            launch_trace::emit("app_online");
+        }
+        self.publish();
+    }
+
+    /// 当调用方声明了 `identity` 且同时要求 `fetch_initial_messages == true` 时，
+    /// 复用 `bootstrapSession` 已取回的 `status`/`accounts`/`locale`，仅补发单条 `listMessageSummaries`。
+    async fn start_bootstrap_messages_snapshot(
+        &mut self,
+        writer: &mut StreamWriter,
+        pending: &mut BTreeMap<u64, PendingRequest>,
+        snapshot: &mut Option<SnapshotTracker>,
+        result: BootstrapSessionResult,
+    ) -> Result<(), ClientError> {
+        let status = result
+            .status
+            .expect("start_bootstrap_messages_snapshot requires status");
+        let accounts = result
+            .accounts
+            .unwrap_or_else(|| status.accounts.clone());
+        let deadline = Instant::now() + self.options.request_timeout;
+        self.set_phase(ConnectionPhase::Synchronizing);
+        let mut tracker = SnapshotTracker::with_messages(true);
+        tracker.record(
+            SnapshotPart::Status,
+            Ok(json!({
+                "version": status.version,
+                "accounts": status.accounts,
+                "message_count": status.message_count,
+            })),
+        );
+        tracker.record(SnapshotPart::Accounts, Ok(json!({ "accounts": accounts })));
+        tracker.record(
+            SnapshotPart::Locale,
+            match result.locale {
+                Some(locale) => Ok(json!({ "effective": locale.effective })),
+                None => Err(ClientError {
+                    kind: ErrorKind::Rpc,
+                    message: "locale preference unavailable".into(),
+                    rpc_code: Some(-32601),
+                    rpc_data: None,
+                }),
+            },
+        );
+        *snapshot = Some(tracker);
+        let mut shutdown = self.shutdown.clone();
+        let id = await_or_shutdown(
+            &mut shutdown,
+            tokio::time::timeout_at(
+                deadline,
+                writer.send_request(
+                    "listMessageSummaries",
+                    json!({ "limit": self.options.initial_page_size, "offset": 0 }),
+                ),
+            ),
+        )
+        .await
+        .ok_or_else(|| ClientError::connection("连接 actor 正在关闭"))?
+        .map_err(|_| ClientError::connection("快照请求超时"))??;
+        let id = id
+            .as_u64()
+            .ok_or_else(|| ClientError::rpc("客户端生成了无效快照请求 id"))?;
+        pending.insert(
+            id,
+            PendingRequest {
+                deadline,
+                kind: PendingKind::Snapshot(SnapshotPart::Messages),
+            },
+        );
         Ok(())
     }
 
@@ -956,6 +1285,9 @@ impl Actor {
         };
         if new_connection {
             self.state.connection_epoch = self.state.connection_epoch.saturating_add(1);
+            if self.state.phase == ConnectionPhase::Online && self.state.connection_epoch == 1 {
+                launch_trace::emit("app_online");
+            }
         }
         self.publish();
         let mut waiters = snapshot.waiters;
@@ -1109,7 +1441,7 @@ impl Actor {
         new_connection: bool,
     ) -> Result<(), ClientError> {
         let status: StatusResult = self
-            .http_request_typed_at("status", json!({}), deadline)
+            .http_request_typed_at("status", json!({ "include_runtime": false }), deadline)
             .await?;
         validate_status(&status)?;
         let accounts = self
@@ -1170,6 +1502,9 @@ impl Actor {
         self.state.phase = ConnectionPhase::Online;
         if new_connection {
             self.state.connection_epoch = self.state.connection_epoch.saturating_add(1);
+            if self.state.phase == ConnectionPhase::Online && self.state.connection_epoch == 1 {
+                launch_trace::emit("app_online");
+            }
         }
         self.publish();
         Ok(())
@@ -1203,6 +1538,10 @@ impl Actor {
 
     async fn wait_retry(&mut self, attempt: u32) -> LoopControl {
         let delay = self.options.reconnect.delay(attempt);
+        self.wait_retry_delay(attempt, delay).await
+    }
+
+    async fn wait_retry_delay(&mut self, attempt: u32, delay: Duration) -> LoopControl {
         self.set_phase(ConnectionPhase::RetryWaiting { attempt, delay });
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
@@ -1758,11 +2097,125 @@ fn apply_locale_result(state: &mut ViewState, result: Result<Value, ClientError>
     }
 }
 
-/// ADR-0030 决策 6 的三步：短命 user 连接取回并轮换 token → 长连接 authenticate → whoami 校验。
-///
-/// 第一步经 `RpcClient::call`：IPC 下它每请求开一条新连接、应答即关。那条连接是 user 主体，
-/// 这一点无法消除——也正是 ADR-0030 说「这条上限不可强制」的原因。token 只活在本函数栈上。
-async fn bind_identity(
+fn validate_bootstrap_status(status: &BootstrapSessionStatus) -> Result<(), ClientError> {
+    validate_text("服务端版本", &status.version, MAX_NOTIFICATION_TEXT_BYTES)?;
+    if status.message_count < 0 {
+        return Err(ClientError::rpc("bootstrapSession status message_count 不能为负数"));
+    }
+    validate_accounts(&status.accounts)
+}
+
+fn validate_bootstrap_session_result(
+    result: &BootstrapSessionResult,
+    identity: &crate::FrontendIdentity,
+) -> Result<(), (IdentityFailure, ClientError)> {
+    let expected = identity.expected_principal();
+    if result.principal != expected {
+        return Err((
+            IdentityFailure::PrincipalMismatch,
+            ClientError::rpc(format!(
+                "会话主体是 {}，不是预期的 {expected}",
+                result.principal
+            )),
+        ));
+    }
+    if result.agent_info.protocol_version != maild_client::PROTOCOL_VERSION {
+        return Err((
+            IdentityFailure::Rejected,
+            ClientError::rpc(format!(
+                "daemon 协议代数 {} 与当前客户端要求 {} 不匹配",
+                result.agent_info.protocol_version,
+                maild_client::PROTOCOL_VERSION
+            )),
+        ));
+    }
+    validate_text(
+        "服务端版本",
+        &result.agent_info.version,
+        MAX_NOTIFICATION_TEXT_BYTES,
+    )
+    .map_err(|error| (IdentityFailure::Rejected, error))?;
+    if let Some(status) = &result.status {
+        validate_bootstrap_status(status).map_err(|error| (IdentityFailure::Rejected, error))?;
+    }
+    if let Some(accounts) = &result.accounts {
+        validate_accounts(accounts).map_err(|error| (IdentityFailure::Rejected, error))?;
+    }
+    Ok(())
+}
+
+/// Phase 1c：优先单连接首帧 `bootstrapSession`（零令牌、零 fsync、1 RTT）；
+/// **仅**在老 daemon 明确返回顶层 `-32601`（Method not found）时关闭当前连接，
+/// 另开全新连接回退旧三步握手（`revealPluginToken` → `authenticate` → `whoami`）。
+/// 对超时、连接错误、`-32602`、`-32014`、`-32015`、`-32016`、主体不符或协议代数不符**绝不回退**。
+async fn bootstrap_or_bind_identity(
+    client: &RpcClient,
+    mut connection: StreamConnection,
+    identity: &crate::FrontendIdentity,
+    timeout: Duration,
+) -> Result<(StreamConnection, IdentityBindOutcome), (IdentityFailure, ClientError)> {
+    let mut early_notifications = Vec::new();
+    match connection
+        .bootstrap_session_with_timeout(&identity.frontend_id, timeout, |notif| {
+            early_notifications.push(notif);
+        })
+        .await
+    {
+        Ok(result) => {
+            validate_bootstrap_session_result(&result, identity)?;
+            Ok((
+                connection,
+                IdentityBindOutcome::Bootstrapped {
+                    result: Box::new(result),
+                    early_notifications,
+                },
+            ))
+        }
+        Err(error) if error.kind == ErrorKind::Rpc && error.rpc_code == Some(-32601) => {
+            // 仅明确顶层 -32601 允许回退；必须先关闭当前连接，再开全新连接走旧握手（Codex B2）。
+            drop(connection);
+            let mut fresh = client
+                .connect_stream()
+                .await
+                .map_err(|conn_err| (IdentityFailure::Unavailable, conn_err))?;
+            let principal = bind_identity_legacy(client, &mut fresh, identity).await?;
+            Ok((fresh, IdentityBindOutcome::Legacy { principal }))
+        }
+        Err(error) => {
+            let mapped = match error.kind {
+                ErrorKind::Connection => (IdentityFailure::Unavailable, error),
+                ErrorKind::Rpc => match error.rpc_code {
+                    Some(-32602) => (
+                        IdentityFailure::NotInstalled,
+                        ClientError::rpc(format!(
+                            "前端包 `{}` 未安装或没有身份条目（{}）",
+                            identity.frontend_id, error.message
+                        )),
+                    ),
+                    Some(-32015 | -32001) => (
+                        IdentityFailure::Unavailable,
+                        ClientError::rpc(format!(
+                            "前端 `{}` 身份服务暂不可用（{}）",
+                            identity.frontend_id, error.message
+                        )),
+                    ),
+                    _ => (
+                        IdentityFailure::Rejected,
+                        ClientError::rpc(format!(
+                            "前端 `{}` 身份绑定被拒绝：{}",
+                            identity.frontend_id, error.message
+                        )),
+                    ),
+                },
+            };
+            Err(mapped)
+        }
+    }
+}
+
+/// 兼容老 daemon（仅顶层 `-32601` 触发）的 ADR-0030 决策 6 三步握手：
+/// 短命 user 连接取回并轮换 token → 全新长连接 authenticate → whoami 校验。
+async fn bind_identity_legacy(
     client: &RpcClient,
     connection: &mut StreamConnection,
     identity: &crate::FrontendIdentity,
@@ -2107,8 +2560,8 @@ mod tests {
         .expect("状态未在 3s 内到达预期")
     }
 
-    /// ADR-0030 决策 6 / ADR-0031 决策 3：reveal 走短命 user 连接，长连接首帧是 authenticate，
-    /// 主体来自 whoami 而不是本地拼字符串。
+    /// 兼容老 daemon（`-32601`）回退：首条连接探测 `bootstrapSession` 得 `-32601` 后立即关闭，
+    /// 另开全新长连接执行 ADR-0030 决策 6 的 `revealPluginToken`（短命 user 连接）→ `authenticate` → `whoami`。
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn frontend_identity_binds_on_a_fresh_long_connection() {
@@ -2126,18 +2579,25 @@ mod tests {
         assert_eq!(online.identity_failure, None);
 
         let connections = server.connections.lock().unwrap().clone();
-        assert_eq!(connections.len(), 2, "bootstrap 之后不该再有第三条连接: {connections:?}");
-        // actor 先开长连接再 reveal，所以 accept 顺序是 [长, 短]；按内容而不是下标认。
+        assert_eq!(
+            connections.len(),
+            3,
+            "老 daemon -32601 回退应恰为 3 条连接（首条探测即关 + 短命 reveal + 全新 authenticate 长连接）: {connections:?}"
+        );
+        let probe = connections
+            .iter()
+            .find(|c| c.first().map(String::as_str) == Some("bootstrapSession"))
+            .expect("首条连接探测 bootstrapSession 后应立即关闭");
+        assert_eq!(probe, &vec!["bootstrapSession".to_string()]);
         let reveal = connections
             .iter()
             .find(|c| c.first().map(String::as_str) == Some("revealPluginToken"))
             .expect("有一条只做 reveal 的短命连接");
-        // 那条无法消除的 user 连接：只有 reveal，应答后即关。
         assert_eq!(reveal, &vec!["revealPluginToken".to_string()]);
         let long = connections
             .iter()
             .find(|c| c.first().map(String::as_str) == Some("authenticate"))
-            .expect("长连接首帧必须是 authenticate");
+            .expect("回退长连接必须在全新连接上以 authenticate 为首帧");
         assert_eq!(long[1], "whoami");
         assert!(long[2..].iter().any(|m| m == "status"));
 
@@ -3609,5 +4069,499 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = session_task.await;
         server_task.abort();
+    }
+
+    /// Phase 0 deterministic boot-phase connect window test:
+    /// When the agent starts listening after 50 / 150 / 300 / 1000 ms (while default
+    /// `ReconnectPolicy` initial_delay is 250 ms), `maild-app` must connect within <= 30 ms
+    /// of bind, pass `{"include_runtime": false}` to `status`, and fall back to normal
+    /// `ReconnectPolicy` (>= 250 ms) on any disconnect after the initial connection.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn boot_connect_window_connects_within_30ms_of_delayed_bind_and_falls_back_to_reconnect_policy()
+    {
+        for delay_ms in [50_u64, 150, 300, 1000] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join(format!("boot-{delay_ms}.sock"));
+            let saw_include_runtime_false = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_flag = Arc::clone(&saw_include_runtime_false);
+
+            let (bind_tx, bind_rx) = oneshot::channel::<std::time::Instant>();
+            let (accept_tx, accept_rx) = oneshot::channel::<std::time::Instant>();
+            let (drop_tx, drop_rx) = oneshot::channel::<()>();
+
+            let server_socket = socket.clone();
+            let server_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let listener = tokio::net::UnixListener::bind(&server_socket).unwrap();
+                let _ = bind_tx.send(std::time::Instant::now());
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = accept_tx.send(std::time::Instant::now());
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half);
+                let mut line = String::new();
+                for _ in 0..3 {
+                    line.clear();
+                    if tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                        .await
+                        .unwrap()
+                        == 0
+                    {
+                        break;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let id = req["id"].clone();
+                    let result = match req["method"].as_str().unwrap_or_default() {
+                        "status" => {
+                            if req["params"]["include_runtime"] == json!(false) {
+                                saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            json!({"version": "0.4.0", "accounts": [], "message_count": 0})
+                        }
+                        "listAccounts" => json!({"accounts": []}),
+                        "getLocalePreference" => json!({"mode": "system", "effective": ["en"]}),
+                        _ => json!({}),
+                    };
+                    let resp = format!("{{\"jsonrpc\":\"2.0\",\"result\":{result},\"id\":{id}}}\n");
+                    tokio::io::AsyncWriteExt::write_all(&mut write_half, resp.as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let _ = drop_rx.await;
+                drop(write_half);
+                drop(listener);
+                let _ = std::fs::remove_file(&server_socket);
+            });
+
+            let handle = ConnectionHandle::spawn(
+                Endpoint::Unix { path: socket },
+                ActorOptions {
+                    fetch_initial_messages: false,
+                    reconnect: ReconnectPolicy::default(), // 250ms initial_delay
+                    ..ActorOptions::default()
+                },
+            )
+            .unwrap();
+            let mut state_rx = handle.subscribe_state();
+
+            wait_until(&mut state_rx, |s| s.phase == ConnectionPhase::Online).await;
+            let bind_at = bind_rx.await.unwrap();
+            let accepted_at = accept_rx.await.unwrap();
+            let connect_lag = accepted_at.saturating_duration_since(bind_at);
+            assert!(
+                connect_lag <= Duration::from_millis(30),
+                "delayed bind {delay_ms}ms: expected connect <= 30ms after bind, got {connect_lag:?}"
+            );
+            assert!(
+                saw_include_runtime_false.load(std::sync::atomic::Ordering::SeqCst),
+                "start_snapshot must pass include_runtime=false to status"
+            );
+
+            // On the shortest run, also verify a post-connect disconnect uses ReconnectPolicy (>= 250ms).
+            if delay_ms == 50 {
+                let _ = drop_tx.send(());
+                wait_until(&mut state_rx, |s| {
+                    matches!(
+                        s.phase,
+                        ConnectionPhase::RetryWaiting { delay, .. }
+                            if delay >= Duration::from_millis(250)
+                    )
+                })
+                .await;
+            } else {
+                let _ = drop_tx.send(());
+            }
+
+            handle.shutdown().await.unwrap();
+            let _ = server_task.await;
+        }
+    }
+
+    /// Phase 1c：现代 daemon 上，带 `FrontendIdentity` + `fetch_initial_messages = false`
+    /// 的连接在 1 条 UDS 连接、1 次 `bootstrapSession` 往返内直接进入 `Online`（零 `revealPluginToken`、
+    /// 零 `authenticate`、零 `whoami`、零 `status`/`listAccounts`/`getLocalePreference`），
+    /// 且断线重连后在新连接首帧重新绑定并递增 `connection_epoch`。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn bootstrap_session_uses_single_socket_single_rpc_and_rebinds_on_reconnect() {
+        use std::sync::Mutex;
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bs-single.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let connections: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let conn_log = Arc::clone(&connections);
+        let (drop_first_tx, drop_first_rx) = oneshot::channel::<()>();
+        let drop_first_rx = Arc::new(tokio::sync::Mutex::new(Some(drop_first_rx)));
+
+        let server = tokio::spawn(async move {
+            let mut conn_num = 0_u64;
+            while let Ok((stream, _)) = listener.accept().await {
+                conn_num += 1;
+                let idx = {
+                    let mut log = conn_log.lock().unwrap();
+                    log.push(Vec::new());
+                    log.len() - 1
+                };
+                let log = Arc::clone(&conn_log);
+                let drop_rx = Arc::clone(&drop_first_rx);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    let mut first_drop = if conn_num == 1 {
+                        drop_rx.lock().await.take()
+                    } else {
+                        None
+                    };
+                    loop {
+                        line.clear();
+                        let read_res = if let Some(rx) = first_drop.as_mut() {
+                            tokio::select! {
+                                _ = rx => break,
+                                res = reader.read_line(&mut line) => res,
+                            }
+                        } else {
+                            reader.read_line(&mut line).await
+                        };
+                        let Ok(n) = read_res else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let method = req["method"].as_str().unwrap().to_owned();
+                        log.lock().unwrap()[idx].push(method.clone());
+                        let id = req["id"].clone();
+                        let resp = match method.as_str() {
+                            "bootstrapSession" => {
+                                assert_eq!(req["params"]["frontend_id"], "com.example.shell");
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "principal": "frontend:com.example.shell",
+                                        "agentInfo": {
+                                            "version": "0.4.0",
+                                            "protocol_version": maild_client::PROTOCOL_VERSION,
+                                            "pid": 1000 + conn_num,
+                                            "started_at": 123456
+                                        },
+                                        "locale": {
+                                            "preference": { "mode": "explicit", "languages": ["zh-Hans"] },
+                                            "effective": ["zh-Hans"],
+                                            "persisted": true
+                                        },
+                                        "accounts": [
+                                            { "account": "demo", "state": "online", "detail": "" }
+                                        ],
+                                        "status": {
+                                            "version": "0.4.0",
+                                            "accounts": [
+                                                { "account": "demo", "state": "online", "detail": "" }
+                                            ],
+                                            "message_count": 17
+                                        }
+                                    }
+                                })
+                            }
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "unexpected method" }
+                            }),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        if w.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let handle = ConnectionHandle::spawn(
+            Endpoint::Unix { path: path.clone() },
+            ActorOptions {
+                fetch_initial_messages: false,
+                ..shell_options()
+            },
+        )
+        .unwrap();
+        let mut state = handle.subscribe_state();
+        let online1 = wait_until(&mut state, |s| s.phase == ConnectionPhase::Online).await;
+        assert_eq!(online1.connection_epoch, 1);
+        assert_eq!(online1.principal.as_deref(), Some("frontend:com.example.shell"));
+        assert_eq!(online1.version.as_deref(), Some("0.4.0"));
+        assert_eq!(online1.total_messages, 17);
+        assert_eq!(online1.accounts.len(), 1);
+        assert_eq!(online1.locale, Some(vec!["zh-Hans".to_string()]));
+        assert_eq!(online1.identity_failure, None);
+        assert_eq!(online1.identity_failure_code, None);
+
+        {
+            let recorded = connections.lock().unwrap().clone();
+            assert_eq!(
+                recorded,
+                vec![vec!["bootstrapSession".to_string()]],
+                "首连必须严格只开 1 条 UDS 连接且仅发 1 次 bootstrapSession"
+            );
+        }
+
+        // 模拟服务端断线：actor 必须在全新连接上重新走 bootstrapSession 并递增 connection_epoch。
+        let _ = drop_first_tx.send(());
+        let online2 = wait_until(&mut state, |s| {
+            s.phase == ConnectionPhase::Online && s.connection_epoch == 2
+        })
+        .await;
+        assert_eq!(online2.principal.as_deref(), Some("frontend:com.example.shell"));
+        assert_eq!(online2.total_messages, 17);
+        {
+            let recorded = connections.lock().unwrap().clone();
+            assert_eq!(
+                recorded,
+                vec![
+                    vec!["bootstrapSession".to_string()],
+                    vec!["bootstrapSession".to_string()],
+                ],
+                "重连后同样只走 1 次 bootstrapSession，绝不发 revealPluginToken"
+            );
+        }
+
+        handle.shutdown().await.unwrap();
+        server.abort();
+    }
+
+    /// Phase 1c（Codex B2 负向回退矩阵）：除明确顶层 `-32601` 之外的任何失败
+    /// （`-32602` / `-32015` / `-32014` / `-32016` / 主体不符 / 协议代数不符 / 嵌套伪造 -32601 / 超时）
+    /// 都**绝不能**回退到 `revealPluginToken`，且必须精确映射到四类 `IdentityFailure`。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn bootstrap_session_never_falls_back_on_non_32601_failures() {
+        use std::sync::Mutex;
+        use tokio::net::UnixListener;
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            NotInstalled32602,
+            Unavailable32015,
+            Rejected32014,
+            Forbidden32016,
+            PrincipalMismatch,
+            ProtocolVersionMismatch,
+            NestedFake32601,
+            Timeout,
+        }
+
+        let cases = [
+            (Case::NotInstalled32602, IdentityFailure::NotInstalled),
+            (Case::Unavailable32015, IdentityFailure::Unavailable),
+            (Case::Rejected32014, IdentityFailure::Rejected),
+            (Case::Forbidden32016, IdentityFailure::Rejected),
+            (Case::PrincipalMismatch, IdentityFailure::PrincipalMismatch),
+            (Case::ProtocolVersionMismatch, IdentityFailure::Rejected),
+            (Case::NestedFake32601, IdentityFailure::Rejected),
+            (Case::Timeout, IdentityFailure::Unavailable),
+        ];
+
+        for (idx_case, (case, expected_failure)) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("neg-{idx_case}.sock"));
+            let listener = UnixListener::bind(&path).unwrap();
+            let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+            let methods_srv = Arc::clone(&methods);
+
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let methods_conn = Arc::clone(&methods_srv);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let method = req["method"].as_str().unwrap_or("").to_owned();
+                        methods_conn.lock().unwrap().push(method);
+                        let id = req["id"].clone();
+                        let resp = match case {
+                            Case::NotInstalled32602 => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": { "code": -32602, "message": "前端包未安装或没有身份条目" }
+                            }),
+                            Case::Unavailable32015 => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": { "code": -32015, "message": "插件身份缝停摆" }
+                            }),
+                            Case::Rejected32014 => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": { "code": -32014, "message": "bootstrapSession 仅允许作为连接首帧请求" }
+                            }),
+                            Case::Forbidden32016 => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": { "code": -32016, "message": "该方法仅限用户主体" }
+                            }),
+                            Case::PrincipalMismatch => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": {
+                                    "principal": "frontend:org.evil.other",
+                                    "agentInfo": {
+                                        "version": "0.4.0",
+                                        "protocol_version": maild_client::PROTOCOL_VERSION,
+                                        "pid": 1,
+                                        "started_at": 1
+                                    }
+                                }
+                            }),
+                            Case::ProtocolVersionMismatch => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": {
+                                    "principal": "frontend:com.example.shell",
+                                    "agentInfo": {
+                                        "version": "0.4.0",
+                                        "protocol_version": maild_client::PROTOCOL_VERSION + 99,
+                                        "pid": 1,
+                                        "started_at": 1
+                                    }
+                                }
+                            }),
+                            Case::NestedFake32601 => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": { "error": { "code": -32601, "message": "nested spoof" } }
+                            }),
+                            Case::Timeout => {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                return;
+                            }
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = w.write_all(&out).await;
+                    });
+                }
+            });
+
+            let handle = ConnectionHandle::spawn(
+                Endpoint::Unix { path },
+                ActorOptions {
+                    fetch_initial_messages: false,
+                    request_timeout: Duration::from_millis(80),
+                    ..shell_options()
+                },
+            )
+            .unwrap();
+            let mut state = handle.subscribe_state();
+            let failed = wait_until(&mut state, |s| s.identity_failure_code.is_some()).await;
+            assert_eq!(
+                failed.identity_failure_code,
+                Some(expected_failure),
+                "case #{idx_case} error taxonomy mismatch: {failed:?}"
+            );
+            assert_eq!(failed.principal, None);
+            assert_ne!(failed.phase, ConnectionPhase::Online);
+
+            let seen = methods.lock().unwrap().clone();
+            assert!(
+                seen.iter().all(|m| m == "bootstrapSession"),
+                "case #{idx_case} 绝不允许回退 revealPluginToken/authenticate，实际收到: {seen:?}"
+            );
+
+            handle.shutdown().await.unwrap();
+            server.abort();
+        }
+    }
+
+    /// Phase 1c：受限前端（无 `messages_read`）收到省略 `status`/`accounts` 的 `bootstrapSession`
+    /// 应答后可干净进入 `Online`；同时往返期间提前到达的 `preferences/locale` 推送优先于快照中的 locale。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn bootstrap_session_handles_restricted_frontend_and_early_notifications() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bs-restricted.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let id = req["id"].clone();
+            // 模拟降权完成后、应答发出前抢先到达的一条 `preferences/locale` 与 `frontend/intent`。
+            let frames = [
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "preferences/locale",
+                    "params": { "effective": ["en-GB"] }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "frontend/intent",
+                    "params": { "frontend": "com.example.shell" }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "principal": "frontend:com.example.shell",
+                        "agentInfo": {
+                            "version": "0.4.0",
+                            "protocol_version": maild_client::PROTOCOL_VERSION,
+                            "pid": 42,
+                            "started_at": 1
+                        },
+                        "locale": {
+                            "preference": { "mode": "explicit", "languages": ["zh-Hans"] },
+                            "effective": ["zh-Hans"],
+                            "persisted": true
+                        }
+                    }
+                }),
+            ];
+            for frame in frames {
+                let mut out = serde_json::to_vec(&frame).unwrap();
+                out.push(b'\n');
+                w.write_all(&out).await.unwrap();
+            }
+            w.flush().await.unwrap();
+            // 保持连接打开直到客户端关闭。
+            let _ = reader.read_line(&mut line).await;
+        });
+
+        let handle = ConnectionHandle::spawn(
+            Endpoint::Unix { path },
+            ActorOptions {
+                fetch_initial_messages: true,
+                ..shell_options()
+            },
+        )
+        .unwrap();
+        let mut state = handle.subscribe_state();
+        let online = wait_until(&mut state, |s| {
+            s.phase == ConnectionPhase::Online && s.intent_epoch == 1
+        })
+        .await;
+        assert_eq!(online.principal.as_deref(), Some("frontend:com.example.shell"));
+        assert_eq!(online.version.as_deref(), Some("0.4.0"));
+        assert!(online.accounts.is_empty());
+        assert_eq!(online.total_messages, 0);
+        assert_eq!(
+            online.locale,
+            Some(vec!["en-GB".to_string()]),
+            "往返期间到达的 preferences/locale 推送必须覆盖 bootstrapSession 里的旧 locale"
+        );
+        assert_eq!(online.intent_epoch, 1);
+
+        handle.shutdown().await.unwrap();
+        server.abort();
     }
 }

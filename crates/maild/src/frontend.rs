@@ -400,11 +400,13 @@ fn platform_single_dock_host(id: &str, installed: &Path) -> Option<PathBuf> {
     macos::validate_installed(installed).ok()?;
     let installed_package = installed.parent()?;
     let payload = layout.bundled_frontend_payload();
-    match inspect_installed_frontend(id, installed_package, &payload).ok()? {
-        InstalledFrontendMatch::MatchesBundled | InstalledFrontendMatch::Stale => {}
-        InstalledFrontendMatch::DifferentVersion | InstalledFrontendMatch::Unreferenced => {
-            return None;
-        }
+    // Single-dock routing treats `MatchesBundled` and same-version `Stale` identically (both hand
+    // off to `Featherpost.app`, where `maild-launcher` performs the full fail-closed `ring`
+    // SHA-256 pre-exec check and resyncs/repairs if stale). Skipping the discarded SHA-256 here
+    // eliminates the redundant 2nd full-binary hash on menubar/notification opens without
+    // weakening pre-exec verification.
+    if !installed_frontend_eligible_for_single_dock_host(id, installed_package, &payload) {
+        return None;
     }
     Some(layout.app_bundle().to_path_buf())
 }
@@ -899,13 +901,16 @@ fn read_recovery_checksum(package: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// Lowercase hex SHA-256 plus `\n` of a bounded (512 MiB) executable.
+/// Uses hardware-accelerated `ring::digest::SHA256` with a 256 KiB read buffer.
 fn executable_checksum(exe: &Path) -> Result<String, String> {
-    use sha2::{Digest as _, Sha256};
+    const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+    const READ_BUFFER_BYTES: usize = 256 * 1024;
+
     let mut binary = fs::File::open(exe)
         .map_err(|_| "恢复应用不可读取")?
-        .take(512 * 1024 * 1024 + 1);
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 32 * 1024];
+        .take(MAX_EXECUTABLE_BYTES + 1);
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = vec![0_u8; READ_BUFFER_BYTES];
     let mut bytes_read = 0_u64;
     loop {
         let n = binary.read(&mut buffer).map_err(|_| "恢复应用校验失败")?;
@@ -915,10 +920,18 @@ fn executable_checksum(exe: &Path) -> Result<String, String> {
         bytes_read += n as u64;
         digest.update(&buffer[..n]);
     }
-    if bytes_read > 512 * 1024 * 1024 {
+    if bytes_read > MAX_EXECUTABLE_BYTES {
         return Err("恢复应用超过大小上限".into());
     }
-    Ok(format!("{:x}\n", digest.finalize()))
+    let finished = digest.finish();
+    let mut hex = String::with_capacity(65);
+    for byte in finished.as_ref() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    hex.push('\n');
+    Ok(hex)
 }
 
 /// Comparison of an installed managed bundled frontend against the app bundle's packaged payload.
@@ -989,11 +1002,36 @@ pub(crate) fn installed_payload_is_stale(
     )
 }
 
-fn inspect_installed_payload(
+/// Fast structural/version pre-check for `platform_single_dock_host` (which routes both
+/// `MatchesBundled` and same-version `Stale` to `Featherpost.app` so `maild-launcher` performs
+/// the authoritative fail-closed `ring` SHA-256 check and resyncs/repairs if needed).
+#[cfg(any(target_os = "macos", test))]
+fn installed_frontend_eligible_for_single_dock_host(
+    id: &str,
+    installed: &Path,
+    bundled: &Path,
+) -> bool {
+    if id != crate::recovery::BUNDLED_FRONTEND_ID {
+        return false;
+    }
+    matches!(
+        inspect_installed_payload_metadata(installed, bundled, crate::recovery::BUNDLED_PAYLOAD),
+        Ok(InstalledPayloadPreflight::SameVersion { .. })
+    )
+}
+
+enum InstalledPayloadPreflight {
+    SameVersion { exe: PathBuf, expected: Vec<u8> },
+    DifferentVersion,
+    Unreferenced,
+}
+
+fn inspect_installed_payload_metadata(
     installed: &Path,
     bundled: &Path,
     identity: crate::recovery::BundledIdentity,
-) -> Result<InstalledFrontendMatch, String> {
+) -> Result<InstalledPayloadPreflight, String> {
+    const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
     let record = load_package_at(installed, Some(identity.id))?;
     let LaunchTarget::MacosApplication(app) = &record.launch else {
         return Err("installed bundled frontend launch shape is invalid".into());
@@ -1003,6 +1041,9 @@ fn inspect_installed_payload(
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() < 32 {
         return Err("已装内置前端可执行文件无效".into());
     }
+    if metadata.len() > MAX_EXECUTABLE_BYTES {
+        return Err("恢复应用超过大小上限".into());
+    }
     validate_owned_entry(&metadata)?;
     #[cfg(unix)]
     {
@@ -1011,19 +1052,36 @@ fn inspect_installed_payload(
             return Err("已装内置前端缺少执行权限".into());
         }
     }
+    // Verify the file can be opened for reading even on the fast preflight path.
+    fs::File::open(&exe).map_err(|_| "恢复应用不可读取")?;
     let Ok(reference) = load_package_at(bundled, Some(identity.id)) else {
-        return Ok(InstalledFrontendMatch::Unreferenced);
+        return Ok(InstalledPayloadPreflight::Unreferenced);
     };
     if reference.info.version != record.info.version {
-        return Ok(InstalledFrontendMatch::DifferentVersion);
+        return Ok(InstalledPayloadPreflight::DifferentVersion);
     }
     let Ok(expected) = read_recovery_checksum(bundled) else {
-        return Ok(InstalledFrontendMatch::Unreferenced);
+        return Ok(InstalledPayloadPreflight::Unreferenced);
     };
-    if executable_checksum(&exe)?.as_bytes() != expected {
-        return Ok(InstalledFrontendMatch::Stale);
+    Ok(InstalledPayloadPreflight::SameVersion { exe, expected })
+}
+
+fn inspect_installed_payload(
+    installed: &Path,
+    bundled: &Path,
+    identity: crate::recovery::BundledIdentity,
+) -> Result<InstalledFrontendMatch, String> {
+    match inspect_installed_payload_metadata(installed, bundled, identity)? {
+        InstalledPayloadPreflight::DifferentVersion => Ok(InstalledFrontendMatch::DifferentVersion),
+        InstalledPayloadPreflight::Unreferenced => Ok(InstalledFrontendMatch::Unreferenced),
+        InstalledPayloadPreflight::SameVersion { exe, expected } => {
+            if executable_checksum(&exe)?.as_bytes() != expected {
+                Ok(InstalledFrontendMatch::Stale)
+            } else {
+                Ok(InstalledFrontendMatch::MatchesBundled)
+            }
+        }
     }
-    Ok(InstalledFrontendMatch::MatchesBundled)
 }
 
 impl FrontendBroker {
@@ -1374,31 +1432,39 @@ impl Plugin for FrontendPlugin {
                 if let (Some(_), Some(root), Some(source)) =
                     (&lease, &root, ctx.get::<crate::recovery::BundledFrontend>())
                 {
-                    match source.preinstall(&root.0) {
+                    let just_preinstalled = match source.preinstall(&root.0) {
                         Ok(crate::recovery::PreinstallOutcome::Installed) => {
                             crate::diag_log::emit_line("[maild/frontend] 已预装内置前端");
+                            true
                         }
-                        Ok(_) => {}
-                        Err(_) => crate::diag_log::emit_line(
-                            "[maild/frontend] 内置前端预装未完成，可从原生修复入口恢复",
-                        ),
-                    }
+                        Ok(_) => false,
+                        Err(_) => {
+                            crate::diag_log::emit_line(
+                                "[maild/frontend] 内置前端预装未完成，可从原生修复入口恢复",
+                            );
+                            false
+                        }
+                    };
                     // App upgrades carry a newer bundled UI; older installed copies follow it.
-                    match source.refresh(&root.0) {
-                        Ok(crate::recovery::RefreshOutcome::Upgraded { from, to }) => {
-                            crate::diag_log::emit_line(&format!(
-                                "[maild/frontend] 内置前端已从 {from} 升级到 {to}，旧包已备份"
-                            ));
+                    // Skip the immediate follow-up refresh when `preinstall` just staged,
+                    // SHA-256 verified, and published the current bundled payload moments ago.
+                    if !just_preinstalled {
+                        match source.refresh(&root.0) {
+                            Ok(crate::recovery::RefreshOutcome::Upgraded { from, to }) => {
+                                crate::diag_log::emit_line(&format!(
+                                    "[maild/frontend] 内置前端已从 {from} 升级到 {to}，旧包已备份"
+                                ));
+                            }
+                            Ok(crate::recovery::RefreshOutcome::Resynced { version }) => {
+                                crate::diag_log::emit_line(&format!(
+                                    "[maild/frontend] 内置前端 {version} 已同步为随包构建，旧包已备份"
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(_) => crate::diag_log::emit_line(
+                                "[maild/frontend] 内置前端升级未完成，继续使用已安装版本",
+                            ),
                         }
-                        Ok(crate::recovery::RefreshOutcome::Resynced { version }) => {
-                            crate::diag_log::emit_line(&format!(
-                                "[maild/frontend] 内置前端 {version} 已同步为随包构建，旧包已备份"
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(_) => crate::diag_log::emit_line(
-                            "[maild/frontend] 内置前端升级未完成，继续使用已安装版本",
-                        ),
                     }
                 }
                 (lease, FrontendBroker::with_install_root(
@@ -2107,5 +2173,89 @@ mod tests {
         assert!(!installed_bundled_frontend_is_stale(&installed, &bundled));
         fs::remove_dir_all(&installed).unwrap();
         assert!(check_installed_bundled_frontend(&installed, &bundled).is_err());
+    }
+
+    #[test]
+    fn ring_executable_checksum_matches_sha2_across_buffer_boundaries() {
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, len) in [
+            ("empty.bin", 0usize),
+            ("small.bin", 137usize),
+            ("boundary.bin", 256 * 1024),
+            ("multi-chunk.bin", 256 * 1024 * 2 + 12_345),
+        ] {
+            let path = dir.path().join(name);
+            let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+            fs::write(&path, &data).unwrap();
+            let expected = format!("{:x}\n", Sha256::digest(&data));
+            let actual = executable_checksum(&path).unwrap();
+            assert_eq!(actual, expected, "checksum mismatch for {name} ({len} bytes)");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_dock_host_preflight_matches_full_inspection_routing() {
+        let bundle = tempfile::tempdir().unwrap();
+        let source = crate::recovery::tests::source_fixture(bundle.path());
+        let bundled = bundle
+            .path()
+            .join(maild_brand::APP_BUNDLE_NAME)
+            .join("Contents/Resources/frontends")
+            .join(crate::recovery::BUNDLED_FRONTEND_ID);
+        let root = tempfile::tempdir().unwrap();
+        source.preinstall(root.path()).unwrap();
+        let installed = root.path().join(crate::recovery::BUNDLED_FRONTEND_ID);
+
+        // MatchesBundled -> eligible
+        assert!(installed_frontend_eligible_for_single_dock_host(
+            crate::recovery::BUNDLED_FRONTEND_ID,
+            &installed,
+            &bundled
+        ));
+        // Third-party id -> never eligible
+        assert!(!installed_frontend_eligible_for_single_dock_host(
+            "org.example.reader",
+            &installed,
+            &bundled
+        ));
+
+        // Same version, different bytes (Stale) -> still eligible (launcher verifies & resyncs)
+        let exe = crate::recovery::tests::ui_exe_in(&installed);
+        let mut bytes = fs::read(&exe).unwrap();
+        bytes[100] ^= 0xff;
+        fs::write(&exe, &bytes).unwrap();
+        assert!(installed_frontend_eligible_for_single_dock_host(
+            crate::recovery::BUNDLED_FRONTEND_ID,
+            &installed,
+            &bundled
+        ));
+
+        // Different version -> not eligible (avoid launcher/agent loop)
+        let manifest = installed.join(MANIFEST_FILE);
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, text.replace("version = \"0.4.0\"", "version = \"0.5.0\"")).unwrap();
+        assert!(!installed_frontend_eligible_for_single_dock_host(
+            crate::recovery::BUNDLED_FRONTEND_ID,
+            &installed,
+            &bundled
+        ));
+        // Restore version, test Unreferenced (missing bundled payload) -> not eligible
+        fs::write(&manifest, text).unwrap();
+        assert!(!installed_frontend_eligible_for_single_dock_host(
+            crate::recovery::BUNDLED_FRONTEND_ID,
+            &installed,
+            &bundle.path().join("missing-bundled")
+        ));
+
+        // Missing executable (damaged) -> not eligible
+        fs::remove_file(&exe).unwrap();
+        assert!(!installed_frontend_eligible_for_single_dock_host(
+            crate::recovery::BUNDLED_FRONTEND_ID,
+            &installed,
+            &bundled
+        ));
     }
 }

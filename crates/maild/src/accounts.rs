@@ -8,14 +8,16 @@
 //! 受管 profile 存独立版本化 `accounts.toml`（仅非秘密），秘密只进平台凭据库；
 //! legacy `[[accounts]]` 只读兼容、editable=false；移除账户是软归档，本地邮件保留。
 
+use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis::{Context, FiberHandle, RealmId, Service};
+use cordis::{Context, FiberHandle, Plugin, PluginError, RealmId, Service};
 use maild_client::{TransportProbeRequest, TransportProbeResponse, TransportSendRequest};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::account_catalog::{
@@ -24,10 +26,11 @@ use crate::account_catalog::{
 };
 use crate::api::{ApiConfig, ApiPlugin};
 use crate::credential::{CredentialError, CredentialErrorKind, CredentialStore, SecretBuffer};
+use crate::daemon::{GuiSessionGate, GuiSessionReady};
 use crate::external::{ExternalConfig, ExternalPlugin};
 use crate::filters::{FiltersConfig, FiltersPlugin};
 use crate::frontend::{FrontendConfig, FrontendPlugin};
-use crate::loader::{load, plugin_config, Assembly, LoadError, Registry};
+use crate::loader::{load_parsed, Assembly, LoadError, ParsedConfig, Registry};
 use crate::menu::{MenuConfig, MenuPlugin};
 use crate::notify::{NotifyConfig, NotifyPlugin};
 use crate::oauth::{
@@ -161,6 +164,27 @@ pub(crate) fn notification_label(ctx: &Context, account: &str) -> Option<String>
 
 // —— 全局插件注册表与装配入口 ——
 
+/// 当 macOS Agent 并行启动（`GuiSessionGate` 存在）且配置为 `macos` 原生通知时，
+/// 借助 Cordis 响应式 `inject` 延后 `NotifyPlugin::apply` 至 `GuiSessionReady` 就绪，
+/// 使 `StorePlugin`、`FrontendPlugin`、`ApiPlugin` 等非 AppKit 插件无需等待 `NSApplicationLoad()`。
+struct GatedNotifyPlugin {
+    require_gui_ready: bool,
+}
+
+impl Plugin for GatedNotifyPlugin {
+    fn inject(&self) -> Vec<TypeId> {
+        if self.require_gui_ready {
+            vec![TypeId::of::<NotifyConfig>(), TypeId::of::<GuiSessionReady>()]
+        } else {
+            vec![TypeId::of::<NotifyConfig>()]
+        }
+    }
+
+    fn apply(&self, ctx: &Context) -> Result<(), PluginError> {
+        NotifyPlugin.apply(ctx)
+    }
+}
+
 /// 全局插件注册表（filters / rules / store / frontend / notify / otp / transport / api / scheduler）。
 /// receive 按账户装配，不在此列。
 pub fn global_registry() -> Registry {
@@ -189,9 +213,13 @@ pub fn global_registry() -> Registry {
         "menu",
         |_: &Context, _: Arc<MenuConfig>| Arc::new(MenuPlugin),
     ));
-    reg.register(crate::loader::plugin::<NotifyConfig, NotifyPlugin, _>(
+    reg.register(crate::loader::plugin::<NotifyConfig, GatedNotifyPlugin, _>(
         "notify",
-        |_: &Context, _: Arc<NotifyConfig>| Arc::new(NotifyPlugin),
+        |ctx: &Context, cfg: Arc<NotifyConfig>| {
+            let require_gui_ready =
+                cfg.provider.trim() == "macos" && ctx.get::<GuiSessionGate>().is_some();
+            Arc::new(GatedNotifyPlugin { require_gui_ready })
+        },
     ));
     reg.register(crate::loader::plugin::<OtpConfig, OtpPlugin, _>(
         "otp",
@@ -235,8 +263,20 @@ pub fn assemble_with_options(
     toml_text: &str,
     managed: Option<ManagedAccountsOptions>,
 ) -> Result<Assembly, LoadError> {
-    validate_global_configs(toml_text)?;
-    let account_configs = parse_account_configs(toml_text)?;
+    let parsed = ParsedConfig::parse(toml_text)?;
+    assemble_with_parsed(ctx, &parsed, None, managed)
+}
+
+pub(crate) fn assemble_with_parsed(
+    ctx: &Context,
+    parsed: &ParsedConfig,
+    prevalidated_accounts: Option<Vec<ReceiveConfig>>,
+    managed: Option<ManagedAccountsOptions>,
+) -> Result<Assembly, LoadError> {
+    let account_configs = match prevalidated_accounts {
+        Some(configs) => configs,
+        None => validate_accounts_parsed(parsed)?,
+    };
 
     // 受管目录在任何网络任务挂载前完成解析与冲突检查（fail-closed，不清理凭据）。
     let catalog = match &managed {
@@ -265,14 +305,28 @@ pub fn assemble_with_options(
         ));
     }
 
-    let mut asm = load(&global_registry(), ctx, toml_text)?;
+    let mut asm = load_parsed(&global_registry(), ctx, parsed)?;
+
+    // 若 macOS Agent 以并行 GUI 会话模式启动：Store / Frontend SHA-256 / External / Api socket
+    // 已全部并行完成，此时等待主线程 `NSApplicationLoad()` 就绪，再激活 `NotifyPlugin`/`OtpPlugin`
+    // 并挂载涉及 `NSWorkspace` 的 `NetworkWakeService`（零 AppKit 并发竞态）。
+    if let Some(gate) = ctx.get::<GuiSessionGate>() {
+        gate.wait_gui_ready();
+        ctx.provide(Arc::new(GuiSessionReady));
+        if ctx.get::<crate::receive::NetworkWakeService>().is_none() {
+            let network_wake = crate::receive::NetworkWakeService::start_system(ctx);
+            ctx.provide::<crate::receive::NetworkWakeService>(network_wake);
+        }
+    }
+
     let entries = mount_account_configs(ctx, account_configs.clone(), &mut asm);
 
     let accounts = Arc::new(Accounts::with_entries(entries));
     match managed {
         Some(options) => {
-            let manager = AccountManager::start(ctx, options, catalog, accounts.clone(), account_configs)
-                .map_err(LoadError::Structure)?;
+            let manager =
+                AccountManager::start(ctx, options, catalog, accounts.clone(), account_configs)
+                    .map_err(LoadError::Structure)?;
             ctx.provide::<AccountManager>(manager);
             ctx.provide::<Accounts>(accounts);
         }
@@ -286,41 +340,38 @@ pub fn assemble_with_options(
     Ok(asm)
 }
 
-/// Validate every account before any global plugin is mounted.
-///
-/// Production path preparation calls this before creating managed directories; [`assemble`]
-/// calls it before `load`, so a fatal account shape error cannot strand Store/API resources.
-pub(crate) fn validate_accounts(toml_text: &str) -> Result<(), LoadError> {
-    validate_global_configs(toml_text)?;
-    parse_account_configs(toml_text).map(|_| ())
+/// Validate every account and global plugin config from an already-parsed TOML tree.
+pub(crate) fn validate_accounts_parsed(parsed: &ParsedConfig) -> Result<Vec<ReceiveConfig>, LoadError> {
+    validate_global_configs_parsed(parsed)?;
+    parse_account_configs_from_value(parsed.root())
 }
 
-fn validate_global_configs(toml_text: &str) -> Result<(), LoadError> {
-    if let Some(config) = plugin_config::<RulesConfig>(toml_text, "rules")? {
+fn validate_global_configs_parsed(parsed: &ParsedConfig) -> Result<(), LoadError> {
+    if let Some(config) = parsed.plugin_config::<RulesConfig>("rules")? {
         crate::rules::validate_config(&config).map_err(|detail| LoadError::Apply {
             plugin: "rules".into(),
             detail,
         })?;
     }
-    if let Some(config) = plugin_config::<NotifyConfig>(toml_text, "notify")? {
+    if let Some(config) = parsed.plugin_config::<NotifyConfig>("notify")? {
         crate::notify::validate_config(&config).map_err(|detail| LoadError::Apply {
             plugin: "notify".into(),
             detail,
         })?;
     }
-    if let Some(config) = plugin_config::<FrontendConfig>(toml_text, "frontend")? {
+    if let Some(config) = parsed.plugin_config::<FrontendConfig>("frontend")? {
         crate::frontend::validate_config(&config).map_err(|detail| LoadError::Apply {
             plugin: "frontend".into(),
             detail,
         })?;
     }
-    if let Some(config) = plugin_config::<ExternalConfig>(toml_text, "external")? {
+    if let Some(config) = parsed.plugin_config::<ExternalConfig>("external")? {
         crate::external::validate_config(&config).map_err(|detail| LoadError::Apply {
             plugin: "external".into(),
             detail,
         })?;
     }
-    if let Some(config) = plugin_config::<MenuConfig>(toml_text, "menu")? {
+    if let Some(config) = parsed.plugin_config::<MenuConfig>("menu")? {
         crate::menu::validate_config(&config).map_err(|detail| LoadError::Apply {
             plugin: "menu".into(),
             detail,
@@ -336,12 +387,12 @@ pub fn mount_accounts(
     toml_text: &str,
     asm: &mut Assembly,
 ) -> Result<Vec<(String, RealmId, Receive)>, LoadError> {
-    let configs = parse_account_configs(toml_text)?;
+    let parsed = ParsedConfig::parse(toml_text)?;
+    let configs = parse_account_configs_from_value(parsed.root())?;
     Ok(mount_account_configs(ctx, configs, asm))
 }
 
-fn parse_account_configs(toml_text: &str) -> Result<Vec<ReceiveConfig>, LoadError> {
-    let root: toml::Value = toml::from_str(toml_text).map_err(LoadError::Parse)?;
+fn parse_account_configs_from_value(root: &toml::Value) -> Result<Vec<ReceiveConfig>, LoadError> {
     let Some(accounts) = root.get("accounts") else {
         return Ok(Vec::new());
     };
@@ -585,7 +636,13 @@ pub struct AccountManager {
     oauth: Arc<OAuthTokenService>,
     oauth_flows: Arc<OAuthFlowManager>,
     catalog_path: PathBuf,
-    mutation_lock: tokio::sync::Mutex<()>,
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 启动期后台 `sweep_orphan_credentials` 完成信号：所有后台凭据读/刷新路径
+    /// （`incoming_fetcher`、`incoming_oauth_fetcher`、`build_transport_config`/`outgoing_secret`）
+    /// 必须先等待其变为 `true`；所有显式写入口（`createAccount`/`updateAccount`/`removeAccount` 等）
+    /// 则与 sweep 共享 `mutation_lock`，彻底消除 Codex B1 并发删新建凭据的竞态。
+    sweep_done: watch::Receiver<bool>,
+    sweep_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     permits: Arc<tokio::sync::Semaphore>,
     /// 每账户独立发信信号量：与全局 4 槽 `permits` 隔离，避免慢发信饿死账户管理/探测。
     send_semaphores: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
@@ -603,7 +660,8 @@ impl Service for AccountManager {
 }
 
 impl AccountManager {
-    /// 启动受管账户：挂载已启用 profile、收敛孤儿凭据并注册关停逆序。
+    /// 启动受管账户：挂载已启用 profile、后台收敛孤儿凭据（持有 `mutation_lock` + `sweep_done` 屏障，
+    /// 绝不在 `current_thread` reactor 上阻塞 Keychain IPC）并注册关停逆序。
     pub(crate) fn start(
         ctx: &Context,
         options: ManagedAccountsOptions,
@@ -612,14 +670,22 @@ impl AccountManager {
         legacy_configs: Vec<ReceiveConfig>,
     ) -> Result<Arc<Self>, String> {
         let store = crate::credential::platform_store_for(&options.catalog_path);
-        Self::start_with_store_and_oauth(
+        let oauth = Arc::new(OAuthTokenService::new(
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+            store.clone(),
+            ctx.get::<crate::proxy_preference::ProxyService>(),
+        ));
+        let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()));
+        Self::start_inner(
             ctx,
             options,
             catalog,
             accounts,
             legacy_configs,
             store,
-            Arc::new(OAuth2ProviderRegistry::builtin()),
+            oauth,
+            oauth_flows,
+            true,
         )
     }
 
@@ -648,6 +714,37 @@ impl AccountManager {
             store,
             oauth,
             oauth_flows,
+            false,
+        )
+    }
+
+    /// 测试缝：复用与生产 `start` 相同的延迟 `spawn_blocking` 孤儿凭据收敛 + 写屏障路径。
+    #[cfg(test)]
+    fn start_with_store_and_oauth_deferred(
+        ctx: &Context,
+        options: ManagedAccountsOptions,
+        catalog: AccountCatalog,
+        accounts: Arc<Accounts>,
+        legacy_configs: Vec<ReceiveConfig>,
+        store: Arc<dyn CredentialStore>,
+        oauth_registry: Arc<OAuth2ProviderRegistry>,
+    ) -> Result<Arc<Self>, String> {
+        let oauth = Arc::new(OAuthTokenService::new(
+            oauth_registry,
+            store.clone(),
+            ctx.get::<crate::proxy_preference::ProxyService>(),
+        ));
+        let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()));
+        Self::start_inner(
+            ctx,
+            options,
+            catalog,
+            accounts,
+            legacy_configs,
+            store,
+            oauth,
+            oauth_flows,
+            true,
         )
     }
 
@@ -678,7 +775,17 @@ impl AccountManager {
             ctx.get::<crate::proxy_preference::ProxyService>(),
         ));
         let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()).with_ttls(flow_ttl, grant_ttl));
-        Self::start_inner(ctx, options, catalog, accounts, legacy_configs, store, oauth, oauth_flows)
+        Self::start_inner(
+            ctx,
+            options,
+            catalog,
+            accounts,
+            legacy_configs,
+            store,
+            oauth,
+            oauth_flows,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -691,6 +798,7 @@ impl AccountManager {
         store: Arc<dyn CredentialStore>,
         oauth: Arc<OAuthTokenService>,
         oauth_flows: Arc<OAuthFlowManager>,
+        defer_sweep: bool,
     ) -> Result<Arc<Self>, String> {
         let snapshot = accounts.snapshot();
         let legacy = legacy_configs
@@ -704,6 +812,13 @@ impl AccountManager {
             })
             .collect();
 
+        let runtime_handle = if defer_sweep {
+            tokio::runtime::Handle::try_current().ok()
+        } else {
+            None
+        };
+        let (sweep_done_tx, sweep_done_rx) = watch::channel(runtime_handle.is_none());
+
         let manager = Arc::new(Self {
             ctx: ctx.clone(),
             store,
@@ -711,7 +826,9 @@ impl AccountManager {
             oauth,
             oauth_flows,
             catalog_path: options.catalog_path,
-            mutation_lock: tokio::sync::Mutex::new(()),
+            mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sweep_done: sweep_done_rx,
+            sweep_task: Mutex::new(None),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),
             send_semaphores: Mutex::new(std::collections::HashMap::new()),
             draft_deliveries: Mutex::new(Vec::new()),
@@ -760,7 +877,30 @@ impl AccountManager {
             }
         }));
 
-        manager.sweep_orphan_credentials();
+        if let Some(handle) = runtime_handle {
+            // Codex B1 关键屏障：在 `AccountManager` 暴露给任何 RPC 调用方之前同步拿下
+            // `mutation_lock` 的 `OwnedMutexGuard`（tokio::sync::Mutex，跨 `.await` 安全）。
+            // 所有写操作（create/update/remove/reauth/enable）均在 `mutation_lock` 后排队，
+            // 所有后台读/刷新（incoming_fetcher / incoming_oauth_fetcher / SMTP）均等待
+            // `sweep_done == true`——从而允许 `ApiPlugin` 立刻开始 accept 只读 RPC，同时
+            // 保证 `list_attrs` + 孤儿清理期间绝无并发新建/刷新凭据被误删。
+            let sweep_lock = Arc::clone(&manager.mutation_lock)
+                .try_lock_owned()
+                .expect("fresh AccountManager mutation_lock is uncontended");
+            let sweep_mgr = Arc::clone(&manager);
+            let task = handle.spawn(async move {
+                let _serial = sweep_lock;
+                let blocking_mgr = Arc::clone(&sweep_mgr);
+                let _ = tokio::task::spawn_blocking(move || {
+                    blocking_mgr.sweep_orphan_credentials();
+                })
+                .await;
+                let _ = sweep_done_tx.send(true);
+            });
+            *manager.sweep_task.lock().unwrap() = Some(task);
+        } else {
+            manager.sweep_orphan_credentials();
+        }
         manager.sweep_archived_addresses();
         let enabled: Vec<AccountProfile> = {
             let state = manager.state.lock().unwrap();
@@ -852,6 +992,9 @@ impl AccountManager {
             }
         }
         for attr in attrs {
+            if self.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
             if referenced.contains(&attr) {
                 continue;
             }
@@ -867,6 +1010,11 @@ impl AccountManager {
                     .insert(key.attr_account(), CredentialPresence::Missing);
             }
         }
+    }
+
+    async fn wait_sweep_complete(&self) {
+        let mut rx = self.sweep_done.clone();
+        wait_sweep_done(&mut rx).await;
     }
 
     /// 收敛 removeAccount 在「catalog 已发布归档、SQLite DELETE 尚未完成」
@@ -1063,11 +1211,14 @@ impl AccountManager {
         let key = CredentialKey::new(profile.id.clone(), CredentialRole::Incoming, revision);
         let store = self.store.clone();
         let presence = self.credential_presence.clone();
+        let sweep_done = self.sweep_done.clone();
         Ok(Arc::new(move || {
             let store = store.clone();
             let presence = presence.clone();
             let key = key.clone();
+            let mut sweep_done = sweep_done.clone();
             Box::pin(async move {
+                wait_sweep_done(&mut sweep_done).await;
                 let key_for_task = key.clone();
                 let res = tokio::task::spawn_blocking(move || store.load(&key_for_task))
                     .await
@@ -1110,11 +1261,14 @@ impl AccountManager {
         .map_err(ManagerError::Invalid)?;
         let account_id = profile.id.clone();
         let oauth = self.oauth.clone();
+        let sweep_done = self.sweep_done.clone();
         Ok(Arc::new(move || {
             let account_id = account_id.clone();
             let oauth_ref = oauth_ref.clone();
             let oauth = oauth.clone();
+            let mut sweep_done = sweep_done.clone();
             Box::pin(async move {
+                wait_sweep_done(&mut sweep_done).await;
                 oauth
                     .get_access_token(&account_id, &oauth_ref, OAuthMailScope::Imap)
                     .await
@@ -1266,6 +1420,10 @@ impl AccountManager {
         self.oauth
             .wait_for_inflight_refreshes(OAUTH_REFRESH_SHUTDOWN_TIMEOUT)
             .await;
+        let sweep_task = self.sweep_task.lock().unwrap().take();
+        if let Some(sweep_task) = sweep_task {
+            let _ = tokio::time::timeout(RUNTIME_STOP_TIMEOUT, sweep_task).await;
+        }
     }
 
     fn reject_if_shutting_down(&self) -> Result<(), ManagerError> {
@@ -3599,6 +3757,7 @@ impl AccountManager {
                     Some(outgoing),
                 )
                 .map_err(ManagerError::Invalid)?;
+                self.wait_sweep_complete().await;
                 let token = self
                     .oauth
                     .get_access_token(&profile.id, oauth_ref, OAuthMailScope::Smtp)
@@ -3623,6 +3782,7 @@ impl AccountManager {
         profile: &AccountProfile,
         sharing: CredentialSharing,
     ) -> Result<Vec<u8>, ManagerError> {
+        self.wait_sweep_complete().await;
         let (role, revision) = match sharing {
             CredentialSharing::Incoming => (
                 CredentialRole::Incoming,
@@ -4407,6 +4567,17 @@ fn legacy_view(
     }
 }
 
+async fn wait_sweep_done(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4432,7 +4603,9 @@ mod tests {
             oauth,
             oauth_flows,
             catalog_path: PathBuf::new(),
-            mutation_lock: Default::default(),
+            mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sweep_done: watch::channel(true).1,
+            sweep_task: Mutex::new(None),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNT_OPS)),
             send_semaphores: Mutex::new(std::collections::HashMap::new()),
             draft_deliveries: Mutex::new(Vec::new()),
@@ -4703,5 +4876,373 @@ mod tests {
 
         ctx.dispose().await;
         responder.abort();
+    }
+
+    /// Codex B1 regression test: deferred `sweep_orphan_credentials()` must NOT race with
+    /// concurrent `createAccount` or OAuth token refresh writes before or during `list_attrs()`.
+    /// Proves:
+    /// 1. `AccountManager::start_with_store_and_oauth_deferred` returns immediately while
+    ///    `list_attrs()` is paused on a barrier (non-blocking daemon startup);
+    /// 2. Concurrent `create_account` (writes Incoming password) AND concurrent OAuth token
+    ///    refresh (`incoming_oauth_fetcher` -> `oauth.get_access_token` -> `store.save`)
+    ///    strictly wait behind `mutation_lock` / `sweep_done`;
+    /// 3. Pre-existing orphan credentials ARE deleted, while 0 newly created or refreshed
+    ///    credentials are ever deleted!
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_orphan_sweep_never_deletes_concurrent_create_or_oauth_credentials() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        struct BarrierCredentialStore {
+            inner: crate::credential::MemoryCredentialStore,
+            list_entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            list_release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            list_finished: AtomicBool,
+            saves_before_sweep_done: AtomicUsize,
+            deleted_keys: Mutex<Vec<String>>,
+        }
+
+        impl CredentialStore for BarrierCredentialStore {
+            fn save(&self, key: &CredentialKey, secret: &[u8]) -> Result<(), CredentialError> {
+                if !self.list_finished.load(Ordering::Acquire) {
+                    self.saves_before_sweep_done.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.save(key, secret)
+            }
+
+            fn load(&self, key: &CredentialKey) -> Result<SecretBuffer, CredentialError> {
+                self.inner.load(key)
+            }
+
+            fn delete(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
+                self.deleted_keys.lock().unwrap().push(key.attr_account());
+                self.inner.delete(key)
+            }
+
+            fn list_attrs(&self) -> Result<Vec<String>, CredentialError> {
+                if let Some(tx) = self.list_entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.list_release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                let attrs = self.inner.list_attrs()?;
+                self.list_finished.store(true, Ordering::Release);
+                Ok(attrs)
+            }
+
+            fn contains(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
+                self.inner.contains(key)
+            }
+        }
+
+        // 1. Minimal loopback TLS IMAP server for `create_account` probe + receive.
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+        let imap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = imap_listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let (r, mut w) = tokio::io::split(tls);
+                    let mut lines = BufReader::new(r).lines();
+                    let _ = w.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] mock ready\r\n").await;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let tag = line.split_whitespace().next().unwrap_or("A0");
+                        let upper = line.to_ascii_uppercase();
+                        if upper.contains("LOGIN") {
+                            let _ = w.write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes()).await;
+                        } else if upper.contains("CAPABILITY") {
+                            let _ = w.write_all(b"* CAPABILITY IMAP4rev1 IDLE\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK CAPABILITY completed\r\n").as_bytes()).await;
+                        } else if upper.contains("LOGOUT") {
+                            let _ = w.write_all(b"* BYE\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK LOGOUT completed\r\n").as_bytes()).await;
+                            break;
+                        } else {
+                            let _ = w.write_all(format!("{tag} OK done\r\n").as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Minimal loopback HTTPS OAuth token server that rotates the refresh token (triggers `store.save`).
+        let oauth_cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let oauth_cert_der = rustls::pki_types::CertificateDer::from(oauth_cert.cert.der().to_vec());
+        let oauth_key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(oauth_cert.signing_key.serialize_der()),
+        );
+        let oauth_tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![oauth_cert_der], oauth_key_der)
+        .unwrap();
+        let oauth_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(oauth_tls_cfg));
+        let oauth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oauth_port = oauth_listener.local_addr().unwrap().port();
+        let oauth_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = oauth_listener.accept().await {
+                let acceptor = oauth_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0_u8; 4096];
+                    let _ = tokio::io::AsyncReadExt::read(&mut tls, &mut buf).await;
+                    let body = r#"{"access_token":"at-new","refresh_token":"rt-rotated-v2","expires_in":3600,"token_type":"Bearer","scope":"imap"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.flush().await;
+                });
+            }
+        });
+
+        std::env::set_var("MAILD_TEST_ACCEPT_INVALID_CERTS", "1");
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let catalog_path = config_dir.join("accounts.toml");
+
+        // Build an existing OAuth profile (gen 1) + pre-seed an orphan credential (gen 99).
+        let oauth_acct_id = account_catalog::generate_account_id();
+        let oauth_provider_id = "test_oauth_b1";
+        let mut oauth_provider = crate::oauth::OAuth2ProviderSpec::microsoft();
+        oauth_provider.id = oauth_provider_id.into();
+        oauth_provider.display_name = "Test OAuth".into();
+        oauth_provider.authorize_endpoint =
+            crate::oauth::OAuthHttpsEndpoint::new("127.0.0.1", oauth_port, "/auth");
+        oauth_provider.token_endpoint =
+            crate::oauth::OAuthHttpsEndpoint::new("127.0.0.1", oauth_port, "/token");
+        oauth_provider.jwks_endpoint =
+            crate::oauth::OAuthHttpsEndpoint::new("127.0.0.1", oauth_port, "/keys");
+        oauth_provider.default_client_id = Some("client-b1".into());
+        oauth_provider.client_id_env_var = None;
+        oauth_provider.client_id_format = crate::oauth::ClientIdFormat::NonEmptyAscii;
+        oauth_provider.scopes = vec!["imap".into()];
+        oauth_provider.required_imap_scope = "imap".into();
+        oauth_provider.required_smtp_scope = "imap".into();
+        oauth_provider.approved_imap_endpoints = vec![crate::oauth::ApprovedEndpoint::new(
+            "127.0.0.1",
+            imap_port,
+            crate::account_catalog::SecurityMode::Implicit,
+        )];
+        oauth_provider.approved_smtp_endpoints = Vec::new();
+        oauth_provider.extra_root_ca_der = Some(oauth_cert.cert.der().to_vec());
+        let oauth_registry = Arc::new(OAuth2ProviderRegistry::from_specs([oauth_provider]));
+        let existing_oauth_profile = AccountProfile {
+            id: oauth_acct_id.clone(),
+            revision: 1,
+            display_name: "Existing OAuth".into(),
+            address: "oauth@example.test".into(),
+            enabled: true,
+            archived_at: None,
+            incoming_credential_revision: None,
+            outgoing_credential_revision: None,
+            oauth: Some(OAuthAccountRef {
+                provider: oauth_provider_id.into(),
+                client_id: "client-b1".into(),
+                issuer: "https://login.microsoftonline.com/test/v2.0".into(),
+                subject: "sub-b1".into(),
+                credential_generation: 1,
+            }),
+            incoming: IncomingSettings::Imap {
+                server: "127.0.0.1".into(),
+                port: imap_port,
+                security: crate::account_catalog::SecurityMode::Implicit,
+                username: "oauth@example.test".into(),
+                mailbox: "INBOX".into(),
+                idle: true,
+                poll_secs: 60,
+                auth: AuthMethod::OAuth2,
+            },
+            outgoing: None,
+        };
+        let mut catalog = AccountCatalog::empty();
+        catalog.profiles.push(existing_oauth_profile.clone());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let barrier_store = Arc::new(BarrierCredentialStore {
+            inner: crate::credential::MemoryCredentialStore::default(),
+            list_entered_tx: Mutex::new(Some(entered_tx)),
+            list_release_rx: Mutex::new(Some(release_rx)),
+            list_finished: AtomicBool::new(false),
+            saves_before_sweep_done: AtomicUsize::new(0),
+            deleted_keys: Mutex::new(Vec::new()),
+        });
+        let oauth_gen1_key = CredentialKey::new(&oauth_acct_id, CredentialRole::OAuthRefresh, 1);
+        let orphan_key = CredentialKey::new(
+            account_catalog::generate_account_id(),
+            CredentialRole::Incoming,
+            7,
+        );
+        barrier_store
+            .inner
+            .save(&oauth_gen1_key, b"rt-initial-v1")
+            .unwrap();
+        barrier_store
+            .inner
+            .save(&orphan_key, b"stale-orphan-secret")
+            .unwrap();
+
+        let ctx = Context::new();
+        ctx.provide::<Store>(Arc::new(Store::open("").unwrap()));
+        let accounts = Arc::new(Accounts::with_entries(Vec::new()));
+
+        // Start manager with deferred sweep: must return IMMEDIATELY while `list_attrs()` is paused.
+        let manager = AccountManager::start_with_store_and_oauth_deferred(
+            &ctx,
+            ManagedAccountsOptions { catalog_path },
+            catalog,
+            accounts,
+            Vec::new(),
+            barrier_store.clone(),
+            oauth_registry,
+        )
+        .expect("AccountManager deferred start succeeds immediately");
+
+        // Yield once so the spawned sweep task enters `list_attrs()` and hits the barrier.
+        tokio::task::yield_now().await;
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("deferred sweep entered list_attrs barrier")
+        })
+        .await
+        .unwrap();
+
+        // While `list_attrs()` is blocked at the barrier, concurrently launch:
+        // (A) `create_account` writing a brand-new Incoming credential, AND
+        // (B) `incoming_oauth_fetcher` triggering OAuth token refresh (`store.save`).
+        let create_mgr = Arc::clone(&manager);
+        let create_task = tokio::spawn(async move {
+            create_mgr
+                .create_account(
+                    AccountDraft {
+                        display_name: "Concurrent Created".into(),
+                        address: "created@example.test".into(),
+                        incoming: IncomingSettings::Imap {
+                            server: "127.0.0.1".into(),
+                            port: imap_port,
+                            security: crate::account_catalog::SecurityMode::Implicit,
+                            username: "created@example.test".into(),
+                            mailbox: "INBOX".into(),
+                            idle: true,
+                            poll_secs: 60,
+                            auth: AuthMethod::Password,
+                        },
+                        outgoing: None,
+                    },
+                    AccountCredentials {
+                        incoming: b"brand-new-secret".to_vec(),
+                        outgoing: None,
+                    },
+                )
+                .await
+        });
+        let oauth_fetcher = manager
+            .incoming_oauth_fetcher(&existing_oauth_profile)
+            .expect("oauth fetcher builds");
+        let oauth_refresh_task = tokio::spawn(async move { (oauth_fetcher)().await });
+
+        // Give both concurrent tasks plenty of turns to attempt racing while sweep is paused.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !create_task.is_finished(),
+            "create_account must wait on mutation_lock while startup sweep holds it"
+        );
+        assert!(
+            !oauth_refresh_task.is_finished(),
+            "incoming_oauth_fetcher must wait on sweep_done while startup sweep is in flight"
+        );
+        assert_eq!(
+            barrier_store.saves_before_sweep_done.load(Ordering::SeqCst),
+            0,
+            "zero credential writes may run before startup sweep completes"
+        );
+
+        // Release `list_attrs()` barrier; sweep finishes, deletes pre-existing orphan, then
+        // unblocks both `create_account` and OAuth token refresh.
+        release_tx.send(()).unwrap();
+
+        let (created_profile, _) = tokio::time::timeout(Duration::from_secs(5), create_task)
+            .await
+            .expect("create_account finishes after sweep")
+            .unwrap()
+            .expect("create_account succeeds");
+        let refreshed_access = tokio::time::timeout(Duration::from_secs(5), oauth_refresh_task)
+            .await
+            .expect("oauth refresh finishes after sweep")
+            .unwrap()
+            .expect("oauth refresh succeeds");
+        assert_eq!(refreshed_access.expose(), b"at-new");
+
+        let created_key = CredentialKey::new(
+            created_profile.id.clone(),
+            CredentialRole::Incoming,
+            created_profile.incoming_credential_revision.unwrap(),
+        );
+        // Verify: orphan was deleted, while newly created account credential AND rotated OAuth
+        // refresh token BOTH survived with zero spurious deletes!
+        assert!(
+            !barrier_store.inner.contains(&orphan_key).unwrap(),
+            "pre-existing orphan credential must be deleted by deferred sweep"
+        );
+        assert_eq!(
+            barrier_store.inner.load(&created_key).unwrap().expose(),
+            b"brand-new-secret",
+            "newly created account credential must survive intact"
+        );
+        assert_eq!(
+            barrier_store.inner.load(&oauth_gen1_key).unwrap().expose(),
+            b"rt-rotated-v2",
+            "rotated OAuth refresh token must survive intact"
+        );
+        {
+            let deleted = barrier_store.deleted_keys.lock().unwrap();
+            assert_eq!(
+                deleted.as_slice(),
+                &[orphan_key.attr_account()],
+                "only the pre-existing orphan may be deleted; zero new credentials deleted"
+            );
+        }
+        assert_eq!(
+            barrier_store.saves_before_sweep_done.load(Ordering::SeqCst),
+            0
+        );
+
+        ctx.dispose().await;
+        imap_task.abort();
+        oauth_task.abort();
     }
 }

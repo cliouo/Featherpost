@@ -11,6 +11,34 @@ use std::sync::OnceLock;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{class, msg_send, sel, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_core_foundation::{
+    kCFPreferencesAnyApplication, kCFPreferencesAnyHost, kCFPreferencesCurrentUser,
+    CFPreferencesCopyValue, CFString,
+};
+
+/// 读取 macOS 全局外观偏好（`AppleInterfaceStyle == "Dark"`），用于在建窗前为原生 `NSWindow`
+/// 匹配与画布一致的 `background_color`，避免深色模式下首帧白屏闪烁。
+pub(crate) fn system_prefers_dark() -> bool {
+    // SAFETY: CoreFoundation 导出的全局常量字符串，进程内只读且永久有效。
+    let (application, user, host) = unsafe {
+        (
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost,
+        )
+    };
+    let Some(value) = CFPreferencesCopyValue(
+        &CFString::from_str("AppleInterfaceStyle"),
+        application,
+        user,
+        host,
+    ) else {
+        return false;
+    };
+    value
+        .downcast_ref::<CFString>()
+        .is_some_and(|style| style.to_string().eq_ignore_ascii_case("Dark"))
+}
 
 /// 让本进程成为前台应用（`Accessory → Regular` 之后需要显式激活，窗口才会拿到键盘焦点）。
 pub(crate) fn activate_app() {

@@ -118,15 +118,23 @@ fn pre_timezone_legacy_first_run_config_for(frontend: &str) -> String {
 }
 
 fn is_untouched_legacy_default_config(original: &str) -> bool {
+    if !original.contains(LEGACY_UI_FRONTEND) {
+        return false;
+    }
     original == legacy_first_run_config_for(LEGACY_UI_FRONTEND)
         || original == pre_timezone_legacy_first_run_config_for(LEGACY_UI_FRONTEND)
 }
 
 /// Only the complete installed app bundle (`maild_brand::APP_BUNDLE_NAME`) without connection overrides prepares platform config.
+#[allow(dead_code)]
 pub(crate) fn prepare_installed_config() -> Result<bool, String> {
-    if maild_client::NativeAppLayout::has_custom_connection()
-        || !maild_client::NativeAppLayout::discover().is_ok_and(|layout| layout.is_some())
-    {
+    let installed = !maild_client::NativeAppLayout::has_custom_connection()
+        && maild_client::NativeAppLayout::discover().is_ok_and(|layout| layout.is_some());
+    prepare_installed_config_if_installed(installed)
+}
+
+pub(crate) fn prepare_installed_config_if_installed(installed: bool) -> Result<bool, String> {
+    if !installed {
         return Ok(false);
     }
     let resolved = maild_paths::resolve_config(None)

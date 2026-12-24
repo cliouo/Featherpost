@@ -18,9 +18,8 @@ import { shallowEqual, useExternal, useStore } from "./host/hooks";
 import { Icon } from "./app/Icon";
 import { applyTheme, useDarkShell } from "./app/theme";
 import type { MailboxController } from "./mailbox/controller";
-import type { ComposeController } from "./compose/controller";
-import { DRAFTS_VIEW } from "./compose/controller";
-import { MAIL, ACTIVITY } from "./views";
+import type { ComposeHandle } from "./compose/lazyModule";
+import { MAIL, ACTIVITY, DRAFTS_VIEW } from "./views";
 import { MailboxNavigation, type NavigationHandle } from "./MailboxNavigation";
 import { readStudioView, saveStudioView, type StudioView } from "./layout";
 import { ContextMenuHost, useContextMenu } from "./ContextMenu";
@@ -29,11 +28,8 @@ import { ShortcutKeys } from "./ShortcutKeys";
 import { folderMenu, selectionMenu } from "./menus";
 import type { LanguageController } from "./settings/language";
 import { SyncCount } from "./SyncCount";
-import {
-  StudioTooltip,
-  StudioTooltipProvider,
-  usePersistentOverlay,
-} from "./ui";
+import { StudioTooltip, StudioTooltipProvider } from "./ui/Tooltip";
+import { usePersistentOverlay } from "./ui/zIndex";
 import {
   STUDIO_SHELL_MODULE_ID,
   STUDIO_SHORTCUT_KEYS,
@@ -124,7 +120,7 @@ function DraftsShortcutButton({
   active,
 }: {
   host: Host;
-  composer: ComposeController;
+  composer: ComposeHandle;
   active: boolean;
 }) {
   useUiLocale();
@@ -281,7 +277,7 @@ export function Studio({
 }: {
   host: Host;
   mailbox: MailboxController;
-  composer: ComposeController;
+  composer: ComposeHandle;
   language?: LanguageController;
   setup(): void;
   manageAccounts(): void;

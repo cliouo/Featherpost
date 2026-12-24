@@ -1,6 +1,16 @@
+import { applyEffectiveLocales } from '@featherpost/i18n';
 import { m } from '@featherpost/i18n/messages';
 
-import type { MailBridge, MessageIdentity, OpenIntent, UiFrontendInfo, UiSnapshot } from '../bridge/types';
+import type {
+  MailBridge,
+  MessageIdentity,
+  OpenIntent,
+  UiAgentInfo,
+  UiBootstrapSnapshot,
+  UiFrontendInfo,
+  UiReadingPolicy,
+  UiSnapshot,
+} from '../bridge/types';
 import { errorCode } from '../bridge/errors';
 import { compatBlocksWrites } from '../bridge/types';
 import type { Preferences } from '../preferences';
@@ -125,6 +135,10 @@ export interface HostState {
   diagnostics: readonly string[];
   frontendInfo: UiFrontendInfo | null;
   frontendInfoError: string | null;
+  /** 启动快照携带的后台版本与协议代（不含本机路径与 PID）。 */
+  agentInfo: UiAgentInfo | null;
+  /** 启动快照携带的阅读与远程内容策略（按需在「设置 → 阅读与隐私」中复用与刷新）。 */
+  readingPolicy: UiReadingPolicy | null;
   /** 当前选中的邮件——命令的受限上下文之一。 */
   selection: { identity: MessageIdentity; subject: string } | null;
 }
@@ -165,6 +179,8 @@ export class Host {
     diagnostics: [],
     frontendInfo: null,
     frontendInfoError: null,
+    agentInfo: null,
+    readingPolicy: null,
     selection: null,
   });
   private optional = new Map<string, { module: OptionalModule; handle: { dispose(): void } | null }>();
@@ -177,6 +193,16 @@ export class Host {
   private intentDrainLifecycle = 0;
   private intentDrainRerun = false;
   private contextProviders = new Map<keyof HostContextProviders, () => unknown>();
+  private startupBarriers: Array<Promise<unknown>> = [];
+  private bootstrapConsumers = new Set<
+    (boot: UiBootstrapSnapshot, snapshot: UiSnapshot) => void
+  >();
+  private bootstrapping = false;
+  private pendingStateSnapshot: UiSnapshot | null = null;
+  private hydratedEpoch = 0;
+  private bootstrapSupported: boolean | null = null;
+  private frontendInfoEpoch = 0;
+  private frontendInfoInFlight: Promise<void> | null = null;
 
   constructor(readonly bridge: MailBridge) {}
 
@@ -491,31 +517,103 @@ export class Host {
     };
   }
 
+  /** 注册在 `ui_bootstrap` 之前必须完成的推送订阅屏障（subscribe-before-snapshot，零漏失效）。 */
+  registerStartupBarrier(task: Promise<unknown>) {
+    this.startupBarriers.push(task);
+  }
+
+  /** 注册只读启动快照同步注水消费方（邮箱/草稿角标/语言偏好），返回注销函数。 */
+  registerBootstrapConsumer(
+    consumer: (boot: UiBootstrapSnapshot, snapshot: UiSnapshot) => void,
+  ): () => void {
+    this.bootstrapConsumers.add(consumer);
+    return () => {
+      this.bootstrapConsumers.delete(consumer);
+    };
+  }
+
+  setReadingPolicy(readingPolicy: UiReadingPolicy | null) {
+    this.state.patch({ readingPolicy });
+  }
+
+  /** 按需拉取前端清单（仅「设置 → 连接」打开时调用，启动阶段零 `listFrontends` RPC）。 */
+  async ensureFrontendInfo(): Promise<void> {
+    const snap = this.state.getSnapshot().snapshot;
+    if (snap.phase !== 'online') return;
+    const epoch = snap.connection_epoch;
+    if (
+      this.frontendInfoEpoch === epoch &&
+      this.state.getSnapshot().frontendInfo !== null
+    ) {
+      return;
+    }
+    if (this.frontendInfoInFlight) return this.frontendInfoInFlight;
+    const task = this.loadFrontendInfo(epoch).finally(() => {
+      if (this.frontendInfoInFlight === task) {
+        this.frontendInfoInFlight = null;
+      }
+    });
+    this.frontendInfoInFlight = task;
+    return task;
+  }
+
   async start() {
     const lifecycle = ++this.lifecycle;
     if (!this.bridge.available) return;
     try {
       let pushed = false;
-      const stopState = await this.bridge.subscribe((snapshot) => {
-        if (lifecycle !== this.lifecycle) return;
-        pushed = true;
-        this.acceptSnapshot(snapshot);
-      });
-      const stopIntent = await this.bridge.onIntent((intent) => {
-        if (lifecycle !== this.lifecycle) return;
-        this.deliverIntent(intent);
-      });
+      const [stopState, stopIntent] = await Promise.all([
+        this.bridge.subscribe((snapshot) => {
+          if (lifecycle !== this.lifecycle) return;
+          pushed = true;
+          this.acceptSnapshot(snapshot);
+        }),
+        this.bridge.onIntent((intent) => {
+          if (lifecycle !== this.lifecycle) return;
+          this.deliverIntent(intent);
+        }),
+        // 先注册全部 `maild://` 推送订阅再读快照（Codex B3），避免冷启动窗口漏掉失效推送。
+        ...this.startupBarriers.map((barrier) => barrier.catch(() => {})),
+      ]);
       if (lifecycle !== this.lifecycle) {
         stopState();
         stopIntent();
         return;
       }
       this.unsubscribe.push(stopState, stopIntent);
-      // 先订阅再读：若等待期间状态泵已推过帧，迟到的首读快照直接丢弃，避免覆盖同 revision 的握手补推。
-      const initial = await this.bridge.snapshot();
-      if (lifecycle !== this.lifecycle) return;
-      if (!pushed) {
-        this.acceptSnapshot(initial);
+
+      if (this.bridge.bootstrap) {
+        this.bootstrapping = true;
+        this.pendingStateSnapshot = null;
+        let boot: UiBootstrapSnapshot | null = null;
+        try {
+          boot = await this.bridge.bootstrap();
+        } catch {
+          boot = null;
+        } finally {
+          this.bootstrapping = false;
+        }
+        if (lifecycle !== this.lifecycle) return;
+        if (boot) {
+          this.applyBootstrapSnapshot(boot);
+        } else {
+          const buffered = this.pendingStateSnapshot;
+          this.pendingStateSnapshot = null;
+          if (buffered) {
+            this.acceptSnapshot(buffered);
+          } else {
+            const initial = await this.bridge.snapshot();
+            if (lifecycle !== this.lifecycle) return;
+            if (!pushed) this.acceptSnapshot(initial);
+          }
+        }
+      } else {
+        // 先订阅再读：若等待期间状态泵已推过帧，迟到的首读快照直接丢弃，避免覆盖同 revision 的握手补推。
+        const initial = await this.bridge.snapshot();
+        if (lifecycle !== this.lifecycle) return;
+        if (!pushed) {
+          this.acceptSnapshot(initial);
+        }
       }
       // 冷启动兜底：在注册完意图监听并接纳首帧快照后，主动排空 WKWebView 启动前已排队的意图。
       await this.drainIntents(lifecycle);
@@ -526,6 +624,8 @@ export class Host {
 
   stop() {
     this.lifecycle++;
+    this.bootstrapping = false;
+    this.pendingStateSnapshot = null;
     this.intentDrainRerun = false;
     for (const stop of this.unsubscribe) stop();
     this.unsubscribe = [];
@@ -577,7 +677,117 @@ export class Host {
     return current;
   }
 
+  private mergeNewerSnapshot(base: UiSnapshot, candidate: UiSnapshot | null): UiSnapshot {
+    if (!candidate) return base;
+    if (candidate.connection_epoch > base.connection_epoch) return candidate;
+    if (candidate.connection_epoch < base.connection_epoch) return base;
+    if (candidate.revision > base.revision) return candidate;
+    if (candidate.revision < base.revision) return base;
+    if (candidate.compat !== 'unknown' && base.compat === 'unknown') {
+      return { ...base, compat: candidate.compat };
+    }
+    return base;
+  }
+
+  private applyBootstrapSnapshot(boot: UiBootstrapSnapshot) {
+    const buffered = this.pendingStateSnapshot;
+    this.pendingStateSnapshot = null;
+
+    if (boot.locale?.effective) {
+      applyEffectiveLocales(boot.locale.effective);
+    }
+
+    const metaPatch: Partial<HostState> = {};
+    if (boot.agent_info !== undefined) {
+      metaPatch.agentInfo = boot.agent_info ?? null;
+    }
+    if (boot.reading_policy !== undefined) {
+      metaPatch.readingPolicy = boot.reading_policy ?? null;
+    }
+    if (Object.keys(metaPatch).length > 0) {
+      this.state.patch(metaPatch);
+    }
+
+    if (!boot.supported) {
+      this.bootstrapSupported = false;
+      const merged = this.mergeNewerSnapshot(boot.snapshot, buffered);
+      this.acceptSnapshot(merged);
+      return;
+    }
+
+    if (boot.snapshot.phase === 'online') {
+      this.bootstrapSupported = true;
+      this.hydratedEpoch = Math.max(this.hydratedEpoch, boot.snapshot.connection_epoch);
+      // 先同步注水全部启动消费方（MailboxController / LazyComposeHandle / LanguageController），
+      // 再推送在线快照，彻底避免订阅方抢跑发起重复的 profiles/folders/query 瀑布请求。
+      for (const consumer of this.bootstrapConsumers) {
+        consumer(boot, boot.snapshot);
+      }
+      this.acceptSnapshotDirect(boot.snapshot);
+      if (buffered) {
+        this.acceptSnapshot(buffered);
+      }
+      return;
+    }
+
+    // 后台尚未上线（connecting/disconnected）：先落盘当前连接状态，待上线沿再触发单次 `ui_bootstrap`。
+    const merged = this.mergeNewerSnapshot(boot.snapshot, buffered);
+    this.acceptSnapshot(merged);
+  }
+
+  private async hydrateOnlineTransition(triggerSnapshot: UiSnapshot, lifecycle: number) {
+    if (!this.bridge.bootstrap || this.bootstrapping) return;
+    this.bootstrapping = true;
+    this.pendingStateSnapshot = triggerSnapshot;
+    let boot: UiBootstrapSnapshot | null = null;
+    try {
+      boot = await this.bridge.bootstrap();
+    } catch {
+      boot = null;
+    } finally {
+      this.bootstrapping = false;
+    }
+    if (lifecycle !== this.lifecycle) return;
+    if (boot) {
+      this.applyBootstrapSnapshot(boot);
+    } else {
+      const buffered = this.pendingStateSnapshot;
+      this.pendingStateSnapshot = null;
+      this.hydratedEpoch = Math.max(this.hydratedEpoch, triggerSnapshot.connection_epoch);
+      this.acceptSnapshotDirect(buffered ?? triggerSnapshot);
+    }
+  }
+
   private acceptSnapshot(snapshot: UiSnapshot) {
+    if (this.bootstrapping) {
+      this.pendingStateSnapshot = this.pendingStateSnapshot
+        ? this.mergeNewerSnapshot(this.pendingStateSnapshot, snapshot)
+        : snapshot;
+      return;
+    }
+    const current = this.state.getSnapshot().snapshot;
+    if (snapshot.connection_epoch < current.connection_epoch) return;
+    if (snapshot.connection_epoch === current.connection_epoch && snapshot.revision < current.revision) return;
+    if (
+      snapshot.connection_epoch === current.connection_epoch &&
+      snapshot.revision === current.revision &&
+      snapshot.compat === current.compat
+    ) {
+      return;
+    }
+    if (
+      snapshot.phase === 'online' &&
+      snapshot.connection_epoch > this.hydratedEpoch &&
+      this.bridge.bootstrap &&
+      this.bootstrapSupported !== false
+    ) {
+      void this.hydrateOnlineTransition(snapshot, this.lifecycle);
+      return;
+    }
+    this.acceptSnapshotDirect(snapshot);
+  }
+
+  private acceptSnapshotDirect(snapshot: UiSnapshot) {
     const current = this.state.getSnapshot().snapshot;
     if (snapshot.connection_epoch < current.connection_epoch) return;
     if (snapshot.connection_epoch === current.connection_epoch && snapshot.revision < current.revision) return;
@@ -589,16 +799,20 @@ export class Host {
     ) {
       return;
     }
-    const cameOnline = snapshot.phase === 'online' && (current.phase !== 'online' || snapshot.connection_epoch !== current.connection_epoch);
+    if (snapshot.connection_epoch !== current.connection_epoch) {
+      this.frontendInfoEpoch = 0;
+    }
     this.state.patch({ snapshot });
-    if (cameOnline) void this.loadFrontendInfo();
   }
 
-  private async loadFrontendInfo() {
+  private async loadFrontendInfo(epoch: number) {
     try {
       const info = await this.bridge.frontendInfo();
+      if (this.state.getSnapshot().snapshot.connection_epoch !== epoch) return;
+      this.frontendInfoEpoch = epoch;
       this.state.patch({ frontendInfo: info, frontendInfoError: null });
     } catch (error) {
+      if (this.state.getSnapshot().snapshot.connection_epoch !== epoch) return;
       this.state.patch({
         frontendInfoError:
           errorCode(error) === 'denied'

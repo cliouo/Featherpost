@@ -394,6 +394,24 @@ impl IdentitySeam {
         }
     }
 
+    /// 只读校验指定包是否在身份缝就绪（Phase 1c `bootstrapSession` 专用）：
+    /// 绝不写盘、绝不触发 `fsync`、绝不轮换凭证，完整保留 `plugin_auth.toml` 吊销语义。
+    /// - 身份缝停摆 → `Err(RotateError::Unavailable)`；
+    /// - 条目不存在 → `Err(RotateError::UnknownId)`；
+    /// - 缝就绪且条目存在 → `Ok(())`。
+    pub fn verify_registered(&self, kind: PluginKind, id: &str) -> Result<(), RotateError> {
+        let state = self.state.lock().unwrap();
+        let entries = match &*state {
+            SeamState::Ready(entries) => entries,
+            SeamState::Unavailable => return Err(RotateError::Unavailable),
+        };
+        if entries.contains_key(&entries_key(kind, id)) {
+            Ok(())
+        } else {
+            Err(RotateError::UnknownId)
+        }
+    }
+
     /// 用明文凭证换取主体。哈希比较是常量时间的。
     pub fn verify(&self, token: &str) -> Result<Principal, VerifyError> {
         if !token_well_formed(token) {
@@ -532,9 +550,23 @@ impl SharedPrincipal {
         Self(Arc::new(Mutex::new(None)))
     }
 
-    /// 绑定/覆盖主体（仅认证路径调用）。
+    /// 绑定/覆盖主体（仅认证路径与测试夹具调用）。
     pub fn set(&self, principal: Principal) {
         *self.0.lock().unwrap() = Some(principal);
+    }
+
+    /// 一次性不可逆绑定：仅在尚未绑定（即 `User`）且目标为非 `User` 主体时写入并返回 `true`；
+    /// 一旦绑定便不可覆盖、绝不可回退为 `User`。
+    pub fn bind_once(&self, principal: Principal) -> bool {
+        if matches!(principal, Principal::User) {
+            return false;
+        }
+        let mut slot = self.0.lock().unwrap();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(principal);
+        true
     }
 
     /// 当前主体快照；未绑定即 `User`。
@@ -735,5 +767,56 @@ mod tests {
         #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!ready_seam(dir.path()).is_ready());
+    }
+
+    #[test]
+    fn verify_registered_is_read_only_and_distinguishes_states() {
+        let dir = secure_dir();
+        let path = dir.path().join(REGISTRY_FILE);
+        let seam = ready_seam(dir.path());
+        assert_eq!(
+            seam.verify_registered(PluginKind::Frontend, "org.example.ui"),
+            Err(RotateError::UnknownId)
+        );
+        assert!(!path.exists(), "只读校验不得凭空创建注册表文件");
+
+        seam.reconcile(PluginKind::Frontend, &["org.example.ui"])
+            .unwrap();
+        let before_bytes = fs::read(&path).unwrap();
+        let before_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
+        assert_eq!(
+            seam.verify_registered(PluginKind::Frontend, "org.example.ui"),
+            Ok(())
+        );
+        assert_eq!(
+            seam.verify_registered(PluginKind::External, "org.example.ui"),
+            Err(RotateError::UnknownId),
+            "命名空间不串门"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before_bytes, "verify_registered 不改写注册表");
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before_mtime);
+
+        // 停摆态返回 Unavailable。
+        fs::write(&path, "format_version = 99\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let broken = ready_seam(dir.path());
+        assert_eq!(
+            broken.verify_registered(PluginKind::Frontend, "org.example.ui"),
+            Err(RotateError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn shared_principal_bind_once_is_irrevocable() {
+        let p = SharedPrincipal::new();
+        assert_eq!(p.get(), Principal::User);
+        assert!(!p.bind_once(Principal::User), "不允许绑定为 User");
+        assert!(p.bind_once(Principal::Frontend("org.example.ui".into())));
+        assert_eq!(p.get(), Principal::Frontend("org.example.ui".into()));
+        assert!(!p.bind_once(Principal::Frontend("org.other.ui".into())));
+        assert!(!p.bind_once(Principal::User));
+        assert_eq!(p.get(), Principal::Frontend("org.example.ui".into()));
     }
 }

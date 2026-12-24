@@ -27,6 +27,7 @@ pub mod settings;
 pub mod settings_packages;
 mod shell_locale;
 pub mod standalone_handoff;
+pub mod trace;
 pub mod translation;
 
 /// Packaging contract (ADR-0039): only the `embedded` form serves its assets from the binary.
@@ -36,7 +37,7 @@ pub mod translation;
 #[used]
 static EMBEDDED_CONTRACT: &str = maild_brand::ui_embedded_contract!();
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,12 +45,12 @@ use tauri::{Emitter as _, Manager as _, Url, WindowEvent};
 
 use bridge::UiLink;
 pub use bridge::{
-    Bridge, UiContactSuggestion, UiError, UiErrorCode, UiLocale, UiMailboxInvalidation,
-    UiSnapshot, UiSummaryCursor, FRONTEND_ID, INTENT_AVAILABLE_EVENT, LINK_EVENT, LOCALE_EVENT,
-    MAILBOX_CHANGED_EVENT, PROXY_EVENT, STATE_EVENT,
+    Bridge, UiAgentInfo, UiBootstrapSnapshot, UiContactSuggestion, UiError, UiErrorCode, UiLocale,
+    UiMailboxInvalidation, UiSnapshot, UiSummaryCursor, FRONTEND_ID, INTENT_AVAILABLE_EVENT,
+    LINK_EVENT, LOCALE_EVENT, MAILBOX_CHANGED_EVENT, PROXY_EVENT, STATE_EVENT,
 };
 use documents::{
-    document_response_for_query, navigation_verdict, not_found, part_response,
+    document_response_for_query_async, navigation_verdict, not_found, part_response,
     remote_image_response, route, DocumentStore, ProtocolBase, Route, Verdict, SCHEME,
 };
 pub use translation::{
@@ -87,6 +88,44 @@ pub struct AppState {
     pub locale: shell_locale::ShellLocale,
     /// 启动时是否传入了自定义连接参数（`--config/--url/--socket/--pipe`）；为真时禁用平台离线修复入口。
     pub custom_connection: bool,
+    /// 按需代理配置单次同步的已同步连接 epoch（启动阶段不主动发 `getProxyConfig` RPC）。
+    proxy_synced_epoch: AtomicU64,
+    proxy_sync_lock: tokio::sync::Mutex<()>,
+}
+
+impl AppState {
+    /// 首次真正需要远图抓取或受控翻译时，按连接 epoch 单次拉取 `getProxyConfig { include_secret: true }`
+    /// 并同步分发给 `RemoteImageFetcher` 与 `TranslationManager`（冷启动阶段 0 RPC）。
+    pub(crate) async fn ensure_proxy_synced(&self) {
+        let snap = self.bridge.snapshot();
+        if snap.phase != "online" {
+            return;
+        }
+        let epoch = snap.connection_epoch;
+        if epoch > 0
+            && self.proxy_synced_epoch.load(Ordering::Acquire) == epoch
+            && self.remote_images.is_proxy_ready()
+        {
+            return;
+        }
+        let _guard = self.proxy_sync_lock.lock().await;
+        let snap = self.bridge.snapshot();
+        if snap.phase != "online" {
+            return;
+        }
+        let epoch = snap.connection_epoch;
+        if epoch > 0
+            && self.proxy_synced_epoch.load(Ordering::Acquire) == epoch
+            && self.remote_images.is_proxy_ready()
+        {
+            return;
+        }
+        let _ =
+            sync_proxy_config_once(&self.bridge, &self.remote_images, &self.translation, 0).await;
+        if self.remote_images.is_proxy_ready() {
+            self.proxy_synced_epoch.store(epoch, Ordering::Release);
+        }
+    }
 }
 
 /// 起 Tauri 事件循环。必须在主线程调用；`tauri::async_runtime` 需已由调用方绑定到
@@ -114,26 +153,29 @@ pub fn run_with_launch_options(
     launch: LaunchOptions,
 ) -> Result<(), tauri::Error> {
     let documents = Arc::new(DocumentStore::new());
-    let remote_images = Arc::new(remote_image::RemoteImageFetcher::new());
-    let translation = Arc::new(
-        TranslationManager::new(launch.translation_paths, bridge.clone())
-            .map_err(|err| tauri::Error::Io(std::io::Error::other(err.to_string())))?,
-    );
+    let remote_images = Arc::new(remote_image::RemoteImageFetcher::new_lazy());
+    let translation = Arc::new(TranslationManager::new_lazy(
+        launch.translation_paths,
+        bridge.clone(),
+    ));
     let quicklook = Arc::new(quicklook::QuickLookStore::new());
     let base = ProtocolBase::for_platform();
+    let initial_effective = shell_locale::ShellLocale::default()
+        .initial_startup_effective(bridge.locale().effective);
+    let initial_menu_locale =
+        maild_l10n::negotiate(initial_effective.as_deref().unwrap_or_default());
+    let locale = shell_locale::ShellLocale::with_initial_menu_locale(initial_menu_locale);
     let for_setup = bridge.clone();
     let for_proxy = bridge.clone();
     let for_focus = bridge.clone();
     let for_exit = bridge.clone();
-    let remote_for_state = remote_images.clone();
     let remote_for_proxy = remote_images.clone();
-    let translation_for_state = translation.clone();
     let translation_for_proxy = translation.clone();
     let documents_for_window = documents.clone();
     let base_for_window = base.clone();
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(macos_locale::menu);
+    let builder = builder.menu(move |app| macos_locale::menu_for(app, initial_menu_locale));
     // P1-15：使用 Tauri 2.11.5 原生 `Builder::on_web_content_process_terminate` 处理
     // WKWebView WebContent 进程异常终止（仅 macOS/iOS WKWebView 支持），不触碰 wry 0.55.1 的 `WryNavigationDelegate`。
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -155,8 +197,10 @@ pub fn run_with_launch_options(
             close_pending: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             crash_recovery: WebContentCrashRecovery::new(),
-            locale: shell_locale::ShellLocale::default(),
+            locale,
             custom_connection: launch.custom_connection,
+            proxy_synced_epoch: AtomicU64::new(0),
+            proxy_sync_lock: tokio::sync::Mutex::new(()),
         })
         // ADR-0033 决策 4：文档与 part 只经令牌可达。处理器在 tokio 上异步跑——part 要经认证连接
         // 向 daemon 取字节；Phase 3 远程图片经 `RemoteImageFetcher`（走 `maild-proxy`）抓取。
@@ -174,7 +218,9 @@ pub fn run_with_launch_options(
                 let state = app.state::<AppState>();
                 let response = match route(&path) {
                     Route::Doc(token) => match state.documents.get(&token) {
-                        Some(document) => document_response_for_query(&document, query.as_deref()),
+                        Some(document) => {
+                            document_response_for_query_async(&document, query.as_deref()).await
+                        }
                         None => not_found(),
                     },
                     Route::Part(token, part_index) => {
@@ -190,6 +236,7 @@ pub fn run_with_launch_options(
                         }
                     }
                     Route::Remote(token, index) => {
+                        state.ensure_proxy_synced().await;
                         match state
                             .remote_images
                             .serve_remote(&state.documents, &token, index)
@@ -241,6 +288,7 @@ pub fn run_with_launch_options(
             commands::ui_cancel_close,
             commands::ui_finish_close,
             commands::ui_snapshot,
+            commands::ui_bootstrap,
             commands::ui_mailbox_profiles,
             commands::ui_mailbox_query,
             commands::ui_mailbox_thread,
@@ -295,6 +343,7 @@ pub fn run_with_launch_options(
             commands::ui_set_inbox_rules,
             commands::ui_preview_inbox_rule_backfill,
             commands::ui_apply_inbox_rule_backfill,
+            commands::ui_trace_milestone,
         ])
         .setup(move |app| {
             // ADR-0045：`LSUIElement` 包以 `Accessory` 起步；窗口可见期间是 `Regular`
@@ -312,12 +361,7 @@ pub fn run_with_launch_options(
             tauri::async_runtime::spawn_blocking(|| {
                 let _ = quicklook::sweep_stale_preview_dirs(&std::env::temp_dir());
             });
-            spawn_state_pump(
-                app.handle().clone(),
-                for_setup,
-                remote_for_state,
-                translation_for_state,
-            );
+            spawn_state_pump(app.handle().clone(), for_setup);
             spawn_proxy_pump(
                 app.handle().clone(),
                 for_proxy,
@@ -563,10 +607,11 @@ fn handle_web_content_process_terminate(webview: &tauri::Webview) {
     state.guard_ready.store(false, Ordering::SeqCst);
     state.close_allowed.store(false, Ordering::SeqCst);
     state.close_pending.store(false, Ordering::SeqCst);
-    // 2. 清空全部打开的文档与交接缓存，取消在途翻译/远图抓取，关闭 Quick Look 并清理会话目录，
-    // 杜绝自动重开引发崩溃的邮件或残留临时附件。
+    // 2. 清空全部打开的文档、交接缓存与启动预取槽，取消在途翻译/远图抓取，关闭 Quick Look 并清理会话目录，
+    // 杜绝自动重开引发崩溃的邮件、重放崩溃前快照或残留临时附件。
     let cancelled_jobs = state.documents.clear_all();
     state.bridge.clear_recent_messages();
+    state.bridge.invalidate_bootstrap_prefetch();
     {
         let ql = state.quicklook.clone();
         #[cfg(target_os = "macos")]
@@ -778,8 +823,29 @@ pub(crate) fn retire_and_exit(app: tauri::AppHandle) {
     });
 }
 
+/// 与 Studio `--studio-canvas` token 严格一致的原生窗口背景色（避免深/浅色首帧闪烁）。
+pub(crate) fn initial_window_background_color(system_dark: bool) -> tauri::utils::config::Color {
+    if system_dark {
+        tauri::utils::config::Color(0x16, 0x17, 0x1d, 0xff)
+    } else {
+        tauri::utils::config::Color(0xf6, 0xf7, 0xf9, 0xff)
+    }
+}
+
+fn platform_prefers_dark() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_window::system_prefers_dark()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// 主窗口参数（原 `tauri.conf.json` 的 `app.windows[0]`）。改成程序化创建是为了挂导航否决与
-/// 弹窗拒绝（ADR-0033 决策 10）；参数不变。
+/// 弹窗拒绝（ADR-0033 决策 10）；始终立即可见（绝不用 `visible: false` 等 `rAF`，杜绝隐藏
+/// `WKWebView` 节流死锁与 JS 抛错致永久不可见），并预设匹配画布的原生 `background_color`。
 fn main_window_config() -> tauri::utils::config::WindowConfig {
     tauri::utils::config::WindowConfig {
         label: "main".into(),
@@ -789,6 +855,8 @@ fn main_window_config() -> tauri::utils::config::WindowConfig {
         min_width: Some(900.0),
         min_height: Some(640.0),
         center: true,
+        visible: true,
+        background_color: Some(initial_window_background_color(platform_prefers_dark())),
         title_bar_style: tauri::TitleBarStyle::Overlay,
         hidden_title: true,
         ..Default::default()
@@ -830,7 +898,8 @@ fn create_main_window(
             .locale
             .initial_startup_effective(state.bridge.locale().effective)
     };
-    let locale_init_script = shell_locale::startup_locale_init_script(initial_effective.as_deref());
+    let locale_init_script =
+        shell_locale::startup_init_script(initial_effective.as_deref(), trace::is_enabled());
     tauri::WebviewWindowBuilder::from_config(app, &main_window_config())?
         .initialization_script(&locale_init_script)
         // ADR-0033 决策 2/6：wry 对每一个导航动作（含 iframe 子框架）回调。除应用自身与 `/doc/`
@@ -861,6 +930,7 @@ fn create_main_window(
         // sandbox 已经挡了弹窗；这是第二道。
         .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
         .build()?;
+    trace::record("window_created");
     Ok(())
 }
 
@@ -899,7 +969,9 @@ async fn sync_proxy_config_once(
             Some(result)
         }
         Err(error) if error.reason == "proxy_unsupported" => {
-            let system = maild_proxy::detect_system_proxy();
+            let system = tokio::task::spawn_blocking(maild_proxy::detect_system_proxy)
+                .await
+                .unwrap_or_default();
             remote_images.apply_proxy_config(
                 maild_proxy::ProxyConfig::default(),
                 system.clone(),
@@ -913,6 +985,7 @@ async fn sync_proxy_config_once(
             None
         }
         Err(error) => {
+            translation.record_proxy_fetch_failure();
             eprintln!(
                 "[maild-ui] 同步代理配置失败: code={:?}, reason={}",
                 error.code, error.reason
@@ -923,17 +996,13 @@ async fn sync_proxy_config_once(
 }
 
 /// 连接快照单向推送：每次 `ViewState` 变化投影一次发给 webview；上线或收到 `frontend/intent`
-/// 推送时仅发无载荷唤醒信号 `maild://intent-available`（绝不在 Rust 侧消费一次性意图），并同步
-/// 远程图片与翻译代理配置及外部翻译插件清单。
-fn spawn_state_pump(
-    app: tauri::AppHandle,
-    bridge: Arc<Bridge>,
-    remote_images: Arc<remote_image::RemoteImageFetcher>,
-    translation: Arc<TranslationManager>,
-) {
+/// 推送时仅发无载荷唤醒信号 `maild://intent-available`（绝不在 Rust 侧消费一次性意图）。
+/// 代理配置与外部翻译插件清单改为首次远图/翻译需求时按需同步，冷启动零多余 RPC。
+fn spawn_state_pump(app: tauri::AppHandle, bridge: Arc<Bridge>) {
     tauri::async_runtime::spawn(async move {
         let mut state = bridge.subscribe();
         let mut was_online = false;
+        let mut traced_first_online = false;
         let mut seen_intent_epoch = 0;
         let mut shutdown_seen = false;
         // 与 actor 初值一致：启动时还没有偏好，webview 与菜单都在基础语言。
@@ -949,6 +1018,10 @@ fn spawn_state_pump(
                 )
             };
             let online = snapshot.phase == "online";
+            if online && !traced_first_online {
+                traced_first_online = true;
+                trace::record("first_online");
+            }
             if let Err(error) = app.emit(STATE_EVENT, &snapshot) {
                 eprintln!("[maild-ui] 推送连接快照失败: {error}");
             }
@@ -973,18 +1046,6 @@ fn spawn_state_pump(
             }
             if wakeup.emit_available {
                 emit_intent_available_if_online(&app, true);
-            }
-            if online && !was_online {
-                let bridge = bridge.clone();
-                let remote_images = remote_images.clone();
-                let translation = translation.clone();
-                let app_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = sync_proxy_config_once(&bridge, &remote_images, &translation, 0).await;
-                    if let Ok(providers) = translation.sync_external_providers_from_daemon().await {
-                        let _ = app_handle.emit(TRANSLATION_PROVIDERS_EVENT, &providers);
-                    }
-                });
             }
             if online {
                 spawn_compat_check(bridge.clone());
@@ -1025,6 +1086,14 @@ fn spawn_proxy_pump(
                     let _ =
                         sync_proxy_config_once(&bridge, &remote_images, &translation, generation)
                             .await;
+                    if remote_images.is_proxy_ready() {
+                        let epoch = bridge.snapshot().connection_epoch;
+                        if epoch > 0 {
+                            app.state::<AppState>()
+                                .proxy_synced_epoch
+                                .store(epoch, Ordering::Release);
+                        }
+                    }
                 }
                 Ok(maild_app::AppEvent::Notification(
                     maild_client::ServerNotification::TranslationProviders(event),
@@ -1096,15 +1165,28 @@ fn spawn_proxy_pump(
                         lagged: true,
                     };
                     let _ = app.emit(MAILBOX_CHANGED_EVENT, &payload);
-                    if let Some(result) =
-                        sync_proxy_config_once(&bridge, &remote_images, &translation, 0).await
-                    {
-                        let config = settings::UiProxyConfig::from(result);
-                        let payload = settings::UiProxyEvent::from_config(config, 0);
-                        let _ = app.emit(PROXY_EVENT, &payload);
+                    app.state::<AppState>()
+                        .proxy_synced_epoch
+                        .store(0, Ordering::Release);
+                    if remote_images.is_proxy_ready() {
+                        if let Some(result) =
+                            sync_proxy_config_once(&bridge, &remote_images, &translation, 0).await
+                        {
+                            let epoch = bridge.snapshot().connection_epoch;
+                            if epoch > 0 {
+                                app.state::<AppState>()
+                                    .proxy_synced_epoch
+                                    .store(epoch, Ordering::Release);
+                            }
+                            let config = settings::UiProxyConfig::from(result);
+                            let payload = settings::UiProxyEvent::from_config(config, 0);
+                            let _ = app.emit(PROXY_EVENT, &payload);
+                        }
                     }
-                    if let Ok(providers) = translation.sync_external_providers_from_daemon().await {
-                        let _ = app.emit(TRANSLATION_PROVIDERS_EVENT, &providers);
+                    if translation.has_synced_external_providers() {
+                        if let Ok(providers) = translation.sync_external_providers_from_daemon().await {
+                            let _ = app.emit(TRANSLATION_PROVIDERS_EVENT, &providers);
+                        }
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -1491,5 +1573,23 @@ mod intent_tests {
             ),
             CloseDecision::ExitNow
         );
+    }
+
+    #[test]
+    fn main_window_is_immediately_visible_with_canvas_background_color() {
+        let cfg = main_window_config();
+        assert!(
+            cfg.visible,
+            "main window MUST remain immediately visible (never visible:false waiting on rAF)"
+        );
+        assert_eq!(
+            initial_window_background_color(false),
+            tauri::utils::config::Color(0xf6, 0xf7, 0xf9, 0xff)
+        );
+        assert_eq!(
+            initial_window_background_color(true),
+            tauri::utils::config::Color(0x16, 0x17, 0x1d, 0xff)
+        );
+        assert!(cfg.background_color.is_some());
     }
 }

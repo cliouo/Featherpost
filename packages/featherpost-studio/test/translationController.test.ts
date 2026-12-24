@@ -779,6 +779,7 @@ describe("TranslationController & ReadingPane minimalist translation UX (PR 5)",
     // Clicking toolbar button while unconfigured -> navigates via guarded openSettingsSection('maild.settings.translation') & shows error banner
     await act(async () => {
       btn.click();
+      await vi.dynamicImportSettled();
       await flush();
     });
     expect(openedSections).toEqual(["maild.settings.translation"]);

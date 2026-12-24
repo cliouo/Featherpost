@@ -414,6 +414,86 @@ pub struct MenuOtpCodeResult {
     pub expires_at: Option<u64>,
 }
 
+/// `getBootstrapSnapshot` 请求参数（全部可选，只读；绝不接受任何代理秘密参数）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapSnapshotRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flagged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_attachments: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_trash_spam: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_inbox: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_profiles: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_archived_profiles: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_translation_providers: Option<bool>,
+}
+
+/// `getBootstrapSnapshot` 应答：按绑定主体 capability 严格过滤的原子只读启动快照。
+/// 未授权或未请求的分段保持 `None`；绝不消费 `OpenIntent`，绝不含代理秘密。
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapSnapshotResult {
+    pub agent_info: AgentInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<LocalePreferenceResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_policy: Option<ReadingPolicyResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<AccountState>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<AccountProfileView>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<MailFolder>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<MessageSummariesResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_providers: Option<TranslationProvidersResult>,
+}
+
+/// `bootstrapSession` 轻量状态分段（不含 `runtime` / 附件 BLOB 扫描）。
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct BootstrapSessionStatus {
+    pub version: String,
+    #[serde(default)]
+    pub accounts: Vec<AccountState>,
+    pub message_count: i64,
+}
+
+/// `bootstrapSession` 应答（Phase 1c）：单帧不可逆连接级前端身份绑定 + 按降权主体
+/// capability 严格过滤后的启动元数据（零令牌发放、零盘写、零 fsync）。
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapSessionResult {
+    pub principal: String,
+    pub agent_info: AgentInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<LocalePreferenceResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<AccountState>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<BootstrapSessionStatus>,
+}
+
 /// 列表 keyset 分页游标（对应 `ORDER BY sort_at DESC, id DESC`）。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct SummaryCursor {
@@ -852,7 +932,7 @@ const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601;
 
 /// `getAgentInfo` 应答。判定只依据 `protocol_version`；其余字段仅诊断展示，
 /// 客户端不得让其参与逻辑（ADR-0016）。
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct AgentInfo {
     pub version: String,
     pub protocol_version: u64,
@@ -1150,7 +1230,7 @@ pub struct MessagesResult {
     pub total: i64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct MessageSummariesResult {
     #[serde(default)]
     pub messages: Vec<MessageSummary>,
@@ -1635,7 +1715,7 @@ pub struct ReadingPolicySnapshot {
 
 /// `getReadingPolicy` / `setReadingPolicy` 应答。`persisted = false` 表示策略文件停摆：
 /// 读到的是缺省值，写会被拒绝。
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ReadingPolicyResult {
     pub policy: ReadingPolicySnapshot,
     #[serde(default)]
@@ -1654,7 +1734,7 @@ pub struct LocalePreference {
 /// `getLocalePreference` / `setLocalePreference` 应答（ADR-0048 决策 2）。`effective` 是解析后的
 /// 有序列表，前端用它与自己支持的语言协商；`persisted = false` 表示偏好文件停摆：读到的是缺省
 /// 偏好，写会被拒绝。
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct LocalePreferenceResult {
     pub preference: LocalePreference,
     #[serde(default)]
@@ -3041,6 +3121,7 @@ fn normalize_url(url: &str) -> Result<String, ClientError> {
     Ok(url)
 }
 
+#[cfg(feature = "http")]
 fn validate_http_url(url: &str) -> Result<(), ClientError> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|error| ClientError::connection(format!("无效 API URL: {error}")))?;
@@ -3061,6 +3142,54 @@ fn validate_http_url(url: &str) -> Result<(), ClientError> {
         return Err(ClientError::connection(
             "API URL 不允许包含 query 或 fragment",
         ));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "http"))]
+fn validate_http_url(url: &str) -> Result<(), ClientError> {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Err(ClientError::connection("API URL 只允许 http:// 回环地址"));
+    };
+    if rest.contains('?') || rest.contains('#') {
+        return Err(ClientError::connection(
+            "API URL 不允许包含 query 或 fragment",
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(ClientError::connection("无效 API URL: 缺少 host"));
+    }
+    if authority.contains('@') {
+        return Err(ClientError::connection("API URL 不允许包含 userinfo"));
+    }
+    let (host_str, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(ClientError::connection("无效 API URL: IPv6 host 缺少 ]"));
+        };
+        let port = match tail {
+            "" => None,
+            tail => Some(
+                tail.strip_prefix(':')
+                    .ok_or_else(|| ClientError::connection("无效 API URL: 端口分隔无效"))?,
+            ),
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if let Some(port) = port_str {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return Err(ClientError::connection("无效 API URL: 端口无效"));
+        }
+    }
+    let host = host_str
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| ClientError::connection("API URL host 必须是回环 IP 字面量"))?;
+    if !host.is_loopback() {
+        return Err(ClientError::connection("API URL 只允许回环地址"));
     }
     Ok(())
 }
@@ -3163,6 +3292,7 @@ pub fn generate_token() -> Result<String, ClientError> {
 
 pub struct RpcClient {
     endpoint: Endpoint,
+    #[cfg(feature = "http")]
     http: Option<reqwest::Client>,
     next_id: AtomicU64,
 }
@@ -3170,6 +3300,7 @@ pub struct RpcClient {
 impl RpcClient {
     pub fn new(endpoint: Endpoint) -> Result<Self, ClientError> {
         validate_endpoint(&endpoint)?;
+        #[cfg(feature = "http")]
         let http = if matches!(endpoint, Endpoint::Http { .. }) {
             Some(
                 reqwest::Client::builder()
@@ -3184,8 +3315,15 @@ impl RpcClient {
         } else {
             None
         };
+        #[cfg(not(feature = "http"))]
+        if matches!(endpoint, Endpoint::Http { .. }) {
+            return Err(ClientError::connection(
+                "当前构建未启用 HTTP 传输（请使用本地 Unix socket 或 named pipe）",
+            ));
+        }
         Ok(Self {
             endpoint,
+            #[cfg(feature = "http")]
             http,
             next_id: AtomicU64::new(1),
         })
@@ -3200,14 +3338,24 @@ impl RpcClient {
         let request = request(method, params, id)?;
         match &self.endpoint {
             Endpoint::Http { url, token } => {
-                rpc_http(
-                    self.http.as_ref().expect("HTTP endpoint has a client"),
-                    url,
-                    token,
-                    &request,
-                    &json!(id),
-                )
-                .await
+                #[cfg(feature = "http")]
+                {
+                    rpc_http(
+                        self.http.as_ref().expect("HTTP endpoint has a client"),
+                        url,
+                        token,
+                        &request,
+                        &json!(id),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "http"))]
+                {
+                    let _ = (url, token);
+                    Err(ClientError::connection(
+                        "当前构建未启用 HTTP 传输（请使用本地 Unix socket 或 named pipe）",
+                    ))
+                }
             }
             Endpoint::Unix { .. } | Endpoint::NamedPipe { .. } => {
                 let mut connection = connect_stream(&self.endpoint).await?;
@@ -4062,6 +4210,7 @@ fn request(method: &str, params: Value, id: u64) -> Result<Value, ClientError> {
     Ok(request)
 }
 
+#[cfg(feature = "http")]
 async fn rpc_http(
     client: &reqwest::Client,
     url: &str,
@@ -4214,6 +4363,42 @@ impl StreamConnection {
         .map(|_| ())
     }
 
+    /// 连接级无令牌前端身份绑定（Phase 1c，ADR-0017/0030/0031 补遗）：
+    /// 必须是同用户流式 IPC 连接上的首帧请求（严禁通知形态、严禁 HTTP/stdio）。
+    /// 成功后本连接不可逆降权为 `frontend:<frontend_id>`，并按新主体 capability 返回
+    /// 过滤后的最小启动元数据；任意失败均由服务端立即关闭连接。
+    pub async fn bootstrap_session(
+        &mut self,
+        frontend_id: &str,
+    ) -> Result<BootstrapSessionResult, ClientError> {
+        self.bootstrap_session_with_timeout(frontend_id, REQUEST_TIMEOUT, |_| {})
+            .await
+    }
+
+    /// 带超时与中途通知捕获的 `bootstrapSession`（供 `maild-app` 在单往返期间接住降权后推送）。
+    pub async fn bootstrap_session_with_timeout<F>(
+        &mut self,
+        frontend_id: &str,
+        timeout: Duration,
+        on_notification: F,
+    ) -> Result<BootstrapSessionResult, ClientError>
+    where
+        F: FnMut(Notification),
+    {
+        let value = self
+            .call_with_timeout(
+                "bootstrapSession",
+                json!({
+                    "frontend_id": frontend_id,
+                }),
+                timeout,
+                on_notification,
+            )
+            .await?;
+        serde_json::from_value(value)
+            .map_err(|error| ClientError::rpc(format!("bootstrapSession 响应解码失败: {error}")))
+    }
+
     /// 在本长连接上发送请求并将 `result` 反序列化为目标类型（忽略中途推送通知）。
     pub async fn call_typed<T: serde::de::DeserializeOwned>(
         &mut self,
@@ -4333,6 +4518,24 @@ impl StreamConnection {
     ) -> Result<BackfillApplyResult, ClientError> {
         self.call_typed("applyInboxRuleBackfill", json!({ "rule": rule }))
             .await
+    }
+
+    /// 在同一长连接上一次性拉取只读启动快照（`getBootstrapSnapshot`）。
+    pub async fn bootstrap_snapshot(
+        &mut self,
+        request: &BootstrapSnapshotRequest,
+    ) -> Result<BootstrapSnapshotResult, ClientError> {
+        let params = serde_json::to_value(request).map_err(|error| {
+            ClientError::rpc(format!("getBootstrapSnapshot 参数编码失败: {error}"))
+        })?;
+        let result: BootstrapSnapshotResult =
+            self.call_typed("getBootstrapSnapshot", params).await?;
+        if let Some(profiles) = result.profiles.as_deref() {
+            validate_profiles_slice(profiles).map_err(|error| {
+                ClientError::rpc(format!("getBootstrapSnapshot profiles 响应无效: {error}"))
+            })?;
+        }
+        Ok(result)
     }
 
     /// 在同一长连接上查询账户列表。
@@ -5508,11 +5711,15 @@ pub fn validate_account_secret(
 
 /// 与服务端一致的响应入站校验：数量与字段长度受限；未知枚举按原文展示。
 pub fn validate_profiles_result(result: &ProfilesResult) -> Result<(), AccountValidationError> {
-    if result.profiles.len() > MAX_MANAGED_PROFILES * 2 {
+    validate_profiles_slice(&result.profiles)
+}
+
+fn validate_profiles_slice(profiles: &[AccountProfileView]) -> Result<(), AccountValidationError> {
+    if profiles.len() > MAX_MANAGED_PROFILES * 2 {
         // legacy + 受管合计仍应有界；超限视为服务端异常。
         return Err(account_error("profiles", "profile 数量异常"));
     }
-    for profile in &result.profiles {
+    for profile in profiles {
         validate_bounded_text(
             "profile.display_name",
             &profile.display_name,
@@ -5555,6 +5762,24 @@ fn validate_incoming_view(incoming: &IncomingView) -> Result<(), AccountValidati
 }
 
 impl RpcClient {
+    /// 拉取按绑定主体 capability 过滤的只读启动快照（`getBootstrapSnapshot`）。
+    pub async fn bootstrap_snapshot(
+        &self,
+        request: &BootstrapSnapshotRequest,
+    ) -> Result<BootstrapSnapshotResult, ClientError> {
+        let params = serde_json::to_value(request).map_err(|error| {
+            ClientError::rpc(format!("getBootstrapSnapshot 参数编码失败: {error}"))
+        })?;
+        let result: BootstrapSnapshotResult =
+            self.call_typed("getBootstrapSnapshot", params).await?;
+        if let Some(profiles) = result.profiles.as_deref() {
+            validate_profiles_slice(profiles).map_err(|error| {
+                ClientError::rpc(format!("getBootstrapSnapshot profiles 响应无效: {error}"))
+            })?;
+        }
+        Ok(result)
+    }
+
     pub async fn list_account_profiles(
         &self,
         include_archived: bool,
@@ -7086,6 +7311,20 @@ mod tests {
         assert_eq!(status.authorization, NotificationAuthorization::Unknown);
     }
 
+    #[cfg(not(feature = "http"))]
+    #[test]
+    fn rpc_client_rejects_http_endpoint_when_http_feature_disabled() {
+        let error = RpcClient::new(Endpoint::Http {
+            url: "http://127.0.0.1:7394/rpc".into(),
+            token: "t".repeat(32),
+        })
+        .err()
+        .expect("HTTP endpoint must be rejected without http feature");
+        assert_eq!(error.kind, ErrorKind::Connection);
+        assert!(error.message.contains("未启用 HTTP 传输"));
+    }
+
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn http_rejects_oversized_response_before_body() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7115,6 +7354,7 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn typed_status_decodes_http_response() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7159,6 +7399,7 @@ mod tests {
     }
 
     /// 起一个只应答一次的 HTTP 端点，返回它收到的 JSON-RPC `params`。
+    #[cfg(feature = "http")]
     async fn capture_params_once(
         response_result: &'static str,
     ) -> (String, tokio::task::JoinHandle<Value>) {
@@ -7206,6 +7447,7 @@ mod tests {
     }
 
     /// ADR-0048 决策 7：`locale` 只在给出时上线，旧 daemon（拒绝未知参数）不受影响。
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn prepare_reply_sends_locale_only_when_given() {
         const DRAFT: &str = r#"{"draft":{"subject":"Re: x","body":"\n\nOn D, A wrote:\n> x"}}"#;
@@ -7235,6 +7477,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "http")]
     async fn serve_agent_info_once(response_body: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -7272,6 +7515,7 @@ mod tests {
         assert_eq!(compat_verdict(2, &info(3)), CompatVerdict::AppOutdated);
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn agent_compat_accepts_matching_generation() {
         let url = serve_agent_info_once(
@@ -7289,6 +7533,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn method_not_found_means_legacy_kernel() {
         let url = serve_agent_info_once(
@@ -7306,6 +7551,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test(flavor = "current_thread")]
     async fn transport_errors_do_not_produce_verdicts() {
         // 绑定后立即释放端口，连接必然被拒：握手必须上抛而不是给出版本结论。
@@ -8026,6 +8272,153 @@ mod tests {
         assert_eq!(seen[3].1["expectedRevision"], json!(1));
         assert_eq!(seen[4].0, "previewInboxRuleBackfill");
         assert_eq!(seen[5].0, "applyInboxRuleBackfill");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn bootstrap_snapshot_client_dtos_and_wire_contract() {
+        use tokio::net::UnixListener;
+
+        // 空默认请求必须编码为空 JSON 对象，且绝不包含 include_secret。
+        let default_json = serde_json::to_value(BootstrapSnapshotRequest::default()).unwrap();
+        assert_eq!(default_json, json!({}));
+
+        let custom_req = BootstrapSnapshotRequest {
+            accounts: Some(vec!["acc1".into(), "acc2".into()]),
+            role: Some("inbox".into()),
+            limit: Some(50),
+            include_translation_providers: Some(true),
+            ..Default::default()
+        };
+        let custom_json = serde_json::to_value(&custom_req).unwrap();
+        assert_eq!(
+            custom_json,
+            json!({
+                "accounts": ["acc1", "acc2"],
+                "role": "inbox",
+                "limit": 50,
+                "includeTranslationProviders": true
+            })
+        );
+
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "maild-client-bootstrap-{}-{suffix}.sock",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for call_idx in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = tokio::io::split(stream);
+                let mut read = BufReader::new(read);
+                let mut line = String::new();
+                read.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                seen.push((method, req["params"].clone()));
+                let result = if call_idx == 0 {
+                    json!({
+                        "agentInfo": {
+                            "version": "0.4.0",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "pid": 1234,
+                            "started_at": 1700000000000u64
+                        },
+                        "locale": {
+                            "preference": { "mode": "system", "languages": [] },
+                            "effective": ["en-US"],
+                            "persisted": true
+                        },
+                        "readingPolicy": {
+                            "policy": { "remote_content": "block", "trusted_senders": [] },
+                            "persisted": true
+                        },
+                        "accounts": [{ "account": "acc1", "state": "online", "detail": "" }],
+                        "profiles": [],
+                        "folders": [{
+                            "account": "acc1",
+                            "name": "INBOX",
+                            "display_name": "INBOX",
+                            "role": "inbox",
+                            "present": true,
+                            "total": 1,
+                            "unseen": 1
+                        }],
+                        "inbox": {
+                            "messages": [],
+                            "total": 1,
+                            "has_more": false
+                        },
+                        "draftCount": 3,
+                        "translationProviders": {
+                            "generation": 2,
+                            "providers": []
+                        }
+                    })
+                } else {
+                    // 模拟受限能力前端（仅 Open + settings_read）：未授权分段彻底省略。
+                    json!({
+                        "agentInfo": {
+                            "version": "0.4.0",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "pid": 1234
+                        },
+                        "locale": {
+                            "preference": { "mode": "explicit", "languages": ["zh-Hans"] },
+                            "effective": ["zh-Hans"],
+                            "persisted": true
+                        }
+                    })
+                };
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "result": result,
+                    "id": req["id"]
+                });
+                write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            seen
+        });
+
+        let client = RpcClient::new(Endpoint::Unix { path: path.clone() }).unwrap();
+        let full = client.bootstrap_snapshot(&custom_req).await.unwrap();
+        assert_eq!(full.agent_info.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(full.locale.as_ref().unwrap().preference.mode, "system");
+        assert_eq!(full.locale.as_ref().unwrap().effective, vec!["en-US"]);
+        assert_eq!(full.accounts.as_ref().unwrap().len(), 1);
+        assert_eq!(full.folders.as_ref().unwrap().len(), 1);
+        assert_eq!(full.inbox.as_ref().unwrap().total, 1);
+        assert_eq!(full.draft_count, Some(3));
+        assert_eq!(full.translation_providers.as_ref().unwrap().generation, 2);
+
+        let mut stream = StreamConnection::from_stream(
+            tokio::net::UnixStream::connect(&path).await.unwrap(),
+        );
+        let restricted = stream
+            .bootstrap_snapshot(&BootstrapSnapshotRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(restricted.locale.as_ref().unwrap().preference.mode, "explicit");
+        assert!(restricted.reading_policy.is_none());
+        assert!(restricted.accounts.is_none());
+        assert!(restricted.profiles.is_none());
+        assert!(restricted.folders.is_none());
+        assert!(restricted.inbox.is_none());
+        assert!(restricted.draft_count.is_none());
+        assert!(restricted.translation_providers.is_none());
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0], ("getBootstrapSnapshot".into(), custom_json));
+        assert_eq!(seen[1], ("getBootstrapSnapshot".into(), json!({})));
         std::fs::remove_file(path).unwrap();
     }
 

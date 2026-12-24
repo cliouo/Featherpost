@@ -462,3 +462,196 @@ it("blocks autosave and keeps unsaved status when an individual recipient exceed
     c.store.getSnapshot().revision,
   );
 });
+
+it("opens optimistic compose shell immediately, locks send until draft resolves, preserves early typing, and cleans up orphan draft on cancel", async () => {
+  const bridge = new FakeCompose();
+  const navigated: string[] = [];
+  const c = new ComposeController(
+    bridge,
+    (id) => navigated.push(id),
+    () => {},
+  );
+  controllers.push(c);
+  c.setOnline(true);
+  await c.refresh();
+
+  // 1. Optimistic create: navigates immediately while bridge.create is still pending.
+  const pendingDraft = deferred<Draft>();
+  const origCreate = bridge.create.bind(bridge);
+  bridge.create = () => pendingDraft.promise;
+
+  const creating = c.create("alice@example.test");
+  expect(navigated).toEqual(["maild.compose.workspace"]);
+  expect(c.store.getSnapshot().initializing).toBe(true);
+  expect(c.store.getSnapshot().draft).toBeNull();
+  expect(c.store.getSnapshot().fields?.to).toBe("alice@example.test");
+
+  // User can type immediately while creation RPC is in flight, and send() stays locked.
+  c.change("subject", "Typed early");
+  c.change("body", "First paragraph before server id");
+  await c.send();
+  expect(bridge.sends).toBe(0);
+
+  // Resolve creation -> typed text is preserved and flushed cleanly.
+  const realDraft = await origCreate("demo", {
+    from: "me@example.test",
+    to: ["alice@example.test"],
+  });
+  pendingDraft.resolve(realDraft);
+  await creating;
+  expect(c.store.getSnapshot().initializing).toBe(false);
+  expect(c.store.getSnapshot().draft?.id).toBe(realDraft.id);
+  expect(c.store.getSnapshot().fields?.subject).toBe("Typed early");
+  expect(c.store.getSnapshot().fields?.body).toBe(
+    "First paragraph before server id",
+  );
+  await c.flush();
+  expect(bridge.saves.at(-1)?.patch.subject).toBe("Typed early");
+  expect(bridge.saves.at(-1)?.patch.body).toBe(
+    "First paragraph before server id",
+  );
+
+  // 2. Cancelling via leave() while bridge.create is in flight discards the orphan server draft.
+  const pendingOrphan = deferred<Draft>();
+  const discarded: string[] = [];
+  let inFlightCreates = 0;
+  const origDiscard = bridge.discard.bind(bridge);
+  bridge.discard = async (id, version) => {
+    discarded.push(id);
+    return origDiscard(id, version);
+  };
+  bridge.create = () => {
+    inFlightCreates += 1;
+    return pendingOrphan.promise;
+  };
+
+  const creatingOrphan = c.create();
+  expect(c.store.getSnapshot().initializing).toBe(true);
+  await vi.waitFor(() => expect(inFlightCreates).toBe(1));
+  await c.leave();
+  expect(c.store.getSnapshot().initializing).toBe(false);
+  expect(navigated.at(-1)).toBe("maild.mailbox.workspace");
+
+  const orphanDraft = await origCreate("demo", { from: "me@example.test" });
+  pendingOrphan.resolve(orphanDraft);
+  await creatingOrphan;
+  expect(discarded).toEqual([orphanDraft.id]);
+});
+
+it("preserves server reply_all to/cc recipients and merges local recipient edits when typing during pending reply", async () => {
+  const bridge = new FakeCompose();
+  const c = new ComposeController(
+    bridge,
+    () => {},
+    () => {},
+  );
+  controllers.push(c);
+  c.setOnline(true);
+  await c.refresh();
+
+  // Case 1: user clicks Reply All and types in body before bridge.reply resolves.
+  const pendingReply = deferred<Draft>();
+  bridge.reply = () => pendingReply.promise;
+
+  const replying = c.reply(
+    { account: "demo", folder: "INBOX", uid: "42" },
+    "reply_all",
+  );
+  expect(c.store.getSnapshot().initializing).toBe(true);
+  c.change("body", "Sounds great, count me in.");
+
+  const serverDraft1: Draft = {
+    id: "reply-1",
+    account: "demo",
+    from: "me@example.test",
+    to: ["Alice <alice@example.test>"],
+    cc: ["Bob <bob@example.test>", "dan@example.test"],
+    bcc: [],
+    subject: "Re: Q4 launch",
+    body: "> Original thread text",
+    has_html: false,
+    version: 1,
+    send_state: "editing",
+    sent_archive: null,
+    attachments: [],
+    updated_at: 1,
+  };
+  bridge.rows.set(serverDraft1.id, serverDraft1);
+  pendingReply.resolve(serverDraft1);
+  await replying;
+
+  const after1 = c.store.getSnapshot();
+  expect(after1.initializing).toBe(false);
+  expect(after1.recipients?.to.chips).toEqual(["alice@example.test"]);
+  expect(after1.recipients?.cc.chips).toEqual([
+    "bob@example.test",
+    "dan@example.test",
+  ]);
+  expect(after1.recipientNames["alice@example.test"]).toBe("Alice");
+  expect(after1.recipientNames["bob@example.test"]).toBe("Bob");
+  expect(after1.fields?.to).toBe("alice@example.test");
+  expect(after1.fields?.cc).toBe("bob@example.test, dan@example.test");
+  expect(after1.fields?.subject).toBe("Re: Q4 launch");
+  expect(after1.fields?.body).toBe(
+    "Sounds great, count me in.\n\n> Original thread text",
+  );
+
+  await c.flush();
+  expect(bridge.saves.at(-1)?.patch.to).toEqual(["alice@example.test"]);
+  expect(bridge.saves.at(-1)?.patch.cc).toEqual([
+    "bob@example.test",
+    "dan@example.test",
+  ]);
+  expect(bridge.saves.at(-1)?.patch.body).toBe(
+    "Sounds great, count me in.\n\n> Original thread text",
+  );
+
+  // Case 2: user also adds a local Cc recipient while another Reply All is pending.
+  const pendingReply2 = deferred<Draft>();
+  bridge.reply = () => pendingReply2.promise;
+
+  const replying2 = c.reply(
+    { account: "demo", folder: "INBOX", uid: "43" },
+    "reply_all",
+  );
+  expect(c.store.getSnapshot().initializing).toBe(true);
+  c.change("body", "Looping in Carol as well.");
+  c.commitRecipientInput("cc", "Carol <carol@example.test>");
+
+  const serverDraft2: Draft = {
+    id: "reply-2",
+    account: "demo",
+    from: "me@example.test",
+    to: ["alice@example.test"],
+    cc: ["bob@example.test"],
+    bcc: [],
+    subject: "Re: Follow-up",
+    body: "> Previous message",
+    has_html: false,
+    version: 1,
+    send_state: "editing",
+    sent_archive: null,
+    attachments: [],
+    updated_at: 2,
+  };
+  bridge.rows.set(serverDraft2.id, serverDraft2);
+  pendingReply2.resolve(serverDraft2);
+  await replying2;
+
+  const after2 = c.store.getSnapshot();
+  expect(after2.recipients?.to.chips).toEqual(["alice@example.test"]);
+  expect(after2.recipients?.cc.chips).toEqual([
+    "bob@example.test",
+    "carol@example.test",
+  ]);
+  expect(after2.recipientNames["carol@example.test"]).toBe("Carol");
+  expect(after2.fields?.to).toBe("alice@example.test");
+  expect(after2.fields?.cc).toBe("bob@example.test, carol@example.test");
+
+  await c.flush();
+  expect(bridge.saves.at(-1)?.patch.to).toEqual(["alice@example.test"]);
+  expect(bridge.saves.at(-1)?.patch.cc).toEqual([
+    "bob@example.test",
+    "carol@example.test",
+  ]);
+});

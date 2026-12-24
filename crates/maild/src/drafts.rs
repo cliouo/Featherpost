@@ -352,9 +352,14 @@ pub fn validate_patch(patch: &DraftPatch, current: &Draft) -> Result<(), DraftIn
     Ok(())
 }
 
+/// 直接由草稿纯文本正文计算摘要（供迁移回填与写路径共享，确保口径与 [`snippet_of`] 100% 一致）。
+pub fn snippet_of_body(body: &str) -> String {
+    crate::mime::snippet_of(body)
+}
+
 /// 列表项的摘要文本：正文压成单行短句（与邮件摘要同一个函数，措辞一致）。
 pub fn snippet_of(draft: &Draft) -> String {
-    crate::mime::snippet_of(&draft.body)
+    snippet_of_body(&draft.body)
 }
 
 #[cfg(test)]

@@ -464,3 +464,31 @@ body[data-studio-settings] .mail-dialog .danger { color: var(--studio-danger); }
 .declutter-empty {
   padding: 14px 0 4px;
 }
+
+.shortcuts-label {
+  margin-top: 30px;
+  padding-top: 26px;
+  border-top: 1px solid var(--studio-soft-border);
+}
+.studio-appearance-shortcuts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.studio-appearance-shortcuts .secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.studio-appearance-shortcuts .secondary .icon {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.4;
+  color: var(--studio-secondary);
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+@media (hover: hover) {
+  .studio-appearance-shortcuts .secondary:hover:not(:disabled) .icon {
+    color: var(--studio-text);
+  }
+}
