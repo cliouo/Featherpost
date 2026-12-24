@@ -155,9 +155,10 @@ packaging/macos/tests/test_lifecycle.sh
 链接或 `CFBundleIconFile` 漂移，均被 `verify-bundle.sh` 拒绝；签名后篡改、剥离签名或替换顶层 UI 被
 `codesign --verify --deep --strict=all` 拒绝，漏掉显式签名（只剩无 runtime 的 ad-hoc/linker 签名）被
 `verify-release.sh` 拒绝。已签名 bundle 的 `_CodeSignature`（`0755`）与 `CodeResources`（`0644`）权限也会由
-`verify-bundle.sh` 与 `build-preview-dmg.sh` 校验（例如 `0600` 的 `CodeResources` 或 `0700` 的 `_CodeSignature`
-会被拒绝），`test_bundle.sh` 与 `test_release.sh` 同时覆盖了预览 DMG 根目录 `0755` 权限及 `--sign` /
-`${BRAND_ENV_PREFIX}_PREVIEW_SIGN_IDENTITY` / `--no-timestamp` 透传到全部 4 处 `codesign` 调用的回归断言。
+`verify-bundle.sh` 与 `build-preview-dmg.sh` 校验（默认模式下 `0600` 的 `CodeResources` 或 `0700` 的
+`_CodeSignature` 会被拒绝；仅 `--allow-missing-helper-icons` 兼容既有升级前旧包保留 `0700`/`0600`，但仍拒绝
+`0777`/`0666` 等不安全权限），`test_bundle.sh` 与 `test_release.sh` 同时覆盖了预览 DMG 根目录 `0755` 权限及
+`--sign` / `${BRAND_ENV_PREFIX}_PREVIEW_SIGN_IDENTITY` / `--no-timestamp` 透传到全部 4 处 `codesign` 调用的回归断言。
 
 品牌参数化另有两条回归：`test_bundle.sh` 把整个 `packaging/macos` 复制到临时目录、换上另一份
 `brand.env`（产品名 `Quill & Ink`，含空格与 `&`），**不改任何脚本**即可生成并验证完整 bundle，且 plist 与

@@ -125,7 +125,9 @@ env "${versions[@]}" \
     fail 'inside-out ad hoc fixture did not verify'
 
 # Signed bundles must carry 0755 _CodeSignature directories and 0644 CodeResources files;
-# verify-bundle.sh rejects restrictive modes leaked by umask 077 across all 3 nested bundles.
+# default verify-bundle.sh rejects restrictive 0600/0700 modes leaked by older preview builds,
+# while --allow-missing-helper-icons accepts legacy 0600/0700 on already-installed pre-upgrade
+# bundles (and still rejects insecure modes like 0666/0777).
 for sig_dir in \
     "$signed/Contents/_CodeSignature" \
     "$signed_agent/Contents/_CodeSignature" \
@@ -137,6 +139,22 @@ for sig_dir in \
     fi
     grep -F 'unexpected permissions' "$work/sig-mode.stderr" >/dev/null ||
         fail "0600 CodeResources failed at the wrong gate: $sig_dir/CodeResources"
+    env "${versions[@]}" \
+        "$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$signed" >/dev/null ||
+        fail "legacy verifier rejected pre-upgrade 0600 CodeResources: $sig_dir/CodeResources"
+
+    chmod 0666 "$sig_dir/CodeResources"
+    if env "${versions[@]}" \
+        "$packaging_dir/verify-bundle.sh" "$signed" >/dev/null 2>&1; then
+        fail "structural verifier accepted world-writable 0666 CodeResources: $sig_dir/CodeResources"
+    fi
+    if env "${versions[@]}" \
+        "$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$signed" \
+        >/dev/null 2>"$work/sig-insecure-file.stderr"; then
+        fail "legacy verifier accepted insecure 0666 CodeResources: $sig_dir/CodeResources"
+    fi
+    grep -F 'unexpected permissions' "$work/sig-insecure-file.stderr" >/dev/null ||
+        fail "0666 CodeResources failed at the wrong gate under legacy mode: $sig_dir/CodeResources"
     chmod 0644 "$sig_dir/CodeResources"
 
     chmod 0700 "$sig_dir"
@@ -146,6 +164,22 @@ for sig_dir in \
     fi
     grep -F 'unexpected permissions' "$work/sig-dir-mode.stderr" >/dev/null ||
         fail "0700 _CodeSignature failed at the wrong gate: $sig_dir"
+    env "${versions[@]}" \
+        "$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$signed" >/dev/null ||
+        fail "legacy verifier rejected pre-upgrade 0700 _CodeSignature: $sig_dir"
+
+    chmod 0777 "$sig_dir"
+    if env "${versions[@]}" \
+        "$packaging_dir/verify-bundle.sh" "$signed" >/dev/null 2>&1; then
+        fail "structural verifier accepted world-writable 0777 _CodeSignature: $sig_dir"
+    fi
+    if env "${versions[@]}" \
+        "$packaging_dir/verify-bundle.sh" --allow-missing-helper-icons "$signed" \
+        >/dev/null 2>"$work/sig-insecure-dir.stderr"; then
+        fail "legacy verifier accepted insecure 0777 _CodeSignature: $sig_dir"
+    fi
+    grep -F 'unexpected permissions' "$work/sig-insecure-dir.stderr" >/dev/null ||
+        fail "0777 _CodeSignature failed at the wrong gate under legacy mode: $sig_dir"
     chmod 0755 "$sig_dir"
 done
 env "${versions[@]}" \

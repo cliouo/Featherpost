@@ -18,8 +18,8 @@ Expected names and identifiers come from packaging/macos/brand.env (generated fr
 brand.toml). Versions can be overridden with the same ${BRAND_ENV_PREFIX}_BUNDLE_* variables
 accepted by build-bundle.sh (legacy MAILD_BUNDLE_* is read as a fallback).
 Use --allow-missing-helper-icons (legacy alias: --allow-missing-agent-icon) only for existing
-pre-upgrade bundles from before the Agent helper had an icon or before M2 retired the separate
-Menu helper bundle.
+pre-upgrade bundles from before the Agent helper had an icon, before M2 retired the separate
+Menu helper bundle, or from earlier preview DMGs with 0700 _CodeSignature / 0600 CodeResources.
 EOF
 }
 
@@ -38,10 +38,20 @@ require_file() {
 require_mode() {
     local path=$1
     local expected=$2
+    local legacy_expected=${3:-}
     local actual
     actual=$(/usr/bin/stat -f '%Mp%Lp' "$path") || die "cannot inspect permissions: $path"
-    [ "$actual" = "$expected" ] ||
-        die "unexpected permissions on $path: mode $actual, expected $expected"
+    if [ "$actual" = "$expected" ]; then
+        return 0
+    fi
+    if [ "$allow_missing_helper_icons" = true ] && [ -n "$legacy_expected" ] &&
+        [ "$actual" = "$legacy_expected" ]; then
+        return 0
+    fi
+    if [ "$allow_missing_helper_icons" = true ] && [ -n "$legacy_expected" ]; then
+        die "unexpected permissions on $path: mode $actual, expected $expected or $legacy_expected"
+    fi
+    die "unexpected permissions on $path: mode $actual, expected $expected"
 }
 
 plist_string() {
@@ -435,12 +445,12 @@ if [ -e "$main_signature" ] || [ -L "$main_signature" ] ||
     require_file "$main_signature/CodeResources"
     require_file "$agent_signature/CodeResources"
     require_file "$ui_signature/CodeResources"
-    require_mode "$main_signature" 0755
-    require_mode "$agent_signature" 0755
-    require_mode "$ui_signature" 0755
-    require_mode "$main_signature/CodeResources" 0644
-    require_mode "$agent_signature/CodeResources" 0644
-    require_mode "$ui_signature/CodeResources" 0644
+    require_mode "$main_signature" 0755 0700
+    require_mode "$agent_signature" 0755 0700
+    require_mode "$ui_signature" 0755 0700
+    require_mode "$main_signature/CodeResources" 0644 0600
+    require_mode "$agent_signature/CodeResources" 0644 0600
+    require_mode "$ui_signature/CodeResources" 0644 0600
     expected_layout=$(printf '%s\n%s\n' "$expected_layout" "$(cat <<EOF
 $ui_rel/Contents/_CodeSignature
 $ui_rel/Contents/_CodeSignature/CodeResources
@@ -454,8 +464,8 @@ EOF
         legacy_menu_sig="$legacy_menu_bundle/Contents/_CodeSignature"
         require_directory "$legacy_menu_sig"
         require_file "$legacy_menu_sig/CodeResources"
-        require_mode "$legacy_menu_sig" 0755
-        require_mode "$legacy_menu_sig/CodeResources" 0644
+        require_mode "$legacy_menu_sig" 0755 0700
+        require_mode "$legacy_menu_sig/CodeResources" 0644 0600
         expected_layout=$(printf '%s\n%s\n%s' "$expected_layout" \
             "$legacy_menu_rel/Contents/_CodeSignature" \
             "$legacy_menu_rel/Contents/_CodeSignature/CodeResources")
