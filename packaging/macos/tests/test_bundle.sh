@@ -18,7 +18,9 @@ repo_root=$(CDPATH= cd -- "$packaging_dir/../.." && pwd -P)
 # shellcheck source=../default-version.sh
 . "$packaging_dir/default-version.sh"
 work=$(mktemp -d "${TMPDIR:-/tmp}/$BRAND_SLUG-bundle-test.XXXXXX")
+preview_mount="$work/preview-mount"
 cleanup() {
+    /usr/bin/hdiutil detach -force "$preview_mount" >/dev/null 2>&1 || true
     rm -rf -- "$work"
 }
 trap cleanup EXIT HUP INT TERM
@@ -65,7 +67,8 @@ build_version_env="${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION"
 unset_versions=(env -u "$short_version_env" -u "$build_version_env"
     -u MAILD_BUNDLE_SHORT_VERSION -u MAILD_BUNDLE_BUILD_VERSION
     -u "${BRAND_ENV_PREFIX}_APP_BUNDLE_ID" -u "${BRAND_ENV_PREFIX}_AGENT_BUNDLE_ID"
-    -u MAILD_APP_BUNDLE_ID -u MAILD_AGENT_BUNDLE_ID)
+    -u MAILD_APP_BUNDLE_ID -u MAILD_AGENT_BUNDLE_ID
+    -u "${BRAND_ENV_PREFIX}_PREVIEW_SIGN_IDENTITY")
 default_bundle="$work/output/default/$BRAND_APP_BUNDLE"
 "${unset_versions[@]}" \
     "$packaging_dir/build-bundle.sh" \
@@ -638,9 +641,44 @@ cp -X -- "$work/host-ui-original" "$host_ui"
 chmod 0755 "$host_ui"
 "$packaging_dir/verify-bundle.sh" "$bundle" >/dev/null
 
-"${unset_versions[@]}" "$packaging_dir/build-preview-dmg.sh" --app "$default_bundle" \
-    --output "$work/output/preview.dmg" >/dev/null
+(
+    umask 077
+    "${unset_versions[@]}" "$packaging_dir/build-preview-dmg.sh" --app "$default_bundle" \
+        --output "$work/output/preview.dmg" >/dev/null
+)
 hdiutil verify "$work/output/preview.dmg" >/dev/null
+[ "$(/usr/bin/stat -f '%Mp%Lp' "$work/output/preview.dmg")" = 0644 ] ||
+    fail "preview DMG output file is not 0644: $(/usr/bin/stat -f '%Mp%Lp' "$work/output/preview.dmg")"
+mkdir -m 0755 -- "$preview_mount"
+/usr/bin/hdiutil attach -nobrowse -readonly -noverify -mountpoint "$preview_mount" \
+    "$work/output/preview.dmg" >/dev/null 2>&1
+[ "$(/usr/bin/stat -f '%Mp%Lp' "$preview_mount")" = 0755 ] ||
+    fail "mounted preview DMG root is not 0755: $(/usr/bin/stat -f '%Mp%Lp' "$preview_mount")"
+[ -L "$preview_mount/Applications" ] &&
+    [ "$(readlink "$preview_mount/Applications")" = /Applications ] ||
+    fail 'mounted preview DMG Applications symlink is missing or wrong'
+mounted_preview="$preview_mount/$BRAND_APP_BUNDLE"
+for sig_dir in \
+    "$mounted_preview/Contents/_CodeSignature" \
+    "$mounted_preview/$agent_rel/Contents/_CodeSignature" \
+    "$mounted_preview/$payload_rel/$BRAND_UI_BUNDLE/Contents/_CodeSignature"; do
+    [ "$(/usr/bin/stat -f '%Mp%Lp' "$sig_dir")" = 0755 ] ||
+        fail "mounted _CodeSignature is not 0755: $sig_dir"
+    [ "$(/usr/bin/stat -f '%Mp%Lp' "$sig_dir/CodeResources")" = 0644 ] ||
+        fail "mounted CodeResources is not 0644: $sig_dir/CodeResources"
+done
+for exec_bin in \
+    "$mounted_preview/Contents/MacOS/$launcher_name" \
+    "$mounted_preview/Contents/MacOS/$ui_name" \
+    "$mounted_preview/$agent_rel/Contents/MacOS/$agent_name" \
+    "$mounted_preview/$payload_rel/$BRAND_UI_BUNDLE/Contents/MacOS/$ui_name"; do
+    [ "$(/usr/bin/stat -f '%Mp%Lp' "$exec_bin")" = 0755 ] ||
+        fail "mounted executable lost 0755 permissions: $exec_bin"
+done
+"${unset_versions[@]}" "$packaging_dir/verify-bundle.sh" "$mounted_preview" >/dev/null
+/usr/bin/codesign --verify --deep --strict=all --verbose=4 "$mounted_preview" >/dev/null 2>&1 ||
+    fail 'mounted preview DMG app failed deep signature verification'
+/usr/bin/hdiutil detach "$preview_mount" >/dev/null 2>&1
 
 # Local packaging default short-version resolution (build-universal.sh & build-bundle.sh):
 # - Never silently falls behind v0.6.0* git tags when crates/maild/Cargo.toml is older (0.4.0);

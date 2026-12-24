@@ -18,8 +18,8 @@ Expected names and identifiers come from packaging/macos/brand.env (generated fr
 brand.toml). Versions can be overridden with the same ${BRAND_ENV_PREFIX}_BUNDLE_* variables
 accepted by build-bundle.sh (legacy MAILD_BUNDLE_* is read as a fallback).
 Use --allow-missing-helper-icons (legacy alias: --allow-missing-agent-icon) only for existing
-pre-upgrade bundles from before the Agent helper had an icon or before M2 retired the separate
-Menu helper bundle.
+pre-upgrade bundles from before the Agent helper had an icon, before M2 retired the separate
+Menu helper bundle, or from earlier preview DMGs with 0700 _CodeSignature / 0600 CodeResources.
 EOF
 }
 
@@ -33,6 +33,25 @@ require_file() {
     local path=$1
     [ ! -L "$path" ] || die "file must not be a symbolic link: $path"
     [ -f "$path" ] || die "missing file: $path"
+}
+
+require_mode() {
+    local path=$1
+    local expected=$2
+    local legacy_expected=${3:-}
+    local actual
+    actual=$(/usr/bin/stat -f '%Mp%Lp' "$path") || die "cannot inspect permissions: $path"
+    if [ "$actual" = "$expected" ]; then
+        return 0
+    fi
+    if [ "$allow_missing_helper_icons" = true ] && [ -n "$legacy_expected" ] &&
+        [ "$actual" = "$legacy_expected" ]; then
+        return 0
+    fi
+    if [ "$allow_missing_helper_icons" = true ] && [ -n "$legacy_expected" ]; then
+        die "unexpected permissions on $path: mode $actual, expected $expected or $legacy_expected"
+    fi
+    die "unexpected permissions on $path: mode $actual, expected $expected"
 }
 
 plist_string() {
@@ -253,6 +272,7 @@ esac
 command -v plutil >/dev/null 2>&1 || die 'plutil is required'
 command -v lipo >/dev/null 2>&1 || die 'lipo is required'
 command -v strings >/dev/null 2>&1 || die 'strings is required'
+[ -x /usr/bin/stat ] || die '/usr/bin/stat is required'
 
 bundle=$1
 [ "$(basename -- "$bundle")" = "$BRAND_APP_BUNDLE" ] ||
@@ -417,13 +437,20 @@ main_signature="$bundle/Contents/_CodeSignature"
 agent_signature="$agent_bundle/Contents/_CodeSignature"
 ui_signature="$ui_bundle/Contents/_CodeSignature"
 if [ -e "$main_signature" ] || [ -L "$main_signature" ] ||
-    [ -e "$agent_signature" ] || [ -L "$agent_signature" ]; then
+    [ -e "$agent_signature" ] || [ -L "$agent_signature" ] ||
+    [ -e "$ui_signature" ] || [ -L "$ui_signature" ]; then
     require_directory "$main_signature"
     require_directory "$agent_signature"
+    require_directory "$ui_signature"
     require_file "$main_signature/CodeResources"
     require_file "$agent_signature/CodeResources"
-    require_directory "$ui_signature"
     require_file "$ui_signature/CodeResources"
+    require_mode "$main_signature" 0755 0700
+    require_mode "$agent_signature" 0755 0700
+    require_mode "$ui_signature" 0755 0700
+    require_mode "$main_signature/CodeResources" 0644 0600
+    require_mode "$agent_signature/CodeResources" 0644 0600
+    require_mode "$ui_signature/CodeResources" 0644 0600
     expected_layout=$(printf '%s\n%s\n' "$expected_layout" "$(cat <<EOF
 $ui_rel/Contents/_CodeSignature
 $ui_rel/Contents/_CodeSignature/CodeResources
@@ -437,6 +464,8 @@ EOF
         legacy_menu_sig="$legacy_menu_bundle/Contents/_CodeSignature"
         require_directory "$legacy_menu_sig"
         require_file "$legacy_menu_sig/CodeResources"
+        require_mode "$legacy_menu_sig" 0755 0700
+        require_mode "$legacy_menu_sig/CodeResources" 0644 0600
         expected_layout=$(printf '%s\n%s\n%s' "$expected_layout" \
             "$legacy_menu_rel/Contents/_CodeSignature" \
             "$legacy_menu_rel/Contents/_CodeSignature/CodeResources")
