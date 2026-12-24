@@ -640,6 +640,10 @@ const SQL_LIST_FOLDERS_WITH_COUNTS_ALL: &str =
 const SQL_FOLDER_COUNTS_BY_ID: &str =
     "SELECT visible_count, unread_count FROM folder_stats WHERE folder_id = ?1";
 
+/// O(1) 读取全库可见消息总数（汇总 `folder_stats` 物化计数表，零扫描 `messages`）。
+const SQL_VISIBLE_MESSAGE_COUNT: &str =
+    "SELECT COALESCE(SUM(visible_count), 0) FROM folder_stats";
+
 /// 按 `(account, folder_id, uid)` 点删附件，命中 `idx_attachments_folder_part`。
 const SQL_DELETE_ATTACHMENTS_BY_UID: &str =
     "DELETE FROM attachments WHERE account = ?1 AND folder_id = ?2 AND uid = ?3";
@@ -2814,6 +2818,28 @@ impl Store {
         self.with_idle_writer_or_read_conn(|conn| {
             conn.prepare_cached("SELECT COUNT(*) FROM messages")?
                 .query_row([], |r| r.get(0))
+        })
+    }
+
+    /// O(1) 读取全库可见消息总数（`pending_removal = 0`，直接汇总 `folder_stats`，零扫描 `messages`）。
+    ///
+    /// 供 `bootstrapSession` 等冷启动热路径使用，避免在冷盘上扫描 `messages` 主键 B-tree；
+    /// 独立 `status` RPC 的物理行数口径仍由 [`Self::count`] 保持不变。
+    pub fn visible_message_count(&self) -> Result<i64, rusqlite::Error> {
+        self.with_idle_writer_or_read_conn(|conn| {
+            conn.prepare_cached(SQL_VISIBLE_MESSAGE_COUNT)?
+                .query_row([], |r| r.get(0))
+        })
+    }
+
+    /// 返回 [`Self::visible_message_count`] 的 SQLite `EXPLAIN QUERY PLAN` 明细（供回归测试断言零扫描 `messages`）。
+    pub fn explain_visible_message_count_plan(&self) -> Result<Vec<String>, rusqlite::Error> {
+        self.with_idle_writer_or_read_conn(|conn| {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {SQL_VISIBLE_MESSAGE_COUNT}"))?;
+            let plan = stmt
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(plan)
         })
     }
 
@@ -5396,6 +5422,71 @@ mod tests {
             !list_all.contains("messages"),
             "listFolders(all) 不得扫描 messages: {list_all}"
         );
+        let visible_total = explain(SQL_VISIBLE_MESSAGE_COUNT, &[]);
+        assert!(
+            visible_total.contains("SCAN folder_stats"),
+            "visible_message_count 应扫描 folder_stats: {visible_total}"
+        );
+        assert!(
+            !visible_total.contains("messages"),
+            "visible_message_count 不得扫描 messages: {visible_total}"
+        );
+    }
+
+    #[test]
+    fn visible_message_count_sums_folder_stats_without_scanning_messages() {
+        let store = Store::open("").unwrap();
+        assert_eq!(store.visible_message_count().unwrap(), 0);
+        assert_eq!(store.count().unwrap(), 0);
+
+        let plan = store.explain_visible_message_count_plan().unwrap().join(" | ");
+        assert!(
+            plan.contains("SCAN folder_stats"),
+            "visible_message_count 应走 SCAN folder_stats: {plan}"
+        );
+        assert!(
+            !plan.contains("messages"),
+            "visible_message_count 不得扫描 messages: {plan}"
+        );
+
+        store
+            .upsert_folder("acc-a", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        store
+            .upsert_folder("acc-a", "Archive", "Archive", Some(FolderRole::Archive))
+            .unwrap();
+        store
+            .upsert_folder("acc-b", "INBOX", "INBOX", Some(FolderRole::Inbox))
+            .unwrap();
+        for (account, folder, uid) in [
+            ("acc-a", "INBOX", "1"),
+            ("acc-a", "INBOX", "2"),
+            ("acc-b", "INBOX", "3"),
+        ] {
+            store
+                .insert_message(&MailMessage {
+                    account: account.into(),
+                    uid: uid.into(),
+                    folder: folder.into(),
+                    folder_role: "inbox".into(),
+                    sender: "s@example.test".into(),
+                    subject: format!("s{uid}"),
+                    body: "b".into(),
+                    received_at: 100,
+                    sort_at: 100,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(store.visible_message_count().unwrap(), 3);
+        assert_eq!(store.count().unwrap(), 3);
+
+        // 乐观移动后 pending_removal = 1 不计入 visible_message_count，物理行数 count() 保持不变。
+        store
+            .queue_move_ops("acc-a", "INBOX", &["1".into()], "Archive", 200)
+            .unwrap();
+        assert_eq!(store.visible_message_count().unwrap(), 2);
+        assert_eq!(store.count().unwrap(), 3);
     }
 
     #[test]

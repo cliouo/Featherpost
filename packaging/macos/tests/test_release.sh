@@ -35,15 +35,12 @@ done
 
 mkdir -p -- "$work/bin" "$work/output"
 agent_bundle_id=$BRAND_AGENT_BUNDLE_ID
-menu_bundle_id=$BRAND_MENU_BUNDLE_ID
 ui_id=$BRAND_UI_BUNDLE_ID
 launcher_name=$BRAND_LAUNCHER_BIN
 agent_name=$BRAND_AGENT_BIN
-menu_name=$BRAND_MENU_BIN
 ui_name=$BRAND_UI_BIN
 app_bundle=$BRAND_APP_BUNDLE
 agent_rel="Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
-menu_rel="Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
 ui_rel="Contents/Resources/frontends/$ui_id/$BRAND_UI_BUNDLE"
 host_ui_rel="Contents/MacOS/$ui_name"
 icon_rel="Contents/Resources/$BRAND_ICON_NAME.icns"
@@ -68,7 +65,6 @@ universal_fixture() {
 }
 universal_fixture "$work/bin/$launcher_name" "maild-agent-bundle-id:$agent_bundle_id"
 universal_fixture "$work/bin/$agent_name" "maild-agent-bundle-id:$agent_bundle_id"
-universal_fixture "$work/bin/$menu_name" "maild-menu-bundle-id:$menu_bundle_id"
 universal_fixture "$work/bin/$ui_name" "maild-ui-embedded:$ui_id"
 universal_fixture "$work/bin/$ui_name-dev-form" ''
 
@@ -93,7 +89,6 @@ signed="$work/output/signed/$app_bundle"
 mkdir -p -- "$(dirname -- "$signed")"
 ditto --noqtn --noextattr --noacl "$bundle" "$signed"
 signed_agent="$signed/$agent_rel"
-signed_menu="$signed/$menu_rel"
 signed_ui="$signed/$ui_rel"
 /usr/bin/codesign --force --sign - --options runtime --timestamp=none "$signed_ui" >/dev/null
 # Signing rewrote the UI Mach-O: the stale recovery checksum must be rejected until resealed.
@@ -103,7 +98,6 @@ if env "${versions[@]}" \
 fi
 "$packaging_dir/seal-recovery-payload.sh" "$signed"
 /usr/bin/codesign --force --sign - --options runtime --timestamp=none "$signed_agent" >/dev/null
-/usr/bin/codesign --force --sign - --options runtime --timestamp=none "$signed_menu" >/dev/null
 /usr/bin/codesign --force --sign - --identifier "$ui_id" --options runtime --timestamp=none \
     "$signed/$host_ui_rel" >/dev/null
 /usr/bin/codesign --force --sign - --options runtime --timestamp=none "$signed" >/dev/null
@@ -148,7 +142,7 @@ swap_dev_form_host_ui() {
     chmod 0755 "$1/$host_ui_rel"
 }
 drop_app_icon() { rm -- "$1/$icon_rel"; }
-drop_menu_icon() { rm -- "$1/$menu_rel/$icon_rel"; }
+drop_agent_icon() { rm -- "$1/$agent_rel/$icon_rel"; }
 reject_signed_variant tampered-host-ui "a tampered $host_ui_rel" tamper_host_ui
 reject_signed_variant unsigned-host-ui "an unsigned $host_ui_rel" unsign_host_ui
 reject_signed_variant dev-form-host-ui "a substituted non-embedded $ui_name" \
@@ -164,14 +158,14 @@ if env "${versions[@]}" \
     >/dev/null 2>&1; then
     fail "structural verifier accepted a signed bundle without $BRAND_ICON_NAME.icns"
 fi
-reject_signed_variant missing-menu-icon "a removed $menu_rel/$icon_rel" drop_menu_icon
+reject_signed_variant missing-agent-icon "a removed $agent_rel/$icon_rel" drop_agent_icon
 if env "${versions[@]}" \
-    "$packaging_dir/verify-bundle.sh" "$work/output/missing-menu-icon/$app_bundle" \
+    "$packaging_dir/verify-bundle.sh" "$work/output/missing-agent-icon/$app_bundle" \
     >/dev/null 2>&1; then
-    fail "structural verifier accepted a signed bundle without $menu_rel/$icon_rel"
+    fail "structural verifier accepted a signed bundle without $agent_rel/$icon_rel"
 fi
 
-# Non-default short-version + monotonic build-version (preview CI pattern) propagates into all 4
+# Non-default short-version + monotonic build-version (preview CI pattern) propagates into all 3
 # plists and passes verify-bundle.sh only when the matching version pair is supplied.
 preview_versioned="$work/output/preview-versioned/$app_bundle"
 env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=0.4.0" \
@@ -183,7 +177,6 @@ env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=0.4.0" \
 for plist in \
     "$preview_versioned/Contents/Info.plist" \
     "$preview_versioned/$agent_rel/Contents/Info.plist" \
-    "$preview_versioned/$menu_rel/Contents/Info.plist" \
     "$preview_versioned/$ui_rel/Contents/Info.plist"; do
     [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = 0.4.0 ] ||
         fail "preview short version did not propagate to $plist"
@@ -199,23 +192,23 @@ if env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=0.4.0" \
     fail 'verifier accepted a preview bundle under a mismatched build version'
 fi
 
-# Legacy pre-upgrade bundle without Menu icon: verify-release.sh rejects it by default, and
+# Legacy pre-upgrade bundle without Agent icon: verify-release.sh rejects it by default, and
 # forwards --allow-missing-helper-icons (and legacy --allow-missing-agent-icon) to verify-bundle.sh.
-legacy_no_menu="$work/output/legacy-no-menu/$app_bundle"
-mkdir -p -- "$(dirname -- "$legacy_no_menu")"
-ditto --noqtn --noextattr --noacl "$bundle" "$legacy_no_menu"
-rm -- "$legacy_no_menu/$menu_rel/$icon_rel"
-rmdir -- "$legacy_no_menu/$menu_rel/Contents/Resources"
-plutil -remove CFBundleIconFile "$legacy_no_menu/$menu_rel/Contents/Info.plist"
-if "$packaging_dir/verify-release.sh" --app "$legacy_no_menu" --version 0.4.0 \
+legacy_no_agent_icon="$work/output/legacy-no-agent-icon/$app_bundle"
+mkdir -p -- "$(dirname -- "$legacy_no_agent_icon")"
+ditto --noqtn --noextattr --noacl "$bundle" "$legacy_no_agent_icon"
+rm -- "$legacy_no_agent_icon/$agent_rel/$icon_rel"
+rmdir -- "$legacy_no_agent_icon/$agent_rel/Contents/Resources"
+plutil -remove CFBundleIconFile "$legacy_no_agent_icon/$agent_rel/Contents/Info.plist"
+if "$packaging_dir/verify-release.sh" --app "$legacy_no_agent_icon" --version 0.4.0 \
     >/dev/null 2>"$work/legacy-strict.stderr"; then
-    fail 'release verifier accepted a bundle without Menu icon by default'
+    fail 'release verifier accepted a bundle without Agent icon by default'
 fi
 grep -F 'provisional App bundle identifier cannot be released' \
     "$work/legacy-strict.stderr" >/dev/null &&
-    fail 'strict release verifier skipped missing Menu icon check'
+    fail 'strict release verifier skipped missing Agent icon check'
 for legacy_flag in --allow-missing-helper-icons --allow-missing-agent-icon; do
-    if "$packaging_dir/verify-release.sh" --app "$legacy_no_menu" --version 0.4.0 "$legacy_flag" \
+    if "$packaging_dir/verify-release.sh" --app "$legacy_no_agent_icon" --version 0.4.0 "$legacy_flag" \
         >/dev/null 2>"$work/legacy-allowed.stderr"; then
         fail "release verifier accepted provisional bundle with $legacy_flag"
     fi
@@ -250,15 +243,12 @@ mkdir -p -- \
     "$fixture_repo/packaging" \
     "$fixture_repo/crates/maild" \
     "$fixture_repo/crates/maild-launcher" \
-    "$fixture_repo/crates/maild-menu" \
     "$fixture_repo/crates/maild-ui"
 cp -R -- "$packaging_dir" "$fixture_repo/packaging/macos"
 printf '[package]\nname = "maild"\nversion = "0.4.0"\nedition = "2021"\n' \
     >"$fixture_repo/crates/maild/Cargo.toml"
 printf '[package]\nname = "maild-launcher"\nversion = "0.4.0"\nedition = "2021"\n' \
     >"$fixture_repo/crates/maild-launcher/Cargo.toml"
-printf '[package]\nname = "maild-menu"\nversion = "0.4.0"\nedition = "2021"\n' \
-    >"$fixture_repo/crates/maild-menu/Cargo.toml"
 printf '[package]\nname = "maild-ui"\nversion = "0.4.0"\nedition = "2021"\n' \
     >"$fixture_repo/crates/maild-ui/Cargo.toml"
 git -C "$fixture_repo" init -q
@@ -303,7 +293,7 @@ grep -F 'HEAD must have the exact release tag v0.4.0' "$work/tag.stderr" >/dev/n
 # reach later security gates. The repository identity must still be the provisional
 # dev.<slug>.* namespace, and dev. -> com. keeps every marker the same length.
 git -C "$fixture_repo" tag -d release-0.4.0 >/dev/null
-for provisional in "$BRAND_APP_BUNDLE_ID" "$BRAND_AGENT_BUNDLE_ID" "$BRAND_MENU_BUNDLE_ID"; do
+for provisional in "$BRAND_APP_BUNDLE_ID" "$BRAND_AGENT_BUNDLE_ID"; do
     case "$provisional" in
         "dev.$BRAND_SLUG".*) ;;
         *) fail "repository bundle identifier is not provisional dev.$BRAND_SLUG.*: $provisional" ;;
@@ -311,17 +301,14 @@ for provisional in "$BRAND_APP_BUNDLE_ID" "$BRAND_AGENT_BUNDLE_ID" "$BRAND_MENU_
 done
 formal_app_id="com.${BRAND_APP_BUNDLE_ID#dev.}"
 formal_agent_id="com.${BRAND_AGENT_BUNDLE_ID#dev.}"
-formal_menu_id="com.${BRAND_MENU_BUNDLE_ID#dev.}"
 printf '%s\n' "$formal_app_id" >"$fixture_repo/packaging/macos/app-bundle-id.txt"
 printf '%s\n' "$formal_agent_id" >"$fixture_repo/packaging/macos/agent-bundle-id.txt"
-printf '%s\n' "$formal_menu_id" >"$fixture_repo/packaging/macos/menu-bundle-id.txt"
 sed -i '' \
     -e "s/^BRAND_APP_BUNDLE_ID=.*/BRAND_APP_BUNDLE_ID=$formal_app_id/" \
     -e "s/^BRAND_AGENT_BUNDLE_ID=.*/BRAND_AGENT_BUNDLE_ID=$formal_agent_id/" \
-    -e "s/^BRAND_MENU_BUNDLE_ID=.*/BRAND_MENU_BUNDLE_ID=$formal_menu_id/" \
     "$fixture_repo/packaging/macos/brand.env"
 git -C "$fixture_repo" add packaging/macos/app-bundle-id.txt \
-    packaging/macos/agent-bundle-id.txt packaging/macos/menu-bundle-id.txt \
+    packaging/macos/agent-bundle-id.txt \
     packaging/macos/brand.env
 git -C "$fixture_repo" commit -qm 'freeze fixture identities'
 git -C "$fixture_repo" tag v0.4.0
@@ -330,20 +317,15 @@ formal_bundle="$work/output/formal/$app_bundle"
 mkdir -p -- "$(dirname -- "$formal_bundle")"
 ditto --noqtn --noextattr --noacl "$bundle" "$formal_bundle"
 formal_agent="$formal_bundle/$agent_rel"
-formal_menu="$formal_bundle/$menu_rel"
 plutil -replace CFBundleIdentifier -string "$formal_app_id" \
     "$formal_bundle/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "$formal_agent_id" \
     "$formal_agent/Contents/Info.plist"
-plutil -replace CFBundleIdentifier -string "$formal_menu_id" \
-    "$formal_menu/Contents/Info.plist"
 FROM_ID=$BRAND_AGENT_BUNDLE_ID TO_ID=$formal_agent_id perl -pi -e 's/\Q$ENV{FROM_ID}\E/$ENV{TO_ID}/g' \
     "$formal_bundle/Contents/MacOS/$launcher_name" \
     "$formal_agent/Contents/MacOS/$agent_name"
-FROM_ID=$BRAND_MENU_BUNDLE_ID TO_ID=$formal_menu_id perl -pi -e 's/\Q$ENV{FROM_ID}\E/$ENV{TO_ID}/g' \
-    "$formal_menu/Contents/MacOS/$menu_name"
 chmod 0755 "$formal_bundle/Contents/MacOS/$launcher_name" \
-    "$formal_agent/Contents/MacOS/$agent_name" "$formal_menu/Contents/MacOS/$menu_name"
+    "$formal_agent/Contents/MacOS/$agent_name"
 env "${versions[@]}" \
     "$fixture_repo/packaging/macos/verify-bundle.sh" "$formal_bundle" >/dev/null
 if "$fixture_repo/packaging/macos/release-bundle.sh" \
@@ -378,15 +360,12 @@ formal_signed="$work/output/formal-signed/$app_bundle"
 mkdir -p -- "$(dirname -- "$formal_signed")"
 ditto --noqtn --noextattr --noacl "$formal_bundle" "$formal_signed"
 formal_signed_agent="$formal_signed/$agent_rel"
-formal_signed_menu="$formal_signed/$menu_rel"
 formal_signed_ui="$formal_signed/$ui_rel"
 /usr/bin/codesign --force --sign - --options runtime --timestamp=none \
     "$formal_signed_ui" >/dev/null
 "$fixture_repo/packaging/macos/seal-recovery-payload.sh" "$formal_signed"
 /usr/bin/codesign --force --sign - --options runtime --timestamp=none \
     "$formal_signed_agent" >/dev/null
-/usr/bin/codesign --force --sign - --options runtime --timestamp=none \
-    "$formal_signed_menu" >/dev/null
 formal_unsigned_host="$work/output/formal-unsigned-host/$app_bundle"
 mkdir -p -- "$(dirname -- "$formal_unsigned_host")"
 ditto --noqtn --noextattr --noacl "$formal_signed" "$formal_unsigned_host"

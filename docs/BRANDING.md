@@ -32,10 +32,10 @@ packaging/macos/build-universal.sh --output "$PWD/dist/macos/<app_bundle_name>"
 | `slug` | `featherpost` | 平台数据/配置目录（`~/Library/Application Support/<slug>`）、`<slug>.toml` / `<slug>.sqlite3` / `<slug>.sock`、临时目录前缀 |
 | `env_prefix` | `FEATHERPOST` | 所有生产环境变量：`<P>_CONFIG`、`<P>_SOCKET`、`<P>_URL`、`<P>_TOKEN(_FILE)`、`<P>_PLUGIN_*`、`<P>_MAINTENANCE_LOCK_FD` / `_VALIDATOR`、打包用 `<P>_BUNDLE_SHORT_VERSION` / `_BUILD_VERSION`、`<P>_UI_ORIGIN` |
 | `cli_daemon` / `cli_ctl` | `featherpostd` / `featherpostctl` | 守护进程与控制 CLI 的 Cargo `[[bin]]` 名 |
-| `launcher_bin` / `agent_bin` / `menu_bin` / `ui_bin` | `featherpost-launcher` / `-agent` / `-menu` / `-studio` | App 内四个可执行文件（`CFBundleExecutable`）与对应 `[[bin]]` 名 |
-| `app_bundle_name` / `agent_bundle_name` / `menu_bundle_name` / `ui_bundle_name` | `Featherpost.app` / `Featherpost Agent.app` / `Featherpost Menu.app` / `Featherpost Studio.app` | 顶层与内嵌 bundle 目录名；安装位 `~/Applications/<app_bundle_name>` |
+| `launcher_bin` / `agent_bin` / `ui_bin` | `featherpost-launcher` / `-agent` / `-studio` | App 内三个可执行文件（`CFBundleExecutable`）与对应 `[[bin]]` 名（菜单栏由 `agent` 进程内承载） |
+| `app_bundle_name` / `agent_bundle_name` / `ui_bundle_name` | `Featherpost.app` / `Featherpost Agent.app` / `Featherpost Studio.app` | 顶层与内嵌 bundle 目录名；安装位 `~/Applications/<app_bundle_name>` |
 | `icon_name` | `Featherpost` | `Contents/Resources/<icon_name>.icns` 与 `CFBundleIconFile` |
-| `app_bundle_id` / `agent_bundle_id` / `menu_bundle_id` / `ui_bundle_id` | `dev.featherpost.desktop` / `.mail-agent` / `.mail-menu` / `.studio` | plist `CFBundleIdentifier`、`SMAppService` 登录项、`UNUserNotificationCenter` 通知身份、编译期 identity contract、内置前端包 id 与 `frontends/<ui_bundle_id>/`、Tauri `identifier` |
+| `app_bundle_id` / `agent_bundle_id` / `ui_bundle_id` | `dev.featherpost.desktop` / `.mail-agent` / `.studio` | plist `CFBundleIdentifier`、`SMAppService` 登录项、`UNUserNotificationCenter` 通知身份、编译期 identity contract、内置前端包 id 与 `frontends/<ui_bundle_id>/`、Tauri `identifier` |
 | `uri_scheme` | `featherpost-mail` | HTML 阅读器隔离文档的自定义协议，同步进 Tauri CSP `frame-src` |
 | `keychain_service` | `featherpost.account.credentials.v1` | macOS Keychain 中账户凭据的 service 名 |
 
@@ -50,12 +50,12 @@ packaging/macos/build-universal.sh --output "$PWD/dist/macos/<app_bundle_name>"
 | `crates/maild-brand/src/generated.rs` | 全部 Rust 品牌常量与编译期字面量宏（`bin_exe_daemon!`、`agent_id_contract!` 等） |
 | `packages/featherpost-studio/src/brand.ts` | 前端 webview 用的 `BRAND` 常量 |
 | `packaging/macos/brand.env` | macOS 打包脚本、测试与 GitHub Actions 读取的 `BRAND_*` 变量 |
-| `packaging/macos/{app,agent,menu}-bundle-id.txt` | Rust 侧在编译期包含的 bundle identity；打包脚本要求与 `brand.env` 一致 |
+| `packaging/macos/{app,agent}-bundle-id.txt` | Rust 侧在编译期包含的 bundle identity；打包脚本要求与 `brand.env` 一致 |
 | `crates/maild-ui/tauri.conf.json` | `productName`、`identifier`、CSP `frame-src <uri_scheme>:` |
 | `crates/maild-ui/package/frontend.toml` | 开发期前端清单的 `id` / `name` |
-| `crates/{maild,maild-launcher,maild-menu,maild-ui}/Cargo.toml` | `# BEGIN/END GENERATED BRAND BINS` 之间的 `[[bin]]` 名 |
+| `crates/{maild,maild-launcher,maild-ui}/Cargo.toml` | `# BEGIN/END GENERATED BRAND BINS` 之间的 `[[bin]]` 名 |
 | （`--icons`）`assets/brand/icon-1024.png`、`packaging/macos/assets/AppIcon.icns`、`crates/maild-ui/icons/icon.{png,ico}` | 从 `assets/brand/icon-artwork.jpg` 重绘的全套图标 |
-| （`--icons`）`assets/brand/menubar-template.pdf` | 菜单栏状态项的单色模板图标（信封＋羽毛矢量，18 pt 高），由 `scripts/render-menu-bar-icon.swift` 直接绘制，编译期嵌入 `maild-menu` |
+| （`--icons`）`assets/brand/menubar-template.pdf` | 菜单栏状态项的单色模板图标（信封＋羽毛矢量，18 pt 高），由 `scripts/render-menu-bar-icon.swift` 直接绘制，编译期嵌入 `maild`（`featherpost-agent` 进程内菜单栏） |
 
 macOS 打包模板（`packaging/macos/templates/*.in`）本身是品牌中立的，只含 `__BRAND_<KEY>__` 占位符，构建时由
 `build-bundle.sh` 从 `brand.env` 渲染，所以**不需要**被同步脚本改写。
@@ -64,7 +64,7 @@ macOS 打包模板（`packaging/macos/templates/*.in`）本身是品牌中立的
 
 - **Cargo 包名与源码目录**：`crates/maild*`、`-p maild` 是内部名，改它们只会制造巨大 diff 而
   用户看不见。
-- **编译期 identity 扫描前缀**：`maild-agent-bundle-id:`、`maild-menu-bundle-id:`、`maild-ui-embedded:` 是打包门禁
+- **编译期 identity 扫描前缀**：`maild-agent-bundle-id:`、`maild-ui-embedded:` 是打包门禁
   在 Mach-O 中搜索的稳定标记；跟在前缀之后的 bundle ID 才随品牌变化。
 - **历史 ADR**：`docs/decisions/0001–0046` 以早期工作代号 `maild` 书写，作为架构演进档案原样保留。
 
@@ -80,7 +80,7 @@ macOS 打包模板（`packaging/macos/templates/*.in`）本身是品牌中立的
 - `uri_scheme`：只影响运行时阅读器，可以随时改。
 
 仓库默认的 `dev.<slug>.*` bundle ID 是**开发身份**：`release-bundle.sh`、`verify-release.sh` 与
-`release-macos.yml` 会在读取任何签名或公证凭据前拒绝它（以及改名前的 `dev.maild.*`）。正式发布前，把四个
+`release-macos.yml` 会在读取任何签名或公证凭据前拒绝它（以及改名前的 `dev.maild.*`）。正式发布前，把三个
 `*_bundle_id` 改成你组织控制的反向域名、运行 `sync-brand.sh`、提交 `packaging/macos/team-id.txt`，之后这些值
 就不应再改。
 

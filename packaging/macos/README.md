@@ -1,7 +1,7 @@
-# macOS bundle、Agent、Menu 与发布生命周期（M3.5-05 至 M4.5-10，ADR-0047 品牌参数化）
+# macOS bundle、Agent 与发布生命周期（M3.5-05 至 Phase 3 M2，ADR-0047 品牌参数化）
 
 这里生成一个未签名、未安装的顶层 App：原生启动器和同目录的单宿主主窗口可执行文件，
-内嵌后台 Agent、独立菜单栏 companion 和内置 Tauri 前端的恢复副本（ADR-0039）。
+内嵌后台 Agent（进程内承载纯 AppKit 原生菜单栏，见 ADR-0051 M2 增补）和内置 Tauri 前端的恢复副本（ADR-0039）。
 
 ## 品牌来源：`brand.env`
 
@@ -13,9 +13,9 @@
 | brand.env 变量 | 当前值（Featherpost） | 用途 |
 | --- | --- | --- |
 | `BRAND_APP_BUNDLE` | `Featherpost.app` | 顶层 App，输出末级名称 |
-| `BRAND_AGENT_BUNDLE` / `BRAND_MENU_BUNDLE` / `BRAND_UI_BUNDLE` | `Featherpost Agent.app` / `Featherpost Menu.app` / `Featherpost Studio.app` | 内嵌 bundle |
-| `BRAND_LAUNCHER_BIN` / `BRAND_AGENT_BIN` / `BRAND_MENU_BIN` / `BRAND_UI_BIN` | `featherpost-launcher` / `featherpost-agent` / `featherpost-menu` / `featherpost-studio` | `CFBundleExecutable` 与 Cargo `[[bin]]` 名 |
-| `BRAND_APP_BUNDLE_ID` / `BRAND_AGENT_BUNDLE_ID` / `BRAND_MENU_BUNDLE_ID` / `BRAND_UI_BUNDLE_ID` | `dev.featherpost.desktop` / `.mail-agent` / `.mail-menu` / `.studio` | plist、签名 identifier、前端包目录 |
+| `BRAND_AGENT_BUNDLE` / `BRAND_UI_BUNDLE` | `Featherpost Agent.app` / `Featherpost Studio.app` | 内嵌 bundle（菜单栏由 Agent 进程内承载） |
+| `BRAND_LAUNCHER_BIN` / `BRAND_AGENT_BIN` / `BRAND_UI_BIN` | `featherpost-launcher` / `featherpost-agent` / `featherpost-studio` | `CFBundleExecutable` 与 Cargo `[[bin]]` 名 |
+| `BRAND_APP_BUNDLE_ID` / `BRAND_AGENT_BUNDLE_ID` / `BRAND_UI_BUNDLE_ID` | `dev.featherpost.desktop` / `.mail-agent` / `.studio` | plist、签名 identifier、前端包目录 |
 | `BRAND_ICON_NAME` | `Featherpost` | `Contents/Resources/Featherpost.icns` 与 `CFBundleIconFile` |
 | `BRAND_SLUG` / `BRAND_ENV_PREFIX` | `featherpost` / `FEATHERPOST` | 数据目录、临时目录前缀 / 环境变量前缀 |
 
@@ -25,18 +25,17 @@
 | --- | --- |
 | `templates/App.Info.plist.in` | `Contents/Info.plist`（`LSUIElement = true`，`CFBundleLocalizations = [en, zh-Hans]`，开发区域 `zh-Hans`） |
 | `templates/Agent.Info.plist.in` | `Contents/Library/LoginItems/<Agent>.app/Contents/Info.plist`（`LSUIElement = true`） |
-| `templates/Menu.Info.plist.in` | `Contents/Library/Helpers/<Menu>.app/Contents/Info.plist`（`LSUIElement = true`） |
 | `templates/UI.Info.plist.in` | 恢复副本 `<UI>.app/Contents/Info.plist`（`CFBundleLocalizations = [en, zh-Hans]`，开发区域 `zh-Hans`） |
 | `templates/frontend.toml.in` | 恢复副本 `frontend.toml`（schema 与 `crates/maild-ui/package/frontend.toml` 一致，只改 `on_demand` + `[launch]`） |
 
-可用占位符：`PRODUCT_NAME`、`LAUNCHER_BIN`、`AGENT_BIN`、`MENU_BIN`、`UI_BIN`、`ICON_NAME`、
-`APP_BUNDLE_ID`、`AGENT_BUNDLE_ID`、`MENU_BUNDLE_ID`、`UI_BUNDLE_ID`、`APP_BUNDLE`、`AGENT_BUNDLE`、
-`MENU_BUNDLE`、`UI_BUNDLE`、`UI_DISPLAY_NAME`、`BUNDLE_SHORT_VERSION`、`BUNDLE_BUILD_VERSION`。渲染后残留任何
+可用占位符：`PRODUCT_NAME`、`LAUNCHER_BIN`、`AGENT_BIN`、`UI_BIN`、`ICON_NAME`、
+`APP_BUNDLE_ID`、`AGENT_BUNDLE_ID`、`UI_BUNDLE_ID`、`APP_BUNDLE`、`AGENT_BUNDLE`、
+`UI_BUNDLE`、`UI_DISPLAY_NAME`、`BUNDLE_SHORT_VERSION`、`BUNDLE_BUILD_VERSION`。渲染后残留任何
 `__BRAND_*__` / `__MAILD_*__` 都会直接失败。应用图标源文件是 [`assets/AppIcon.icns`](assets/AppIcon.icns)
-（`sync-brand.sh --icons` 从 `assets/brand/icon-artwork.jpg` 重新渲染），复制为顶层 App、Agent、Menu 与恢复副本 UI 的
+（`sync-brand.sh --icons` 从 `assets/brand/icon-artwork.jpg` 重新渲染），复制为顶层 App、Agent 与恢复副本 UI 的
 `Contents/Resources/${BRAND_ICON_NAME}.icns`。
 
-编译期 identity 扫描前缀 `maild-agent-bundle-id:`、`maild-menu-bundle-id:`、`maild-ui-embedded:` 是
+编译期 identity 扫描前缀 `maild-agent-bundle-id:` 与 `maild-ui-embedded:` 是
 二进制契约（`maild-brand` 的 `*_CONTRACT_PREFIX`），**有意不随品牌变化**；跟在前缀后的 bundle ID 才随品牌变化。
 
 ## Bundle 布局
@@ -51,8 +50,7 @@ Featherpost.app/
     │   ├── featherpost-launcher   CFBundleExecutable；就地 exec 同目录 featherpost-studio 承载主窗口
     │   └── featherpost-studio     embedded 形态内置前端（与恢复副本同源），单宿主 → Dock 只有一个图标
     ├── Library/
-    │   ├── LoginItems/Featherpost Agent.app/Contents/{Info.plist,MacOS/featherpost-agent,Resources/Featherpost.icns}
-    │   └── Helpers/Featherpost Menu.app/Contents/{Info.plist,MacOS/featherpost-menu,Resources/Featherpost.icns}
+    │   └── LoginItems/Featherpost Agent.app/Contents/{Info.plist,MacOS/featherpost-agent,Resources/Featherpost.icns}
     └── Resources/
         ├── Featherpost.icns       CFBundleIconFile = Featherpost；源文件 assets/AppIcon.icns
         └── frontends/
@@ -71,7 +69,7 @@ App 的 bundle 身份下就地 `exec` 顶层 `Contents/MacOS/${BRAND_UI_BIN}`（
 Agent 启动时在前端目录租约下把这份副本 no-clobber 预装到用户前端目录，只做一次（标记文件
 `.preinstalled-<ui_bundle_id>`）；用户移除后不会自动装回，只能从原生修复窗口显式恢复。
 
-基础 `build-bundle.sh` 复制已经构建好的四个主程序。它不会运行 Cargo、签名/notarize、复制到
+基础 `build-bundle.sh` 复制已经构建好的三个主程序。它不会运行 Cargo、签名/notarize、复制到
 `/Applications`、调用 `SMAppService`/`launchctl`、启动进程或修改用户配置和数据。
 目标已存在时会直接失败并保持原字节。输出父目录必须由当前用户拥有且不能由 group/other 写入；
 这样验证完成到发布之间的 staging bundle 不会被其他本机用户替换。
@@ -88,20 +86,19 @@ packaging/macos/build-bundle.sh
 . packaging/macos/brand.env && packaging/macos/verify-bundle.sh "dist/macos/$BRAND_APP_BUNDLE"
 ```
 
-默认输入是 `target/release/${BRAND_LAUNCHER_BIN}`、`${BRAND_AGENT_BIN}`、`${BRAND_MENU_BIN}` 与
-`${BRAND_UI_BIN}`；只给 `--launcher-bin` 时 Menu 与 UI 取同目录的同名文件。默认输出是
+默认输入是 `target/release/${BRAND_LAUNCHER_BIN}`、`${BRAND_AGENT_BIN}` 与
+`${BRAND_UI_BIN}`；只给 `--launcher-bin` 时 UI 取同目录的同名文件。默认输出是
 `dist/macos/${BRAND_APP_BUNDLE}`，显式 `--output` 的末级名称也必须是 `${BRAND_APP_BUNDLE}`：
 
 ```sh
 packaging/macos/build-bundle.sh \
   --launcher-bin /absolute/path/featherpost-launcher \
   --agent-bin /absolute/path/featherpost-agent \
-  --menu-bin /absolute/path/featherpost-menu \
   --ui-bin /absolute/path/featherpost-studio \
   --output /absolute/path/Featherpost.app
 ```
 
-四份 plist 固定声明 macOS 13.0 为最低版本；顶层 App、Agent 和 Menu 都固定声明 `LSUIElement=true`。
+三份 plist 固定声明 macOS 13.0 为最低版本；顶层 App 与 Agent 都固定声明 `LSUIElement=true`。
 顶层 App 以菜单栏优先方式启动：`/Applications`、启动台和
 Spotlight 仍显示应用图标并可正常双击启动；只有窗口存在期间 UI 才在运行时把激活策略切到
 `Regular`（黄灯 `–` / `⌘M` 为 macOS 原生最小化，Dock 保留图标与缩略图）。点击窗口红叉、`⌘Q` 或 Dock 右键
@@ -118,12 +115,12 @@ Spotlight 仍显示应用图标并可正常双击启动；只有窗口存在期�
 
 ### Bundle identity
 
-App / Agent / Menu 三个 ID 由 `brand.toml` 生成到 `brand.env` 与 `app-bundle-id.txt`、
-`agent-bundle-id.txt`、`menu-bundle-id.txt`（Rust 侧在编译期包含后者）。生成器与验证器以 `brand.env` 为准，
-并要求三个 `*-bundle-id.txt` 与之逐字相同，否则提示重新运行 `sync-brand.sh`。脚本拒绝任何
-`${BRAND_ENV_PREFIX}_{APP,AGENT,MENU,UI}_BUNDLE_ID` 或旧 `MAILD_*_BUNDLE_ID` 环境覆盖——只改 plist 会让
+App / Agent 两个核心 ID 由 `brand.toml` 生成到 `brand.env` 与 `app-bundle-id.txt`、
+`agent-bundle-id.txt`（Rust 侧在编译期包含后者）。生成器与验证器以 `brand.env` 为准，
+并要求两个 `*-bundle-id.txt` 与之逐字相同，否则提示重新运行 `sync-brand.sh`。脚本拒绝任何
+`${BRAND_ENV_PREFIX}_{APP,AGENT,UI}_BUNDLE_ID` 或旧 `MAILD_*_BUNDLE_ID` 环境覆盖——只改 plist 会让
 launcher 的 `SMAppService` identifier、Agent 的 `UNUserNotificationCenter` 身份门禁与内嵌 plist 漂移。
-正式签名/发布前修改 `brand.toml` 的四个 `*_bundle_id`，运行 `bash scripts/sync-brand.sh`，重新编译全部
+正式签名/发布前修改 `brand.toml` 的三个 `*_bundle_id`，运行 `bash scripts/sync-brand.sh`，重新编译全部
 二进制，最后生成 bundle。生成和验证时会读取每个 Mach-O slice 的编译期 identity contract；陈旧二进制、
 缺失 contract 或 universal binary 内两个 slice 的 ID 不一致都会被拒绝。正式发布 identity 一旦冻结，后续
 更新不得再改。
@@ -133,7 +130,7 @@ launcher 的 `SMAppService` identifier、Agent 的 `UNUserNotificationCenter` �
 
 ### 版本变量
 
-可选版本变量为 `${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION`（默认 `0.4.0`）和
+可选版本变量为 `${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION`（默认取仓库最高 `vX.Y.Z*` git tag 与 `crates/maild/Cargo.toml` 版本中的较高 semver，均不可用时回退 `0.6.0`）和
 `${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION`（默认 `1`），当前即 `FEATHERPOST_BUNDLE_SHORT_VERSION` /
 `FEATHERPOST_BUNDLE_BUILD_VERSION`。旧名 `MAILD_BUNDLE_SHORT_VERSION` / `MAILD_BUNDLE_BUILD_VERSION` 仍作为
 回退被读取；两者同时存在时品牌前缀优先。
@@ -151,7 +148,7 @@ packaging/macos/tests/test_release.sh
 packaging/macos/tests/test_lifecycle.sh
 ```
 
-回归覆盖精确目录结构、plist/编译期 identity、universal2 slice、版本/最低系统版本、顶层 App/Agent/Menu
+回归覆盖精确目录结构、plist/编译期 identity、universal2 slice、版本/最低系统版本、顶层 App/Agent
 `LSUIElement=true`（顶层改为 `false`、非布尔或删除均被拒绝，改回 `true` 后恢复通过）、二进制架构一致且
 逐字节复制、输入扩展属性不传播、目标 no-clobber、异常结构拒绝，以及脚本不写入测试用 `HOME`。单宿主相关的
 负向断言包括：顶层 UI 可执行文件缺失、为符号链接、无执行位、非 embedded 或架构不一致，应用图标缺失/为符号
@@ -179,16 +176,16 @@ Cargo 包名（`-p maild`、`-p maild-launcher` 等）是内部稳定名，`--bi
 非 git 检出省略该字段。
 
 正式发布只允许在干净且精确标记为 `vX.Y.Z` 的 checkout 上执行；`crates/maild`、`crates/maild-launcher`、
-`crates/maild-menu`、`crates/maild-ui` 四个包、四份 plist、前端清单和 tag 的版本必须一致。组织冻结其控制的
+`crates/maild-ui` 三个包、三份 plist、前端清单和 tag 的版本必须一致。组织冻结其控制的
 正式 bundle IDs 并重新编译后，受保护的 `macos-release` GitHub Environment 才能运行
 `.github/workflows/release-macos.yml`。正式 Team ID 的唯一可信来源是 `team-id.txt`；仓库默认值 `UNSET`
 会让发布和生产安装门禁 fail-closed，冻结时必须随正式 identity 一同评审提交，不能从候选签名或 workflow
 参数自证。发布产物名为 `${BRAND_PRODUCT_NAME}-vX.Y.Z-universal2.zip`（及 `.sha256`、`-notary.plist`）。
 
 发布链固定为：内置 UI bundle 签名 → `seal-recovery-payload.sh` 按签名后的字节重写 `recovery.sha256` →
-Agent 与 Menu 内层签名 → 顶层 `Contents/MacOS/${BRAND_UI_BIN}` 以同一 Developer ID、
+Agent 内层签名 → 顶层 `Contents/MacOS/${BRAND_UI_BIN}` 以同一 Developer ID、
 `--identifier ${BRAND_UI_BUNDLE_ID} --options runtime --timestamp` 单独签名 → 顶层 App 签名 →
-Developer ID/Team/runtime/timestamp/无 entitlements 校验（顶层 UI、Agent、Menu、内置 UI、App 逐一校验）→
+Developer ID/Team/runtime/timestamp/无 entitlements 校验（顶层 UI、Agent、内置 UI、App 逐一校验）→
 ZIP 公证并等待 `Accepted` → staple/validate → Gatekeeper → 重建最终 ZIP → 解包复验 → SHA-256。签名不使用
 `codesign --deep`；`--deep` 只用于最终的递归验证。
 
@@ -216,7 +213,7 @@ Actions cache 或 artifact，直接将 `${BRAND_SLUG}-<version>-macos-universal.
 对应的 GitHub Release（同名文件覆盖）；Release 不存在时创建，版本含 `-` 时标记为 prerelease。
 这些体验包仅 ad-hoc 签名、未经公证，不代替正式的 Developer ID 发布流程；私有仓库会跳过该 job。
 
-本地体验包在 verified bundle 基础上做 inside-out ad-hoc 签名（内置 UI → reseal 校验和 → Agent → Menu → 顶层 UI →
+本地体验包在 verified bundle 基础上做 inside-out ad-hoc 签名（内置 UI → reseal 校验和 → Agent → 顶层 UI →
 顶层 App，最后校验顶层 UI 的 identifier 与 runtime 标志）并生成只读压缩 DMG；它不使用 Developer ID、没有
 notarize，不能作为正式发布产物：
 
@@ -231,12 +228,11 @@ packaging/macos/build-preview-dmg.sh \
 挂载后把 App 拖到 Applications 链接或 `~/Applications`。当前 macOS 不允许 ad-hoc 签名的 Preview 以内嵌
 Login Item 运行，因此 Preview 打开时会直接托管内嵌 Agent，关闭完整 UI 时一并停止；“后台与通知”可手工停止
 或重新启动这个预览内核。它不会随登录启动。正式使用 Developer ID 签名的 bundle 仍由 `SMAppService` 管理独立
-Agent，登录时只启动 Agent 而不启动完整 UI。启用 `[plugins.menu]` 后 Agent 会监督轻量 Menu companion：
-Agent 运行期间菜单无论如何退出都会按退避重启；菜单动作和通知点击才按需拉起默认前端，菜单最后一项
-「退出 Featherpost」经 `stopManagedAgent` 一并关闭窗口、菜单栏与后台守护（ADR-0046）。
+Agent，登录时只启动 Agent 而不启动完整 UI。启用 `[plugins.menu]` 后，Agent 在主线程进程内直接挂载轻量纯 AppKit 菜单栏（ADR-0051 M2）：
+菜单动作和通知点击按需拉起默认前端，菜单最后一项「退出 Featherpost」经 `stopManagedAgent` 一并关闭窗口、菜单栏与后台守护（ADR-0046）；`manage-app.sh` 升级或卸载时会主动停止旧版遗留的 `Contents/Library/Helpers/` 菜单进程，避免升级过渡期出现双图标。
 
 > **嵌套 UI bundle 的签名与 staple 规则（[ADR-0040](../../docs/decisions/0040-release-gate-and-compatibility-matrix.md)）：**
-> 内置 UI bundle 位于 `Contents/Resources/frontends/${BRAND_UI_BUNDLE_ID}/` 下，与顶层 App、Agent、Menu 使用同一
+> 内置 UI bundle 位于 `Contents/Resources/frontends/${BRAND_UI_BUNDLE_ID}/` 下，与顶层 App、Agent 使用同一
 > Developer ID 身份按内到外顺序独立签名，并在同一份 ZIP 中提交公证；`stapler staple` 只对顶层 App 执行（向已
 > 签名的 `Contents/Resources` 子树追加内层 `CodeResources` 会破坏顶层签名封条）。预装采用 no-clobber +
 > `.preinstalled-<ui_bundle_id>` 一次性标记，用户手动移除后重启或升级均不会装回。

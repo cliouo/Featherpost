@@ -14,7 +14,7 @@ Usage: packaging/macos/build-universal.sh [options]
 
 Options:
   --output PATH          Destination; its final component must be $BRAND_APP_BUNDLE.
-  --short-version X.Y.Z  CFBundleShortVersionString (default: crates/maild version).
+  --short-version X.Y.Z  CFBundleShortVersionString (default: max of latest vX.Y.Z* git tag and crates/maild version).
   --build-version X.Y.Z  CFBundleVersion (default: 1).
   -h, --help             Show this help.
 
@@ -30,12 +30,11 @@ checkouts omit it. It never signs, notarizes, registers, or launches the bundle.
 EOF
 }
 
-manifest_version() {
-    local manifest=$1
-    local version
-    version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$manifest" | head -n 1)
-    [ -n "$version" ] || die "cannot read package version from $manifest"
-    printf '%s' "$version"
+validate_version() {
+    local label=$1
+    local value=$2
+    printf '%s\n' "$value" | LC_ALL=C grep -Eq '^[0-9]+([.][0-9]+){0,2}$' ||
+        die "$label must contain one to three dot-separated integers: $value"
 }
 
 normalize_architectures() {
@@ -51,8 +50,13 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
 # shellcheck source=brand.env
 . "$script_dir/brand.env"
+[ ! -L "$script_dir/default-version.sh" ] && [ -f "$script_dir/default-version.sh" ] ||
+    die "missing $script_dir/default-version.sh"
+# shellcheck source=default-version.sh
+. "$script_dir/default-version.sh"
 output="$repo_root/dist/macos/$BRAND_APP_BUNDLE"
-short_version=$(manifest_version "$repo_root/crates/maild/Cargo.toml")
+short_version=
+short_version_explicit=false
 build_version=1
 
 while [ "$#" -gt 0 ]; do
@@ -65,6 +69,7 @@ while [ "$#" -gt 0 ]; do
         --short-version)
             [ "$#" -ge 2 ] || die '--short-version requires a value'
             short_version=$2
+            short_version_explicit=true
             shift 2
             ;;
         --build-version)
@@ -81,6 +86,12 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$short_version_explicit" = false ]; then
+    short_version=$(default_short_version "$repo_root")
+fi
+validate_version '--short-version' "$short_version"
+validate_version '--build-version' "$build_version"
 
 [ "$(basename -- "$output")" = "$BRAND_APP_BUNDLE" ] ||
     die "the output final component must be $BRAND_APP_BUNDLE"
@@ -117,13 +128,11 @@ for target in aarch64-apple-darwin x86_64-apple-darwin; do
     cargo build --manifest-path "$repo_root/Cargo.toml" \
         --release --locked --target "$target" -p maild-launcher --bin "$BRAND_LAUNCHER_BIN"
     cargo build --manifest-path "$repo_root/Cargo.toml" \
-        --release --locked --target "$target" -p maild-menu --bin "$BRAND_MENU_BIN"
-    cargo build --manifest-path "$repo_root/Cargo.toml" \
         --release --locked --target "$target" -p maild-ui --bin "$BRAND_UI_BIN" --features embedded
 done
 
 expected_architectures='arm64 x86_64'
-for binary in "$BRAND_LAUNCHER_BIN" "$BRAND_AGENT_BIN" "$BRAND_MENU_BIN" "$BRAND_UI_BIN"; do
+for binary in "$BRAND_LAUNCHER_BIN" "$BRAND_AGENT_BIN" "$BRAND_UI_BIN"; do
     lipo -create \
         "$target_dir/aarch64-apple-darwin/release/$binary" \
         "$target_dir/x86_64-apple-darwin/release/$binary" \
@@ -138,6 +147,5 @@ env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=$short_version" \
     "$script_dir/build-bundle.sh" \
         --launcher-bin "$work/$BRAND_LAUNCHER_BIN" \
         --agent-bin "$work/$BRAND_AGENT_BIN" \
-        --menu-bin "$work/$BRAND_MENU_BIN" \
         --ui-bin "$work/$BRAND_UI_BIN" \
         --output "$output"

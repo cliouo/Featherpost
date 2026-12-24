@@ -1057,3 +1057,63 @@ fn upgrade_backup_pruning_skips_on_checkpoint_faults_preserves_candidates_and_ca
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apfs_bundled_preinstall_preserves_sha256_permissions_and_cow_inodes() {
+    use sha2::Digest as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let bundle = tempfile::tempdir().unwrap();
+    let source = source_fixture(bundle.path());
+    fs::set_permissions(
+        source.source.join("frontend.toml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::set_permissions(
+        source.source.join("recovery.sha256"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(
+        source.preinstall(root.path()).unwrap(),
+        PreinstallOutcome::Installed
+    );
+
+    let installed = root.path().join(BUNDLED_FRONTEND_ID);
+    let src_exe = ui_exe_in(&source.source);
+    let dst_exe = ui_exe_in(&installed);
+    let expected_sha = fs::read_to_string(source.source.join("recovery.sha256")).unwrap();
+    let actual_sha = format!("{:x}\n", sha2::Sha256::digest(fs::read(&dst_exe).unwrap()));
+    assert_eq!(actual_sha, expected_sha);
+
+    assert_eq!(
+        fs::symlink_metadata(&dst_exe).unwrap().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(
+        fs::symlink_metadata(installed.join("frontend.toml"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(installed.join("recovery.sha256"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+    assert_eq!(
+        fs::symlink_metadata(&installed).unwrap().mode() & 0o7777,
+        0o700
+    );
+    assert_ne!(
+        fs::symlink_metadata(&dst_exe).unwrap().ino(),
+        fs::symlink_metadata(&src_exe).unwrap().ino()
+    );
+}

@@ -5147,10 +5147,13 @@ async fn bootstrap_session_rpc(
     let locale = ctx.get::<LocalePreference>().map(|pref| pref.view());
     let (accounts, status) = if can_read_messages {
         let accounts_vec = account_states_typed(ctx);
+        // O(1) 读取 `folder_stats` 物化可见总数（零 `SCAN messages`），避免冷盘首连扫描主表 B-tree。
         let message_count = match ctx.get::<Store>() {
-            Some(store) => tokio::task::spawn_blocking(move || store.count().unwrap_or(0))
-                .await
-                .unwrap_or(0),
+            Some(store) => tokio::task::spawn_blocking(move || {
+                store.visible_message_count().unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0),
             None => 0,
         };
         let status_payload = BootstrapSessionStatusPayload {

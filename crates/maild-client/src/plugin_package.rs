@@ -264,6 +264,19 @@ fn copy_directory_contents(
     limits: &mut CopyLimits,
     depth: usize,
 ) -> Result<(), String> {
+    copy_directory_contents_with(source, target, limits, depth, &mut copy_regular_file)
+}
+
+fn copy_directory_contents_with<F>(
+    source: &Path,
+    target: &Path,
+    limits: &mut CopyLimits,
+    depth: usize,
+    copy_file: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path, &fs::Metadata) -> io::Result<()>,
+{
     if depth > MAX_PACKAGE_DEPTH {
         return Err("插件包目录层级过深".into());
     }
@@ -287,7 +300,7 @@ fn copy_directory_contents(
             create_staging_directory(&destination).map_err(|error| error.to_string())?;
             preserve_quarantine_path(&entry.path(), &destination)
                 .map_err(|error| error.to_string())?;
-            copy_directory_contents(&entry.path(), &destination, limits, depth + 1)?;
+            copy_directory_contents_with(&entry.path(), &destination, limits, depth + 1, copy_file)?;
             continue;
         }
         if !file_type.is_file() {
@@ -297,13 +310,179 @@ fn copy_directory_contents(
         if limits.bytes > MAX_PACKAGE_BYTES {
             return Err("插件包超过大小限制".into());
         }
-        copy_regular_file(&entry.path(), &destination, &metadata)
-            .map_err(|error| error.to_string())?;
+        copy_file(&entry.path(), &destination, &metadata).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
 
 fn copy_regular_file(source: &Path, target: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        copy_regular_file_macos(source, target, metadata, try_clone_regular_file)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        copy_regular_file_stream(source, target, metadata)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloneOutcome {
+    Cloned,
+    Fallback,
+}
+
+#[cfg(target_os = "macos")]
+fn is_clonefile_fallback_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EXDEV
+                | libc::ENOTSUP
+                | libc::ENOSYS
+                | libc::EINVAL
+                | libc::EPERM
+                | libc::EACCES
+        )
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn try_clone_regular_file(
+    input: &File,
+    target: &Path,
+    input_meta: &fs::Metadata,
+    expected_len: u64,
+) -> io::Result<CloneOutcome> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let dst = std::ffi::CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "目标路径包含 NUL"))?;
+    // 使用 `fclonefileat`（`clonefile(2)` 族）基于已按 `O_NOFOLLOW` 打开并验证的常规文件 fd
+    // 执行 APFS 写时复制（`flags = 0`），避免源路径 TOCTOU 符号链接替换且保持无数据块复制开销。
+    let rc = unsafe { libc::fclonefileat(input.as_raw_fd(), libc::AT_FDCWD, dst.as_ptr(), 0) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if is_clonefile_fallback_error(&error) {
+            return Ok(CloneOutcome::Fallback);
+        }
+        return Err(error);
+    }
+
+    let verify_and_harden = (|| -> io::Result<()> {
+        let cloned = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(target)?;
+        let cloned_meta = cloned.metadata()?;
+        if !cloned_meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "克隆目标不是普通文件",
+            ));
+        }
+        if cloned_meta.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "克隆目标所有者不匹配",
+            ));
+        }
+        if cloned_meta.len() != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "源文件在复制期间发生变化",
+            ));
+        }
+        // 显式强制安全权限位（剥离 setuid/setgid/sticky；`input_meta` 已验证 `mode & 0o022 == 0`）。
+        let safe_mode = (input_meta.mode() & 0o777) as libc::mode_t;
+        if unsafe { libc::fchmod(cloned.as_raw_fd(), safe_mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let final_meta = cloned.metadata()?;
+        if final_meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "克隆目标权限不安全",
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = verify_and_harden {
+        let _ = fs::remove_file(target);
+        return Err(error);
+    }
+    Ok(CloneOutcome::Cloned)
+}
+
+#[cfg(target_os = "macos")]
+fn copy_regular_file_macos<F>(
+    source: &Path,
+    target: &Path,
+    metadata: &fs::Metadata,
+    mut try_clone: F,
+) -> io::Result<()>
+where
+    F: FnMut(&File, &Path, &fs::Metadata, u64) -> io::Result<CloneOutcome>,
+{
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let mut input = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)?;
+    let input_meta = input.metadata()?;
+    if !input_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "插件包只能包含普通文件",
+        ));
+    }
+    if input_meta.uid() != unsafe { libc::geteuid() } || input_meta.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "插件包只能包含当前用户所有且不可被 group/other 写入的条目",
+        ));
+    }
+    if input_meta.len() != metadata.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "源文件在复制期间发生变化",
+        ));
+    }
+    match try_clone(&input, target, &input_meta, metadata.len())? {
+        CloneOutcome::Cloned => Ok(()),
+        CloneOutcome::Fallback => {
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)?;
+            let mut bounded = (&mut input).take(metadata.len().saturating_add(1));
+            let copied = io::copy(&mut bounded, &mut output)?;
+            if copied != metadata.len() {
+                drop(output);
+                let _ = fs::remove_file(target);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "源文件在复制期间发生变化",
+                ));
+            }
+            output.flush()?;
+            preserve_quarantine_file(&input, &output)?;
+            output.set_permissions(fs::Permissions::from_mode(input_meta.mode() & 0o777))
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_regular_file_stream(
+    source: &Path,
+    target: &Path,
+    metadata: &fs::Metadata,
+) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -659,5 +838,225 @@ mod tests {
             read_quarantine_fd(copied.as_raw_fd()).unwrap(),
             Some(quarantine.to_vec())
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apfs_clonefile_staging_preserves_bytes_permissions_quarantine_and_cow_isolation() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("bin")).unwrap();
+        let manifest_path = source.path().join(MANIFEST_NAME);
+        let secret_path = source.path().join("config.toml");
+        let empty_path = source.path().join("empty");
+        let exe_path = source.path().join("bin/provider");
+
+        let large_payload: Vec<u8> = (0..(128 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        fs::write(&manifest_path, manifest()).unwrap();
+        fs::write(&secret_path, b"token = \"private\"\n").unwrap();
+        fs::write(&empty_path, b"").unwrap();
+        fs::write(&exe_path, &large_payload).unwrap();
+
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&empty_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let exe_cstr = std::ffi::CString::new(exe_path.as_os_str().as_bytes()).unwrap();
+        let quarantine = b"0081;cow-test;Featherpost;";
+        assert_eq!(
+            unsafe {
+                libc::setxattr(
+                    exe_cstr.as_ptr(),
+                    QUARANTINE_XATTR.as_ptr().cast(),
+                    quarantine.as_ptr().cast(),
+                    quarantine.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                )
+            },
+            0
+        );
+
+        let mut cloned_count = 0usize;
+        let mut limits = CopyLimits::default();
+        copy_directory_contents_with(
+            source.path(),
+            target.path(),
+            &mut limits,
+            0,
+            &mut |src, dst, meta| {
+                copy_regular_file_macos(src, dst, meta, |input, dst, input_meta, expected_len| {
+                    let outcome = try_clone_regular_file(input, dst, input_meta, expected_len)?;
+                    if outcome == CloneOutcome::Cloned {
+                        cloned_count += 1;
+                    }
+                    Ok(outcome)
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cloned_count, 4,
+            "all 4 regular files should take APFS CoW fclonefileat path on macOS"
+        );
+
+        for (rel, expected_mode) in [
+            (MANIFEST_NAME, 0o644),
+            ("config.toml", 0o600),
+            ("empty", 0o600),
+            ("bin/provider", 0o755),
+        ] {
+            let src_p = source.path().join(rel);
+            let dst_p = target.path().join(rel);
+            assert_eq!(fs::read(&dst_p).unwrap(), fs::read(&src_p).unwrap(), "{rel}");
+            let src_meta = fs::symlink_metadata(&src_p).unwrap();
+            let dst_meta = fs::symlink_metadata(&dst_p).unwrap();
+            assert_eq!(dst_meta.mode() & 0o7777, expected_mode, "{rel} mode");
+            assert_eq!(dst_meta.uid(), unsafe { libc::geteuid() }, "{rel} uid");
+            assert_ne!(dst_meta.ino(), src_meta.ino(), "{rel} must have distinct inode");
+        }
+        assert_eq!(
+            fs::symlink_metadata(target.path().join("bin")).unwrap().mode() & 0o7777,
+            0o700
+        );
+        let cloned_exe = File::open(target.path().join("bin/provider")).unwrap();
+        assert_eq!(
+            read_quarantine_fd(cloned_exe.as_raw_fd()).unwrap(),
+            Some(quarantine.to_vec())
+        );
+
+        // CoW isolation: mutating source after clone must NOT change the staged copy.
+        fs::write(&exe_path, b"mutated-source").unwrap();
+        assert_eq!(
+            fs::read(target.path().join("bin/provider")).unwrap(),
+            large_payload
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clonefile_fallback_on_forced_errors_produces_byte_identical_output_and_permissions() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("bin")).unwrap();
+        let manifest_path = source.path().join(MANIFEST_NAME);
+        let secret_path = source.path().join("secret.key");
+        let exe_path = source.path().join("bin/provider");
+        let payload: Vec<u8> = (0..(64 * 1024 + 19)).map(|i| ((i * 13) % 256) as u8).collect();
+        fs::write(&manifest_path, manifest()).unwrap();
+        fs::write(&secret_path, b"secret-bytes").unwrap();
+        fs::write(&exe_path, &payload).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let exe_cstr = std::ffi::CString::new(exe_path.as_os_str().as_bytes()).unwrap();
+        let quarantine = b"0081;fallback-test;Featherpost;";
+        assert_eq!(
+            unsafe {
+                libc::setxattr(
+                    exe_cstr.as_ptr(),
+                    QUARANTINE_XATTR.as_ptr().cast(),
+                    quarantine.as_ptr().cast(),
+                    quarantine.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                )
+            },
+            0
+        );
+
+        // Baseline: APFS CoW staging.
+        let cow_dir = tempfile::tempdir().unwrap();
+        let mut limits = CopyLimits::default();
+        copy_directory_contents(source.path(), cow_dir.path(), &mut limits, 0).unwrap();
+
+        // Forced fallback for every expected fallback errno.
+        for errno in [
+            libc::EXDEV,
+            libc::ENOTSUP,
+            libc::ENOSYS,
+            libc::EINVAL,
+            libc::EPERM,
+            libc::EACCES,
+        ] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(
+                is_clonefile_fallback_error(&err),
+                "errno {errno} must trigger fallback"
+            );
+
+            let fb_dir = tempfile::tempdir().unwrap();
+            let mut fb_limits = CopyLimits::default();
+            copy_directory_contents_with(
+                source.path(),
+                fb_dir.path(),
+                &mut fb_limits,
+                0,
+                &mut |src, dst, meta| {
+                    copy_regular_file_macos(src, dst, meta, |_input, _dst, _im, _len| {
+                        let forced = io::Error::from_raw_os_error(errno);
+                        if is_clonefile_fallback_error(&forced) {
+                            Ok(CloneOutcome::Fallback)
+                        } else {
+                            Err(forced)
+                        }
+                    })
+                },
+            )
+            .unwrap();
+
+            for rel in [MANIFEST_NAME, "secret.key", "bin/provider"] {
+                let cow_p = cow_dir.path().join(rel);
+                let fb_p = fb_dir.path().join(rel);
+                assert_eq!(
+                    fs::read(&fb_p).unwrap(),
+                    fs::read(&cow_p).unwrap(),
+                    "errno {errno}: {rel} bytes must match CoW output"
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&fb_p).unwrap().mode() & 0o7777,
+                    fs::symlink_metadata(&cow_p).unwrap().mode() & 0o7777,
+                    "errno {errno}: {rel} permissions must match CoW output"
+                );
+            }
+            assert_eq!(
+                fs::symlink_metadata(fb_dir.path().join("bin")).unwrap().mode() & 0o7777,
+                0o700
+            );
+            let fb_exe = File::open(fb_dir.path().join("bin/provider")).unwrap();
+            assert_eq!(
+                read_quarantine_fd(fb_exe.as_raw_fd()).unwrap(),
+                Some(quarantine.to_vec()),
+                "errno {errno}: quarantine xattr must match CoW output"
+            );
+        }
+
+        // Non-fallback errors (EEXIST, ENOSPC) must NOT silently fall back.
+        for fatal_errno in [libc::EEXIST, libc::ENOSPC] {
+            let fatal = io::Error::from_raw_os_error(fatal_errno);
+            assert!(
+                !is_clonefile_fallback_error(&fatal),
+                "fatal errno {fatal_errno} must not fall back"
+            );
+            let dst_dir = tempfile::tempdir().unwrap();
+            let src_meta = fs::symlink_metadata(&exe_path).unwrap();
+            let result = copy_regular_file_macos(
+                &exe_path,
+                &dst_dir.path().join("provider"),
+                &src_meta,
+                |_input, _dst, _im, _len| Err(io::Error::from_raw_os_error(fatal_errno)),
+            );
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(fatal_errno));
+            assert!(!dst_dir.path().join("provider").exists());
+        }
     }
 }

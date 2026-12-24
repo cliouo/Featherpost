@@ -10,7 +10,6 @@ members = [
     "crates/maild-paths",
     "crates/maild-app",
     "crates/maild-launcher",
-    "crates/maild-menu",
     "crates/maild-ui",
     "plugins/nodeseek-email",
     "plugins/example-translator",

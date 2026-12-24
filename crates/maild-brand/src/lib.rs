@@ -18,15 +18,14 @@ mod tests {
     use super::*;
 
     const ALL: &[&str] = &[
-        PRODUCT_NAME, SLUG, ENV_PREFIX, CLI_DAEMON, CLI_CTL, LAUNCHER_BIN, AGENT_BIN, MENU_BIN,
-        UI_BIN, APP_BUNDLE_NAME, AGENT_BUNDLE_NAME, MENU_BUNDLE_NAME, UI_BUNDLE_NAME, ICON_NAME,
-        APP_BUNDLE_ID, AGENT_BUNDLE_ID, MENU_BUNDLE_ID, UI_BUNDLE_ID, BUNDLED_FRONTEND_ID,
-        URI_SCHEME, KEYCHAIN_SERVICE, OUTLOOK_OAUTH_CLIENT_ID, CONFIG_FILE_NAME,
-        DATABASE_FILE_NAME, SOCKET_FILE_NAME, CONFIG_ENV, SOCKET_ENV, URL_ENV, TOKEN_ENV,
-        TOKEN_FILE_ENV, PLUGIN_TOKEN_ENV, PLUGIN_TOKEN_FILE_ENV, PLUGIN_DATA_ENV,
-        MAINTENANCE_LOCK_FD_ENV, MAINTENANCE_VALIDATOR_ENV, BUNDLE_SHORT_VERSION_ENV,
-        BUNDLE_BUILD_VERSION_ENV, UI_ORIGIN_ENV, OUTLOOK_CLIENT_ID_ENV, AGENT_CONTRACT_PREFIX,
-        MENU_CONTRACT_PREFIX, UI_EMBEDDED_CONTRACT_PREFIX,
+        PRODUCT_NAME, SLUG, ENV_PREFIX, CLI_DAEMON, CLI_CTL, LAUNCHER_BIN, AGENT_BIN, UI_BIN,
+        APP_BUNDLE_NAME, AGENT_BUNDLE_NAME, UI_BUNDLE_NAME, ICON_NAME, APP_BUNDLE_ID,
+        AGENT_BUNDLE_ID, UI_BUNDLE_ID, BUNDLED_FRONTEND_ID, URI_SCHEME, KEYCHAIN_SERVICE,
+        OUTLOOK_OAUTH_CLIENT_ID, CONFIG_FILE_NAME, DATABASE_FILE_NAME, SOCKET_FILE_NAME,
+        CONFIG_ENV, SOCKET_ENV, URL_ENV, TOKEN_ENV, TOKEN_FILE_ENV, PLUGIN_TOKEN_ENV,
+        PLUGIN_TOKEN_FILE_ENV, PLUGIN_DATA_ENV, MAINTENANCE_LOCK_FD_ENV, MAINTENANCE_VALIDATOR_ENV,
+        BUNDLE_SHORT_VERSION_ENV, BUNDLE_BUILD_VERSION_ENV, UI_ORIGIN_ENV, OUTLOOK_CLIENT_ID_ENV,
+        AGENT_CONTRACT_PREFIX, UI_EMBEDDED_CONTRACT_PREFIX,
     ];
 
     fn strip<'a>(value: &'a str, prefix: &str, suffix: &str) -> &'a str {
@@ -75,15 +74,15 @@ mod tests {
     #[test]
     fn bundles_and_identifiers_are_consistent() {
         assert_eq!(BUNDLED_FRONTEND_ID, UI_BUNDLE_ID);
-        for bundle in [APP_BUNDLE_NAME, AGENT_BUNDLE_NAME, MENU_BUNDLE_NAME, UI_BUNDLE_NAME] {
+        for bundle in [APP_BUNDLE_NAME, AGENT_BUNDLE_NAME, UI_BUNDLE_NAME] {
             assert!(bundle.ends_with(".app") && !bundle.contains('/'), "{bundle}");
         }
-        let ids = [APP_BUNDLE_ID, AGENT_BUNDLE_ID, MENU_BUNDLE_ID, UI_BUNDLE_ID];
+        let ids = [APP_BUNDLE_ID, AGENT_BUNDLE_ID, UI_BUNDLE_ID];
         for (i, id) in ids.iter().enumerate() {
             assert!(id.split('.').count() >= 2 && !id.split('.').any(str::is_empty), "{id}");
             assert!(!ids[i + 1..].contains(id), "bundle id {id} reused");
         }
-        let bins = [CLI_DAEMON, CLI_CTL, LAUNCHER_BIN, AGENT_BIN, MENU_BIN, UI_BIN];
+        let bins = [CLI_DAEMON, CLI_CTL, LAUNCHER_BIN, AGENT_BIN, UI_BIN];
         for (i, bin) in bins.iter().enumerate() {
             assert!(!bins[i + 1..].contains(bin), "binary name {bin} reused");
         }
@@ -109,10 +108,8 @@ mod tests {
     #[test]
     fn contract_macros_expand_to_nul_delimited_markers() {
         let agent: &str = crate::agent_id_contract!();
-        let menu: &str = crate::menu_id_contract!();
         let ui: &str = crate::ui_embedded_contract!();
         assert_eq!(strip(strip(agent, "\0", "\0"), AGENT_CONTRACT_PREFIX, AGENT_BUNDLE_ID), "");
-        assert_eq!(strip(strip(menu, "\0", "\0"), MENU_CONTRACT_PREFIX, MENU_BUNDLE_ID), "");
         assert_eq!(strip(strip(ui, "\0", "\0"), UI_EMBEDDED_CONTRACT_PREFIX, UI_BUNDLE_ID), "");
         // The macros must stay usable where only a literal is accepted.
         const _: &str = concat!(crate::agent_id_contract!(), crate::ui_embedded_contract!());

@@ -8,7 +8,7 @@
 //! 只收**内核自己画出来、给人看的界面文字**：
 //!
 //! - 系统通知（新邮件、验证码）：调用方在**发出通知时**按当时的偏好协商并成文；
-//! - 菜单栏 companion（`maild-menu`）；
+//! - macOS 内嵌菜单栏（`maild::inprocess_menu`）；
 //! - 原生启动器与修复对话框（`maild-launcher`，ADR-0039）；
 //! - 命令行（`maildctl` 与 `maild` 维护子命令）的结果、确认、警告与输入提示（L5，见 [`Ctl`]）；
 //! - 回复/转发引用块（ADR-0048 决策 7）：它写进发出去的邮件正文，语言由 `prepareReply` 的
@@ -208,7 +208,7 @@ impl AttributionDate {
     }
 }
 
-/// 菜单栏 companion（`maild-menu`）。
+/// macOS 内嵌菜单栏（`maild::inprocess_menu`）。
 #[derive(Clone, Copy, Debug)]
 pub struct Menu {
     pub open_inbox: &'static str,

@@ -20,7 +20,7 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 # C fixtures that carry the same compiled identity contracts as the real binaries
-# (maild-brand agent_id_contract! / menu_id_contract! / ui_embedded_contract!).
+# (maild-brand agent_id_contract! / ui_embedded_contract!).
 fixture() {
     local output=$1
     local marker=$2
@@ -34,7 +34,6 @@ fixture() {
 mkdir -p -- "$work/bin" "$work/home" "$work/output"
 fixture "$work/bin/$BRAND_LAUNCHER_BIN" "maild-agent-bundle-id:$BRAND_AGENT_BUNDLE_ID"
 fixture "$work/bin/$BRAND_AGENT_BIN" "maild-agent-bundle-id:$BRAND_AGENT_BUNDLE_ID"
-fixture "$work/bin/$BRAND_MENU_BIN" "maild-menu-bundle-id:$BRAND_MENU_BUNDLE_ID"
 fixture "$work/bin/$BRAND_UI_BIN" "maild-ui-embedded:$BRAND_UI_BUNDLE_ID"
 
 bundle="$work/output/$BRAND_APP_BUNDLE"

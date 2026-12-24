@@ -39,7 +39,7 @@ jobs:
           # brand.toml drift is gated by `scripts/sync-brand.sh --check` (ci.yml `brand` job, manual-only); packaging
           # additionally refuses *-bundle-id.txt that differ from brand.env (verify-bundle.sh).
           . packaging/macos/brand.env
-          for pair in "App:app" "Agent:agent" "Menu:menu"; do
+          for pair in "App:app" "Agent:agent"; do
             id=$(cat "packaging/macos/${pair#*:}-bundle-id.txt")
             case "$id" in
               "dev.$BRAND_SLUG".*|dev.maild.*)

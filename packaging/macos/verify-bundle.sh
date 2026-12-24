@@ -18,7 +18,8 @@ Expected names and identifiers come from packaging/macos/brand.env (generated fr
 brand.toml). Versions can be overridden with the same ${BRAND_ENV_PREFIX}_BUNDLE_* variables
 accepted by build-bundle.sh (legacy MAILD_BUNDLE_* is read as a fallback).
 Use --allow-missing-helper-icons (legacy alias: --allow-missing-agent-icon) only for existing
-bundles from before the Agent or Menu helper had an icon.
+pre-upgrade bundles from before the Agent helper had an icon or before M2 retired the separate
+Menu helper bundle.
 EOF
 }
 
@@ -112,9 +113,9 @@ render_template() {
     local text key name value
     [ ! -L "$template" ] && [ -f "$template" ] || die "missing template: $template"
     text=$(cat -- "$template") || die "cannot read template: $template"
-    for key in PRODUCT_NAME LAUNCHER_BIN AGENT_BIN MENU_BIN UI_BIN ICON_NAME \
-        APP_BUNDLE_ID AGENT_BUNDLE_ID MENU_BUNDLE_ID UI_BUNDLE_ID \
-        APP_BUNDLE AGENT_BUNDLE MENU_BUNDLE UI_BUNDLE UI_DISPLAY_NAME \
+    for key in PRODUCT_NAME LAUNCHER_BIN AGENT_BIN UI_BIN ICON_NAME \
+        APP_BUNDLE_ID AGENT_BUNDLE_ID UI_BUNDLE_ID \
+        APP_BUNDLE AGENT_BUNDLE UI_BUNDLE UI_DISPLAY_NAME \
         BUNDLE_SHORT_VERSION BUNDLE_BUILD_VERSION; do
         case "$key" in
             UI_DISPLAY_NAME) value=${BRAND_UI_BUNDLE%.app} ;;
@@ -215,18 +216,22 @@ terminal_lines() {
 }
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$script_dir/../.." 2>/dev/null && pwd -P || true)
 [ ! -L "$script_dir/brand.env" ] && [ -f "$script_dir/brand.env" ] ||
     die "missing $script_dir/brand.env; run bash scripts/sync-brand.sh"
 # shellcheck source=brand.env
 . "$script_dir/brand.env"
+[ ! -L "$script_dir/default-version.sh" ] && [ -f "$script_dir/default-version.sh" ] ||
+    die "missing $script_dir/default-version.sh"
+# shellcheck source=default-version.sh
+. "$script_dir/default-version.sh"
 for brand_key in BRAND_PRODUCT_NAME BRAND_SLUG BRAND_ENV_PREFIX \
-    BRAND_LAUNCHER_BIN BRAND_AGENT_BIN BRAND_MENU_BIN BRAND_UI_BIN \
-    BRAND_APP_BUNDLE BRAND_AGENT_BUNDLE BRAND_MENU_BUNDLE BRAND_UI_BUNDLE BRAND_ICON_NAME \
-    BRAND_APP_BUNDLE_ID BRAND_AGENT_BUNDLE_ID BRAND_MENU_BUNDLE_ID BRAND_UI_BUNDLE_ID; do
+    BRAND_LAUNCHER_BIN BRAND_AGENT_BIN BRAND_UI_BIN \
+    BRAND_APP_BUNDLE BRAND_AGENT_BUNDLE BRAND_UI_BUNDLE BRAND_ICON_NAME \
+    BRAND_APP_BUNDLE_ID BRAND_AGENT_BUNDLE_ID BRAND_UI_BUNDLE_ID; do
     [ -n "${!brand_key:-}" ] || die "brand.env does not define $brand_key; run bash scripts/sync-brand.sh"
 done
 agent_contract_prefix='maild-agent-bundle-id:'
-menu_contract_prefix='maild-menu-bundle-id:'
 ui_contract_prefix='maild-ui-embedded:'
 
 if [ "$#" -eq 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then
@@ -255,17 +260,13 @@ bundle=$1
 require_directory "$bundle"
 
 agent_bundle="$bundle/Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
-menu_bundle="$bundle/Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
 main_plist="$bundle/Contents/Info.plist"
 agent_plist="$agent_bundle/Contents/Info.plist"
-menu_plist="$menu_bundle/Contents/Info.plist"
 launcher_executable="$bundle/Contents/MacOS/$BRAND_LAUNCHER_BIN"
 host_ui_executable="$bundle/Contents/MacOS/$BRAND_UI_BIN"
 app_icon="$bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 agent_icon="$agent_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
-menu_icon="$menu_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 agent_executable="$agent_bundle/Contents/MacOS/$BRAND_AGENT_BIN"
-menu_executable="$menu_bundle/Contents/MacOS/$BRAND_MENU_BIN"
 ui_payload="$bundle/Contents/Resources/frontends/$BRAND_UI_BUNDLE_ID"
 ui_bundle="$ui_payload/$BRAND_UI_BUNDLE"
 ui_plist="$ui_bundle/Contents/Info.plist"
@@ -277,14 +278,10 @@ ui_checksum="$ui_payload/recovery.sha256"
 require_directory "$bundle/Contents"
 require_directory "$bundle/Contents/MacOS"
 require_directory "$bundle/Contents/Library"
-require_directory "$bundle/Contents/Library/Helpers"
 require_directory "$bundle/Contents/Library/LoginItems"
 require_directory "$agent_bundle"
 require_directory "$agent_bundle/Contents"
 require_directory "$agent_bundle/Contents/MacOS"
-require_directory "$menu_bundle"
-require_directory "$menu_bundle/Contents"
-require_directory "$menu_bundle/Contents/MacOS"
 require_directory "$bundle/Contents/Resources"
 require_directory "$bundle/Contents/Resources/frontends"
 require_directory "$ui_payload"
@@ -299,7 +296,6 @@ require_file "$ui_manifest"
 require_file "$ui_checksum"
 require_file "$main_plist"
 require_file "$agent_plist"
-require_file "$menu_plist"
 require_file "$launcher_executable"
 require_file "$host_ui_executable"
 require_file "$app_icon"
@@ -315,26 +311,44 @@ if [ "$has_agent_icon" = true ]; then
     require_file "$agent_icon"
     cmp -s "$app_icon" "$agent_icon" || die 'Agent icon differs from the application icon'
 fi
-has_menu_icon=true
+legacy_helpers_dir="$bundle/Contents/Library/Helpers"
+legacy_menu_bundle="$legacy_helpers_dir/$BRAND_PRODUCT_NAME Menu.app"
+has_legacy_menu=false
+has_legacy_menu_icon=false
+legacy_menu_bin=
 if [ "$allow_missing_helper_icons" = true ] &&
-    [ ! -e "$menu_bundle/Contents/Resources" ] && [ ! -L "$menu_bundle/Contents/Resources" ] &&
-    ! plutil -extract CFBundleIconFile xml1 -o /dev/null "$menu_plist" 2>/dev/null; then
-    has_menu_icon=false
-fi
-if [ "$has_menu_icon" = true ]; then
-    require_directory "$menu_bundle/Contents/Resources"
-    require_file "$menu_icon"
-    cmp -s "$app_icon" "$menu_icon" || die 'Menu icon differs from the application icon'
+    { [ -e "$legacy_helpers_dir" ] || [ -L "$legacy_helpers_dir" ]; }; then
+    require_directory "$legacy_helpers_dir"
+    require_directory "$legacy_menu_bundle"
+    require_directory "$legacy_menu_bundle/Contents"
+    require_directory "$legacy_menu_bundle/Contents/MacOS"
+    legacy_menu_plist="$legacy_menu_bundle/Contents/Info.plist"
+    require_file "$legacy_menu_plist"
+    plutil -lint -- "$legacy_menu_plist" >/dev/null
+    legacy_menu_bin=$(plist_string "$legacy_menu_plist" CFBundleExecutable) ||
+        die "missing CFBundleExecutable in legacy menu plist: $legacy_menu_plist"
+    case "$legacy_menu_bin" in
+        ''|*/*|.|..) die "invalid legacy menu CFBundleExecutable: $legacy_menu_bin" ;;
+    esac
+    require_file "$legacy_menu_bundle/Contents/MacOS/$legacy_menu_bin"
+    [ -x "$legacy_menu_bundle/Contents/MacOS/$legacy_menu_bin" ] ||
+        die "legacy menu executable bit is missing: $legacy_menu_bundle/Contents/MacOS/$legacy_menu_bin"
+    if [ -e "$legacy_menu_bundle/Contents/Resources" ] || [ -L "$legacy_menu_bundle/Contents/Resources" ]; then
+        require_directory "$legacy_menu_bundle/Contents/Resources"
+        require_file "$legacy_menu_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
+        cmp -s "$app_icon" "$legacy_menu_bundle/Contents/Resources/$BRAND_ICON_NAME.icns" ||
+            die 'legacy Menu icon differs from the application icon'
+        has_legacy_menu_icon=true
+    fi
+    has_legacy_menu=true
 fi
 require_file "$agent_executable"
-require_file "$menu_executable"
 [ -x "$launcher_executable" ] || die "launcher executable bit is missing: $launcher_executable"
 [ -x "$host_ui_executable" ] || die "host UI executable bit is missing: $host_ui_executable"
 [ -x "$agent_executable" ] || die "agent executable bit is missing: $agent_executable"
-[ -x "$menu_executable" ] || die "menu executable bit is missing: $menu_executable"
 [ -x "$ui_executable" ] || die "UI executable bit is missing: $ui_executable"
 launcher_architectures=$(binary_architectures "$BRAND_LAUNCHER_BIN" "$launcher_executable")
-for pair in "$BRAND_AGENT_BIN:$agent_executable" "$BRAND_MENU_BIN:$menu_executable" \
+for pair in "$BRAND_AGENT_BIN:$agent_executable" \
     "$BRAND_UI_BIN:$ui_executable" "$BRAND_UI_BIN (host):$host_ui_executable"; do
     label=${pair%%:*}
     architectures=$(binary_architectures "$label" "${pair#*:}")
@@ -346,7 +360,6 @@ actual_layout=$(
     cd -- "$bundle"
     find . -mindepth 1 -print | LC_ALL=C sort
 )
-menu_rel="./Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
 agent_rel="./Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
 payload_rel="./Contents/Resources/frontends/$BRAND_UI_BUNDLE_ID"
 ui_rel="$payload_rel/$BRAND_UI_BUNDLE"
@@ -354,12 +367,6 @@ expected_layout=$(cat <<EOF
 ./Contents
 ./Contents/Info.plist
 ./Contents/Library
-./Contents/Library/Helpers
-$menu_rel
-$menu_rel/Contents
-$menu_rel/Contents/Info.plist
-$menu_rel/Contents/MacOS
-$menu_rel/Contents/MacOS/$BRAND_MENU_BIN
 ./Contents/Library/LoginItems
 $agent_rel
 $agent_rel/Contents
@@ -388,24 +395,33 @@ if [ "$has_agent_icon" = true ]; then
     expected_layout=$(printf '%s\n%s\n%s' "$expected_layout" \
         "$agent_rel/Contents/Resources" "$agent_rel/Contents/Resources/$BRAND_ICON_NAME.icns")
 fi
-if [ "$has_menu_icon" = true ]; then
-    expected_layout=$(printf '%s\n%s\n%s' "$expected_layout" \
-        "$menu_rel/Contents/Resources" "$menu_rel/Contents/Resources/$BRAND_ICON_NAME.icns")
+if [ "$has_legacy_menu" = true ]; then
+    legacy_menu_rel="./Contents/Library/Helpers/$BRAND_PRODUCT_NAME Menu.app"
+    expected_layout=$(printf '%s\n%s\n' "$expected_layout" "$(cat <<EOF
+./Contents/Library/Helpers
+$legacy_menu_rel
+$legacy_menu_rel/Contents
+$legacy_menu_rel/Contents/Info.plist
+$legacy_menu_rel/Contents/MacOS
+$legacy_menu_rel/Contents/MacOS/$legacy_menu_bin
+EOF
+)")
+    if [ "$has_legacy_menu_icon" = true ]; then
+        expected_layout=$(printf '%s\n%s\n%s' "$expected_layout" \
+            "$legacy_menu_rel/Contents/Resources" \
+            "$legacy_menu_rel/Contents/Resources/$BRAND_ICON_NAME.icns")
+    fi
 fi
 
 main_signature="$bundle/Contents/_CodeSignature"
 agent_signature="$agent_bundle/Contents/_CodeSignature"
-menu_signature="$menu_bundle/Contents/_CodeSignature"
 ui_signature="$ui_bundle/Contents/_CodeSignature"
 if [ -e "$main_signature" ] || [ -L "$main_signature" ] ||
-    [ -e "$agent_signature" ] || [ -L "$agent_signature" ] ||
-    [ -e "$menu_signature" ] || [ -L "$menu_signature" ]; then
+    [ -e "$agent_signature" ] || [ -L "$agent_signature" ]; then
     require_directory "$main_signature"
     require_directory "$agent_signature"
     require_file "$main_signature/CodeResources"
     require_file "$agent_signature/CodeResources"
-    require_directory "$menu_signature"
-    require_file "$menu_signature/CodeResources"
     require_directory "$ui_signature"
     require_file "$ui_signature/CodeResources"
     expected_layout=$(printf '%s\n%s\n' "$expected_layout" "$(cat <<EOF
@@ -413,18 +429,24 @@ $ui_rel/Contents/_CodeSignature
 $ui_rel/Contents/_CodeSignature/CodeResources
 $agent_rel/Contents/_CodeSignature
 $agent_rel/Contents/_CodeSignature/CodeResources
-$menu_rel/Contents/_CodeSignature
-$menu_rel/Contents/_CodeSignature/CodeResources
 ./Contents/_CodeSignature
 ./Contents/_CodeSignature/CodeResources
 EOF
 )")
+    if [ "$has_legacy_menu" = true ]; then
+        legacy_menu_sig="$legacy_menu_bundle/Contents/_CodeSignature"
+        require_directory "$legacy_menu_sig"
+        require_file "$legacy_menu_sig/CodeResources"
+        expected_layout=$(printf '%s\n%s\n%s' "$expected_layout" \
+            "$legacy_menu_rel/Contents/_CodeSignature" \
+            "$legacy_menu_rel/Contents/_CodeSignature/CodeResources")
+    fi
 fi
 
 stapled_ticket="$bundle/Contents/CodeResources"
 if [ -e "$stapled_ticket" ] || [ -L "$stapled_ticket" ]; then
-    [ -d "$main_signature" ] && [ -d "$agent_signature" ] && [ -d "$menu_signature" ] ||
-        die 'stapled ticket requires signed App, Agent and Menu bundles'
+    [ -d "$main_signature" ] && [ -d "$agent_signature" ] ||
+        die 'stapled ticket requires signed App and Agent bundles'
     require_file "$stapled_ticket"
     expected_layout=$(printf '%s\n%s' "$expected_layout" './Contents/CodeResources')
 fi
@@ -440,10 +462,9 @@ expected_layout=$(printf '%s\n' "$expected_layout" | LC_ALL=C sort)
 
 plutil -lint -- "$main_plist" >/dev/null
 plutil -lint -- "$agent_plist" >/dev/null
-plutil -lint -- "$menu_plist" >/dev/null
 plutil -lint -- "$ui_plist" >/dev/null
 
-for id_key in APP_BUNDLE_ID AGENT_BUNDLE_ID MENU_BUNDLE_ID UI_BUNDLE_ID; do
+for id_key in APP_BUNDLE_ID AGENT_BUNDLE_ID UI_BUNDLE_ID; do
     for id_override in "${BRAND_ENV_PREFIX}_$id_key" "MAILD_$id_key"; do
         [ -z "${!id_override+x}" ] ||
             die "$id_override override is unsupported; edit brand.toml, run bash scripts/sync-brand.sh and rebuild"
@@ -451,34 +472,31 @@ for id_key in APP_BUNDLE_ID AGENT_BUNDLE_ID MENU_BUNDLE_ID UI_BUNDLE_ID; do
 done
 app_bundle_id=$BRAND_APP_BUNDLE_ID
 agent_bundle_id=$BRAND_AGENT_BUNDLE_ID
-menu_bundle_id=$BRAND_MENU_BUNDLE_ID
 ui_bundle_id=$BRAND_UI_BUNDLE_ID
-for manifest_pair in "app:$app_bundle_id" "agent:$agent_bundle_id" "menu:$menu_bundle_id"; do
+for manifest_pair in "app:$app_bundle_id" "agent:$agent_bundle_id"; do
     manifest_value=$(read_identity "$script_dir/${manifest_pair%%:*}-bundle-id.txt") || exit 1
     [ "$manifest_value" = "${manifest_pair#*:}" ] ||
         die "${manifest_pair%%:*}-bundle-id.txt differs from brand.env; run bash scripts/sync-brand.sh"
 done
 short_version_env="${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION"
 build_version_env="${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION"
-short_version=$(brand_env_value BUNDLE_SHORT_VERSION 0.4.0)
+short_version=$(brand_env_value BUNDLE_SHORT_VERSION '')
+if [ -z "$short_version" ]; then
+    short_version=$(default_short_version "$repo_root")
+fi
 build_version=$(brand_env_value BUNDLE_BUILD_VERSION 1)
 
 validate_bundle_id BRAND_APP_BUNDLE_ID "$app_bundle_id"
 validate_bundle_id BRAND_AGENT_BUNDLE_ID "$agent_bundle_id"
-validate_bundle_id BRAND_MENU_BUNDLE_ID "$menu_bundle_id"
 validate_bundle_id BRAND_UI_BUNDLE_ID "$ui_bundle_id"
 [ "$app_bundle_id" != "$agent_bundle_id" ] &&
-    [ "$app_bundle_id" != "$menu_bundle_id" ] &&
     [ "$app_bundle_id" != "$ui_bundle_id" ] &&
-    [ "$agent_bundle_id" != "$menu_bundle_id" ] &&
-    [ "$agent_bundle_id" != "$ui_bundle_id" ] &&
-    [ "$menu_bundle_id" != "$ui_bundle_id" ] ||
-    die 'app, agent, menu and UI bundle identifiers must differ'
+    [ "$agent_bundle_id" != "$ui_bundle_id" ] ||
+    die 'app, agent and UI bundle identifiers must differ'
 validate_version "$short_version_env" "$short_version"
 validate_version "$build_version_env" "$build_version"
 require_compiled_identity "$BRAND_LAUNCHER_BIN" "$launcher_executable" "$agent_contract_prefix" "$agent_bundle_id"
 require_compiled_identity "$BRAND_AGENT_BIN" "$agent_executable" "$agent_contract_prefix" "$agent_bundle_id"
-require_compiled_identity "$BRAND_MENU_BIN" "$menu_executable" "$menu_contract_prefix" "$menu_bundle_id"
 require_compiled_identity "$BRAND_UI_BIN" "$ui_executable" "$ui_contract_prefix" "$ui_bundle_id"
 # The single-host main window must be the embedded-assets build too; a default
 # (devUrl) build placed at Contents/MacOS/<ui_bin> would ship a blank window.
@@ -506,17 +524,6 @@ expect_plist_string "$agent_plist" CFBundleShortVersionString "$short_version"
 expect_plist_string "$agent_plist" CFBundleVersion "$build_version"
 expect_plist_string "$agent_plist" LSMinimumSystemVersion 13.0
 
-expect_plist_string "$menu_plist" CFBundleDisplayName "$BRAND_PRODUCT_NAME Menu"
-expect_plist_string "$menu_plist" CFBundleExecutable "$BRAND_MENU_BIN"
-if [ "$has_menu_icon" = true ]; then
-    expect_plist_string "$menu_plist" CFBundleIconFile "$BRAND_ICON_NAME"
-fi
-expect_plist_string "$menu_plist" CFBundleIdentifier "$menu_bundle_id"
-expect_plist_string "$menu_plist" CFBundlePackageType APPL
-expect_plist_string "$menu_plist" CFBundleShortVersionString "$short_version"
-expect_plist_string "$menu_plist" CFBundleVersion "$build_version"
-expect_plist_string "$menu_plist" LSMinimumSystemVersion 13.0
-
 expect_plist_string "$ui_plist" CFBundleDisplayName "${BRAND_UI_BUNDLE%.app}"
 expect_plist_string "$ui_plist" CFBundleName "${BRAND_UI_BUNDLE%.app}"
 expect_plist_string "$ui_plist" CFBundleExecutable "$BRAND_UI_BIN"
@@ -541,9 +548,6 @@ expected_digest=$(/usr/bin/shasum -a 256 "$ui_executable" | awk '{print $1}')
 agent_ui_element=$(plutil -extract LSUIElement raw -expect bool "$agent_plist") ||
     die "missing boolean LSUIElement in $agent_plist"
 [ "$agent_ui_element" = true ] || die 'agent LSUIElement must be true'
-menu_ui_element=$(plutil -extract LSUIElement raw -expect bool "$menu_plist") ||
-    die "missing boolean LSUIElement in $menu_plist"
-[ "$menu_ui_element" = true ] || die 'menu LSUIElement must be true'
 # Menu-bar-first: the top-level app starts as LSUIElement and the UI switches to Regular only
 # while a window is visible, so Dock keeps no icon or recent-apps slot after the window closes.
 main_ui_element=$(plutil -extract LSUIElement raw -expect bool "$main_plist") ||

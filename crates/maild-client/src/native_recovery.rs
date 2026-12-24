@@ -7,8 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use maild_brand::{
-    AGENT_BIN, AGENT_BUNDLE_NAME, APP_BUNDLE_NAME, BUNDLED_FRONTEND_ID, LAUNCHER_BIN, MENU_BIN,
-    MENU_BUNDLE_NAME, UI_BIN,
+    AGENT_BIN, AGENT_BUNDLE_NAME, APP_BUNDLE_NAME, BUNDLED_FRONTEND_ID, LAUNCHER_BIN, UI_BIN,
 };
 
 fn launcher() -> PathBuf {
@@ -23,12 +22,6 @@ fn agent_app() -> PathBuf {
 }
 fn agent() -> PathBuf {
     agent_app().join("Contents/MacOS").join(AGENT_BIN)
-}
-fn menu() -> PathBuf {
-    Path::new("Contents/Library/Helpers")
-        .join(MENU_BUNDLE_NAME)
-        .join("Contents/MacOS")
-        .join(MENU_BIN)
 }
 /// Runtime-directory file locked by the single running main mail window (ADR-0044).
 pub const MAIN_UI_LOCK: &str = ".main-ui.lock";
@@ -83,7 +76,7 @@ impl NativeAppLayout {
     }
 
     fn from_executable(exe: &Path) -> Result<Option<Self>, &'static str> {
-        let suffixes = [launcher(), ui(), agent(), menu()];
+        let suffixes = [launcher(), ui(), agent()];
         let app = suffixes.iter().find_map(|suffix| {
             let root = exe.ancestors().nth(suffix.components().count())?;
             (root.file_name()? == APP_BUNDLE_NAME && root.join(suffix) == exe).then_some(root)
@@ -519,17 +512,8 @@ mod tests {
         );
     }
     #[test]
-    fn menu_executable_resolves_the_top_level_app() {
+    fn renamed_top_level_bundle_is_rejected() {
         let root = tempfile::tempdir().unwrap();
-        let app = root.path().join(APP_BUNDLE_NAME);
-        let menu = app
-            .join("Contents/Library/Helpers")
-            .join(MENU_BUNDLE_NAME)
-            .join("Contents/MacOS")
-            .join(MENU_BIN);
-        executable(&menu);
-        let layout = NativeAppLayout::from_executable(&menu).unwrap().unwrap();
-        assert_eq!(layout.app_bundle(), app);
         let renamed = root.path().join("Other.app").join("Contents/MacOS").join(LAUNCHER_BIN);
         executable(&renamed);
         assert!(NativeAppLayout::from_executable(&renamed).unwrap().is_none());

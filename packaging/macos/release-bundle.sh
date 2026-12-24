@@ -21,7 +21,7 @@ Usage:
     --output-dir PATH
 
 The full command copies an unsigned universal2 bundle into private staging,
-signs the nested UI, Agent, Menu and the single-host Contents/MacOS/$BRAND_UI_BIN
+signs the nested UI, Agent and the single-host Contents/MacOS/$BRAND_UI_BIN
 before the top-level $BRAND_APP_BUNDLE with the hardened runtime and secure timestamps,
 notarizes a ZIP, staples the App, verifies Gatekeeper, then creates and
 re-verifies the final ZIP and SHA-256 file. It never modifies the input App.
@@ -83,7 +83,6 @@ validate_source_preflight() {
     for manifest in \
         "$repo_root/crates/maild/Cargo.toml" \
         "$repo_root/crates/maild-launcher/Cargo.toml" \
-        "$repo_root/crates/maild-menu/Cargo.toml" \
         "$repo_root/crates/maild-ui/Cargo.toml"; do
         [ "$(manifest_version "$manifest")" = "$version" ] ||
             die "package version does not match v$version: $manifest"
@@ -92,16 +91,12 @@ validate_source_preflight() {
     [ ! -e "$app/Contents/_CodeSignature" ] && [ ! -L "$app/Contents/_CodeSignature" ] ||
         die 'release input App must be unsigned'
     agent="$app/Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
-    menu="$app/Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
     ui="$app/Contents/Resources/frontends/$BRAND_UI_BUNDLE_ID/$BRAND_UI_BUNDLE"
     [ ! -e "$ui/Contents/_CodeSignature" ] && [ ! -L "$ui/Contents/_CodeSignature" ] ||
         die 'release input UI must be unsigned'
     [ ! -e "$agent/Contents/_CodeSignature" ] &&
         [ ! -L "$agent/Contents/_CodeSignature" ] ||
         die 'release input Agent must be unsigned'
-    [ ! -e "$menu/Contents/_CodeSignature" ] &&
-        [ ! -L "$menu/Contents/_CodeSignature" ] ||
-        die 'release input Menu must be unsigned'
     [ ! -e "$app/Contents/CodeResources" ] && [ ! -L "$app/Contents/CodeResources" ] ||
         die 'release input App must not contain a stapled ticket'
 
@@ -112,14 +107,10 @@ validate_source_preflight() {
         die 'cannot read App bundle identifier'
     agent_id=$(plist_string "$agent/Contents/Info.plist" CFBundleIdentifier) ||
         die 'cannot read Agent bundle identifier'
-    menu_id=$(plist_string "$menu/Contents/Info.plist" CFBundleIdentifier) ||
-        die 'cannot read Menu bundle identifier'
     ! is_provisional_id "$app_id" ||
         die "provisional App bundle identifier cannot be released: $app_id"
     ! is_provisional_id "$agent_id" ||
         die "provisional Agent bundle identifier cannot be released: $agent_id"
-    ! is_provisional_id "$menu_id" ||
-        die "provisional Menu bundle identifier cannot be released: $menu_id"
 
     expected_architectures='arm64 x86_64'
     [ "$(normalize_architectures "$app/Contents/MacOS/$BRAND_LAUNCHER_BIN")" = \
@@ -134,9 +125,6 @@ validate_source_preflight() {
     [ "$(normalize_architectures "$agent/Contents/MacOS/$BRAND_AGENT_BIN")" = \
         "$expected_architectures" ] ||
         die "$BRAND_AGENT_BIN release must contain exactly arm64 and x86_64"
-    [ "$(normalize_architectures "$menu/Contents/MacOS/$BRAND_MENU_BIN")" = \
-        "$expected_architectures" ] ||
-        die "$BRAND_MENU_BIN release must contain exactly arm64 and x86_64"
 }
 
 validate_private_file() {
@@ -286,7 +274,6 @@ staged_app="$work/$BRAND_APP_BUNDLE"
 env "$short_version_env=$version" "$build_version_env=$version" \
     "$script_dir/verify-bundle.sh" "$staged_app" >/dev/null
 staged_agent="$staged_app/Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
-staged_menu="$staged_app/Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
 staged_ui="$staged_app/Contents/Resources/frontends/$BRAND_UI_BUNDLE_ID/$BRAND_UI_BUNDLE"
 staged_host_ui="$staged_app/Contents/MacOS/$BRAND_UI_BIN"
 
@@ -297,8 +284,6 @@ staged_host_ui="$staged_app/Contents/MacOS/$BRAND_UI_BIN"
 "$script_dir/seal-recovery-payload.sh" "$staged_app"
 /usr/bin/codesign --force --keychain "$keychain" --sign "$identity" \
     --options runtime --timestamp "$staged_agent"
-/usr/bin/codesign --force --keychain "$keychain" --sign "$identity" \
-    --options runtime --timestamp "$staged_menu"
 # Signing the app seals only its CFBundleExecutable; the single-host UI sibling needs its
 # own Developer ID + hardened runtime + timestamp signature or notary rejects it.
 /usr/bin/codesign --force --keychain "$keychain" --sign "$identity" \

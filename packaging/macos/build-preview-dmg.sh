@@ -107,7 +107,6 @@ mkdir -m 0700 -- "$root"
 /usr/bin/ditto --noqtn --noextattr --noacl "$app" "$root/$BRAND_APP_BUNDLE"
 preview="$root/$BRAND_APP_BUNDLE"
 agent="$preview/Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
-menu="$preview/Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
 ui="$preview/Contents/Resources/frontends/$BRAND_UI_BUNDLE_ID/$BRAND_UI_BUNDLE"
 host_ui="$preview/Contents/MacOS/$BRAND_UI_BIN"
 short_version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw \
@@ -124,7 +123,6 @@ env "$short_version_env=$short_version" "$build_version_env=$build_version" \
 /usr/bin/codesign --force --sign - --options runtime --timestamp=none "$ui" >/dev/null
 "$script_dir/seal-recovery-payload.sh" "$preview"
 /usr/bin/codesign --force --sign - --options runtime --timestamp=none "$agent" >/dev/null
-/usr/bin/codesign --force --sign - --options runtime --timestamp=none "$menu" >/dev/null
 # Signing the app only seals its CFBundleExecutable (the launcher). The single-host UI
 # sibling must be signed explicitly with the hardened runtime first; a linker ad-hoc
 # signature would otherwise survive `codesign --verify --deep` without runtime.
