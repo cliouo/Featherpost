@@ -154,7 +154,10 @@ packaging/macos/tests/test_lifecycle.sh
 负向断言包括：顶层 UI 可执行文件缺失、为符号链接、无执行位、非 embedded 或架构不一致，应用图标缺失/为符号
 链接或 `CFBundleIconFile` 漂移，均被 `verify-bundle.sh` 拒绝；签名后篡改、剥离签名或替换顶层 UI 被
 `codesign --verify --deep --strict=all` 拒绝，漏掉显式签名（只剩无 runtime 的 ad-hoc/linker 签名）被
-`verify-release.sh` 拒绝。
+`verify-release.sh` 拒绝。已签名 bundle 的 `_CodeSignature`（`0755`）与 `CodeResources`（`0644`）权限也会由
+`verify-bundle.sh` 与 `build-preview-dmg.sh` 校验（例如 `0600` 的 `CodeResources` 或 `0700` 的 `_CodeSignature`
+会被拒绝），`test_bundle.sh` 与 `test_release.sh` 同时覆盖了预览 DMG 根目录 `0755` 权限及 `--sign` /
+`${BRAND_ENV_PREFIX}_PREVIEW_SIGN_IDENTITY` / `--no-timestamp` 透传到全部 4 处 `codesign` 调用的回归断言。
 
 品牌参数化另有两条回归：`test_bundle.sh` 把整个 `packaging/macos` 复制到临时目录、换上另一份
 `brand.env`（产品名 `Quill & Ink`，含空格与 `&`），**不改任何脚本**即可生成并验证完整 bundle，且 plist 与
@@ -213,9 +216,10 @@ Actions cache 或 artifact，直接将 `${BRAND_SLUG}-<version>-macos-universal.
 对应的 GitHub Release（同名文件覆盖）；Release 不存在时创建，版本含 `-` 时标记为 prerelease。
 这些体验包仅 ad-hoc 签名、未经公证，不代替正式的 Developer ID 发布流程；私有仓库会跳过该 job。
 
-本地体验包在 verified bundle 基础上做 inside-out ad-hoc 签名（内置 UI → reseal 校验和 → Agent → 顶层 UI →
-顶层 App，最后校验顶层 UI 的 identifier 与 runtime 标志）并生成只读压缩 DMG；它不使用 Developer ID、没有
-notarize，不能作为正式发布产物：
+本地体验包在 verified bundle 基础上做 inside-out 签名（内置 UI → `seal-recovery-payload.sh` 重算
+`recovery.sha256` → Agent → 顶层单宿主 `Contents/MacOS/${BRAND_UI_BIN}` → 顶层 App，随后核验全部 4 处组件的
+identifier 与 hardened runtime 标志）并生成只读压缩 DMG；它不执行公证或 staple，不能替代 `release-bundle.sh`
+的正式发布流程：
 
 ```sh
 packaging/macos/build-universal.sh --output "$PWD/dist/macos/Featherpost.app"
@@ -223,6 +227,36 @@ packaging/macos/build-preview-dmg.sh \
   --app "$PWD/dist/macos/Featherpost.app" \
   --output "$PWD/dist/macos/Featherpost-preview.dmg"
 ```
+
+可选签名身份与时间戳控制：
+
+- `--sign <identity>`（命令行优先）或 `${BRAND_ENV_PREFIX}_PREVIEW_SIGN_IDENTITY`（当前即
+  `FEATHERPOST_PREVIEW_SIGN_IDENTITY`）可指定签名身份，未设置时默认 `-`（ad-hoc，公开 CI workflow 保持此行为）；
+  显式传入空值（如 `--sign ""` 或空环境变量）会直接报错拒绝，不会静默降级为 ad-hoc。
+- 选定身份会一致作用于全部 4 处 `codesign` 调用，严格保持「内置 UI → reseal `recovery.sha256` → Agent →
+  单宿主 UI → 顶层 App」的由内到外顺序。
+- ad-hoc（`-`）固定使用 `--options runtime --timestamp=none`；非 `-` 证书身份默认使用
+  `--options runtime --timestamp`（与 `release-bundle.sh` 一致）。若离线本地开发或所用证书无法连接/不被 Apple
+  时间戳服务接受，可附加 `--no-timestamp` 切回 `--timestamp=none`。
+- 打包权限：外层私有临时工作目录保持 `0700`，载荷拷贝、签名、checksum reseal 与 DMG 构建在局部 `umask 022`
+  下运行，并在 `hdiutil create` 前显式规范与校验 DMG 根目录为 `0755`、三处 `Contents/_CodeSignature` 为 `0755`、
+  `CodeResources` 为 `0644`（保持二进制可执行位不变），`verify-bundle.sh` 同样对已签名 bundle 强制检查该权限。
+
+```sh
+# 使用带 Apple Team ID 的本地开发证书签名（也可设置 FEATHERPOST_PREVIEW_SIGN_IDENTITY）
+packaging/macos/build-preview-dmg.sh \
+  --app "$PWD/dist/macos/Featherpost.app" \
+  --sign "Apple Development: Your Name (TEAMID)" \
+  --output "$PWD/dist/macos/Featherpost-preview.dmg"
+```
+
+> **macOS `0x200` 登录钥匙串与 Keychain ACL 说明：**
+> 真实用户目录下的 macOS **`0x200`** 登录钥匙串（`~/Library/Keychains/login.keychain-db`）仅会为**带 Apple
+> Team ID 的 Apple 签发证书**（本地构建使用 `Apple Development`，正式分发使用 `Developer ID Application`）写入
+> 稳定的 `teamid:` `partition_id` ACL，从而支持跨版本更新稳定复用钥匙串授权。**任何不含 Apple Team ID 的本地
+> 自签名证书**在 `0x200` 登录钥匙串上仍会获得 `cdhash:` 分区 ACL——即使证书、Bundle ID 与 Designated Requirement
+> 完全不变，**每次重新构建后依然会再次弹窗（或报 `-25293`）**；请勿把 `/tmp` 下的旧格式 `0x100` 临时钥匙串测试结果
+> 误判为真机登录钥匙串行为。
 
 `--output` 缺省为 `dist/macos/${BRAND_PRODUCT_NAME}-preview.dmg`，卷名为 `${BRAND_PRODUCT_NAME} Preview`。
 挂载后把 App 拖到 Applications 链接或 `~/Applications`。当前 macOS 不允许 ad-hoc 签名的 Preview 以内嵌

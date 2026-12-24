@@ -11,10 +11,13 @@ packaging_dir=$(CDPATH= cd -- "$test_dir/.." && pwd -P)
 # shellcheck source=../brand.env
 . "$packaging_dir/brand.env"
 work=$(mktemp -d "${TMPDIR:-/tmp}/$BRAND_SLUG-release-test.XXXXXX")
+preview_mount="$work/preview-mount"
 cleanup() {
+    /usr/bin/hdiutil detach -force "$preview_mount" >/dev/null 2>&1 || true
     rm -rf -- "$work"
 }
 trap cleanup EXIT HUP INT TERM
+umask 022
 
 fail() {
     printf 'test_release: %s\n' "$*" >&2
@@ -120,6 +123,33 @@ env "${versions[@]}" \
     "$packaging_dir/verify-bundle.sh" "$signed" >/dev/null
 /usr/bin/codesign --verify --deep --strict=all --verbose=4 "$signed" >/dev/null 2>&1 ||
     fail 'inside-out ad hoc fixture did not verify'
+
+# Signed bundles must carry 0755 _CodeSignature directories and 0644 CodeResources files;
+# verify-bundle.sh rejects restrictive modes leaked by umask 077 across all 3 nested bundles.
+for sig_dir in \
+    "$signed/Contents/_CodeSignature" \
+    "$signed_agent/Contents/_CodeSignature" \
+    "$signed_ui/Contents/_CodeSignature"; do
+    chmod 0600 "$sig_dir/CodeResources"
+    if env "${versions[@]}" \
+        "$packaging_dir/verify-bundle.sh" "$signed" >/dev/null 2>"$work/sig-mode.stderr"; then
+        fail "structural verifier accepted 0600 CodeResources: $sig_dir/CodeResources"
+    fi
+    grep -F 'unexpected permissions' "$work/sig-mode.stderr" >/dev/null ||
+        fail "0600 CodeResources failed at the wrong gate: $sig_dir/CodeResources"
+    chmod 0644 "$sig_dir/CodeResources"
+
+    chmod 0700 "$sig_dir"
+    if env "${versions[@]}" \
+        "$packaging_dir/verify-bundle.sh" "$signed" >/dev/null 2>"$work/sig-dir-mode.stderr"; then
+        fail "structural verifier accepted 0700 _CodeSignature: $sig_dir"
+    fi
+    grep -F 'unexpected permissions' "$work/sig-dir-mode.stderr" >/dev/null ||
+        fail "0700 _CodeSignature failed at the wrong gate: $sig_dir"
+    chmod 0755 "$sig_dir"
+done
+env "${versions[@]}" \
+    "$packaging_dir/verify-bundle.sh" "$signed" >/dev/null
 
 # Copy the sealed fixture, apply one mutation, and require the deep verifier to reject it.
 reject_signed_variant() {
@@ -482,7 +512,265 @@ grep -F 'output path ancestor must not be a symbolic link' \
     "$work/output-symlink.stderr" >/dev/null ||
     fail 'symlinked output ancestor failed at the wrong gate'
 
+# Preview DMG signing options, empty/invalid rejection, hostile PATH resistance, and
+# inside-out pass-through across all 4 codesign invocations + recovery reseal + mode hygiene.
+preview_sign_env="${BRAND_ENV_PREFIX}_PREVIEW_SIGN_IDENTITY"
+"$packaging_dir/build-preview-dmg.sh" --help | grep -F -- '--sign' >/dev/null ||
+    fail 'build-preview-dmg.sh --help does not document --sign'
+"$packaging_dir/build-preview-dmg.sh" --help | grep -F "$preview_sign_env" >/dev/null ||
+    fail "build-preview-dmg.sh --help does not document $preview_sign_env"
+
+if env -u "$preview_sign_env" "$packaging_dir/build-preview-dmg.sh" \
+    --app "$bundle" --sign '' --output "$work/output/empty-cli-sign.dmg" \
+    >/dev/null 2>"$work/empty-cli-sign.stderr"; then
+    fail 'build-preview-dmg.sh accepted empty --sign ""'
+fi
+grep -F -- '--sign must not be empty' "$work/empty-cli-sign.stderr" >/dev/null ||
+    fail 'empty --sign failed at the wrong gate'
+[ ! -e "$work/output/empty-cli-sign.dmg" ] || fail 'empty --sign left a DMG artifact'
+
+if env -u "$preview_sign_env" "$packaging_dir/build-preview-dmg.sh" \
+    --app "$bundle" --sign '   ' --output "$work/output/ws-cli-sign.dmg" \
+    >/dev/null 2>"$work/ws-cli-sign.stderr"; then
+    fail 'build-preview-dmg.sh accepted whitespace-only --sign'
+fi
+grep -F -- '--sign must not be empty' "$work/ws-cli-sign.stderr" >/dev/null ||
+    fail 'whitespace-only --sign failed at the wrong gate'
+[ ! -e "$work/output/ws-cli-sign.dmg" ] || fail 'whitespace-only --sign left a DMG artifact'
+
+if env -u "$preview_sign_env" "$packaging_dir/build-preview-dmg.sh" \
+    --app "$bundle" --output "$work/output/missing-cli-sign.dmg" --sign \
+    >/dev/null 2>"$work/missing-cli-sign.stderr"; then
+    fail 'build-preview-dmg.sh accepted missing --sign value'
+fi
+grep -F -- '--sign requires an identity' "$work/missing-cli-sign.stderr" >/dev/null ||
+    fail 'missing --sign value failed at the wrong gate'
+
+if env "$preview_sign_env=" "$packaging_dir/build-preview-dmg.sh" \
+    --app "$bundle" --output "$work/output/empty-env-sign.dmg" \
+    >/dev/null 2>"$work/empty-env-sign.stderr"; then
+    fail "build-preview-dmg.sh accepted empty $preview_sign_env"
+fi
+grep -F "$preview_sign_env must not be empty" "$work/empty-env-sign.stderr" >/dev/null ||
+    fail "empty $preview_sign_env failed at the wrong gate"
+[ ! -e "$work/output/empty-env-sign.dmg" ] || fail "empty $preview_sign_env left a DMG artifact"
+
+if env -u "$preview_sign_env" "$packaging_dir/build-preview-dmg.sh" \
+    --app "$bundle" --sign 'Nonexistent Preview Signing Identity 000000' \
+    --no-timestamp --output "$work/output/nonexistent-sign.dmg" \
+    >/dev/null 2>&1; then
+    fail 'build-preview-dmg.sh silently downgraded an unresolved signing identity'
+fi
+[ ! -e "$work/output/nonexistent-sign.dmg" ] ||
+    fail 'unresolved signing identity left a DMG artifact'
+
+(
+    umask 077
+    PATH="$hostile_bin:$PATH" env -u "$preview_sign_env" \
+        "$packaging_dir/build-preview-dmg.sh" \
+            --app "$bundle" --output "$work/output/preview-hostile-path.dmg" >/dev/null
+)
+[ ! -e "$hostile_marker" ] || fail 'build-preview-dmg.sh trusted an injected Apple tool path'
+
+# Hermetic codesign harness: redirect only /usr/bin/codesign in a temporary copy of
+# build-preview-dmg.sh so we record exact argv, inside-out order, recovery reseal timing,
+# outer staging dir mode (0700), and DMG root mode (0755) while still delegating real
+# ad-hoc signing and verification to /usr/bin/codesign.
+preview_harness="$work/preview-harness/packaging/macos"
+mkdir -p -- "$(dirname -- "$preview_harness")"
+cp -R -- "$packaging_dir" "$preview_harness"
+rm -rf -- "$preview_harness/tests"
+mock_codesign="$work/mock-codesign"
+cat >"$mock_codesign" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+is_sign=false
+for arg in "$@"; do
+    if [ "$arg" = --force ]; then
+        is_sign=true
+        break
+    fi
+done
+if [ "$is_sign" = false ]; then
+    exec /usr/bin/codesign "$@"
+fi
+
+# Capture target (last arg) and derive preview staging dirs when signing inside root/.
+target=
+for arg in "$@"; do
+    target=$arg
+done
+app_root=${target%%/${MOCK_APP_BUNDLE}*}
+root_mode=missing
+work_mode=missing
+resealed=unknown
+recorded_sha=missing
+if [ "$app_root" != "$target" ]; then
+    root_mode=$(/usr/bin/stat -f '%Mp%Lp' "$app_root")
+    work_mode=$(/usr/bin/stat -f '%Mp%Lp' "$(dirname -- "$app_root")")
+    preview_app="$app_root/$MOCK_APP_BUNDLE"
+    ui_bin="$preview_app/$MOCK_UI_REL/Contents/MacOS/$MOCK_UI_BIN"
+    checksum_file="$preview_app/Contents/Resources/frontends/$MOCK_UI_ID/recovery.sha256"
+    if [ -f "$ui_bin" ] && [ -f "$checksum_file" ]; then
+        actual_sha=$(/usr/bin/shasum -a 256 "$ui_bin" | awk '{print $1}')
+        recorded_sha=$(cat -- "$checksum_file")
+        if [ "$actual_sha" = "$recorded_sha" ]; then
+            resealed=yes
+        else
+            resealed=no
+        fi
+    fi
+fi
+
+{
+    printf 'SIGN'
+    for arg in "$@"; do
+        printf '|%s' "$arg"
+    done
+    printf '|WORK=%s|ROOT=%s|RESEALED=%s|SHA=%s\n' "$work_mode" "$root_mode" "$resealed" "$recorded_sha"
+} >>"$MOCK_CODESIGN_LOG"
+
+rewritten=()
+skip_next=false
+for arg in "$@"; do
+    if [ "$skip_next" = true ]; then
+        rewritten+=('-')
+        skip_next=false
+        continue
+    fi
+    case "$arg" in
+        --sign)
+            rewritten+=('--sign')
+            skip_next=true
+            ;;
+        --timestamp|--timestamp=*)
+            rewritten+=('--timestamp=none')
+            ;;
+        *)
+            rewritten+=("$arg")
+            ;;
+    esac
+done
+exec /usr/bin/codesign "${rewritten[@]}"
+EOF
+chmod 0755 "$mock_codesign"
+MOCK_BIN=$mock_codesign perl -pi -e 's|/usr/bin/codesign|$ENV{MOCK_BIN}|g' \
+    "$preview_harness/build-preview-dmg.sh"
+chmod 0755 "$preview_harness/build-preview-dmg.sh"
+! cmp -s "$packaging_dir/build-preview-dmg.sh" "$preview_harness/build-preview-dmg.sh" ||
+    fail 'preview harness failed to patch /usr/bin/codesign'
+
+assert_preview_sign_log() {
+    local log=$1
+    local expected_identity=$2
+    local expected_ts=$3
+    local count
+    count=$(wc -l <"$log" | tr -d ' ')
+    [ "$count" -eq 4 ] || fail "expected 4 codesign invocations in $log, saw $count"
+
+    local line1 line2 line3 line4 sha1 sha2 sha3 sha4
+    line1=$(sed -n '1p' "$log")
+    line2=$(sed -n '2p' "$log")
+    line3=$(sed -n '3p' "$log")
+    line4=$(sed -n '4p' "$log")
+
+    case "$line1" in
+        "SIGN|--force|--sign|${expected_identity}|--options|runtime|${expected_ts}|"*"/$ui_rel|WORK=0700|ROOT=0755|RESEALED=yes|SHA="*) ;;
+        *) fail "codesign call 1 mismatch: $line1" ;;
+    esac
+    case "$line2" in
+        "SIGN|--force|--sign|${expected_identity}|--options|runtime|${expected_ts}|"*"/$agent_rel|WORK=0700|ROOT=0755|RESEALED=yes|SHA="*) ;;
+        *) fail "codesign call 2 mismatch (must run after resealing UI): $line2" ;;
+    esac
+    case "$line3" in
+        "SIGN|--force|--sign|${expected_identity}|--identifier|${ui_id}|--options|runtime|${expected_ts}|"*"/$host_ui_rel|WORK=0700|ROOT=0755|RESEALED=yes|SHA="*) ;;
+        *) fail "codesign call 3 mismatch: $line3" ;;
+    esac
+    case "$line4" in
+        "SIGN|--force|--sign|${expected_identity}|--options|runtime|${expected_ts}|"*"/$app_bundle|WORK=0700|ROOT=0755|RESEALED=yes|SHA="*) ;;
+        *) fail "codesign call 4 mismatch: $line4" ;;
+    esac
+    sha1=${line1##*|SHA=}
+    sha2=${line2##*|SHA=}
+    sha3=${line3##*|SHA=}
+    sha4=${line4##*|SHA=}
+    [ "$sha1" != "$sha2" ] ||
+        fail 'recovery.sha256 did not update between UI signing (call 1) and Agent signing (call 2)'
+    [ "$sha2" = "$sha3" ] && [ "$sha2" = "$sha4" ] ||
+        fail 'recovery.sha256 unexpectedly changed after Agent signing'
+}
+
+run_preview_harness() {
+    local name=$1
+    local env_mode=$2
+    local env_value=$3
+    shift 3
+    local log="$work/harness-$name.log"
+    local dmg="$work/output/harness-$name.dmg"
+    : >"$log"
+    (
+        umask 077
+        export MOCK_CODESIGN_LOG=$log
+        export MOCK_APP_BUNDLE=$app_bundle
+        export MOCK_UI_REL=$ui_rel
+        export MOCK_UI_BIN=$ui_name
+        export MOCK_UI_ID=$ui_id
+        if [ "$env_mode" = set ]; then
+            export "$preview_sign_env=$env_value"
+        else
+            unset "$preview_sign_env" || true
+        fi
+        "$preview_harness/build-preview-dmg.sh" --app "$bundle" --output "$dmg" "$@" >/dev/null
+    )
+}
+
+# 1. Default ad-hoc (env unset, no --sign) -> "-" + --timestamp=none across all 4 calls.
+run_preview_harness default-adhoc unset ''
+assert_preview_sign_log "$work/harness-default-adhoc.log" '-' '--timestamp=none'
+
+# 2. Branded env var -> identity + --timestamp across all 4 calls.
+env_identity='Apple Development: Env Preview (ABCDE12345)'
+run_preview_harness env-cert set "$env_identity"
+assert_preview_sign_log "$work/harness-env-cert.log" "$env_identity" '--timestamp'
+
+# 3. CLI --sign overrides env var -> CLI identity + --timestamp across all 4 calls.
+cli_identity='Apple Development: CLI Preview (ZZZZZ99999)'
+run_preview_harness cli-override set "$env_identity" --sign "$cli_identity"
+assert_preview_sign_log "$work/harness-cli-override.log" "$cli_identity" '--timestamp'
+
+# 4. CLI --sign + --no-timestamp -> CLI identity + --timestamp=none across all 4 calls.
+run_preview_harness cli-no-ts set "$env_identity" --sign "$cli_identity" --no-timestamp
+assert_preview_sign_log "$work/harness-cli-no-ts.log" "$cli_identity" '--timestamp=none'
+
+# 5. CLI --sign - overrides non-empty env var -> "-" + --timestamp=none across all 4 calls.
+run_preview_harness cli-adhoc-override set "$env_identity" --sign -
+assert_preview_sign_log "$work/harness-cli-adhoc-override.log" '-' '--timestamp=none'
+
+# 6. CLI --sign overrides even an empty env var without failing.
+run_preview_harness cli-over-empty-env set '' --sign "$cli_identity"
+assert_preview_sign_log "$work/harness-cli-over-empty-env.log" "$cli_identity" '--timestamp'
+
+# Mount a DMG built under caller umask 077 and verify published permissions inside the image.
+mkdir -m 0755 -- "$preview_mount"
+/usr/bin/hdiutil attach -nobrowse -readonly -noverify -mountpoint "$preview_mount" \
+    "$work/output/preview-hostile-path.dmg" >/dev/null 2>&1
+[ "$(/usr/bin/stat -f '%Mp%Lp' "$preview_mount")" = 0755 ] ||
+    fail "mounted preview DMG root is not 0755: $(/usr/bin/stat -f '%Mp%Lp' "$preview_mount")"
+mounted_release_preview="$preview_mount/$app_bundle"
+for sig_dir in \
+    "$mounted_release_preview/Contents/_CodeSignature" \
+    "$mounted_release_preview/$agent_rel/Contents/_CodeSignature" \
+    "$mounted_release_preview/$ui_rel/Contents/_CodeSignature"; do
+    [ "$(/usr/bin/stat -f '%Mp%Lp' "$sig_dir")" = 0755 ] ||
+        fail "mounted preview _CodeSignature is not 0755: $sig_dir"
+    [ "$(/usr/bin/stat -f '%Mp%Lp' "$sig_dir/CodeResources")" = 0644 ] ||
+        fail "mounted preview CodeResources is not 0644: $sig_dir/CodeResources"
+done
+env "${versions[@]}" "$packaging_dir/verify-bundle.sh" "$mounted_release_preview" >/dev/null
+/usr/bin/hdiutil detach "$preview_mount" >/dev/null 2>&1
+
 "$packaging_dir/build-universal.sh" --help >/dev/null
 "$packaging_dir/verify-release.sh" --help >/dev/null
 "$packaging_dir/release-bundle.sh" --help >/dev/null
+"$packaging_dir/build-preview-dmg.sh" --help >/dev/null
 printf 'test_release: PASS\n'
