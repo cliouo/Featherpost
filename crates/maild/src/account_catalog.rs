@@ -749,7 +749,7 @@ impl CatalogLock {
             .ok_or_else(|| {
                 CatalogError::Invalid(format!("账户目录锁缺少父目录: {lock_path:?}"))
             })?;
-        check_lock_parent_dir(parent)?;
+        crate::atomic_file::check_lock_parent_dir(parent).map_err(CatalogError::from)?;
         let file = open_catalog_lock_file(&lock_path)?;
         validate_catalog_lock_file(&file, &lock_path)?;
         match file.try_lock() {
@@ -879,26 +879,11 @@ pub fn load_catalog_with_oauth_registry(
     path: &Path,
     oauth_registry: &crate::oauth::OAuth2ProviderRegistry,
 ) -> Result<Option<AccountCatalog>, CatalogError> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(CatalogError::Io {
-                path: path.to_path_buf(),
-                source,
-            })
-        }
+    let Some(bytes) = crate::atomic_file::read_private_file(path, MAX_CATALOG_BYTES)
+        .map_err(CatalogError::from)?
+    else {
+        return Ok(None);
     };
-    check_file_shape(path, &metadata)?;
-    let bytes = std::fs::read(path).map_err(|source| CatalogError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if bytes.len() as u64 > MAX_CATALOG_BYTES {
-        return Err(CatalogError::Invalid(format!(
-            "accounts.toml 超过 {MAX_CATALOG_BYTES} 字节上限"
-        )));
-    }
     let text = String::from_utf8(bytes).map_err(|_| {
         CatalogError::Invalid("accounts.toml 不是有效的 UTF-8".into())
     })?;
@@ -984,7 +969,7 @@ pub fn save_catalog_with_oauth_registry(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| CatalogError::Invalid(format!("账户目录路径缺少父目录: {path:?}")))?;
-    check_private_dir(parent)?;
+    crate::atomic_file::check_private_dir(parent).map_err(CatalogError::from)?;
     let _lock = CatalogLock::try_acquire(path)?;
     save_catalog_with_lock_held(path, catalog, oauth_registry)
 }
@@ -1000,213 +985,19 @@ pub(crate) fn save_catalog_with_lock_held(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| CatalogError::Invalid(format!("账户目录路径缺少父目录: {path:?}")))?;
-    check_private_dir(parent)?;
+    crate::atomic_file::check_private_dir(parent).map_err(CatalogError::from)?;
 
     let body = toml::to_string_pretty(catalog)
         .map_err(|error| CatalogError::Invalid(format!("账户目录序列化失败: {error}")))?;
 
-    // 复用同一随机源生成唯一临时名；仅在 rename 前失败时清理残留临时文件。
-    let temp = parent.join(format!(".accounts.toml.tmp-{}", generate_account_id()));
-    if let Err(error) = publish_atomically(&temp, path, body.as_bytes()) {
-        if error.is_definitely_pre_rename() {
-            let _ = std::fs::remove_file(&temp);
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn publish_atomically(temp: &Path, target: &Path, body: &[u8]) -> Result<(), CatalogError> {
-    use std::io::Write as _;
-
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(temp)
-            .map_err(|source| CatalogError::Io {
-                path: temp.to_path_buf(),
-                source,
-            })?
-    };
-    #[cfg(not(unix))]
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temp)
-        .map_err(|source| CatalogError::Io {
-            path: temp.to_path_buf(),
-            source,
-        })?;
-
-    file.write_all(body).map_err(|source| CatalogError::Io {
-        path: temp.to_path_buf(),
-        source,
-    })?;
-    file.sync_all().map_err(|source| CatalogError::Io {
-        path: temp.to_path_buf(),
-        source,
-    })?;
-    drop(file);
-
-    std::fs::rename(temp, target).map_err(|source| CatalogError::Io {
-        path: target.to_path_buf(),
-        source,
-    })?;
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    sync_dir(parent).map_err(|source| CatalogError::PostRenameSyncFailed {
-        path: parent.to_path_buf(),
-        source,
-    })
+    crate::atomic_file::publish_atomically(path, body.as_bytes()).map_err(CatalogError::from)
 }
 
 #[cfg(test)]
-static INJECT_SYNC_DIR_ERROR_DIRS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
-> = std::sync::OnceLock::new();
-
-#[cfg(test)]
-pub(crate) fn inject_post_rename_sync_dir_error_for(dir: &Path) {
-    inject_post_rename_sync_dir_error_after_skips_for(dir, 0);
-}
-
-#[cfg(test)]
-pub(crate) fn inject_post_rename_sync_dir_error_after_skips_for(dir: &Path, skips: usize) {
-    INJECT_SYNC_DIR_ERROR_DIRS
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-        .lock()
-        .unwrap()
-        .insert(dir.to_path_buf(), skips);
-}
-
-#[cfg(test)]
-pub(crate) fn clear_injected_sync_dir_error_for(dir: &Path) {
-    if let Some(map) = INJECT_SYNC_DIR_ERROR_DIRS.get() {
-        map.lock().unwrap().remove(dir);
-    }
-}
-
-fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
-    #[cfg(test)]
-    if let Some(map) = INJECT_SYNC_DIR_ERROR_DIRS.get() {
-        let mut guard = map.lock().unwrap();
-        if let Some(remaining_skips) = guard.get_mut(dir) {
-            if *remaining_skips == 0 {
-                return Err(std::io::Error::other(
-                    "injected post-rename sync_dir failure",
-                ));
-            }
-            *remaining_skips -= 1;
-        }
-    }
-    #[cfg(unix)]
-    {
-        let file = std::fs::File::open(dir)?;
-        file.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-
-/// 文件形状检查：普通文件、非符号链接、单硬链接、当前用户、0600。
-fn check_file_shape(path: &Path, metadata: &std::fs::Metadata) -> Result<(), CatalogError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(CatalogError::UnsafeShape {
-                path: path.to_path_buf(),
-                reason: "必须是普通文件且不能是符号链接".into(),
-            });
-        }
-        if metadata.nlink() != 1 {
-            return Err(CatalogError::UnsafeShape {
-                path: path.to_path_buf(),
-                reason: format!("必须只有单个硬链接（当前 {}）", metadata.nlink()),
-            });
-        }
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            return Err(CatalogError::UnsafeShape {
-                path: path.to_path_buf(),
-                reason: "owner 必须是当前用户".into(),
-            });
-        }
-        let mode = metadata.permissions().mode();
-        if mode & 0o177 != 0 {
-            return Err(CatalogError::UnsafeShape {
-                path: path.to_path_buf(),
-                reason: format!("权限必须是 0600（当前 {:o}）", mode & 0o777),
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, metadata);
-    }
-    Ok(())
-}
-
-/// 目录锁父目录校验（与 `DatabaseLock::validate_unix_owned_directory` 同口径）：
-/// 非符号链接目录、当前用户拥有且不可被组或其他用户写入（`0o022`）。
-fn check_lock_parent_dir(dir: &Path) -> Result<(), CatalogError> {
-    let metadata = std::fs::symlink_metadata(dir).map_err(|source| CatalogError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(CatalogError::UnsafeShape {
-            path: dir.to_path_buf(),
-            reason: "父目录必须是非符号链接目录".into(),
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.permissions().mode() & 0o022 != 0
-        {
-            return Err(CatalogError::UnsafeShape {
-                path: dir.to_path_buf(),
-                reason: "父目录必须由当前用户拥有且不可被其他用户写入".into(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn check_private_dir(dir: &Path) -> Result<(), CatalogError> {
-    let metadata =
-        std::fs::symlink_metadata(dir).map_err(|source| CatalogError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(CatalogError::UnsafeShape {
-            path: dir.to_path_buf(),
-            reason: "父目录必须是非符号链接目录".into(),
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.permissions().mode() & 0o077 != 0
-        {
-            return Err(CatalogError::UnsafeShape {
-                path: dir.to_path_buf(),
-                reason: "父目录必须由当前用户独占（0700）".into(),
-            });
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::atomic_file::{
+    clear_injected_sync_dir_error_for, inject_post_rename_sync_dir_error_after_skips_for,
+    inject_post_rename_sync_dir_error_for,
+};
 
 // —— 错误 ——
 
@@ -1263,6 +1054,28 @@ impl fmt::Display for CatalogError {
             CatalogError::Invalid(detail) => write!(f, "账户目录内容无效: {detail}"),
             CatalogError::UnsafeShape { path, reason } => {
                 write!(f, "账户目录 {path:?} 形状不安全: {reason}")
+            }
+        }
+    }
+}
+
+impl From<crate::atomic_file::AtomicFileError> for CatalogError {
+    fn from(error: crate::atomic_file::AtomicFileError) -> Self {
+        match error {
+            crate::atomic_file::AtomicFileError::Io { path, source } => {
+                CatalogError::Io { path, source }
+            }
+            crate::atomic_file::AtomicFileError::PostRenameSyncFailed { path, source } => {
+                CatalogError::PostRenameSyncFailed { path, source }
+            }
+            crate::atomic_file::AtomicFileError::UnsafeShape { path, reason } => {
+                CatalogError::UnsafeShape { path, reason }
+            }
+            crate::atomic_file::AtomicFileError::TooLarge { limit, .. } => {
+                CatalogError::Invalid(format!("accounts.toml 超过 {limit} 字节上限"))
+            }
+            crate::atomic_file::AtomicFileError::InvalidPath(detail) => {
+                CatalogError::Invalid(detail)
             }
         }
     }

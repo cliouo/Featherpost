@@ -100,7 +100,7 @@ KEYS = [
     "cli_daemon", "cli_ctl", "launcher_bin", "agent_bin", "ui_bin",
     "app_bundle_name", "agent_bundle_name", "ui_bundle_name", "icon_name",
     "app_bundle_id", "agent_bundle_id", "ui_bundle_id",
-    "uri_scheme", "keychain_service", "outlook_oauth_client_id",
+    "uri_scheme", "keychain_service", "vault_key_service", "outlook_oauth_client_id",
 ]
 errors = []
 for key in KEYS:
@@ -129,6 +129,13 @@ for key in ("app_bundle_id", "agent_bundle_id", "ui_bundle_id"):
     check(key, r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", "a reverse-DNS bundle identifier")
 check("uri_scheme", r"[a-z][a-z0-9+.-]*", "an RFC 3986 URI scheme")
 check("keychain_service", r"[A-Za-z0-9._-]+", "letters, digits, '.', '_' and '-'")
+check("vault_key_service", r"[A-Za-z0-9._-]+", "letters, digits, '.', '_' and '-'")
+if (
+    isinstance(brand.get("keychain_service"), str)
+    and isinstance(brand.get("vault_key_service"), str)
+    and brand["keychain_service"] == brand["vault_key_service"]
+):
+    errors.append("vault_key_service: must differ from keychain_service")
 check(
     "outlook_oauth_client_id",
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
@@ -161,6 +168,7 @@ consts = [
     ("BUNDLED_FRONTEND_ID", b["ui_bundle_id"], "Frontend package id of the bundled default UI (= `UI_BUNDLE_ID`)."),
     ("URI_SCHEME", b["uri_scheme"], "Isolated mail reader URI scheme."),
     ("KEYCHAIN_SERVICE", b["keychain_service"], "Keychain service holding account credentials."),
+    ("VAULT_KEY_SERVICE", b["vault_key_service"], "Keychain service holding the vault root encryption key (KEK)."),
     ("OUTLOOK_OAUTH_CLIENT_ID", b["outlook_oauth_client_id"], "Official public desktop Microsoft Entra ID OAuth2 client_id."),
     ("CONFIG_FILE_NAME", f"{b['slug']}.toml", "Configuration file name."),
     ("DATABASE_FILE_NAME", f"{b['slug']}.sqlite3", "SQLite database file name."),

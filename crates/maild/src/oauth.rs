@@ -294,9 +294,13 @@ impl OAuthError {
             CredentialErrorKind::Unavailable
             | CredentialErrorKind::UserCanceled
             | CredentialErrorKind::AuthDenied => OAuthErrorKind::CredentialLocked,
-            CredentialErrorKind::NotFound => OAuthErrorKind::CredentialMissing,
+            CredentialErrorKind::NotFound | CredentialErrorKind::KekMissing => {
+                OAuthErrorKind::CredentialMissing
+            }
             CredentialErrorKind::InvalidInput => OAuthErrorKind::CredentialOversize,
-            CredentialErrorKind::Os => OAuthErrorKind::CredentialStoreFailed,
+            CredentialErrorKind::Os
+            | CredentialErrorKind::AclBlocked
+            | CredentialErrorKind::Duplicate => OAuthErrorKind::CredentialStoreFailed,
         };
         Self::with_credential_kind(OAuthStage::CredentialStore, kind, error.kind(), error.status)
     }

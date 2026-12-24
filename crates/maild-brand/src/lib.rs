@@ -21,7 +21,8 @@ mod tests {
         PRODUCT_NAME, SLUG, ENV_PREFIX, CLI_DAEMON, CLI_CTL, LAUNCHER_BIN, AGENT_BIN, UI_BIN,
         APP_BUNDLE_NAME, AGENT_BUNDLE_NAME, UI_BUNDLE_NAME, ICON_NAME, APP_BUNDLE_ID,
         AGENT_BUNDLE_ID, UI_BUNDLE_ID, BUNDLED_FRONTEND_ID, URI_SCHEME, KEYCHAIN_SERVICE,
-        OUTLOOK_OAUTH_CLIENT_ID, CONFIG_FILE_NAME, DATABASE_FILE_NAME, SOCKET_FILE_NAME,
+        VAULT_KEY_SERVICE, OUTLOOK_OAUTH_CLIENT_ID, CONFIG_FILE_NAME, DATABASE_FILE_NAME,
+        SOCKET_FILE_NAME,
         CONFIG_ENV, SOCKET_ENV, URL_ENV, TOKEN_ENV, TOKEN_FILE_ENV, PLUGIN_TOKEN_ENV,
         PLUGIN_TOKEN_FILE_ENV, PLUGIN_DATA_ENV, MAINTENANCE_LOCK_FD_ENV, MAINTENANCE_VALIDATOR_ENV,
         BUNDLE_SHORT_VERSION_ENV, BUNDLE_BUILD_VERSION_ENV, UI_ORIGIN_ENV, OUTLOOK_CLIENT_ID_ENV,
@@ -86,6 +87,10 @@ mod tests {
         for (i, bin) in bins.iter().enumerate() {
             assert!(!bins[i + 1..].contains(bin), "binary name {bin} reused");
         }
+        assert_ne!(
+            VAULT_KEY_SERVICE, KEYCHAIN_SERVICE,
+            "vault KEK service must stay isolated from legacy per-account credential service"
+        );
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub use maild_brand::{CONFIG_ENV, CONFIG_FILE_NAME, PLUGIN_DATA_ENV};
 pub const APP_NAME: &str = maild_brand::SLUG;
 /// 受管账户目录（ADR-0015）：仅非秘密配置，秘密存平台凭据库。
 pub const ACCOUNTS_FILE_NAME: &str = "accounts.toml";
+/// 整文件 AEAD 加密凭据保险库（ADR-0053）：严格作为受管 `accounts.toml` 的同目录兄弟文件派生。
+pub const CREDENTIALS_VAULT_FILE_NAME: &str = "credentials.vault";
 pub use maild_brand::{DATABASE_FILE_NAME, SOCKET_FILE_NAME};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,6 +26,7 @@ pub struct AppPaths {
     pub log_dir: PathBuf,
     pub config_file: PathBuf,
     pub accounts_file: PathBuf,
+    pub credentials_vault_file: PathBuf,
     pub database_file: PathBuf,
     pub socket_file: PathBuf,
     pub backup_dir: PathBuf,
@@ -67,9 +70,14 @@ impl AppPaths {
             .unwrap_or_else(|| data_dir.clone())
             .join("logs");
 
+        let accounts_file = config_dir.join(ACCOUNTS_FILE_NAME);
+        let credentials_vault_file = credentials_vault_path_for(&accounts_file)
+            .unwrap_or_else(|| accounts_file.with_file_name(CREDENTIALS_VAULT_FILE_NAME));
+
         Self {
             config_file: config_dir.join(CONFIG_FILE_NAME),
-            accounts_file: config_dir.join(ACCOUNTS_FILE_NAME),
+            accounts_file,
+            credentials_vault_file,
             database_file: data_dir.join(DATABASE_FILE_NAME),
             socket_file: runtime_dir.join(SOCKET_FILE_NAME),
             backup_dir: data_dir.join("backups"),
@@ -388,6 +396,16 @@ pub fn is_reserved_config_name(value: &OsStr) -> bool {
     value == OsStr::new("backup") || value == OsStr::new("restore") || value == OsStr::new("paths")
 }
 
+/// 严格从受管 `accounts_file` 派生同目录兄弟加密凭据保险库路径（`credentials.vault`）。
+///
+/// 不接受相对无父目录路径，防止从任意工作目录或不可信配置字段重定向保险库位置。
+pub fn credentials_vault_path_for(accounts_file: &Path) -> Option<PathBuf> {
+    let parent = accounts_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())?;
+    Some(parent.join(CREDENTIALS_VAULT_FILE_NAME))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +558,23 @@ mod tests {
             paths.accounts_file,
             paths.config_dir.join(ACCOUNTS_FILE_NAME)
         );
+        assert_eq!(
+            paths.credentials_vault_file,
+            paths.accounts_file.parent().unwrap().join(CREDENTIALS_VAULT_FILE_NAME)
+        );
+        assert_eq!(
+            paths.credentials_vault_file.parent(),
+            paths.accounts_file.parent()
+        );
+        assert_eq!(
+            paths.credentials_vault_file.file_name(),
+            Some(OsStr::new("credentials.vault"))
+        );
+        assert_eq!(
+            credentials_vault_path_for(&paths.accounts_file),
+            Some(paths.credentials_vault_file.clone())
+        );
+        assert_eq!(credentials_vault_path_for(Path::new("accounts.toml")), None);
         assert!(paths.manages_accounts(&paths.config_file));
         let explicit = dir.path().join("custom.toml");
         assert!(!paths.manages_accounts(&explicit));
@@ -564,6 +599,14 @@ mod tests {
         assert_eq!(
             paths.config_file.file_name(),
             Some(OsStr::new(CONFIG_FILE_NAME))
+        );
+        assert_eq!(
+            paths.credentials_vault_file.file_name(),
+            Some(OsStr::new(CREDENTIALS_VAULT_FILE_NAME))
+        );
+        assert_eq!(
+            paths.credentials_vault_file.parent(),
+            paths.accounts_file.parent()
         );
         assert_eq!(
             paths.database_file.file_name(),

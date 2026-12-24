@@ -70,6 +70,12 @@ pub enum CredentialErrorKind {
     AuthDenied,
     /// 目标 item 不存在（macOS `-25300` `errSecItemNotFound`）。
     NotFound,
+    /// 跨构建 ACL / 属主修改被钥匙串拒绝（macOS `-25244` `errSecInvalidOwnerEdit`）。
+    AclBlocked,
+    /// add-only item 已存在（macOS `-25299` `errSecDuplicateItem`）或查询命中多条歧义副本。
+    Duplicate,
+    /// 加密凭据保险库文件存在，但经无弹窗属性查询确认对应 KEK 副本数为 0（需用户显式恢复，绝不自动覆盖）。
+    KekMissing,
     /// 输入超出平台限制。
     InvalidInput,
     /// 平台错误（附 OSStatus / 原始码）。
@@ -140,6 +146,34 @@ impl CredentialError {
             None,
             "凭据服务正在关闭，已取消未开始的钥匙串操作",
         )
+    }
+
+    pub fn acl_blocked(status: Option<i32>) -> Self {
+        Self::new(
+            CredentialErrorKind::AclBlocked,
+            status,
+            "当前构建无权修改或删除其他构建创建的钥匙串条目",
+        )
+    }
+
+    pub fn duplicate(status: Option<i32>, message: impl Into<String>) -> Self {
+        Self::new(CredentialErrorKind::Duplicate, status, message)
+    }
+
+    pub fn kek_missing() -> Self {
+        Self::new(
+            CredentialErrorKind::KekMissing,
+            None,
+            "凭据保险库存在但系统钥匙串中缺少对应的根密钥，请重新保存账户凭据以恢复",
+        )
+    }
+
+    pub fn unavailable(status: Option<i32>, message: impl Into<String>) -> Self {
+        Self::new(CredentialErrorKind::Unavailable, status, message)
+    }
+
+    pub fn not_found(status: Option<i32>, message: impl Into<String>) -> Self {
+        Self::new(CredentialErrorKind::NotFound, status, message)
     }
 
     pub fn kind(&self) -> CredentialErrorKind {
@@ -289,7 +323,7 @@ pub trait CredentialStore: Send + Sync {
     }
 }
 
-fn check_secret_budget(
+pub(crate) fn check_secret_budget(
     key: &CredentialKey,
     secret: &[u8],
     require_non_empty: bool,

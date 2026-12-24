@@ -38,6 +38,8 @@ pub const BUNDLED_FRONTEND_ID: &str = "dev.featherpost.studio";
 pub const URI_SCHEME: &str = "featherpost-mail";
 /// Keychain service holding account credentials.
 pub const KEYCHAIN_SERVICE: &str = "featherpost.account.credentials.v1";
+/// Keychain service holding the vault root encryption key (KEK).
+pub const VAULT_KEY_SERVICE: &str = "featherpost.account.vault-key.v1";
 /// Official public desktop Microsoft Entra ID OAuth2 client_id.
 pub const OUTLOOK_OAUTH_CLIENT_ID: &str = "305437cf-d1e2-42da-bb81-ac6eb5c4aa87";
 /// Configuration file name.
