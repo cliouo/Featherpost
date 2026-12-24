@@ -679,9 +679,194 @@ impl CredentialKey {
 
 // —— 文件 IO ——
 
+/// 受管账户目录的加载来源：明确区分「磁盘上已存在且通过校验的 `accounts.toml`」与
+/// 「因文件缺失而在内存中合成的空目录」，防止目录缺失时触发破坏性 Keychain 孤儿清理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogLoadOrigin {
+    /// 从磁盘上已存在且通过形状/版本/内容校验的 `accounts.toml` 加载。
+    Existing,
+    /// 磁盘上不存在 `accounts.toml`，内存中合成为空目录。
+    Missing,
+}
+
+/// 附带来源元信息的目录加载结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedCatalog {
+    pub catalog: AccountCatalog,
+    pub origin: CatalogLoadOrigin,
+}
+
+impl LoadedCatalog {
+    pub fn missing_empty() -> Self {
+        Self {
+            catalog: AccountCatalog::empty(),
+            origin: CatalogLoadOrigin::Missing,
+        }
+    }
+
+    pub fn existing(catalog: AccountCatalog) -> Self {
+        Self {
+            catalog,
+            origin: CatalogLoadOrigin::Existing,
+        }
+    }
+}
+
+/// `accounts.toml` 旁的跨进程排他建议锁（`.accounts.toml.lock`），
+/// 串行化不同进程之间的目录发布与凭据孤儿收敛。
+///
+/// 锁文件刻意常驻不删（与 `DatabaseLock` 相同）：删除 inode 会让两个进程分别锁住不同 inode。
+pub struct CatalogLock {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl CatalogLock {
+    pub fn lock_path_for(catalog_path: &Path) -> Result<PathBuf, CatalogError> {
+        let parent = catalog_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| {
+                CatalogError::Invalid(format!("账户目录路径缺少父目录: {catalog_path:?}"))
+            })?;
+        let file_name = catalog_path
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                CatalogError::Invalid(format!("账户目录路径缺少文件名: {catalog_path:?}"))
+            })?;
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(file_name);
+        lock_name.push(".lock");
+        Ok(parent.join(lock_name))
+    }
+
+    pub fn try_acquire(catalog_path: &Path) -> Result<Self, CatalogError> {
+        let lock_path = Self::lock_path_for(catalog_path)?;
+        let parent = lock_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| {
+                CatalogError::Invalid(format!("账户目录锁缺少父目录: {lock_path:?}"))
+            })?;
+        check_lock_parent_dir(parent)?;
+        let file = open_catalog_lock_file(&lock_path)?;
+        validate_catalog_lock_file(&file, &lock_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                file,
+                path: lock_path,
+            }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(CatalogError::Locked { path: lock_path }),
+            Err(std::fs::TryLockError::Error(source)) => Err(CatalogError::Io {
+                path: lock_path,
+                source,
+            }),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CatalogLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn open_catalog_lock_file(path: &Path) -> Result<std::fs::File, CatalogError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path).map_err(|source| {
+        #[cfg(unix)]
+        if source.raw_os_error() == Some(libc::ELOOP) {
+            return CatalogError::UnsafeShape {
+                path: path.to_path_buf(),
+                reason: "账户目录锁文件不能是符号链接".into(),
+            };
+        }
+        CatalogError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })
+}
+
+fn validate_catalog_lock_file(file: &std::fs::File, path: &Path) -> Result<(), CatalogError> {
+    let metadata = file.metadata().map_err(|source| CatalogError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(CatalogError::UnsafeShape {
+            path: path.to_path_buf(),
+            reason: "账户目录锁必须是普通文件".into(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(CatalogError::UnsafeShape {
+                path: path.to_path_buf(),
+                reason: "账户目录锁必须由当前用户拥有且权限不宽于 0600".into(),
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(CatalogError::UnsafeShape {
+                path: path.to_path_buf(),
+                reason: "账户目录锁不能是重解析点/符号链接".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct CatalogVersionHeader {
     format_version: u64,
+}
+
+/// 加载受管账户目录并保留来源元信息（`Existing` vs `Missing`）。
+pub fn load_catalog_with_origin(path: &Path) -> Result<LoadedCatalog, CatalogError> {
+    load_catalog_with_origin_and_oauth_registry(
+        path,
+        &crate::oauth::OAuth2ProviderRegistry::builtin(),
+    )
+}
+
+/// 使用指定 OAuth2 provider 注册表加载受管账户目录并保留来源元信息。
+pub fn load_catalog_with_origin_and_oauth_registry(
+    path: &Path,
+    oauth_registry: &crate::oauth::OAuth2ProviderRegistry,
+) -> Result<LoadedCatalog, CatalogError> {
+    match load_catalog_with_oauth_registry(path, oauth_registry)? {
+        Some(catalog) => Ok(LoadedCatalog::existing(catalog)),
+        None => Ok(LoadedCatalog::missing_empty()),
+    }
 }
 
 /// 加载受管账户目录。文件不存在返回 `Ok(None)`（空安装不制造状态）。
@@ -783,13 +968,29 @@ pub fn load_catalog_with_oauth_registry(
     Ok(Some(catalog))
 }
 
-/// 原子发布账户目录：校验 → 同目录临时文件（0600）→ fsync → rename → 父目录 fsync。
+/// 原子发布账户目录：校验 → 取得目录排他锁 → 同目录临时文件（0600）→ fsync → rename → 父目录 fsync。
 pub fn save_catalog(path: &Path, catalog: &AccountCatalog) -> Result<(), CatalogError> {
     save_catalog_with_oauth_registry(path, catalog, &crate::oauth::OAuth2ProviderRegistry::builtin())
 }
 
-/// 使用指定 OAuth2 provider 注册表原子发布账户目录（测试缝）。
+/// 使用指定 OAuth2 provider 注册表原子发布账户目录（独立调用入口，自行持有短暂 `CatalogLock`）。
 pub fn save_catalog_with_oauth_registry(
+    path: &Path,
+    catalog: &AccountCatalog,
+    oauth_registry: &crate::oauth::OAuth2ProviderRegistry,
+) -> Result<(), CatalogError> {
+    catalog.validate_with_oauth_registry(oauth_registry)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| CatalogError::Invalid(format!("账户目录路径缺少父目录: {path:?}")))?;
+    check_private_dir(parent)?;
+    let _lock = CatalogLock::try_acquire(path)?;
+    save_catalog_with_lock_held(path, catalog, oauth_registry)
+}
+
+/// 在调用方已经持有该路径 [`CatalogLock`]（例如 `AccountManager` 进程级常驻锁）时执行原子发布。
+pub(crate) fn save_catalog_with_lock_held(
     path: &Path,
     catalog: &AccountCatalog,
     oauth_registry: &crate::oauth::OAuth2ProviderRegistry,
@@ -804,10 +1005,12 @@ pub fn save_catalog_with_oauth_registry(
     let body = toml::to_string_pretty(catalog)
         .map_err(|error| CatalogError::Invalid(format!("账户目录序列化失败: {error}")))?;
 
-    // 复用同一随机源生成唯一临时名；发布失败时清理残留。
+    // 复用同一随机源生成唯一临时名；仅在 rename 前失败时清理残留临时文件。
     let temp = parent.join(format!(".accounts.toml.tmp-{}", generate_account_id()));
     if let Err(error) = publish_atomically(&temp, path, body.as_bytes()) {
-        let _ = std::fs::remove_file(&temp);
+        if error.is_definitely_pre_rename() {
+            let _ = std::fs::remove_file(&temp);
+        }
         return Err(error);
     }
     Ok(())
@@ -853,25 +1056,59 @@ fn publish_atomically(temp: &Path, target: &Path, body: &[u8]) -> Result<(), Cat
         path: target.to_path_buf(),
         source,
     })?;
-    sync_dir(
-        target
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new(".")),
-    )
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_dir(parent).map_err(|source| CatalogError::PostRenameSyncFailed {
+        path: parent.to_path_buf(),
+        source,
+    })
 }
 
-fn sync_dir(dir: &Path) -> Result<(), CatalogError> {
+#[cfg(test)]
+static INJECT_SYNC_DIR_ERROR_DIRS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn inject_post_rename_sync_dir_error_for(dir: &Path) {
+    inject_post_rename_sync_dir_error_after_skips_for(dir, 0);
+}
+
+#[cfg(test)]
+pub(crate) fn inject_post_rename_sync_dir_error_after_skips_for(dir: &Path, skips: usize) {
+    INJECT_SYNC_DIR_ERROR_DIRS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(dir.to_path_buf(), skips);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_injected_sync_dir_error_for(dir: &Path) {
+    if let Some(map) = INJECT_SYNC_DIR_ERROR_DIRS.get() {
+        map.lock().unwrap().remove(dir);
+    }
+}
+
+fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
+    #[cfg(test)]
+    if let Some(map) = INJECT_SYNC_DIR_ERROR_DIRS.get() {
+        let mut guard = map.lock().unwrap();
+        if let Some(remaining_skips) = guard.get_mut(dir) {
+            if *remaining_skips == 0 {
+                return Err(std::io::Error::other(
+                    "injected post-rename sync_dir failure",
+                ));
+            }
+            *remaining_skips -= 1;
+        }
+    }
     #[cfg(unix)]
     {
-        let file = std::fs::File::open(dir).map_err(|source| CatalogError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| CatalogError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
+        let file = std::fs::File::open(dir)?;
+        file.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -918,6 +1155,33 @@ fn check_file_shape(path: &Path, metadata: &std::fs::Metadata) -> Result<(), Cat
     Ok(())
 }
 
+/// 目录锁父目录校验（与 `DatabaseLock::validate_unix_owned_directory` 同口径）：
+/// 非符号链接目录、当前用户拥有且不可被组或其他用户写入（`0o022`）。
+fn check_lock_parent_dir(dir: &Path) -> Result<(), CatalogError> {
+    let metadata = std::fs::symlink_metadata(dir).map_err(|source| CatalogError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(CatalogError::UnsafeShape {
+            path: dir.to_path_buf(),
+            reason: "父目录必须是非符号链接目录".into(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.permissions().mode() & 0o022 != 0
+        {
+            return Err(CatalogError::UnsafeShape {
+                path: dir.to_path_buf(),
+                reason: "父目录必须由当前用户拥有且不可被其他用户写入".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn check_private_dir(dir: &Path) -> Result<(), CatalogError> {
     let metadata =
         std::fs::symlink_metadata(dir).map_err(|source| CatalogError::Io {
@@ -952,6 +1216,16 @@ pub enum CatalogError {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// `rename` 已将新目录替换到位，但后续父目录 `fsync` 失败。
+    /// 磁盘 `accounts.toml` 可能已经引用新凭据，调用方绝不可回滚删除已 stage 的凭据。
+    PostRenameSyncFailed {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// `accounts.toml` 旁的排他锁已被另一进程持有。
+    Locked {
+        path: PathBuf,
+    },
     Parse(String),
     /// 未知未来版本：必须在任何凭据或网络副作用前拒绝。
     FutureVersion(u64),
@@ -962,11 +1236,24 @@ pub enum CatalogError {
     },
 }
 
+impl CatalogError {
+    /// 仅当可以确定 `rename` 尚未替换目标文件时返回 `true`（此时可安全回滚删除 staged 凭据）。
+    pub fn is_definitely_pre_rename(&self) -> bool {
+        !matches!(self, CatalogError::PostRenameSyncFailed { .. })
+    }
+}
+
 impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CatalogError::Io { path, source } => {
                 write!(f, "访问账户目录 {path:?} 失败: {source}")
+            }
+            CatalogError::PostRenameSyncFailed { path, source } => {
+                write!(f, "账户目录已替换但同步父目录 {path:?} 失败: {source}")
+            }
+            CatalogError::Locked { path } => {
+                write!(f, "账户目录锁已被另一进程持有: {path:?}")
             }
             CatalogError::Parse(detail) => write!(f, "账户目录解析失败: {detail}"),
             CatalogError::FutureVersion(version) => write!(
@@ -1367,11 +1654,68 @@ provider = "org.example.transport"
 
     #[test]
     fn credential_keys_roundtrip_through_the_attr_shape() {
-        let key = CredentialKey::new(generate_account_id(), CredentialRole::Outgoing, 7);
+        let id = generate_account_id();
+        let key = CredentialKey::new(id.clone(), CredentialRole::Outgoing, 7);
         let attr = key.attr_account();
         assert_eq!(CredentialKey::parse(&attr).unwrap(), key);
+        assert_eq!(CredentialKey::parse(&attr).unwrap().attr_account(), attr);
+
+        // Non-canonical numeric encodings parse to a CredentialKey, so callers MUST enforce
+        // exact canonical round-trip (`parsed.attr_account() == attr`) before deletion.
+        let leading_zero = format!("{id}/incoming/01");
+        let parsed_lz = CredentialKey::parse(&leading_zero).unwrap();
+        assert_ne!(parsed_lz.attr_account(), leading_zero);
+        let plus_sign = format!("{id}/incoming/+1");
+        let parsed_plus = CredentialKey::parse(&plus_sign).unwrap();
+        assert_ne!(parsed_plus.attr_account(), plus_sign);
+
         assert!(CredentialKey::parse("other-service-item").is_none());
         assert!(CredentialKey::parse("acct_short/incoming/1").is_none());
-        assert!(CredentialKey::parse(&format!("{}/bogus/1", generate_account_id())).is_none());
+        assert!(CredentialKey::parse(&format!("{id}/bogus/1")).is_none());
+    }
+
+    #[test]
+    fn load_catalog_with_origin_distinguishes_missing_from_existing_and_lock_is_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir(&config_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = config_dir.join("accounts.toml");
+
+        let missing = load_catalog_with_origin(&path).unwrap();
+        assert_eq!(missing.origin, CatalogLoadOrigin::Missing);
+        assert!(missing.catalog.profiles.is_empty());
+
+        let mut catalog = AccountCatalog::empty();
+        catalog.profiles.push(sample(&generate_account_id()));
+        save_catalog(&path, &catalog).unwrap();
+
+        let existing = load_catalog_with_origin(&path).unwrap();
+        assert_eq!(existing.origin, CatalogLoadOrigin::Existing);
+        assert_eq!(existing.catalog, catalog);
+
+        // Exclusive advisory lock beside accounts.toml blocks concurrent lock acquisition and save_catalog.
+        let lock = CatalogLock::try_acquire(&path).unwrap();
+        assert!(matches!(
+            CatalogLock::try_acquire(&path),
+            Err(CatalogError::Locked { .. })
+        ));
+        assert!(matches!(
+            save_catalog(&path, &catalog),
+            Err(CatalogError::Locked { .. })
+        ));
+        drop(lock);
+        assert!(save_catalog(&path, &catalog).is_ok());
+
+        // Post-rename sync_dir failure is distinguished from pre-rename failure.
+        inject_post_rename_sync_dir_error_for(&config_dir);
+        let err = save_catalog(&path, &catalog).unwrap_err();
+        clear_injected_sync_dir_error_for(&config_dir);
+        assert!(matches!(err, CatalogError::PostRenameSyncFailed { .. }));
+        assert!(!err.is_definitely_pre_rename());
     }
 }

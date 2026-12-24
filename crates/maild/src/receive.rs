@@ -324,6 +324,9 @@ pub struct ReceiveError {
     message: String,
     server_detail: String,
     retry_after: Option<Duration>,
+    /// 用户取消或钥匙串拒绝访问（`-128` / `-25293`）：立即停止自动 5–300s 重试与网络/代理唤醒，
+    /// 仅等待显式用户手动同步、重连或关断。
+    halt_auto_retry: bool,
 }
 
 impl ReceiveError {
@@ -334,6 +337,7 @@ impl ReceiveError {
             message: message.into(),
             server_detail: String::new(),
             retry_after: None,
+            halt_auto_retry: false,
         }
     }
 
@@ -349,12 +353,22 @@ impl ReceiveError {
             message: format!("{prefix}: {detail}"),
             server_detail: crate::probe::sanitize_detail(&detail),
             retry_after: None,
+            halt_auto_retry: false,
         }
     }
 
     pub fn with_retry_after(mut self, delay: Option<Duration>) -> Self {
         self.retry_after = delay;
         self
+    }
+
+    pub fn with_halt_until_manual_retry(mut self) -> Self {
+        self.halt_auto_retry = true;
+        self
+    }
+
+    pub fn halts_auto_retry(&self) -> bool {
+        self.halt_auto_retry
     }
 
     pub fn retry_after(&self) -> Option<Duration> {
@@ -618,6 +632,8 @@ struct ReceiveInner {
     fetch_rx: tokio::sync::Mutex<mpsc::Receiver<FetchByUidRequest>>,
     /// 曾触发 wire 级 `BODYSTRUCTURE` 解析故障的 `(folder, uid)` 集合（跨重连保留、有界防无限循环）。
     bodystructure_skip_uids: Mutex<std::collections::HashSet<(String, u32)>>,
+    /// 当收信循环因钥匙串取消/拒绝挂起后收到用户显式手动同步时触发的回调（例如清除 OAuth 凭据挂起位）。
+    on_manual_retry: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 struct ManualSync {
@@ -765,6 +781,7 @@ impl Receive {
                 fetch,
                 fetch_rx: tokio::sync::Mutex::new(fetch_rx),
                 bodystructure_skip_uids: Mutex::new(std::collections::HashSet::new()),
+                on_manual_retry: Mutex::new(None),
                 state: Mutex::new(AccountStateInfo::plain(account, AccountStateKind::Connecting)),
                 online,
                 shutdown,
@@ -851,6 +868,18 @@ impl Receive {
 
     fn reauth_rx(&self) -> watch::Receiver<bool> {
         self.inner.reauth_wake.subscribe()
+    }
+
+    /// 注册用户显式手动重试时触发的钩子（例如解除 OAuth2 凭据访问取消/拒绝挂起态）。
+    pub(crate) fn set_on_manual_retry(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.on_manual_retry.lock().unwrap() = Some(hook);
+    }
+
+    fn notify_manual_retry(&self) {
+        let hook = self.inner.on_manual_retry.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// 敲醒收信循环去清写队列。账户离线时是空操作——op 留在库里等下次连接。
@@ -1223,6 +1252,13 @@ enum BackoffWake {
     Shutdown,
 }
 
+/// 钥匙串用户取消/拒绝挂起后的唤醒原因：不响应定时器、网络或代理事件，仅响应显式手动同步、撤权或关断。
+enum CredentialHaltWake {
+    ManualRetry,
+    ReauthRequired,
+    Shutdown,
+}
+
 /// 一次 IMAP 会话的正常退出原因。
 #[derive(Debug)]
 enum ServeExit {
@@ -1309,6 +1345,35 @@ impl Receive {
             if shutdown_rx.changed().await.is_err() {
                 break;
             }
+        }
+    }
+
+    /// 在钥匙串被用户取消（`-128`）或拒绝（`-25293`）后挂起自动重连：
+    /// 不设 5–300s 定时器、不监听网络/休眠唤醒与代理变化，仅等待用户显式手动同步或关断。
+    async fn wait_for_manual_retry_or_shutdown(&self) -> CredentialHaltWake {
+        let mut shutdown_rx = self.shutdown_rx();
+        let mut reauth_rx = self.reauth_rx();
+        let mut sync_rx = self.sync_rx();
+        if self.is_shutdown() {
+            return CredentialHaltWake::Shutdown;
+        }
+        if self.is_reauth_required() {
+            return CredentialHaltWake::ReauthRequired;
+        }
+        if self.has_queued_manual_sync() {
+            return CredentialHaltWake::ManualRetry;
+        }
+        let woke = tokio::select! {
+            _ = sync_rx.changed() => CredentialHaltWake::ManualRetry,
+            _ = reauth_rx.changed() => CredentialHaltWake::ReauthRequired,
+            _ = shutdown_rx.changed() => CredentialHaltWake::Shutdown,
+        };
+        if self.is_shutdown() {
+            CredentialHaltWake::Shutdown
+        } else if self.is_reauth_required() {
+            CredentialHaltWake::ReauthRequired
+        } else {
+            woke
         }
     }
 
@@ -1444,6 +1509,20 @@ async fn run_loop(
                         }
                         receive.set_offline(&ctx, &error);
                         receive.set_online(false);
+                        if error.halts_auto_retry() {
+                            match receive.wait_for_manual_retry_or_shutdown().await {
+                                CredentialHaltWake::Shutdown => return,
+                                CredentialHaltWake::ReauthRequired => {
+                                    receive.wait_for_shutdown_only().await;
+                                    return;
+                                }
+                                CredentialHaltWake::ManualRetry => {
+                                    consecutive_failures = 0;
+                                    receive.notify_manual_retry();
+                                    continue;
+                                }
+                            }
+                        }
                         let mut delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
                         if let Some(retry_after) = error.retry_after() {
                             delay = delay.max(retry_after);
@@ -1480,6 +1559,20 @@ async fn run_loop(
                         receive.set_offline(&ctx, &error);
                         receive.set_online(false);
                         eprintln!("[maild/receive] 账户 {}: {error}", cfg.account);
+                        if error.halts_auto_retry() {
+                            match receive.wait_for_manual_retry_or_shutdown().await {
+                                CredentialHaltWake::Shutdown => return,
+                                CredentialHaltWake::ReauthRequired => {
+                                    receive.wait_for_shutdown_only().await;
+                                    return;
+                                }
+                                CredentialHaltWake::ManualRetry => {
+                                    consecutive_failures = 0;
+                                    receive.notify_manual_retry();
+                                    continue;
+                                }
+                            }
+                        }
                         let delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         match receive
@@ -1527,9 +1620,25 @@ async fn run_loop(
                             receive.wait_for_shutdown_only().await;
                             return;
                         }
-                        // 其余凭据读取失败（例如钥匙串锁定、429、5xx、网络故障）是可恢复状态：退避后重试。
                         receive.set_offline(&ctx, &error);
                         receive.set_online(false);
+                        // 钥匙串用户取消（-128）或拒绝访问（-25293）：立即停止自动 5–300s 重试，
+                        // 且绝不因网络切换/休眠唤醒/代理变更恢复，直到用户显式手动重试或重连。
+                        if error.halts_auto_retry() {
+                            match receive.wait_for_manual_retry_or_shutdown().await {
+                                CredentialHaltWake::Shutdown => return,
+                                CredentialHaltWake::ReauthRequired => {
+                                    receive.wait_for_shutdown_only().await;
+                                    return;
+                                }
+                                CredentialHaltWake::ManualRetry => {
+                                    consecutive_failures = 0;
+                                    receive.notify_manual_retry();
+                                    continue;
+                                }
+                            }
+                        }
+                        // 其余凭据读取失败（例如钥匙串临时锁定、429、5xx、网络故障）是可恢复状态：退避后重试。
                         let mut delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
                         if let Some(retry_after) = error.retry_after() {
                             delay = delay.max(retry_after);
@@ -1594,6 +1703,20 @@ async fn run_loop(
                 receive.set_offline(&ctx, &e);
                 receive.set_online(false);
                 eprintln!("[maild/receive] 账户 {}: {e}", cfg.account);
+                if e.halts_auto_retry() {
+                    match receive.wait_for_manual_retry_or_shutdown().await {
+                        CredentialHaltWake::Shutdown => return,
+                        CredentialHaltWake::ReauthRequired => {
+                            receive.wait_for_shutdown_only().await;
+                            return;
+                        }
+                        CredentialHaltWake::ManualRetry => {
+                            consecutive_failures = 0;
+                            receive.notify_manual_retry();
+                            continue;
+                        }
+                    }
+                }
                 let delay = reconnect_backoff(cfg.reconnect_secs, consecutive_failures);
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 match receive
@@ -10460,5 +10583,118 @@ Hello newsletter\r\n";
         );
         assert!(store.get_message("acc", Some("INBOX"), "1").unwrap().is_some());
         assert!(store.get_message("acc", Some("Archive"), "1").unwrap().is_some());
+    }
+
+    /// 回归测试：钥匙串取消（-128）与认证拒绝（-25293）通过 `with_halt_until_manual_retry()`
+    /// 立即终止自动 5–300s 重试，且不因网络/休眠唤醒或代理变化触发重试；仅用户显式 `trigger_sync()`
+    /// 后重试一次并触发 `on_manual_retry` 钩子。
+    #[tokio::test(flavor = "current_thread")]
+    async fn user_canceled_and_auth_denied_halt_auto_retries_even_on_network_and_proxy_wake() {
+        use std::sync::atomic::AtomicUsize;
+
+        for label in ["user_canceled", "auth_denied"] {
+            let ctx = Context::new();
+            let network_wake = NetworkWakeService::new_manual(Duration::from_millis(1));
+            ctx.provide(Arc::clone(&network_wake));
+            let dir = tempfile::tempdir().unwrap();
+            let system_port = Arc::new(AtomicUsize::new(7890));
+            let system_port_c = Arc::clone(&system_port);
+            let proxy_svc = Arc::new(crate::proxy_preference::ProxyService::open_with_system(
+                dir.path().join(crate::proxy_preference::PREFERENCE_FILE),
+                move || maild_proxy::SystemProxySnapshot {
+                    https: Some(maild_proxy::ProxyEndpoint {
+                        protocol: maild_proxy::ProxyProtocol::Http,
+                        host: "10.0.0.1".into(),
+                        port: system_port_c.load(Ordering::SeqCst) as u16,
+                        username: None,
+                        password: None,
+                    }),
+                    source: "test".into(),
+                    ..Default::default()
+                },
+            ));
+            ctx.provide(Arc::clone(&proxy_svc));
+
+            let fetch_calls = Arc::new(AtomicUsize::new(0));
+            let manual_hook_calls = Arc::new(AtomicUsize::new(0));
+            let fetch_calls_c = Arc::clone(&fetch_calls);
+            let manual_hook_c = Arc::clone(&manual_hook_calls);
+
+            let fetcher: AsyncSecretFetcher = Arc::new(move || {
+                let calls = Arc::clone(&fetch_calls_c);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(ReceiveError::new(
+                        AccountDetailCode::CredentialLocked,
+                        format!("simulated {label}"),
+                    )
+                    .with_halt_until_manual_retry())
+                })
+            });
+
+            let cfg = ReceiveConfig {
+                account: format!("acct-{label}"),
+                server: "127.0.0.1".into(),
+                port: 993,
+                username: "u@example.test".into(),
+                password: String::new(),
+                mailbox: "INBOX".into(),
+                reconnect_secs: 1, // Even with 1s base reconnect, MUST stay at 0 auto-retries.
+                idle: true,
+                tls: "implicit".into(),
+                ..ReceiveConfig::default()
+            };
+
+            let realm = ctx.alloc_realm();
+            let (receive, task) =
+                spawn_managed_receive_async(&ctx, realm, cfg, fetcher, None).unwrap();
+            receive.set_on_manual_retry(Arc::new(move || {
+                manual_hook_c.fetch_add(1, Ordering::SeqCst);
+            }));
+
+            // Wait for the initial fetch attempt to fail and transition Offline(CredentialLocked).
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while fetch_calls.load(Ordering::SeqCst) == 0
+                || receive.state().state != AccountStateKind::Offline
+            {
+                assert!(tokio::time::Instant::now() < deadline, "initial fetch did not run");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                receive.state().detail_code,
+                Some(AccountDetailCode::CredentialLocked)
+            );
+
+            // Fire network/power wake AND bump proxy generation AND wait past reconnect_secs (1.3s):
+            // MUST remain at exactly 1 call (0 automatic retries)!
+            network_wake.trigger(NetworkPowerEvent::SystemWake);
+            network_wake.trigger(NetworkPowerEvent::NetworkChanged);
+            system_port.store(8899, Ordering::SeqCst);
+            assert!(proxy_svc.refresh_system_proxy_async(Some(&ctx)).await);
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            assert_eq!(
+                fetch_calls.load(Ordering::SeqCst),
+                1,
+                "{label}: automatic backoff, network wake, and proxy change MUST NOT retry"
+            );
+            assert_eq!(manual_hook_calls.load(Ordering::SeqCst), 0);
+
+            // Explicit user manual trigger retries ONCE and invokes on_manual_retry hook.
+            receive.trigger_sync();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while fetch_calls.load(Ordering::SeqCst) < 2 {
+                assert!(tokio::time::Instant::now() < deadline, "manual retry did not fire");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(manual_hook_calls.load(Ordering::SeqCst), 1);
+
+            // After the manual retry fails again, it re-enters halt (0 further auto-retries).
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
+
+            receive.shutdown();
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
     }
 }
