@@ -211,7 +211,9 @@ pub fn global_registry() -> Registry {
     ));
     reg.register(crate::loader::plugin::<MenuConfig, MenuPlugin, _>(
         "menu",
-        |_: &Context, _: Arc<MenuConfig>| Arc::new(MenuPlugin),
+        |ctx: &Context, _: Arc<MenuConfig>| {
+            Arc::new(MenuPlugin::new(ctx.get::<GuiSessionGate>().is_some()))
+        },
     ));
     reg.register(crate::loader::plugin::<NotifyConfig, GatedNotifyPlugin, _>(
         "notify",

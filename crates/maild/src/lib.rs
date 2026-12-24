@@ -34,6 +34,7 @@ pub mod filters;
 pub mod folders;
 pub mod frontend;
 pub mod inbox_rules;
+pub mod inprocess_menu;
 pub mod loader;
 pub mod locale_preference;
 pub mod localtime;

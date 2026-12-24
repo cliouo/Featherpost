@@ -1,4 +1,4 @@
-//! macOS secure pasteboard writer for one-time verification codes.
+//! macOS secure pasteboard writer for one-time verification codes (ADR-0051).
 //!
 //! Writes `NSPasteboardTypeString` together with `org.nspasteboard.TransientType` and
 //! `org.nspasteboard.ConcealedType` atomically in a single `NSPasteboardItem` commit so
@@ -10,16 +10,16 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 
-pub(crate) const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
-pub(crate) const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
+pub const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
+pub const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
 
 /// Copy `code` to the system general pasteboard with transient + concealed markers.
-pub(crate) fn copy_transient_concealed(code: &str) -> bool {
+pub fn copy_transient_concealed(code: &str) -> bool {
     let pasteboard = NSPasteboard::generalPasteboard();
     write_transient_concealed(&pasteboard, code)
 }
 
-fn write_transient_concealed(pasteboard: &NSPasteboard, code: &str) -> bool {
+pub fn write_transient_concealed(pasteboard: &NSPasteboard, code: &str) -> bool {
     objc2::rc::autoreleasepool(|_| {
         pasteboard.clearContents();
         let item = NSPasteboardItem::new();
@@ -71,7 +71,6 @@ mod tests {
             "missing ConcealedType in {type_names:?}"
         );
 
-        // Clean up the test pasteboard.
         // SAFETY: `releaseGlobally` is a valid void-returning NSPasteboard method.
         unsafe {
             let _: () = objc2::msg_send![&*pasteboard, releaseGlobally];

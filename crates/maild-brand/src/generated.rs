@@ -16,16 +16,12 @@ pub const CLI_CTL: &str = "featherpostctl";
 pub const LAUNCHER_BIN: &str = "featherpost-launcher";
 /// Agent binary.
 pub const AGENT_BIN: &str = "featherpost-agent";
-/// Menu-bar companion binary.
-pub const MENU_BIN: &str = "featherpost-menu";
 /// Default Tauri frontend binary.
 pub const UI_BIN: &str = "featherpost-studio";
 /// Main macOS app bundle.
 pub const APP_BUNDLE_NAME: &str = "Featherpost.app";
 /// Nested Agent bundle.
 pub const AGENT_BUNDLE_NAME: &str = "Featherpost Agent.app";
-/// Nested menu-bar bundle.
-pub const MENU_BUNDLE_NAME: &str = "Featherpost Menu.app";
 /// Nested default frontend bundle.
 pub const UI_BUNDLE_NAME: &str = "Featherpost Studio.app";
 /// Icon file stem (`<ICON_NAME>.icns`).
@@ -34,8 +30,6 @@ pub const ICON_NAME: &str = "Featherpost";
 pub const APP_BUNDLE_ID: &str = "dev.featherpost.desktop";
 /// Agent bundle identifier.
 pub const AGENT_BUNDLE_ID: &str = "dev.featherpost.mail-agent";
-/// Menu-bar bundle identifier.
-pub const MENU_BUNDLE_ID: &str = "dev.featherpost.mail-menu";
 /// Default frontend bundle identifier.
 pub const UI_BUNDLE_ID: &str = "dev.featherpost.studio";
 /// Frontend package id of the bundled default UI (= `UI_BUNDLE_ID`).
@@ -82,8 +76,6 @@ pub const UI_ORIGIN_ENV: &str = "FEATHERPOST_UI_ORIGIN";
 pub const OUTLOOK_CLIENT_ID_ENV: &str = "FEATHERPOST_OUTLOOK_CLIENT_ID";
 /// Stable binary-scan marker before the Agent bundle id.
 pub const AGENT_CONTRACT_PREFIX: &str = "maild-agent-bundle-id:";
-/// Stable binary-scan marker before the menu bundle id.
-pub const MENU_CONTRACT_PREFIX: &str = "maild-menu-bundle-id:";
 /// Stable binary-scan marker before the embedded frontend id.
 pub const UI_EMBEDDED_CONTRACT_PREFIX: &str = "maild-ui-embedded:";
 
@@ -116,14 +108,6 @@ macro_rules! bin_exe_agent {
 macro_rules! agent_id_contract {
     () => {
         "\0maild-agent-bundle-id:dev.featherpost.mail-agent\0"
-    };
-}
-
-/// NUL-delimited menu bundle-id marker that packaging scans compiled binaries for.
-#[macro_export]
-macro_rules! menu_id_contract {
-    () => {
-        "\0maild-menu-bundle-id:dev.featherpost.mail-menu\0"
     };
 }
 

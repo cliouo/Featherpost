@@ -14,8 +14,7 @@ Usage: packaging/macos/build-bundle.sh [options]
 
 Options:
   --launcher-bin PATH Built $BRAND_LAUNCHER_BIN executable (top-level $BRAND_APP_BUNDLE entry).
-  --agent-bin PATH    Built $BRAND_AGENT_BIN executable.
-  --menu-bin PATH     Built $BRAND_MENU_BIN executable.
+  --agent-bin PATH    Built $BRAND_AGENT_BIN executable (with in-process menu bar).
   --ui-bin PATH       Built embedded $BRAND_UI_BIN executable (\`--features embedded\`).
   --output PATH       Destination; its final component must be $BRAND_APP_BUNDLE.
   -h, --help          Show this help.
@@ -23,12 +22,12 @@ Options:
 Every product name, bundle name/identifier, binary name and the icon come from
 packaging/macos/brand.env, which scripts/sync-brand.sh generates from brand.toml.
 Defaults use target/release binaries and dist/macos/$BRAND_APP_BUNDLE. When only
---launcher-bin is given, Menu and UI default to siblings in the same directory.
+--launcher-bin is given, UI defaults to a sibling in the same directory.
 The embedded $BRAND_UI_BIN is installed twice: as the single-host main window at
 Contents/MacOS/$BRAND_UI_BIN (exec'd in place by $BRAND_LAUNCHER_BIN) and as the
 recovery copy at Contents/Resources/frontends/$BRAND_UI_BUNDLE_ID with a rendered
 manifest and recovery.sha256. assets/AppIcon.icns becomes
-Contents/Resources/$BRAND_ICON_NAME.icns in the top-level app, Agent, Menu, and recovery
+Contents/Resources/$BRAND_ICON_NAME.icns in the top-level app, Agent, and recovery
 UI bundles. Versions come from
 ${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION / ${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION (legacy
 MAILD_BUNDLE_* is still read as a fallback). The command never overwrites an
@@ -95,9 +94,9 @@ render_template() {
     local text key name value
     [ ! -L "$template" ] && [ -f "$template" ] || die "missing template: $template"
     text=$(cat -- "$template") || die "cannot read template: $template"
-    for key in PRODUCT_NAME LAUNCHER_BIN AGENT_BIN MENU_BIN UI_BIN ICON_NAME \
-        APP_BUNDLE_ID AGENT_BUNDLE_ID MENU_BUNDLE_ID UI_BUNDLE_ID \
-        APP_BUNDLE AGENT_BUNDLE MENU_BUNDLE UI_BUNDLE UI_DISPLAY_NAME \
+    for key in PRODUCT_NAME LAUNCHER_BIN AGENT_BIN UI_BIN ICON_NAME \
+        APP_BUNDLE_ID AGENT_BUNDLE_ID UI_BUNDLE_ID \
+        APP_BUNDLE AGENT_BUNDLE UI_BUNDLE UI_DISPLAY_NAME \
         BUNDLE_SHORT_VERSION BUNDLE_BUILD_VERSION; do
         case "$key" in
             UI_DISPLAY_NAME) value=${BRAND_UI_BUNDLE%.app} ;;
@@ -248,20 +247,17 @@ repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
 # shellcheck source=default-version.sh
 . "$script_dir/default-version.sh"
 for brand_key in BRAND_PRODUCT_NAME BRAND_SLUG BRAND_ENV_PREFIX \
-    BRAND_LAUNCHER_BIN BRAND_AGENT_BIN BRAND_MENU_BIN BRAND_UI_BIN \
-    BRAND_APP_BUNDLE BRAND_AGENT_BUNDLE BRAND_MENU_BUNDLE BRAND_UI_BUNDLE BRAND_ICON_NAME \
-    BRAND_APP_BUNDLE_ID BRAND_AGENT_BUNDLE_ID BRAND_MENU_BUNDLE_ID BRAND_UI_BUNDLE_ID; do
+    BRAND_LAUNCHER_BIN BRAND_AGENT_BIN BRAND_UI_BIN \
+    BRAND_APP_BUNDLE BRAND_AGENT_BUNDLE BRAND_UI_BUNDLE BRAND_ICON_NAME \
+    BRAND_APP_BUNDLE_ID BRAND_AGENT_BUNDLE_ID BRAND_UI_BUNDLE_ID; do
     [ -n "${!brand_key:-}" ] || die "brand.env does not define $brand_key; run bash scripts/sync-brand.sh"
 done
-# Stable binary-scan marker prefixes (maild-brand AGENT/MENU/UI_EMBEDDED_CONTRACT_PREFIX).
+# Stable binary-scan marker prefixes (maild-brand AGENT/UI_EMBEDDED_CONTRACT_PREFIX).
 agent_contract_prefix='maild-agent-bundle-id:'
-menu_contract_prefix='maild-menu-bundle-id:'
 ui_contract_prefix='maild-ui-embedded:'
 launcher_bin="$repo_root/target/release/$BRAND_LAUNCHER_BIN"
 agent_bin="$repo_root/target/release/$BRAND_AGENT_BIN"
-menu_bin="$repo_root/target/release/$BRAND_MENU_BIN"
 ui_bin="$repo_root/target/release/$BRAND_UI_BIN"
-menu_bin_explicit=false
 ui_bin_explicit=false
 output="$repo_root/dist/macos/$BRAND_APP_BUNDLE"
 
@@ -283,12 +279,6 @@ while [ "$#" -gt 0 ]; do
             agent_bin=$2
             shift 2
             ;;
-        --menu-bin)
-            [ "$#" -ge 2 ] || die '--menu-bin requires a path'
-            menu_bin=$2
-            menu_bin_explicit=true
-            shift 2
-            ;;
         --output)
             [ "$#" -ge 2 ] || die '--output requires a path'
             output=$2
@@ -305,11 +295,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$launcher_bin" != "$repo_root/target/release/$BRAND_LAUNCHER_BIN" ]; then
-    [ "$menu_bin_explicit" = true ] || menu_bin=$(dirname -- "$launcher_bin")/$BRAND_MENU_BIN
     [ "$ui_bin_explicit" = true ] || ui_bin=$(dirname -- "$launcher_bin")/$BRAND_UI_BIN
 fi
 
-for id_key in APP_BUNDLE_ID AGENT_BUNDLE_ID MENU_BUNDLE_ID UI_BUNDLE_ID; do
+for id_key in APP_BUNDLE_ID AGENT_BUNDLE_ID UI_BUNDLE_ID; do
     for id_override in "${BRAND_ENV_PREFIX}_$id_key" "MAILD_$id_key"; do
         [ -z "${!id_override+x}" ] ||
             die "$id_override override is unsupported; edit brand.toml, run bash scripts/sync-brand.sh and rebuild"
@@ -317,10 +306,9 @@ for id_key in APP_BUNDLE_ID AGENT_BUNDLE_ID MENU_BUNDLE_ID UI_BUNDLE_ID; do
 done
 app_bundle_id=$BRAND_APP_BUNDLE_ID
 agent_bundle_id=$BRAND_AGENT_BUNDLE_ID
-menu_bundle_id=$BRAND_MENU_BUNDLE_ID
 ui_bundle_id=$BRAND_UI_BUNDLE_ID
 # The Rust binaries compile in the *-bundle-id.txt manifests; both are generated from brand.toml.
-for manifest_pair in "app:$app_bundle_id" "agent:$agent_bundle_id" "menu:$menu_bundle_id"; do
+for manifest_pair in "app:$app_bundle_id" "agent:$agent_bundle_id"; do
     manifest_value=$(read_identity "$script_dir/${manifest_pair%%:*}-bundle-id.txt") || exit 1
     [ "$manifest_value" = "${manifest_pair#*:}" ] ||
         die "${manifest_pair%%:*}-bundle-id.txt differs from brand.env; run bash scripts/sync-brand.sh"
@@ -335,35 +323,28 @@ build_version=$(brand_env_value BUNDLE_BUILD_VERSION 1)
 
 validate_bundle_id BRAND_APP_BUNDLE_ID "$app_bundle_id"
 validate_bundle_id BRAND_AGENT_BUNDLE_ID "$agent_bundle_id"
-validate_bundle_id BRAND_MENU_BUNDLE_ID "$menu_bundle_id"
 validate_bundle_id BRAND_UI_BUNDLE_ID "$ui_bundle_id"
 [ "$app_bundle_id" != "$agent_bundle_id" ] &&
-    [ "$app_bundle_id" != "$menu_bundle_id" ] &&
     [ "$app_bundle_id" != "$ui_bundle_id" ] &&
-    [ "$agent_bundle_id" != "$menu_bundle_id" ] &&
-    [ "$agent_bundle_id" != "$ui_bundle_id" ] &&
-    [ "$menu_bundle_id" != "$ui_bundle_id" ] ||
-    die 'app, agent, menu and UI bundle identifiers must differ'
+    [ "$agent_bundle_id" != "$ui_bundle_id" ] ||
+    die 'app, agent and UI bundle identifiers must differ'
 validate_bundle_name BRAND_APP_BUNDLE "$BRAND_APP_BUNDLE"
 validate_bundle_name BRAND_AGENT_BUNDLE "$BRAND_AGENT_BUNDLE"
-validate_bundle_name BRAND_MENU_BUNDLE "$BRAND_MENU_BUNDLE"
 validate_bundle_name BRAND_UI_BUNDLE "$BRAND_UI_BUNDLE"
 validate_version "$short_version_env" "$short_version"
 validate_version "$build_version_env" "$build_version"
 require_regular_executable "$BRAND_LAUNCHER_BIN" "$launcher_bin"
 require_regular_executable "$BRAND_AGENT_BIN" "$agent_bin"
-require_regular_executable "$BRAND_MENU_BIN" "$menu_bin"
 require_regular_executable "$BRAND_UI_BIN" "$ui_bin"
 icon_source="$script_dir/assets/AppIcon.icns"
 [ ! -L "$icon_source" ] && [ -f "$icon_source" ] ||
     die "missing application icon: $icon_source"
 require_compiled_identity "$BRAND_LAUNCHER_BIN" "$launcher_bin" "$agent_contract_prefix" "$agent_bundle_id"
 require_compiled_identity "$BRAND_AGENT_BIN" "$agent_bin" "$agent_contract_prefix" "$agent_bundle_id"
-require_compiled_identity "$BRAND_MENU_BIN" "$menu_bin" "$menu_contract_prefix" "$menu_bundle_id"
 # Only `--features embedded` serves bundled assets; a default build would load devUrl.
 require_compiled_identity "$BRAND_UI_BIN" "$ui_bin" "$ui_contract_prefix" "$ui_bundle_id"
 launcher_architectures=$(binary_architectures "$BRAND_LAUNCHER_BIN" "$launcher_bin")
-for pair in "$BRAND_AGENT_BIN:$agent_bin" "$BRAND_MENU_BIN:$menu_bin" "$BRAND_UI_BIN:$ui_bin"; do
+for pair in "$BRAND_AGENT_BIN:$agent_bin" "$BRAND_UI_BIN:$ui_bin"; do
     label=${pair%%:*}
     architectures=$(binary_architectures "$label" "${pair#*:}")
     [ "$launcher_architectures" = "$architectures" ] ||
@@ -389,13 +370,11 @@ trap cleanup EXIT HUP INT TERM
 
 bundle="$staging_root/$BRAND_APP_BUNDLE"
 agent_bundle="$bundle/Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
-menu_bundle="$bundle/Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
 ui_payload="$bundle/Contents/Resources/frontends/$ui_bundle_id"
 ui_bundle="$ui_payload/$BRAND_UI_BUNDLE"
 mkdir -p -- \
     "$bundle/Contents/MacOS" \
     "$agent_bundle/Contents/MacOS" \
-    "$menu_bundle/Contents/MacOS" \
     "$ui_bundle/Contents/MacOS"
 
 cp -X -- "$launcher_bin" "$bundle/Contents/MacOS/$BRAND_LAUNCHER_BIN"
@@ -404,34 +383,28 @@ cp -X -- "$launcher_bin" "$bundle/Contents/MacOS/$BRAND_LAUNCHER_BIN"
 # byte-identical in the frontend payload.
 cp -X -- "$ui_bin" "$bundle/Contents/MacOS/$BRAND_UI_BIN"
 cp -X -- "$agent_bin" "$agent_bundle/Contents/MacOS/$BRAND_AGENT_BIN"
-cp -X -- "$menu_bin" "$menu_bundle/Contents/MacOS/$BRAND_MENU_BIN"
 cp -X -- "$ui_bin" "$ui_bundle/Contents/MacOS/$BRAND_UI_BIN"
 chmod 0755 \
     "$bundle/Contents/MacOS/$BRAND_LAUNCHER_BIN" \
     "$bundle/Contents/MacOS/$BRAND_UI_BIN" \
     "$agent_bundle/Contents/MacOS/$BRAND_AGENT_BIN" \
-    "$menu_bundle/Contents/MacOS/$BRAND_MENU_BIN" \
     "$ui_bundle/Contents/MacOS/$BRAND_UI_BIN"
 
 mkdir -p -- "$bundle/Contents/Resources" "$agent_bundle/Contents/Resources" \
-    "$menu_bundle/Contents/Resources" "$ui_bundle/Contents/Resources"
+    "$ui_bundle/Contents/Resources"
 cp -X -- "$icon_source" "$bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 cp -X -- "$icon_source" "$agent_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
-cp -X -- "$icon_source" "$menu_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 cp -X -- "$icon_source" "$ui_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 chmod 0644 "$bundle/Contents/Resources/$BRAND_ICON_NAME.icns" \
     "$agent_bundle/Contents/Resources/$BRAND_ICON_NAME.icns" \
-    "$menu_bundle/Contents/Resources/$BRAND_ICON_NAME.icns" \
     "$ui_bundle/Contents/Resources/$BRAND_ICON_NAME.icns"
 render_template "$script_dir/templates/App.Info.plist.in" xml >"$bundle/Contents/Info.plist"
 render_template "$script_dir/templates/Agent.Info.plist.in" xml >"$agent_bundle/Contents/Info.plist"
-render_template "$script_dir/templates/Menu.Info.plist.in" xml >"$menu_bundle/Contents/Info.plist"
 render_template "$script_dir/templates/UI.Info.plist.in" xml >"$ui_bundle/Contents/Info.plist"
 render_template "$script_dir/templates/frontend.toml.in" toml >"$ui_payload/frontend.toml"
 chmod 0644 \
     "$bundle/Contents/Info.plist" \
     "$agent_bundle/Contents/Info.plist" \
-    "$menu_bundle/Contents/Info.plist" \
     "$ui_bundle/Contents/Info.plist" \
     "$ui_payload/frontend.toml"
 "$script_dir/seal-recovery-payload.sh" "$bundle"

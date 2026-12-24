@@ -20,7 +20,7 @@ the hardened runtime, secure timestamps, a single expected Team ID, no
 entitlements, and non-provisional bundle identifiers. --stapled additionally
 requires a valid stapled ticket and a successful Gatekeeper assessment.
 Use --allow-missing-helper-icons (legacy alias: --allow-missing-agent-icon) only for existing
-bundles from before the Agent or Menu helper had an icon.
+bundles from before the Agent helper had an icon.
 EOF
 }
 
@@ -162,21 +162,16 @@ env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=$version" \
 
 main_plist="$app/Contents/Info.plist"
 agent="$app/Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
-menu="$app/Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
 agent_plist="$agent/Contents/Info.plist"
-menu_plist="$menu/Contents/Info.plist"
 launcher_executable="$app/Contents/MacOS/$BRAND_LAUNCHER_BIN"
 ui="$app/Contents/Resources/frontends/$BRAND_UI_BUNDLE_ID/$BRAND_UI_BUNDLE"
 ui_executable="$ui/Contents/MacOS/$BRAND_UI_BIN"
 host_ui_executable="$app/Contents/MacOS/$BRAND_UI_BIN"
 agent_executable="$agent/Contents/MacOS/$BRAND_AGENT_BIN"
-menu_executable="$menu/Contents/MacOS/$BRAND_MENU_BIN"
 app_id=$(plist_string "$main_plist" CFBundleIdentifier) || die 'cannot read App bundle identifier'
 agent_id=$(plist_string "$agent_plist" CFBundleIdentifier) || die 'cannot read Agent bundle identifier'
-menu_id=$(plist_string "$menu_plist" CFBundleIdentifier) || die 'cannot read Menu bundle identifier'
 ! is_provisional_id "$app_id" || die "provisional App bundle identifier cannot be released: $app_id"
 ! is_provisional_id "$agent_id" || die "provisional Agent bundle identifier cannot be released: $agent_id"
-! is_provisional_id "$menu_id" || die "provisional Menu bundle identifier cannot be released: $menu_id"
 
 expected_architectures='arm64 x86_64'
 [ "$(normalize_architectures "$launcher_executable")" = "$expected_architectures" ] ||
@@ -187,8 +182,6 @@ expected_architectures='arm64 x86_64'
     die "host $BRAND_UI_BIN release must contain exactly arm64 and x86_64"
 [ "$(normalize_architectures "$agent_executable")" = "$expected_architectures" ] ||
     die "$BRAND_AGENT_BIN release must contain exactly arm64 and x86_64"
-[ "$(normalize_architectures "$menu_executable")" = "$expected_architectures" ] ||
-    die "$BRAND_MENU_BIN release must contain exactly arm64 and x86_64"
 
 team_id=$(read_trusted_team_id)
 # Check structural signature invariants (validity, signing identifier, hardened runtime, and
@@ -196,13 +189,11 @@ team_id=$(read_trusted_team_id)
 # missing explicit single-host signature is caught by component name.
 validate_signed_structure "$BRAND_PRODUCT_NAME host UI" "$host_ui_executable" "$BRAND_UI_BUNDLE_ID"
 validate_signed_structure "$BRAND_PRODUCT_NAME Agent" "$agent" "$agent_id"
-validate_signed_structure "$BRAND_PRODUCT_NAME Menu" "$menu" "$menu_id"
 validate_signed_structure "$BRAND_PRODUCT_NAME UI" "$ui" "$BRAND_UI_BUNDLE_ID"
 validate_signed_structure "$BRAND_PRODUCT_NAME" "$app" "$app_id"
 
 validate_release_authority "$BRAND_PRODUCT_NAME host UI" "$host_ui_executable"
 validate_release_authority "$BRAND_PRODUCT_NAME Agent" "$agent"
-validate_release_authority "$BRAND_PRODUCT_NAME Menu" "$menu"
 validate_release_authority "$BRAND_PRODUCT_NAME UI" "$ui"
 validate_release_authority "$BRAND_PRODUCT_NAME" "$app"
 /usr/bin/codesign --verify --deep --strict=all --verbose=4 "$app" >/dev/null 2>&1 ||

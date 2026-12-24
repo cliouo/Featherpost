@@ -390,7 +390,7 @@ inode 未变化且连接明确被拒绝的 socket 做恢复。正常退出只删
 
 ### macOS 窗口、Dock 与菜单栏生命周期不退化红线（ADR-0044 / 0045 / 0046）
 
-后续修改 `packaging/macos`、`crates/maild-launcher`、`crates/maild-ui`、`crates/maild-menu` 或 `crates/maild` 停机链路时，必须保持以下六条红线，防止重现「双 Dock 图标」「关闭后最近使用残留」「Dock 右键退出留『正在后台运行』僵尸图标」或「菜单栏与后台脱节」问题：
+后续修改 `packaging/macos`、`crates/maild-launcher`、`crates/maild-ui` 或 `crates/maild`（含进程内菜单栏 `inprocess_menu` 与停机链路）时，必须保持以下六条红线，防止重现「双 Dock 图标」「关闭后最近使用残留」「Dock 右键退出留『正在后台运行』僵尸图标」或「菜单栏与后台脱节」问题：
 
 1. **单宿主执行与显式签名（[ADR-0044](../decisions/0044-macos-single-dock-identity.md)）**：`Maild.app/Contents/MacOS/maild-launcher` 通过 `NSWorkspace` 独立启动 `Maild Agent.app`（`activates = false`）后，必须原位 `exec` 同包 `Contents/MacOS/maild-ui`；签名时必须先对辅助二进制 `Contents/MacOS/maild-ui` 显式附带 `--identifier com.maild.ui --options runtime` 签名，再签外层 `Maild.app`（由 `verify-bundle.sh` 门禁守护）。
 2. **顶层 `LSUIElement = true` 与动态 `Regular` / `Accessory` 切换（[ADR-0045](../decisions/0045-tray-only-minimize-and-close.md)）**：`packaging/macos/templates/App.Info.plist.in` 必须保持 `<key>LSUIElement</key><true/>`（并保留 `CFBundleIconFile = __BRAND_ICON_NAME__`，渲染为 `brand.toml` 的 `icon_name`），使 `Dock.app` 永不将退出后的顶层 App 留在「最近使用」槽位；UI（`brand.toml` 的 `ui_bin`）仅在主窗口打开或原生最小化期间切为 `ActivationPolicy::Regular` 并显式激活应用。
@@ -398,8 +398,8 @@ inode 未变化且连接明确被拒绝的 socket 做恢复。正常退出只删
 4. **红叉 `×`、`⌘Q` 与 Dock 右键「退出」统一降级后再退出（[ADR-0046](../decisions/0046-menubar-lifecycle-and-dock-quit.md)）**：由于 `tao` 默认未实现 `applicationShouldTerminate:`，`crates/maild-ui/src/macos_window.rs` 必须在 `.setup()` 向 `NSApp.delegate()` 运行时类注入 `applicationShouldTerminate:` 并通过 `setDelegate(None); setDelegate(Some(&delegate))` 刷新 AppKit 选择子缓存：
    - 常规退出返回 `NSTerminateCancel` 并统一进入 `request_close_and_exit` → 刷盘草稿（尊重用户发起关闭时的上传/确认否决）→ 主线程 `orderOut:` + `setActivationPolicy(Accessory)` + `deactivate()` → 等待 50 ms CFRunLoop 提交窗口使 `launchservicesd` 落定 `type="UIElement"` → `app.exit(0)`，彻底杜绝 `type="Foreground" (exited-with-subordinates)` 导致的「Maild 正在后台运行」Dock 僵尸图标；
    - 当前 AppleEvent 含 `keyAEQuitReason`（系统注销/重启/关机）时必须同步降级 `Accessory` 并直接返回 `NSTerminateNow`，不得阻断系统注销。
-5. **顶部菜单栏与后台生命周期强绑定，仅保留「退出 Maild」（[ADR-0046](../decisions/0046-menubar-lifecycle-and-dock-quit.md)）**：`crates/maild/src/menu.rs` 在守护进程运行期间持续守护 `maild-menu`（不得因 `0` 退出码停止拉起）；菜单最后一项固定为 **「退出 Maild」**，点击后调 `stopManagedAgent`，由守护进程先向已认证前端推送 `agent/stopping`（350 ms 排空窗口，前端带 500 ms 兜底退出），一并干净关闭前端窗口、Dock 图标、菜单栏、外部插件与后台守护（若守护进程已离线，`maild-menu` 兜底通过 `.main-ui.lock` 终止残留主窗口并自行退出）。
-6. **真机快速核验命令**：任何涉及上述链路的改动在真机验收时，可用 `lsappinfo info "Maild"` 与 `ps -axo pid,ppid,command | grep -i Maild` 核对：窗口通过红叉、`⌘Q` 或 Dock 右键「退出」关闭后，`lsappinfo` 中不得残留 `type="Foreground" (exited-with-subordinates)` 条目；点击菜单栏「退出 Maild」后，所有 `maild-agent` / `maild-menu` / `maild-ui` 进程均应全部退出。
+5. **顶部菜单栏与后台生命周期强绑定，仅保留「退出 Featherpost」（[ADR-0046](../decisions/0046-menubar-lifecycle-and-dock-quit.md)、[ADR-0051](../decisions/0051-menubar-lightweight-triage.md) M2）**：`crates/maild/src/menu.rs` 与 `crates/maild/src/inprocess_menu/` 在 `featherpost-agent` GUI 会话内直接在主线程挂载纯 AppKit 菜单栏（无头 `featherpostd` 经显式守卫安全跳过）；菜单最后一项固定为 **「退出 Featherpost」**，点击后触发进程内 `emit_agent_stopping()`（350 ms 排空窗口，前端带 500 ms 兜底退出）与 `ManagedAgentControl::request_stop()`，Cordis LIFO 先在主线程卸载 `NSStatusItem`，再一并干净关闭前端窗口、Dock 图标、外部插件与后台守护。
+6. **真机快速核验命令**：任何涉及上述链路的改动在真机验收时，可用 `lsappinfo info "Featherpost"` 与 `ps -axo pid,ppid,command | grep -i featherpost` 核对：窗口通过红叉、`⌘Q` 或 Dock 右键「退出」关闭后，`lsappinfo` 中不得残留 `type="Foreground" (exited-with-subordinates)` 条目；点击菜单栏「退出 Featherpost」后，所有 `featherpost-agent` / `featherpost-studio` 进程均应全部退出（不再存在独立的 `featherpost-menu` 进程）。
 
 ## 在线备份
 

@@ -128,13 +128,11 @@ for target in aarch64-apple-darwin x86_64-apple-darwin; do
     cargo build --manifest-path "$repo_root/Cargo.toml" \
         --release --locked --target "$target" -p maild-launcher --bin "$BRAND_LAUNCHER_BIN"
     cargo build --manifest-path "$repo_root/Cargo.toml" \
-        --release --locked --target "$target" -p maild-menu --bin "$BRAND_MENU_BIN"
-    cargo build --manifest-path "$repo_root/Cargo.toml" \
         --release --locked --target "$target" -p maild-ui --bin "$BRAND_UI_BIN" --features embedded
 done
 
 expected_architectures='arm64 x86_64'
-for binary in "$BRAND_LAUNCHER_BIN" "$BRAND_AGENT_BIN" "$BRAND_MENU_BIN" "$BRAND_UI_BIN"; do
+for binary in "$BRAND_LAUNCHER_BIN" "$BRAND_AGENT_BIN" "$BRAND_UI_BIN"; do
     lipo -create \
         "$target_dir/aarch64-apple-darwin/release/$binary" \
         "$target_dir/x86_64-apple-darwin/release/$binary" \
@@ -149,6 +147,5 @@ env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=$short_version" \
     "$script_dir/build-bundle.sh" \
         --launcher-bin "$work/$BRAND_LAUNCHER_BIN" \
         --agent-bin "$work/$BRAND_AGENT_BIN" \
-        --menu-bin "$work/$BRAND_MENU_BIN" \
         --ui-bin "$work/$BRAND_UI_BIN" \
         --output "$output"

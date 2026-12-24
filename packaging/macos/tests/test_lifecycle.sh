@@ -26,14 +26,13 @@ fail() {
 }
 
 agent_bundle_id=$BRAND_AGENT_BUNDLE_ID
-menu_bundle_id=$BRAND_MENU_BUNDLE_ID
 app_stem=${BRAND_APP_BUNDLE%.app}
 agent_rel="Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE/Contents/MacOS/$BRAND_AGENT_BIN"
 launcher_rel="Contents/MacOS/$BRAND_LAUNCHER_BIN"
 host_ui_rel="Contents/MacOS/$BRAND_UI_BIN"
 icon_rel="Contents/Resources/$BRAND_ICON_NAME.icns"
 agent_bundle_rel="Contents/Library/LoginItems/$BRAND_AGENT_BUNDLE"
-menu_bundle_rel="Contents/Library/Helpers/$BRAND_MENU_BUNDLE"
+legacy_menu_bundle_rel="Contents/Library/Helpers/$BRAND_PRODUCT_NAME Menu.app"
 lock_fd_env="${BRAND_ENV_PREFIX}_MAINTENANCE_LOCK_FD"
 validator_env="${BRAND_ENV_PREFIX}_MAINTENANCE_VALIDATOR"
 mkdir -p -- "$work/bin" "$work/sources" "$work/home/.Trash"
@@ -46,7 +45,6 @@ build_fixture() {
     launcher="$work/bin/$BRAND_LAUNCHER_BIN-$marker"
     ui="$work/bin/$BRAND_UI_BIN-$marker"
     agent="$work/bin/$BRAND_AGENT_BIN-$marker"
-    menu="$work/bin/$BRAND_MENU_BIN-$marker"
     printf '%s\n' \
         '#include <stdio.h>' \
         "__attribute__((used)) static const char identity[] = \"maild-agent-bundle-id:$agent_bundle_id\";" \
@@ -121,18 +119,12 @@ build_fixture() {
         '  return identity[0] == 0;' \
         '}' |
         cc -x c - -o "$agent"
-    printf '%s\n' \
-        '#include <stdio.h>' \
-        "__attribute__((used)) static const char identity[] = \"maild-menu-bundle-id:$menu_bundle_id\";" \
-        "int main(void) { puts(\"$marker\"); return identity[0] == 0; }" |
-        cc -x c - -o "$menu"
-    chmod 0755 "$launcher" "$agent" "$menu" "$ui"
+    chmod 0755 "$launcher" "$agent" "$ui"
     env "${BRAND_ENV_PREFIX}_BUNDLE_SHORT_VERSION=$version" \
         "${BRAND_ENV_PREFIX}_BUNDLE_BUILD_VERSION=$version" \
         "$packaging_dir/build-bundle.sh" \
         --launcher-bin "$launcher" \
         --agent-bin "$agent" \
-        --menu-bin "$menu" \
         --ui-bin "$ui" \
         --output "$output" >/dev/null
 }
@@ -149,11 +141,22 @@ remove_agent_icon() {
     plutil -remove CFBundleIconFile "$bundle/$agent_bundle_rel/Contents/Info.plist"
 }
 
-remove_menu_icon() {
+attach_legacy_menu_helper() {
     local bundle=$1
-    rm -- "$bundle/$menu_bundle_rel/$icon_rel"
-    rmdir -- "$bundle/$menu_bundle_rel/Contents/Resources"
-    plutil -remove CFBundleIconFile "$bundle/$menu_bundle_rel/Contents/Info.plist"
+    local helper="$bundle/$legacy_menu_bundle_rel"
+    mkdir -p -- "$helper/Contents/MacOS" "$helper/Contents/Resources"
+    printf '%s\n' '#include <unistd.h>' 'int main(void) { sleep(60); return 0; }' |
+        cc -x c - -o "$helper/Contents/MacOS/$BRAND_SLUG-menu"
+    chmod 0755 "$helper/Contents/MacOS/$BRAND_SLUG-menu"
+    cp -X -- "$bundle/$icon_rel" "$helper/Contents/Resources/$BRAND_ICON_NAME.icns"
+    cat >"$helper/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>$BRAND_SLUG-menu</string>
+<key>CFBundleIdentifier</key><string>dev.$BRAND_SLUG.mail-menu</string>
+</dict></plist>
+EOF
 }
 
 manage() {
@@ -175,17 +178,27 @@ if manage install --source "$no_host_ui" >/dev/null 2>&1; then
 fi
 [ ! -e "$target" ] || fail 'rejected install published a target'
 
+# A source still carrying retired Contents/Library/Helpers is rejected on fresh install.
+legacy_source="$work/sources/legacy-source/$BRAND_APP_BUNDLE"
+mkdir -p -- "$(dirname -- "$legacy_source")"
+cp -R -- "$v1" "$legacy_source"
+attach_legacy_menu_helper "$legacy_source"
+if manage install --source "$legacy_source" >/dev/null 2>&1; then
+    fail 'install accepted a bundle carrying retired Contents/Library/Helpers'
+fi
+[ ! -e "$target" ] || fail 'rejected legacy install published a target'
+
 manage install --source "$v1" >/dev/null
 cmp -s "$v1/$host_ui_rel" "$target/$host_ui_rel" ||
     fail 'install did not publish the single-host UI executable'
 cmp -s "$v1/$icon_rel" "$target/$icon_rel" ||
     fail 'install did not publish the application icon'
-cmp -s "$v1/$icon_rel" "$target/$menu_bundle_rel/$icon_rel" ||
-    fail 'install did not publish the Menu icon'
-remove_menu_icon "$target"
-manage inventory >/dev/null ||
-    fail 'inventory rejected a legacy installed bundle without a Menu icon'
+# Simulate an existing pre-M2 installed bundle carrying retired Menu.app + live legacy helper
+# process and missing Agent icon; inventory must accept it and upgrade must stop the helper.
+attach_legacy_menu_helper "$target"
 remove_agent_icon "$target"
+manage inventory >/dev/null ||
+    fail 'inventory rejected a legacy pre-M2 installed bundle'
 rollback="$work/home/Applications/.$app_stem.rollback.app"
 transaction="$work/home/Applications/.$app_stem.transaction"
 [ "$("$target/$launcher_rel")" = v1 ] || fail 'install published wrong bundle'
@@ -232,15 +245,11 @@ remove_agent_icon "$pre_icon_candidate"
 if manage upgrade --source "$pre_icon_candidate" --confirm-unregistered >/dev/null 2>&1; then
     fail 'upgrade accepted a candidate without an Agent icon'
 fi
-pre_menu_icon_candidate="$work/sources/pre-menu-icon-candidate/$BRAND_APP_BUNDLE"
-mkdir -p -- "$(dirname -- "$pre_menu_icon_candidate")"
-cp -R -- "$v2" "$pre_menu_icon_candidate"
-remove_menu_icon "$pre_menu_icon_candidate"
-if manage upgrade --source "$pre_menu_icon_candidate" --confirm-unregistered >/dev/null 2>&1; then
-    fail 'upgrade accepted a candidate without a Menu icon'
-fi
 [ "$("$target/$launcher_rel")" = v1 ] && [ ! -e "$transaction" ] ||
     fail 'rejected upgrade changed the pre-icon install'
+# Launch the lingering pre-M2 Menu helper process out of $target before upgrading to v2.
+"$target/$legacy_menu_bundle_rel/Contents/MacOS/$BRAND_SLUG-menu" >/dev/null 2>&1 &
+legacy_menu_pid=$!
 HOME="$work/home" env "${BRAND_ENV_PREFIX}_MANAGE_TEST_PAUSE_AFTER_LEASE=1" \
     "$packaging_dir/manage-app.sh" --development upgrade --source "$v2" \
         --confirm-unregistered >/dev/null &
@@ -255,6 +264,11 @@ HOME="$work/home" "$target/$agent_rel" >/dev/null 2>&1 &
 hostile_agent_pid=$!
 wait "$manage_pid"
 wait "$hostile_agent_pid"
+if kill -0 "$legacy_menu_pid" >/dev/null 2>&1; then
+    kill -KILL "$legacy_menu_pid" >/dev/null 2>&1 || true
+    fail 'upgrade left a lingering pre-M2 legacy Menu helper process running'
+fi
+wait "$legacy_menu_pid" >/dev/null 2>&1 || true
 [ ! -e "$work/home/agent-started" ] ||
     fail 'Agent started after maintenance check while upgrade still published'
 [ "$("$target/$launcher_rel")" = v2 ] || fail 'upgrade published wrong bundle'
@@ -262,8 +276,8 @@ wait "$hostile_agent_pid"
     fail 'upgrade lost the single-host UI or application icon'
 cmp -s "$target/$icon_rel" "$target/$agent_bundle_rel/$icon_rel" ||
     fail 'upgrade did not publish the Agent icon'
-cmp -s "$target/$icon_rel" "$target/$menu_bundle_rel/$icon_rel" ||
-    fail 'upgrade did not publish the Menu icon'
+[ ! -e "$target/Contents/Library/Helpers" ] ||
+    fail 'upgraded M2 bundle retained retired Contents/Library/Helpers'
 [ "$("$rollback/$launcher_rel")" = v1 ] || fail 'upgrade lost old bundle'
 "$target/$agent_rel" maintenance-probe || fail 'maintenance lock remained held after transaction exit'
 if manage upgrade --source "$v1" --confirm-unregistered >/dev/null 2>&1; then

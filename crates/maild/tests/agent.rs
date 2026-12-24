@@ -383,6 +383,209 @@ fn http_agent_ignores_interactive_api_token_environment() {
     assert!(status.success(), "SIGTERM should produce an orderly exit");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn agent_inprocess_menu_mounts_and_quit_removes_status_item_with_zero_residue() {
+    let directory = temporary_directory();
+    let (config, database, socket) = expected_paths(directory.path());
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::set_permissions(
+        config.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [plugins.store.config]
+            db_path = "{}"
+
+            [plugins.api.config]
+            transport = "unix"
+            listen = "{}"
+
+            [plugins.menu]
+            [plugins.menu.config]
+        "#,
+            maild_brand::DATABASE_FILE_NAME,
+            maild_brand::SOCKET_FILE_NAME
+        ),
+    )
+    .unwrap();
+
+    let mut command = Command::new(maild_brand::bin_exe_agent!());
+    command
+        .env("MAILD_TEST_CREDENTIAL_STORE", "memory")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in platform_environment(directory.path()) {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    if !wait_for(Duration::from_secs(10), || socket.exists()) {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "agent with in-process menu did not create {}: {}",
+            socket.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let endpoint = maild_client::Endpoint::Unix {
+        path: socket.clone(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // Additive PROTOCOL_VERSION=1 `menuSubscribe` RPC remains intact alongside in-process menu.
+        let mut stream = maild_client::connect_stream(&endpoint).await.unwrap();
+        let snap = stream.menu_subscribe().await.unwrap();
+        assert_eq!(snap.unread_count, 0);
+        drop(stream);
+
+        // Trigger the exact `Quit` teardown pipeline (`stopManagedAgent` -> Cordis LIFO
+        // `uninstall_on_main_thread` removing NSStatusItem -> `StopApplicationOnDrop` stopping
+        // NSApplication::run()).
+        let client = maild_client::RpcClient::new(endpoint).unwrap();
+        let reply = client
+            .call(
+                "stopManagedAgent",
+                std::iter::empty::<(String, bool)>().collect(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["stopping"], true);
+    });
+
+    let status =
+        wait_until(Duration::from_secs(10), || child.try_wait().unwrap()).unwrap_or_else(|| {
+            let _ = child.kill();
+            child.wait().unwrap()
+        });
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        status.success(),
+        "Quit (stopManagedAgent) must exit 0 cleanly; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("menu") && stderr.contains("Active"),
+        "expected menu plugin Active in assembly report; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("[maild/menu] status item removed"),
+        "expected clean NSStatusItem teardown on Quit; stderr:\n{stderr}"
+    );
+    assert!(!socket.exists(), "owned Unix socket must be removed on Quit");
+    assert!(database.exists());
+
+    // Lifecycle lock released (zero residue).
+    let mut probe = Command::new(maild_brand::bin_exe_agent!());
+    probe.args(["maintenance-probe"]);
+    for (key, value) in platform_environment(directory.path()) {
+        probe.env(key, value);
+    }
+    assert!(probe.output().unwrap().status.success());
+
+    // SQLite database re-opens cleanly with zero lingering lock.
+    let store = maild::store::Store::open(database.to_str().unwrap()).unwrap();
+    drop(store);
+}
+
+#[cfg(unix)]
+#[test]
+fn headless_daemon_skips_menu_plugin_cleanly_without_panicking() {
+    let directory = temporary_directory();
+    let data_dir = directory.path().join("data");
+    let run_dir = directory.path().join("run");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let db = data_dir.join("headless.sqlite3");
+    let socket = run_dir.join("headless.sock");
+    let config = directory.path().join("headless.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [plugins.store.config]
+            db_path = "{}"
+
+            [plugins.api.config]
+            transport = "unix"
+            listen = "{}"
+
+            [plugins.menu]
+            [plugins.menu.config]
+        "#,
+            db.display(),
+            socket.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut command = Command::new(maild_brand::bin_exe_daemon!());
+    command
+        .args(["--config"])
+        .arg(&config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in platform_environment(directory.path()) {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    if !wait_for(Duration::from_secs(10), || socket.exists()) {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "headless daemon did not start with [plugins.menu]: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let client = maild_client::RpcClient::new(maild_client::Endpoint::Unix {
+        path: socket.clone(),
+    })
+    .unwrap();
+    let status_reply = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(client.status());
+    assert!(
+        status_reply.is_ok(),
+        "headless daemon must keep serving API when [plugins.menu] is skipped: {status_reply:?}"
+    );
+
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let status =
+        wait_until(Duration::from_secs(10), || child.try_wait().unwrap()).unwrap_or_else(|| {
+            let _ = child.kill();
+            child.wait().unwrap()
+        });
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(status.success(), "SIGTERM should exit 0; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("menu 插件需要 macOS Agent GUI 会话") && stderr.contains("Failed"),
+        "expected explicit non-fatal headless menu guard message; stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("[maild/menu] status item removed"),
+        "headless daemon must never mount an NSStatusItem; stderr:\n{stderr}"
+    );
+    assert!(!socket.exists());
+}
+
 #[cfg(unix)]
 fn wait_until<T>(timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
     let deadline = Instant::now() + timeout;

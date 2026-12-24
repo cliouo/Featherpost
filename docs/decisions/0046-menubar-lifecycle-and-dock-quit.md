@@ -79,3 +79,17 @@ ADR-0045 的 `retire_window` / `deactivate_app` 由此删除。流水线启动�
 - `maild`（Q1）：`api/agent_control_tests.rs` 的 `stop_request_pushes_agent_stopping_only_to_frontend_streams`、`rejected_stop_requests_push_nothing`、`unauthenticated_streams_never_see_agent_stopping`。
 - 跨 crate 端到端：`crates/maild-ui/tests/bridge.rs::stop_managed_agent_reaches_the_frontend_before_the_daemon_exits`——真 `maild`（`with_managed_agent_control()`）+ 以 `frontend:com.maild.ui` 认证的 `maild-app` 连接；user 侧 `RpcClient` 调 `stopManagedAgent` 后，`ViewState.shutdown_requested` 在 daemon 仍运行、连接仍在线（排空窗口内）时置位，旁听的 user 长连接收不到 `agent/stopping`，随后 daemon 自行正常退出并删除 socket，断线后 `shutdown_requested` 不回落。
 - 门禁：`cargo test -p maild-client -p maild-app -p maild-ui --all-targets --locked`；`cargo clippy -p maild-client -p maild-app -p maild-ui --all-targets --locked -- -D warnings`；`cargo clippy --target x86_64-pc-windows-gnu -p maild-client -p maild-app --all-targets --locked -- -D warnings`。
+
+---
+
+## 2026-12-23 M2 增补：菜单栏进程内折叠进 `featherpost-agent`
+
+Phase 3 M2 将原独立菜单栏进程 `featherpost-menu`（`Featherpost Menu.app` / `crates/maild-menu`）折叠进 `featherpost-agent` 进程内主线程（`crates/maild/src/inprocess_menu/`），同时完整保留本 ADR 的全栈退出语义与零 Dock 残留承诺：
+
+1. **单进程强绑定，不再需要 `MenuSupervisor` 子进程守护**：`featherpost-agent` 本身已在主线程运行 `NSApplication::sharedApplication`（`Accessory`）+ `application.run()`。启用 `[plugins.menu]` 且存在 GUI 会话（`GuiSessionGate` / `GuiSessionReady`）时，直接在主线程挂载纯 AppKit `NSStatusItem` + `NSMenu`；无头 `featherpostd` 遇到 `[plugins.menu]` 时经显式守卫以非致命日志/错误跳过，绝不调用 AppKit 或泄漏状态项。
+2. **「退出 Featherpost」全栈同步收口**：
+   - 点击菜单栏最后一项「退出 Featherpost」直接在进程内调用 `emit_agent_stopping()`（保留向所有已认证前端流推送 `agent/stopping` 与 350 ms 排空窗口）并触发 `ManagedAgentControl::request_stop()`；
+   - Cordis 关闭阶段沿用 LIFO 顺序：先在 `effect_async` 清理钩子中经 `DispatchQueue::main()` 同步从 `NSStatusBar::systemStatusBar()` 移除 `NSStatusItem`（记录 `[maild/menu] status item removed`），随后关闭插件/存储/IPC socket，最后由 `StopApplicationOnDrop` 停止 `NSApplication::run()` 并以退出码 `0` 退出；
+   - 端到端测试 `crates/maild/tests/agent.rs::agent_inprocess_menu_mounts_and_quit_removes_status_item_with_zero_residue` 验证了挂载、`stopManagedAgent` 停机、`NSStatusItem` 移除、socket 清理与 `maintenance-probe` 空闲。
+3. **升级过渡防双图标**：`packaging/macos/manage-app.sh` 在 `upgrade` 与 `uninstall` 取得维护租约后，显式向旧版 `Contents/Library/Helpers/` 目录内仍存活的遗留 `featherpost-menu` 进程发送 `SIGTERM`，确保从 M2 之前版本升级的用户不会出现双菜单栏图标；`verify-bundle.sh` 默认拒绝 `Contents/Library/Helpers/`，仅在 `--allow-missing-helper-icons` 下兼容已安装的旧 bundle 升级与回滚。
+4. **实测收益（Apple M4 / macOS 27.2.1）**：在双进程（Agent + Menu）与单进程 M2 同负载 release 对比下，常驻 `phys_footprint` 净降 **-7.89 MiB（-35.6%，50k v13 库）** 与 **-8.02 MiB（-33.3%，3 账户实时 TLS IDLE）**，常驻 OS 线程 `9 → 5`（**-4**），60 秒空闲 CPU **-56.3%**，bundle 净体积 **-1.11 MiB**，零新增 crate / dylib（完整数据见 [ADR-0051](0051-menubar-lightweight-triage.md#2026-12-23-m2-增补进程内纯-appkit-菜单栏与-apple-m4-实测证明)）。

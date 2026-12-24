@@ -97,9 +97,9 @@ with open(root / "brand.toml", "rb") as handle:
 
 KEYS = [
     "product_name", "slug", "env_prefix",
-    "cli_daemon", "cli_ctl", "launcher_bin", "agent_bin", "menu_bin", "ui_bin",
-    "app_bundle_name", "agent_bundle_name", "menu_bundle_name", "ui_bundle_name", "icon_name",
-    "app_bundle_id", "agent_bundle_id", "menu_bundle_id", "ui_bundle_id",
+    "cli_daemon", "cli_ctl", "launcher_bin", "agent_bin", "ui_bin",
+    "app_bundle_name", "agent_bundle_name", "ui_bundle_name", "icon_name",
+    "app_bundle_id", "agent_bundle_id", "ui_bundle_id",
     "uri_scheme", "keychain_service", "outlook_oauth_client_id",
 ]
 errors = []
@@ -119,13 +119,13 @@ def check(key, pattern, what):
 
 check("slug", r"[a-z][a-z0-9-]*", "lowercase letters, digits and '-'")
 check("env_prefix", r"[A-Z][A-Z0-9_]*", "uppercase letters, digits and '_'")
-for key in ("cli_daemon", "cli_ctl", "launcher_bin", "agent_bin", "menu_bin", "ui_bin"):
+for key in ("cli_daemon", "cli_ctl", "launcher_bin", "agent_bin", "ui_bin"):
     check(key, r"[a-z][a-z0-9_-]*", "a Cargo binary name (lowercase, digits, '-', '_')")
-for key in ("app_bundle_name", "agent_bundle_name", "menu_bundle_name", "ui_bundle_name"):
+for key in ("app_bundle_name", "agent_bundle_name", "ui_bundle_name"):
     check(key, r"[^/\x00-\x1f\"\\]+\.app", "a bundle file name ending in .app")
 check("product_name", r"[^\x00-\x1f\"\\]+", "printable, no quotes or backslashes")
 check("icon_name", r"[A-Za-z0-9 ._-]+", "a plain file stem")
-for key in ("app_bundle_id", "agent_bundle_id", "menu_bundle_id", "ui_bundle_id"):
+for key in ("app_bundle_id", "agent_bundle_id", "ui_bundle_id"):
     check(key, r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", "a reverse-DNS bundle identifier")
 check("uri_scheme", r"[a-z][a-z0-9+.-]*", "an RFC 3986 URI scheme")
 check("keychain_service", r"[A-Za-z0-9._-]+", "letters, digits, '.', '_' and '-'")
@@ -150,16 +150,13 @@ consts = [
     ("CLI_CTL", b["cli_ctl"], "Control CLI binary name."),
     ("LAUNCHER_BIN", b["launcher_bin"], "Native launcher binary (the app bundle executable)."),
     ("AGENT_BIN", b["agent_bin"], "Agent binary."),
-    ("MENU_BIN", b["menu_bin"], "Menu-bar companion binary."),
     ("UI_BIN", b["ui_bin"], "Default Tauri frontend binary."),
     ("APP_BUNDLE_NAME", b["app_bundle_name"], "Main macOS app bundle."),
     ("AGENT_BUNDLE_NAME", b["agent_bundle_name"], "Nested Agent bundle."),
-    ("MENU_BUNDLE_NAME", b["menu_bundle_name"], "Nested menu-bar bundle."),
     ("UI_BUNDLE_NAME", b["ui_bundle_name"], "Nested default frontend bundle."),
     ("ICON_NAME", b["icon_name"], "Icon file stem (`<ICON_NAME>.icns`)."),
     ("APP_BUNDLE_ID", b["app_bundle_id"], "Main app bundle identifier."),
     ("AGENT_BUNDLE_ID", b["agent_bundle_id"], "Agent bundle identifier."),
-    ("MENU_BUNDLE_ID", b["menu_bundle_id"], "Menu-bar bundle identifier."),
     ("UI_BUNDLE_ID", b["ui_bundle_id"], "Default frontend bundle identifier."),
     ("BUNDLED_FRONTEND_ID", b["ui_bundle_id"], "Frontend package id of the bundled default UI (= `UI_BUNDLE_ID`)."),
     ("URI_SCHEME", b["uri_scheme"], "Isolated mail reader URI scheme."),
@@ -183,7 +180,6 @@ consts = [
     ("UI_ORIGIN_ENV", f"{env}_UI_ORIGIN", "Dev-time origin of the default frontend webview."),
     ("OUTLOOK_CLIENT_ID_ENV", f"{env}_OUTLOOK_CLIENT_ID", "Overrides the default Outlook/Microsoft 365 OAuth2 client_id for new authorizations."),
     ("AGENT_CONTRACT_PREFIX", "maild-agent-bundle-id:", "Stable binary-scan marker before the Agent bundle id."),
-    ("MENU_CONTRACT_PREFIX", "maild-menu-bundle-id:", "Stable binary-scan marker before the menu bundle id."),
     ("UI_EMBEDDED_CONTRACT_PREFIX", "maild-ui-embedded:", "Stable binary-scan marker before the embedded frontend id."),
 ]
 values = dict((name, value) for name, value, _ in consts)
@@ -222,8 +218,6 @@ macros = [
      "Path of the Agent binary in this package's integration tests (`CARGO_BIN_EXE_<agent_bin>`)."),
     ("agent_id_contract", rust_str("\0" + values["AGENT_CONTRACT_PREFIX"] + b["agent_bundle_id"] + "\0"),
      "NUL-delimited Agent bundle-id marker that packaging scans compiled binaries for."),
-    ("menu_id_contract", rust_str("\0" + values["MENU_CONTRACT_PREFIX"] + b["menu_bundle_id"] + "\0"),
-     "NUL-delimited menu bundle-id marker that packaging scans compiled binaries for."),
     ("ui_embedded_contract", rust_str("\0" + values["UI_EMBEDDED_CONTRACT_PREFIX"] + b["ui_bundle_id"] + "\0"),
      "NUL-delimited embedded-frontend marker that packaging scans compiled binaries for."),
 ]
@@ -254,16 +248,13 @@ env_fields = [
     ("BRAND_CLI_CTL", b["cli_ctl"]),
     ("BRAND_LAUNCHER_BIN", b["launcher_bin"]),
     ("BRAND_AGENT_BIN", b["agent_bin"]),
-    ("BRAND_MENU_BIN", b["menu_bin"]),
     ("BRAND_UI_BIN", b["ui_bin"]),
     ("BRAND_APP_BUNDLE", b["app_bundle_name"]),
     ("BRAND_AGENT_BUNDLE", b["agent_bundle_name"]),
-    ("BRAND_MENU_BUNDLE", b["menu_bundle_name"]),
     ("BRAND_UI_BUNDLE", b["ui_bundle_name"]),
     ("BRAND_ICON_NAME", b["icon_name"]),
     ("BRAND_APP_BUNDLE_ID", b["app_bundle_id"]),
     ("BRAND_AGENT_BUNDLE_ID", b["agent_bundle_id"]),
-    ("BRAND_MENU_BUNDLE_ID", b["menu_bundle_id"]),
     ("BRAND_UI_BUNDLE_ID", b["ui_bundle_id"]),
 ]
 brand_env = f"# shellcheck shell=bash\n# {GENERATED}\n"
@@ -337,7 +328,6 @@ outputs = {
     "packaging/macos/brand.env": brand_env,
     "packaging/macos/app-bundle-id.txt": b["app_bundle_id"] + "\n",
     "packaging/macos/agent-bundle-id.txt": b["agent_bundle_id"] + "\n",
-    "packaging/macos/menu-bundle-id.txt": b["menu_bundle_id"] + "\n",
     "crates/maild-ui/tauri.conf.json": patch_tauri("crates/maild-ui/tauri.conf.json"),
     "crates/maild-ui/package/frontend.toml": patch_frontend_manifest("crates/maild-ui/package/frontend.toml"),
     "crates/maild/Cargo.toml": patch_bins("crates/maild/Cargo.toml", [
@@ -346,7 +336,6 @@ outputs = {
         (b["cli_ctl"], "src/bin/maildctl.rs"),
     ]),
     "crates/maild-launcher/Cargo.toml": patch_bins("crates/maild-launcher/Cargo.toml", [(b["launcher_bin"], "src/main.rs")]),
-    "crates/maild-menu/Cargo.toml": patch_bins("crates/maild-menu/Cargo.toml", [(b["menu_bin"], "src/main.rs")]),
     "crates/maild-ui/Cargo.toml": patch_bins("crates/maild-ui/Cargo.toml", [(b["ui_bin"], "src/main.rs")]),
 }
 

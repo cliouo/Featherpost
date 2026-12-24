@@ -171,8 +171,8 @@ brand.toml              品牌唯一事实来源（产品名、bundle ID、CLI/�
 assets/brand/           图标原图与 1024 px 渲染
 scripts/sync-brand.sh   brand.toml → Rust / TypeScript / Tauri / Cargo [[bin]] / macOS 打包的确定性同步
 crates/cordis/          Rust 内核：cordis 方法论移植（服务、事件、作用域、loader）
-crates/maild/           守护进程库与 featherpostd / featherpost-agent / featherpostctl 二进制：
-                        receive / store / filters / otp / rules / notify / scheduler / transport / api /
+crates/maild/           守护进程库与 featherpostd / featherpost-agent（含进程内原生菜单栏）/ featherpostctl 二进制：
+                        receive / store / filters / otp / rules / notify / inprocess_menu / scheduler / transport / api /
                         mime / folders / pending / compose / search / drafts / uploads / recovery / autodiscover
 crates/maild-brand/     brand.toml 的 Rust 常量（由 sync-brand.sh 生成）
 crates/maild-client/    CLI 与桌面端共用的 JSON-RPC client、传输发现和协议 DTO
@@ -180,7 +180,6 @@ crates/maild-paths/     平台目录与配置发现契约
 crates/maild-app/       GUI 无关的连接 actor、视图状态与请求/通知协调
 crates/maild-launcher/  顶层原生启动器：默认配置、打开默认前端、原生修复与后台管理窗口
 crates/maild-ui/        默认 Tauri 前端壳（Studio，dev.featherpost.studio）
-crates/maild-menu/      macOS 菜单栏 companion
 packages/featherpost-studio/ 默认前端 webview（React + TypeScript + Vite，Vitest）
 plugins/nodeseek-email/ 仓库内第三方 transport provider 插件示例
 packaging/macos/        App bundle 构建、验证、Preview DMG、安装生命周期与签名/公证发布门禁

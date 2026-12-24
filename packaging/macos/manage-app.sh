@@ -319,6 +319,38 @@ test_crash() {
     kill -KILL $$
 }
 
+# Stop any lingering pre-M2 legacy menu-bar helper process running out of the managed bundle's
+# retired `Contents/Library/Helpers/` directory so upgrading users never see dual menu-bar icons.
+stop_legacy_menu_helper() {
+    local bundle=$1
+    local helper_prefix="$bundle/Contents/Library/Helpers/"
+    local uid pids pid alive attempt
+    uid=$(/usr/bin/id -u)
+    pids=$(/bin/ps -ww -u "$uid" -o pid=,command= 2>/dev/null |
+        /usr/bin/awk -v prefix="$helper_prefix" '
+            {
+                pid = $1
+                sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+                if (index($0, prefix) == 1) print pid
+            }
+        ') || true
+    [ -n "$pids" ] || return 0
+    for pid in $pids; do
+        /bin/kill -TERM "$pid" >/dev/null 2>&1 || true
+    done
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        alive=false
+        for pid in $pids; do
+            if /bin/kill -0 "$pid" >/dev/null 2>&1; then
+                alive=true
+                break
+            fi
+        done
+        [ "$alive" = true ] || break
+        /bin/sleep 0.05
+    done
+}
+
 lease_agent_path() {
     if [ -x "$target/$agent_executable_rel" ]; then
         printf '%s\n' "$target/$agent_executable_rel"
@@ -466,6 +498,7 @@ case "$command" in
             die 'rollback already exists; run rollback or finalize first'
         validate_existing_bundle "$target"
         acquire_maintenance_lease
+        stop_legacy_menu_helper "$target"
         validate_source "$source_bundle"
         validate_upgrade_pair "$target" "$source_bundle"
         begin_transaction upgrade
@@ -553,6 +586,7 @@ case "$command" in
             die 'rollback exists; run finalize before uninstall'
         validate_existing_bundle "$target"
         acquire_maintenance_lease
+        stop_legacy_menu_helper "$target"
         ensure_trash
         [ ! -e "$trash" ] && [ ! -L "$trash" ] || die "~/.Trash/$BRAND_APP_BUNDLE already exists"
         mv -- "$target" "$trash" || die "cannot move $BRAND_APP_BUNDLE to Trash"

@@ -271,12 +271,12 @@ macOS 交付包采取 **「菜单栏锚定后台生命周期 + 按需单宿主�
 | **打开 `Maild.app`** | 全程**最多只出现一个** `Maild` Dock 图标（绝不同时出现 `Maild` 与 `Maild UI` 两个图标） | `maild-launcher` 经 `NSWorkspace` 独立拉起 `Maild Agent.app`（`LSUIElement = true`），随后原位 `exec` 同包 `Contents/MacOS/maild-ui`，持有 `.main-ui.lock` 单实例锁 |
 | **点击窗口红叉 `×` / 按 `⌘Q` / Dock 右键图标点「退出」** | **Dock 图标彻底消失**（无活动图标、无「最近使用」残留、无「Maild 正在后台运行」幽灵图标），仅保留顶部菜单栏 `✉` | 先刷盘未保存草稿（支持上传中/未保存设置的确认否决），主线程同步隐藏窗口并切回 `ActivationPolicy::Accessory`、待 WindowServer 提交后退出 `maild-ui`（WebView 内存归零），后台守护继续运行 |
 | **点击窗口黄杠 `–` / 按 `⌘M` / 双击标题栏** | 保持 **macOS 原生最小化**（保留 Dock 应用图标与废纸篓旁的窗口缩略图，不劫持系统黄灯语义） | `maild-ui` 保持 `ActivationPolicy::Regular` 就绪态，点击 Dock 图标、缩略图或菜单栏均可一键丝滑还原 |
-| **顶部菜单栏 `✉` 常驻与点击「退出 Maild」** | 顶部菜单栏 `✉` **与整个后台生命周期强绑定**（不设单独的「退出菜单栏」）；点击最后一项 **「退出 Maild」** 后，窗口、Dock 图标与菜单栏 `✉` 一并消失 | `MenuSupervisor` 在后台存活期间持续守护 `maild-menu`；点击「退出 Maild」调用 `stopManagedAgent`，守护进程向已连接前端推送 `agent/stopping`（350 ms 排空窗口），前端窗口、外部插件、菜单栏与后台守护全部干净退出 |
+| **顶部菜单栏 `✉` 常驻与点击「退出 Featherpost」** | 顶部菜单栏 `✉` **与整个后台生命周期强绑定**（不设单独的「退出菜单栏」）；点击最后一项 **「退出 Featherpost」** 后，窗口、Dock 图标与菜单栏 `✉` 一并消失 | `MenuPlugin` 在 `featherpost-agent` 进程内主线程直接挂载纯 AppKit `NSStatusItem` + `NSMenu`（Phase 3 M2，[ADR-0051](docs/decisions/0051-menubar-lightweight-triage.md)）；点击「退出 Featherpost」调用进程内 `emit_agent_stopping()`（350 ms 排空窗口）与 `ManagedAgentControl::request_stop()`，先在主线程卸载 `NSStatusItem`、再干净退出前端窗口、外部插件与后台守护 |
 | **从菜单栏 `✉` / 系统通知 / Finder 唤醒** | 无论窗口处于已关闭态还是黄杠原生最小化态，均毫秒级还原主窗口、置顶聚焦并跳转对应视图（收件箱 / 写信 / 设置） | `FrontendIntentQueued` 经已认证 IPC 实时推送 `frontend/intent`（配合 `RunEvent::Reopen`），触发 `Regular` + `unminimize` + `show` + `set_focus` + `activate` 并一次性排空意图队列 |
 
 ## 11. 资源预算与实时性
 
-- 常驻：Rust Agent + 可选轻量 Menu companion + 每账户一条 IMAP IDLE 连接；默认前端（Tauri）、
+- 常驻：单进程 Rust Agent（内置纯 AppKit 菜单栏 + 每账户一条 IMAP IDLE 连接）；默认前端（Tauri）、
   恢复前端与第三方 on-demand frontend 均不随登录启动。**常驻占用不含任何 webview**——这是
   资源观的落点，与 UI 框架无关（ADR-0024 §愿景对照）。实际签名安装包的 footprint 继续以
   Activity Monitor 记录。
