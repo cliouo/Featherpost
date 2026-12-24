@@ -217,9 +217,22 @@ fn main() {
 }
 
 #[cfg(not(target_os = "macos"))]
-#[tokio::main(flavor = "current_thread")]
-async fn run_agent(options: DaemonOptions) -> i32 {
-    daemon_exit_code(options).await
+fn run_agent(options: DaemonOptions) -> i32 {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => {
+            let code = runtime.block_on(daemon_exit_code(options));
+            // 有界回收 Tokio 阻塞线程池，避免卡住的阻塞任务在 `Runtime::drop` 时无限挂起退出。
+            runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+            code
+        }
+        Err(_) => {
+            maild::diag_log::emit_line("[maild-agent] 意外故障: 无法创建后台运行环境");
+            1
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -242,7 +255,13 @@ fn run_agent(options: DaemonOptions) -> i32 {
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => runtime.block_on(daemon_exit_code(options)),
+                Ok(runtime) => {
+                    let code = runtime.block_on(daemon_exit_code(options));
+                    // 限时回收 Tokio 阻塞线程池：若仍有阻塞线程停留在 macOS Keychain 弹窗或系统
+                    // 阻塞调用中，避免 `Tokio::BlockingPool::drop` 无限挂死 Quit。
+                    runtime.shutdown_timeout(Duration::from_secs(2));
+                    code
+                }
                 Err(_) => {
                     maild::diag_log::emit_line("[maild-agent] 意外故障: 无法创建后台运行环境");
                     1

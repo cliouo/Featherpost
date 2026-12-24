@@ -14,7 +14,9 @@ use maild_paths::AppPaths;
 
 use crate::api::{validate_api_config, validate_config_file_security};
 use crate::loader::ParsedConfig;
-use crate::paths::{assemble_with_paths_parsed, resolve_api_path, resolve_store_path};
+use crate::paths::{
+    assemble_plugins_with_paths_parsed, resolve_api_path, resolve_store_path,
+};
 use crate::store::StoreConfig;
 use crate::Accounts;
 
@@ -525,7 +527,7 @@ where
     ctx.provide(crate::provider::ProviderRegistry::new());
     // ADR-0050：外部翻译 provider 注册表同样经 Cordis ctx.provide 挂载，与引擎完全解耦。
     ctx.provide(crate::translation_provider::TranslationProviderRegistry::new());
-    let mut assembly = assemble_with_paths_parsed(
+    let (mut assembly, pending_accounts) = assemble_plugins_with_paths_parsed(
         &ctx,
         &parsed,
         &options.app_paths,
@@ -544,6 +546,7 @@ where
             }
         }
         assembly.dispose().await;
+        ctx.dispose().await;
         return Err(DaemonError::configuration(message));
     }
 
@@ -563,6 +566,7 @@ where
             })
             .unwrap_or("listener");
         assembly.dispose().await;
+        ctx.dispose().await;
         return Err(DaemonError::configuration(format!(
             "配置错误: api {transport} 插件未能启动"
         )));
@@ -578,6 +582,7 @@ where
             }
         }
         assembly.dispose().await;
+        ctx.dispose().await;
         return Err(DaemonError::configuration(message));
     }
 
@@ -591,7 +596,22 @@ where
             }
         }
         assembly.dispose().await;
+        ctx.dispose().await;
         return Err(DaemonError::configuration(message));
+    }
+
+    // 仅在数据库所有权（store）及必需全局插件全部就绪后，再启动 `AccountManager` 与账户收信循环，
+    // 防止未持有 store 锁的进程提前抢占 `accounts.toml` 锁或触碰 Keychain 凭据。
+    let accounts_ctx = assembly.ctx.clone();
+    if let Err(error) =
+        crate::accounts::mount_pending_accounts(&accounts_ctx, &mut assembly, pending_accounts)
+    {
+        assembly.dispose().await;
+        ctx.dispose().await;
+        return Err(DaemonError::configuration(format!(
+            "配置错误: {}",
+            terminal_text(&error)
+        )));
     }
 
     for error in &assembly.errors {
@@ -643,7 +663,13 @@ where
         shutdown.await;
     }
     eprintln!("[maild] 关闭中（LIFO 卸载插件）…");
+    // 先按 LIFO 关停 AccountManager（停止受管收信、有界落盘在途 OAuth RT、停用凭据工作器并释放目录锁），
+    // 再卸载插件句柄，最后释放根上下文全部 disposer 以消除任何根服务循环引用。
+    if let Some(manager) = assembly.ctx.get::<crate::accounts::AccountManager>() {
+        manager.shutdown_all().await;
+    }
     assembly.dispose().await;
+    ctx.dispose().await;
     eprintln!("[maild] 已退出");
     Ok(())
 }
@@ -1085,5 +1111,60 @@ mod tests {
         assert_eq!(lines[1]["proc"], "agent");
         assert_eq!(lines[1]["stage"], "socket_ready");
         assert!(lines[1]["mono_ns"].as_u64().unwrap() >= t1);
+    }
+
+    /// Deliverable 6: `AccountManager::start` must run strictly AFTER store ownership (`DatabaseLock`)
+    /// is established in `daemon.rs`, so a second unowned daemon fails at store ownership WITHOUT
+    /// acquiring `accounts.toml`'s lock or touching managed credentials.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn unowned_daemon_fails_before_starting_account_manager_or_touching_catalog_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(
+            &directory.path().join("config"),
+            &directory.path().join("data"),
+            Some(&directory.path().join("runtime")),
+            Some(&directory.path().join("state")),
+            directory.path(),
+        );
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::set_permissions(&paths.config_dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::set_permissions(&paths.data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config = paths.config_file.clone();
+        std::fs::write(
+            &config,
+            r#"
+                [plugins.store.config]
+                db_path = "mail.sqlite3"
+            "#,
+        )
+        .unwrap();
+
+        // Simulate an already-running owner holding DatabaseLock on mail.sqlite3.
+        let db_path = paths.data_dir.join("mail.sqlite3");
+        let _owner_lock = crate::store::DatabaseLock::acquire(&db_path).unwrap();
+
+        let catalog_lock_path =
+            crate::account_catalog::CatalogLock::lock_path_for(&paths.accounts_file).unwrap();
+        assert!(!catalog_lock_path.exists());
+
+        let options = DaemonOptions::new(config, paths).unwrap();
+        let error = run_daemon_until(options, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(error.is_configuration_stop());
+        assert!(
+            error.to_string().contains("store"),
+            "expected store ownership error, got: {error}"
+        );
+        assert!(
+            !catalog_lock_path.exists(),
+            "unowned daemon MUST NOT start AccountManager or touch accounts.toml lock before store ownership succeeds"
+        );
     }
 }

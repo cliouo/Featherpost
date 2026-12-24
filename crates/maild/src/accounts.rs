@@ -21,11 +21,15 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::account_catalog::{
-    self, AccountCatalog, AccountProfile, AuthMethod, CatalogError, CredentialKey, CredentialRole,
-    CredentialSharing, IncomingSettings, OAuthAccountRef, OutgoingSettings,
+    self, AccountCatalog, AccountProfile, AuthMethod, CatalogError, CatalogLoadOrigin, CatalogLock,
+    CredentialKey, CredentialRole, CredentialSharing, IncomingSettings, LoadedCatalog,
+    OAuthAccountRef, OutgoingSettings,
 };
 use crate::api::{ApiConfig, ApiPlugin};
-use crate::credential::{CredentialError, CredentialErrorKind, CredentialStore, SecretBuffer};
+use crate::credential::{
+    CredentialError, CredentialErrorKind, CredentialOpPriority, CredentialStore, CredentialWorker,
+    SecretBuffer,
+};
 use crate::daemon::{GuiSessionGate, GuiSessionReady};
 use crate::external::{ExternalConfig, ExternalPlugin};
 use crate::filters::{FiltersConfig, FiltersPlugin};
@@ -35,6 +39,7 @@ use crate::menu::{MenuConfig, MenuPlugin};
 use crate::notify::{NotifyConfig, NotifyPlugin};
 use crate::oauth::{
     validate_oauth_account_binding, OAuth2ProviderRegistry, OAuthMailScope, OAuthTokenService,
+    StartupCredentialGate, DEFAULT_STARTUP_CREDENTIAL_STAGGER_TIMEOUT,
 };
 use crate::oauth_flow::{
     OAuthFlowError, OAuthFlowManager, OAuthFlowPurpose, OAuthStartOutcome,
@@ -269,34 +274,48 @@ pub fn assemble_with_options(
     assemble_with_parsed(ctx, &parsed, None, managed)
 }
 
-pub(crate) fn assemble_with_parsed(
+/// 待挂载的账户阶段状态：在 `StorePlugin` 取得数据库所有权校验通过后，
+/// 再由 [`mount_pending_accounts`] 启动 [`AccountManager`] 与收信循环，
+/// 避免未取得数据库所有权的进程（如重复启动的 `featherpostd`）提前触碰 Keychain 或目录锁。
+pub(crate) struct PendingAccounts {
+    account_configs: Vec<ReceiveConfig>,
+    managed: Option<ManagedAccountsOptions>,
+    loaded_catalog: LoadedCatalog,
+    store_configured: bool,
+}
+
+/// 装配阶段 1：校验 `accounts.toml` 冲突并装配 `[plugins]` 全局插件（含 `StorePlugin` 锁检查），
+/// 暂不启动 `AccountManager` 或账户收信任务。
+pub(crate) fn assemble_global_plugins_parsed(
     ctx: &Context,
     parsed: &ParsedConfig,
     prevalidated_accounts: Option<Vec<ReceiveConfig>>,
     managed: Option<ManagedAccountsOptions>,
-) -> Result<Assembly, LoadError> {
+) -> Result<(Assembly, PendingAccounts), LoadError> {
     let account_configs = match prevalidated_accounts {
         Some(configs) => configs,
         None => validate_accounts_parsed(parsed)?,
     };
 
-    // 受管目录在任何网络任务挂载前完成解析与冲突检查（fail-closed，不清理凭据）。
-    let catalog = match &managed {
-        Some(options) => match account_catalog::load_catalog(&options.catalog_path) {
-            Ok(catalog) => catalog.unwrap_or_else(AccountCatalog::empty),
+    // 受管目录在任何网络任务或凭据副作用之前完成解析与冲突检查（fail-closed，保留来源元信息）。
+    let loaded_catalog = match &managed {
+        Some(options) => match account_catalog::load_catalog_with_origin(&options.catalog_path) {
+            Ok(loaded) => loaded,
             Err(error) => return Err(LoadError::Structure(error.to_string())),
         },
-        None => AccountCatalog::empty(),
+        None => LoadedCatalog::missing_empty(),
     };
     if let Some(conflict) = account_configs
         .iter()
-        .find(|cfg| catalog.profile(&cfg.account).is_some())
+        .find(|cfg| loaded_catalog.catalog.profile(&cfg.account).is_some())
     {
         return Err(LoadError::Structure(format!(
             "旧 [[accounts]] 名称 {} 与受管账户 id 冲突；请改名后重试",
             conflict.account
         )));
     }
+
+    let store_configured = parsed.plugin_config::<StoreConfig>("store")?.is_some();
 
     if ctx
         .get::<crate::inbox_rules::InboxRulesService>()
@@ -307,7 +326,35 @@ pub(crate) fn assemble_with_parsed(
         ));
     }
 
-    let mut asm = load_parsed(&global_registry(), ctx, parsed)?;
+    let asm = load_parsed(&global_registry(), ctx, parsed)?;
+    Ok((
+        asm,
+        PendingAccounts {
+            account_configs,
+            managed,
+            loaded_catalog,
+            store_configured,
+        },
+    ))
+}
+
+/// 装配阶段 2：在 `StorePlugin` 数据库所有权已确立后，等待可选 macOS GUI 会话门闩、
+/// 挂载 legacy 账户并启动 `AccountManager`。
+pub(crate) fn mount_pending_accounts(
+    ctx: &Context,
+    asm: &mut Assembly,
+    pending: PendingAccounts,
+) -> Result<(), LoadError> {
+    // 纵深防御：即使调用方未显式检查 store 状态，只要配置了 store 且未能取得所有权，
+    // 绝不启动 AccountManager、不碰 accounts.toml 锁、不碰 Keychain。
+    if pending.store_configured
+        && !asm
+            .handles
+            .iter()
+            .any(|(name, handle)| name == "store" && handle.state() == cordis::FiberState::Active)
+    {
+        return Ok(());
+    }
 
     // 若 macOS Agent 以并行 GUI 会话模式启动：Store / Frontend SHA-256 / External / Api socket
     // 已全部并行完成，此时等待主线程 `NSApplicationLoad()` 就绪，再激活 `NotifyPlugin`/`OtpPlugin`
@@ -321,14 +368,19 @@ pub(crate) fn assemble_with_parsed(
         }
     }
 
-    let entries = mount_account_configs(ctx, account_configs.clone(), &mut asm);
+    let entries = mount_account_configs(ctx, pending.account_configs.clone(), asm);
 
     let accounts = Arc::new(Accounts::with_entries(entries));
-    match managed {
+    match pending.managed {
         Some(options) => {
-            let manager =
-                AccountManager::start(ctx, options, catalog, accounts.clone(), account_configs)
-                    .map_err(LoadError::Structure)?;
+            let manager = AccountManager::start(
+                ctx,
+                options,
+                pending.loaded_catalog,
+                accounts.clone(),
+                pending.account_configs,
+            )
+            .map_err(LoadError::Structure)?;
             ctx.provide::<AccountManager>(manager);
             ctx.provide::<Accounts>(accounts);
         }
@@ -339,6 +391,18 @@ pub(crate) fn assemble_with_parsed(
         }
     }
     crate::menu_summary::MenuSummaryHub::mount(ctx);
+    Ok(())
+}
+
+pub(crate) fn assemble_with_parsed(
+    ctx: &Context,
+    parsed: &ParsedConfig,
+    prevalidated_accounts: Option<Vec<ReceiveConfig>>,
+    managed: Option<ManagedAccountsOptions>,
+) -> Result<Assembly, LoadError> {
+    let (mut asm, pending) =
+        assemble_global_plugins_parsed(ctx, parsed, prevalidated_accounts, managed)?;
+    mount_pending_accounts(ctx, &mut asm, pending)?;
     Ok(asm)
 }
 
@@ -627,17 +691,165 @@ impl CredentialPresence {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PresenceEntry {
+    state: Option<CredentialPresence>,
+    rev: u64,
+}
+
+/// 带全局代次（`global_epoch`）与逐键单调版本（`rev`）护栏的凭据存在性缓存：
+/// - `profiles_view` 严格只读缓存，未命中立即返回 `"unknown"` 并触发单飞后台元数据探测；
+/// - 任何后台探测结果写回前均校验 `(global_epoch, rev)` 未被更新的写/删/失效/重置覆盖，
+///   彻底杜绝陈旧后台探测回写覆盖新状态。
+struct PresenceCache {
+    global_epoch: u64,
+    next_rev: u64,
+    next_token: u64,
+    entries: HashMap<String, PresenceEntry>,
+    in_flight: HashMap<String, u64>,
+}
+
+impl PresenceCache {
+    fn new() -> Self {
+        Self {
+            global_epoch: 1,
+            next_rev: 1,
+            next_token: 1,
+            entries: HashMap::new(),
+            in_flight: HashMap::new(),
+        }
+    }
+
+    fn get(&self, attr: &str) -> Option<CredentialPresence> {
+        self.entries.get(attr).and_then(|entry| entry.state)
+    }
+
+    fn record_authoritative(&mut self, attr: String, state: CredentialPresence) {
+        self.next_rev = self.next_rev.wrapping_add(1);
+        let rev = self.next_rev;
+        self.in_flight.remove(&attr);
+        self.entries.insert(
+            attr,
+            PresenceEntry {
+                state: Some(state),
+                rev,
+            },
+        );
+    }
+
+    fn invalidate(&mut self, attr: String) {
+        self.next_rev = self.next_rev.wrapping_add(1);
+        let rev = self.next_rev;
+        self.in_flight.remove(&attr);
+        self.entries.insert(attr, PresenceEntry { state: None, rev });
+    }
+
+    fn reset(&mut self) {
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        self.entries.clear();
+        self.in_flight.clear();
+    }
+
+    fn snapshot_revs<'a>(&self, attrs: impl IntoIterator<Item = &'a String>) -> (u64, HashMap<String, u64>) {
+        let mut revs = HashMap::new();
+        for attr in attrs {
+            let rev = self.entries.get(attr).map_or(0, |entry| entry.rev);
+            revs.insert(attr.clone(), rev);
+        }
+        (self.global_epoch, revs)
+    }
+
+    fn apply_if_fresh(
+        &mut self,
+        captured_epoch: u64,
+        captured_rev: u64,
+        attr: &str,
+        state: CredentialPresence,
+    ) -> bool {
+        if self.global_epoch != captured_epoch {
+            return false;
+        }
+        let current_rev = self.entries.get(attr).map_or(0, |entry| entry.rev);
+        if current_rev != captured_rev {
+            return false;
+        }
+        self.next_rev = self.next_rev.wrapping_add(1);
+        let rev = self.next_rev;
+        self.entries.insert(
+            attr.to_string(),
+            PresenceEntry {
+                state: Some(state),
+                rev,
+            },
+        );
+        true
+    }
+
+    fn claim_background_refresh(
+        &mut self,
+        keys: Vec<CredentialKey>,
+    ) -> Vec<(CredentialKey, u64, u64, u64)> {
+        let epoch = self.global_epoch;
+        let mut claimed = Vec::new();
+        for key in keys {
+            let attr = key.attr_account();
+            if self.get(&attr).is_some() || self.in_flight.contains_key(&attr) {
+                continue;
+            }
+            let rev = self.entries.get(&attr).map_or(0, |entry| entry.rev);
+            self.next_token = self.next_token.wrapping_add(1);
+            let token = self.next_token;
+            self.in_flight.insert(attr, token);
+            claimed.push((key, epoch, rev, token));
+        }
+        claimed
+    }
+
+    fn complete_background_refresh(
+        &mut self,
+        attr: &str,
+        captured_epoch: u64,
+        captured_rev: u64,
+        token: u64,
+        state: Option<CredentialPresence>,
+    ) {
+        if self.global_epoch != captured_epoch {
+            return;
+        }
+        if self.in_flight.get(attr) == Some(&token) {
+            self.in_flight.remove(attr);
+        }
+        if let Some(state) = state {
+            let _ = self.apply_if_fresh(captured_epoch, captured_rev, attr, state);
+        }
+    }
+}
+
+/// 目录发布失败上下文：严格区分 `rename` 之前失败（可安全回滚删除 staged 凭据）
+/// 与 `rename` 之后失败（磁盘 `accounts.toml` 可能已引用新凭据，严禁删除 staged 凭据）。
+struct PublishError {
+    error: ManagerError,
+    disk_may_reference_staged: bool,
+}
+
 /// 动态账户管理器：账户目录、凭据访问和运行时生命周期的唯一写入者。
 pub struct AccountManager {
     ctx: Context,
     store: Arc<dyn CredentialStore>,
-    /// 凭据存在性位缓存（按 `CredentialKey::attr_account()` 索引，仅存 Saved/Missing/Unknown，
-    /// 绝不缓存秘密），在写/删/更新/读取失败与重置时精确更新或失效，避免 `listAccountProfiles`
-    /// 在单线程 reactor 上触发同步 Keychain IPC 风暴。
-    credential_presence: Arc<Mutex<HashMap<String, CredentialPresence>>>,
+    /// 专用单线程串行秘密凭据工作器（与 `OAuthTokenService` 共享；元数据 `contains`/`list_attrs` 不经此队列）。
+    cred_worker: Arc<CredentialWorker>,
+    /// 凭据存在性位缓存（带 epoch/rev 护栏，仅存 Saved/Missing/Unknown，绝不缓存秘密）。
+    credential_presence: Arc<Mutex<PresenceCache>>,
     oauth: Arc<OAuthTokenService>,
     oauth_flows: Arc<OAuthFlowManager>,
     catalog_path: PathBuf,
+    catalog_origin: CatalogLoadOrigin,
+    /// 常驻排他目录锁（`.accounts.toml.lock`），在 `shutdown_all` 收尾释放。
+    catalog_lock: Mutex<Option<CatalogLock>>,
+    /// 启动期多账户初始凭据加载协调门闩。
+    startup_gate: Arc<StartupCredentialGate>,
+    /// 捕获的 Tokio 运行时句柄（供非阻塞 `profiles_view` 即使在外部线程调用也能调度后台元数据刷新）。
+    runtime_handle: Option<tokio::runtime::Handle>,
     mutation_lock: Arc<tokio::sync::Mutex<()>>,
     /// 启动期后台 `sweep_orphan_credentials` 完成信号：所有后台凭据读/刷新路径
     /// （`incoming_fetcher`、`incoming_oauth_fetcher`、`build_transport_config`/`outgoing_secret`）
@@ -652,7 +864,7 @@ pub struct AccountManager {
     draft_deliveries: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     state: Mutex<ManagerState>,
     accounts: Arc<Accounts>,
-    shutting_down: AtomicBool,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl Service for AccountManager {
@@ -662,29 +874,32 @@ impl Service for AccountManager {
 }
 
 impl AccountManager {
-    /// 启动受管账户：挂载已启用 profile、后台收敛孤儿凭据（持有 `mutation_lock` + `sweep_done` 屏障，
-    /// 绝不在 `current_thread` reactor 上阻塞 Keychain IPC）并注册关停逆序。
+    /// 启动受管账户：取得 `accounts.toml` 排他锁 → 挂载已启用 profile → 后台收敛孤儿凭据
+    /// （持有 `mutation_lock` + `sweep_done` 屏障，绝不在 `current_thread` reactor 上阻塞 Keychain IPC）
+    /// 并注册关停逆序。
     pub(crate) fn start(
         ctx: &Context,
         options: ManagedAccountsOptions,
-        catalog: AccountCatalog,
+        loaded_catalog: LoadedCatalog,
         accounts: Arc<Accounts>,
         legacy_configs: Vec<ReceiveConfig>,
     ) -> Result<Arc<Self>, String> {
         let store = crate::credential::platform_store_for(&options.catalog_path);
-        let oauth = Arc::new(OAuthTokenService::new(
+        let cred_worker = CredentialWorker::new(store.clone());
+        let oauth = Arc::new(OAuthTokenService::new_with_worker(
             Arc::new(OAuth2ProviderRegistry::builtin()),
-            store.clone(),
+            Arc::clone(&cred_worker),
             ctx.get::<crate::proxy_preference::ProxyService>(),
         ));
         let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()));
         Self::start_inner(
             ctx,
             options,
-            catalog,
+            loaded_catalog,
             accounts,
             legacy_configs,
             store,
+            cred_worker,
             oauth,
             oauth_flows,
             true,
@@ -701,22 +916,53 @@ impl AccountManager {
         store: Arc<dyn CredentialStore>,
         oauth_registry: Arc<OAuth2ProviderRegistry>,
     ) -> Result<Arc<Self>, String> {
-        let oauth = Arc::new(OAuthTokenService::new(
+        let origin = if catalog.profiles.is_empty() {
+            CatalogLoadOrigin::Missing
+        } else {
+            CatalogLoadOrigin::Existing
+        };
+        Self::start_with_store_oauth_and_origin(
+            ctx,
+            options,
+            LoadedCatalog { catalog, origin },
+            accounts,
+            legacy_configs,
+            store,
             oauth_registry,
-            store.clone(),
+            false,
+        )
+    }
+
+    /// 测试缝：显式指定 [`LoadedCatalog`]（含 `Existing`/`Missing` 来源）与延迟 sweep 开关。
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_store_oauth_and_origin(
+        ctx: &Context,
+        options: ManagedAccountsOptions,
+        loaded_catalog: LoadedCatalog,
+        accounts: Arc<Accounts>,
+        legacy_configs: Vec<ReceiveConfig>,
+        store: Arc<dyn CredentialStore>,
+        oauth_registry: Arc<OAuth2ProviderRegistry>,
+        defer_sweep: bool,
+    ) -> Result<Arc<Self>, String> {
+        let cred_worker = CredentialWorker::new(store.clone());
+        let oauth = Arc::new(OAuthTokenService::new_with_worker(
+            oauth_registry,
+            Arc::clone(&cred_worker),
             ctx.get::<crate::proxy_preference::ProxyService>(),
         ));
         let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()));
         Self::start_inner(
             ctx,
             options,
-            catalog,
+            loaded_catalog,
             accounts,
             legacy_configs,
             store,
+            cred_worker,
             oauth,
             oauth_flows,
-            false,
+            defer_sweep,
         )
     }
 
@@ -731,21 +977,19 @@ impl AccountManager {
         store: Arc<dyn CredentialStore>,
         oauth_registry: Arc<OAuth2ProviderRegistry>,
     ) -> Result<Arc<Self>, String> {
-        let oauth = Arc::new(OAuthTokenService::new(
-            oauth_registry,
-            store.clone(),
-            ctx.get::<crate::proxy_preference::ProxyService>(),
-        ));
-        let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()));
-        Self::start_inner(
+        let origin = if catalog.profiles.is_empty() {
+            CatalogLoadOrigin::Missing
+        } else {
+            CatalogLoadOrigin::Existing
+        };
+        Self::start_with_store_oauth_and_origin(
             ctx,
             options,
-            catalog,
+            LoadedCatalog { catalog, origin },
             accounts,
             legacy_configs,
             store,
-            oauth,
-            oauth_flows,
+            oauth_registry,
             true,
         )
     }
@@ -771,19 +1015,26 @@ impl AccountManager {
         flow_ttl: std::time::Duration,
         grant_ttl: std::time::Duration,
     ) -> Result<Arc<Self>, String> {
-        let oauth = Arc::new(OAuthTokenService::new(
+        let origin = if catalog.profiles.is_empty() {
+            CatalogLoadOrigin::Missing
+        } else {
+            CatalogLoadOrigin::Existing
+        };
+        let cred_worker = CredentialWorker::new(store.clone());
+        let oauth = Arc::new(OAuthTokenService::new_with_worker(
             oauth_registry,
-            store.clone(),
+            Arc::clone(&cred_worker),
             ctx.get::<crate::proxy_preference::ProxyService>(),
         ));
         let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()).with_ttls(flow_ttl, grant_ttl));
         Self::start_inner(
             ctx,
             options,
-            catalog,
+            LoadedCatalog { catalog, origin },
             accounts,
             legacy_configs,
             store,
+            cred_worker,
             oauth,
             oauth_flows,
             false,
@@ -794,14 +1045,44 @@ impl AccountManager {
     fn start_inner(
         ctx: &Context,
         options: ManagedAccountsOptions,
-        catalog: AccountCatalog,
+        loaded_catalog: LoadedCatalog,
         accounts: Arc<Accounts>,
         legacy_configs: Vec<ReceiveConfig>,
         store: Arc<dyn CredentialStore>,
+        cred_worker: Arc<CredentialWorker>,
         oauth: Arc<OAuthTokenService>,
         oauth_flows: Arc<OAuthFlowManager>,
         defer_sweep: bool,
     ) -> Result<Arc<Self>, String> {
+        // 先取得 `accounts.toml` 旁的跨进程排他锁（若父目录存在），避免两进程并发 sweep/publish。
+        let catalog_lock = if options
+            .catalog_path
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.exists())
+        {
+            Some(CatalogLock::try_acquire(&options.catalog_path).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+
+        let catalog = loaded_catalog.catalog;
+        let catalog_origin = loaded_catalog.origin;
+        let initial_imap_accounts: Vec<String> = catalog
+            .profiles
+            .iter()
+            .filter(|profile| {
+                profile.enabled
+                    && profile.archived_at.is_none()
+                    && matches!(profile.incoming, IncomingSettings::Imap { .. })
+            })
+            .map(|profile| profile.id.clone())
+            .collect();
+        let startup_gate = StartupCredentialGate::new(
+            initial_imap_accounts,
+            DEFAULT_STARTUP_CREDENTIAL_STAGGER_TIMEOUT,
+        );
+        oauth.set_startup_gate(Arc::clone(&startup_gate));
+
         let snapshot = accounts.snapshot();
         let legacy = legacy_configs
             .into_iter()
@@ -814,8 +1095,9 @@ impl AccountManager {
             })
             .collect();
 
+        let current_runtime = tokio::runtime::Handle::try_current().ok();
         let runtime_handle = if defer_sweep {
-            tokio::runtime::Handle::try_current().ok()
+            current_runtime.clone()
         } else {
             None
         };
@@ -824,10 +1106,15 @@ impl AccountManager {
         let manager = Arc::new(Self {
             ctx: ctx.clone(),
             store,
-            credential_presence: Arc::new(Mutex::new(HashMap::new())),
+            cred_worker,
+            credential_presence: Arc::new(Mutex::new(PresenceCache::new())),
             oauth,
             oauth_flows,
             catalog_path: options.catalog_path,
+            catalog_origin,
+            catalog_lock: Mutex::new(catalog_lock),
+            startup_gate,
+            runtime_handle: current_runtime,
             mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             sweep_done: sweep_done_rx,
             sweep_task: Mutex::new(None),
@@ -840,7 +1127,7 @@ impl AccountManager {
                 legacy,
             }),
             accounts,
-            shutting_down: AtomicBool::new(false),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         });
 
         let weak_for_check = Arc::downgrade(&manager);
@@ -916,6 +1203,7 @@ impl AccountManager {
         };
         for profile in enabled {
             if let Err(error) = manager.mount_runtime(&profile) {
+                manager.startup_gate.mark_settled(&profile.id);
                 eprintln!(
                     "[maild/accounts] 账户 {} 启动失败: {}",
                     truncate_short(&profile.id),
@@ -931,12 +1219,17 @@ impl AccountManager {
         Ok(manager)
     }
 
-    /// 孤儿凭据收敛：只删除本 service 下、命名可解析且不被任何当前/归档 profile 引用的 item
-    /// （覆盖 incoming、outgoing 与 oauth_refresh 三种凭据角色）。
+    /// 孤儿凭据收敛：
+    /// 1. 经元数据专用路径（绝不走串行秘密工作队列）枚举 service 下全部条目并预热存在性缓存；
+    /// 2. 严格安全护栏：若 `accounts.toml` 缺失（`CatalogLoadOrigin::Missing`）、目录为空、
+    ///    或枚举出错/不完整，**严禁执行任何破坏性 Keychain 删除**；
+    /// 3. 仅删除 `CredentialKey::parse(attr)` 成功**且** `key.attr_account() == attr` 精确规范
+    ///    往返匹配的未引用孤儿条目（通过专用单线程 `cred_worker` 串行执行删除）。
     fn sweep_orphan_credentials(&self) {
-        let referenced: HashSet<String> = {
+        let (referenced, catalog_is_empty): (HashSet<String>, bool) = {
             let state = self.state.lock().unwrap();
-            state
+            let is_empty = state.catalog.profiles.is_empty();
+            let refs = state
                 .catalog
                 .profiles
                 .iter()
@@ -970,30 +1263,58 @@ impl AccountManager {
                     .into_iter()
                     .flatten()
                 })
-                .collect()
+                .collect();
+            (refs, is_empty)
         };
-        let attrs = match self.store.list_attrs() {
-            Ok(attrs) => attrs,
+        let (captured_epoch, captured_revs) = self
+            .credential_presence
+            .lock()
+            .unwrap()
+            .snapshot_revs(&referenced);
+
+        // 元数据枚举在 `cred_worker` 之外执行，即使秘密工作线程停在密码弹窗也不会阻塞。
+        let listing = match self.store.list_attrs_with_completeness() {
+            Ok(listing) => listing,
             Err(error) => {
                 eprintln!("[maild/accounts] 凭据孤儿收敛跳过: {error}");
                 return;
             }
         };
-        // 启动时借同一轮 `list_attrs` 结果预热凭据存在性位（不含任何秘密），
-        // 让后续 `listAccountProfiles` 无需对每个账户重复发起同步 Keychain IPC。
+
+        // 启动时借同一轮属性枚举预热凭据存在性位（带 epoch/rev 护栏，绝不覆盖更新后的写/删状态）；
+        // 若枚举不完整，仅标记已观测到的条目为 Saved，绝不把未见条目误标为 Missing。
         {
-            let present: HashSet<&str> = attrs.iter().map(String::as_str).collect();
+            let present: HashSet<&str> = listing.attrs.iter().map(String::as_str).collect();
             let mut cache = self.credential_presence.lock().unwrap();
             for attr in &referenced {
-                let state = if present.contains(attr.as_str()) {
-                    CredentialPresence::Saved
-                } else {
-                    CredentialPresence::Missing
-                };
-                cache.insert(attr.clone(), state);
+                let captured_rev = captured_revs.get(attr).copied().unwrap_or(0);
+                if present.contains(attr.as_str()) {
+                    let _ = cache.apply_if_fresh(
+                        captured_epoch,
+                        captured_rev,
+                        attr,
+                        CredentialPresence::Saved,
+                    );
+                } else if listing.complete {
+                    let _ = cache.apply_if_fresh(
+                        captured_epoch,
+                        captured_rev,
+                        attr,
+                        CredentialPresence::Missing,
+                    );
+                }
             }
         }
-        for attr in attrs {
+
+        // 破坏性孤儿清理安全护栏：`accounts.toml` 缺失、空目录或枚举不完整时严禁删除任何条目！
+        if self.catalog_origin != CatalogLoadOrigin::Existing
+            || catalog_is_empty
+            || !listing.complete
+        {
+            return;
+        }
+
+        for attr in listing.attrs {
             if self.shutting_down.load(Ordering::Acquire) {
                 return;
             }
@@ -1003,13 +1324,19 @@ impl AccountManager {
             let Some(key) = CredentialKey::parse(&attr) else {
                 continue; // 无法证明归属本产品的遗留项不动
             };
-            if let Err(error) = self.store.delete(&key) {
+            // 严格规范往返检查：拒绝前导零/非规范形式（如 `acct_.../incoming/01`），
+            // 防止其解析成 `revision = 1` 后误删活跃键 `acct_.../incoming/1` 或未知未来键！
+            if key.attr_account() != attr {
+                continue;
+            }
+            if let Err(error) = self.cred_worker.delete_sync(key.clone()) {
                 eprintln!("[maild/accounts] 删除孤儿凭据失败: {error}");
             } else {
-                self.credential_presence
-                    .lock()
-                    .unwrap()
-                    .insert(key.attr_account(), CredentialPresence::Missing);
+                Self::record_credential_presence(
+                    &self.credential_presence,
+                    &key,
+                    CredentialPresence::Missing,
+                );
             }
         }
     }
@@ -1072,32 +1399,32 @@ impl AccountManager {
         }
     }
 
-    /// 失效单个凭据键的存在性缓存位（供外部恢复/测试重置）。
+    /// 失效单个凭据键的存在性缓存位（供外部恢复/测试重置；递增 rev 阻断在途旧刷新回写）。
     pub fn invalidate_credential_presence(&self, key: &CredentialKey) {
         self.credential_presence
             .lock()
             .unwrap()
-            .remove(&key.attr_account());
+            .invalidate(key.attr_account());
     }
 
-    /// 清空全部内存凭据存在性缓存位（下次查询将按需重新探测）。
+    /// 清空全部内存凭据存在性缓存位（递增全局 epoch 使所有在途后台探测失效）。
     pub fn reset_credential_presence_cache(&self) {
-        self.credential_presence.lock().unwrap().clear();
+        self.credential_presence.lock().unwrap().reset();
     }
 
     fn record_credential_presence(
-        cache: &Mutex<HashMap<String, CredentialPresence>>,
+        cache: &Mutex<PresenceCache>,
         key: &CredentialKey,
         presence: CredentialPresence,
     ) {
-        cache.lock().unwrap().insert(key.attr_account(), presence);
+        cache
+            .lock()
+            .unwrap()
+            .record_authoritative(key.attr_account(), presence);
     }
 
-    fn invalidate_presence_entry(
-        cache: &Mutex<HashMap<String, CredentialPresence>>,
-        key: &CredentialKey,
-    ) {
-        cache.lock().unwrap().remove(&key.attr_account());
+    fn invalidate_presence_entry(cache: &Mutex<PresenceCache>, key: &CredentialKey) {
+        cache.lock().unwrap().invalidate(key.attr_account());
     }
 
     fn presence_from_load_result(res: &Result<SecretBuffer, CredentialError>) -> CredentialPresence {
@@ -1116,19 +1443,18 @@ impl AccountManager {
         }
     }
 
-    /// 将 Keychain `save` 迁出 Tokio reactor（`spawn_blocking`）并维护存在性位缓存。
+    /// 经专用单线程串行凭据工作器执行 `save` 并维护存在性位缓存。
     async fn save_credential_blocking(
         &self,
         key: CredentialKey,
         secret: Vec<u8>,
     ) -> Result<(), ManagerError> {
-        let store = self.store.clone();
         let presence = self.credential_presence.clone();
         let secret = Zeroizing::new(secret);
-        let key_for_task = key.clone();
-        let result = tokio::task::spawn_blocking(move || store.save(&key_for_task, &secret))
-            .await
-            .map_err(|_| ManagerError::Internal("凭据写入阻塞任务异常中止".into()))?;
+        let result = self
+            .cred_worker
+            .save_async(key.clone(), secret, CredentialOpPriority::Normal)
+            .await;
         match &result {
             Ok(()) => Self::record_credential_presence(&presence, &key, CredentialPresence::Saved),
             Err(_) => Self::invalidate_presence_entry(&presence, &key),
@@ -1136,17 +1462,13 @@ impl AccountManager {
         result.map_err(ManagerError::Credential)
     }
 
-    /// 将 Keychain `delete` 迁出 Tokio reactor（`spawn_blocking`）并维护存在性位缓存。
+    /// 经专用单线程串行凭据工作器执行 `delete` 并维护存在性位缓存。
     async fn delete_credential_blocking(
         &self,
         key: CredentialKey,
     ) -> Result<bool, ManagerError> {
-        let store = self.store.clone();
         let presence = self.credential_presence.clone();
-        let key_for_task = key.clone();
-        let result = tokio::task::spawn_blocking(move || store.delete(&key_for_task))
-            .await
-            .map_err(|_| ManagerError::Internal("凭据删除阻塞任务异常中止".into()))?;
+        let result = self.cred_worker.delete_async(key.clone()).await;
         match &result {
             Ok(_) => Self::record_credential_presence(&presence, &key, CredentialPresence::Missing),
             Err(_) => Self::invalidate_presence_entry(&presence, &key),
@@ -1154,50 +1476,31 @@ impl AccountManager {
         result.map_err(ManagerError::Credential)
     }
 
-    /// 尽力清理多个 Keychain 项（在 `spawn_blocking` 中批量执行，不阻塞 reactor）。
+    /// 尽力清理多个 Keychain 项（经专用单线程串行凭据工作器执行，不阻塞 reactor）。
     async fn delete_credentials_best_effort(&self, keys: &[CredentialKey]) {
         if keys.is_empty() {
             return;
         }
-        let store = self.store.clone();
         let presence = self.credential_presence.clone();
-        let keys_owned = keys.to_vec();
-        let outcomes = tokio::task::spawn_blocking(move || {
-            keys_owned
-                .into_iter()
-                .map(|key| {
-                    let ok = store.delete(&key).is_ok();
-                    (key, ok)
-                })
-                .collect::<Vec<_>>()
-        })
-        .await;
-        if let Ok(outcomes) = outcomes {
-            for (key, ok) in outcomes {
-                if ok {
-                    Self::record_credential_presence(&presence, &key, CredentialPresence::Missing);
-                } else {
-                    Self::invalidate_presence_entry(&presence, &key);
+        for key in keys {
+            match self.cred_worker.delete_async(key.clone()).await {
+                Ok(_) => {
+                    Self::record_credential_presence(&presence, key, CredentialPresence::Missing);
                 }
-            }
-        } else {
-            for key in keys {
-                Self::invalidate_presence_entry(&presence, key);
+                Err(_) => {
+                    Self::invalidate_presence_entry(&presence, key);
+                }
             }
         }
     }
 
-    /// 将 Keychain `load` 迁出 Tokio reactor（`spawn_blocking`）并更新存在性位缓存。
+    /// 经专用单线程串行凭据工作器执行 `load` 并更新存在性位缓存。
     async fn load_credential_blocking(
         &self,
         key: CredentialKey,
     ) -> Result<SecretBuffer, ManagerError> {
-        let store = self.store.clone();
         let presence = self.credential_presence.clone();
-        let key_for_task = key.clone();
-        let result = tokio::task::spawn_blocking(move || store.load(&key_for_task))
-            .await
-            .map_err(|_| ManagerError::Internal("凭据读取阻塞任务异常中止".into()))?;
+        let result = self.cred_worker.load_async(key.clone()).await;
         Self::record_credential_presence(
             &presence,
             &key,
@@ -1211,25 +1514,22 @@ impl AccountManager {
             .incoming_credential_revision
             .ok_or_else(|| ManagerError::Invalid("账户缺少收信凭据引用".into()))?;
         let key = CredentialKey::new(profile.id.clone(), CredentialRole::Incoming, revision);
-        let store = self.store.clone();
+        let account_id = profile.id.clone();
+        let cred_worker = Arc::clone(&self.cred_worker);
         let presence = self.credential_presence.clone();
         let sweep_done = self.sweep_done.clone();
+        let startup_gate = Arc::clone(&self.startup_gate);
         Ok(Arc::new(move || {
-            let store = store.clone();
+            let cred_worker = Arc::clone(&cred_worker);
             let presence = presence.clone();
             let key = key.clone();
+            let account_id = account_id.clone();
             let mut sweep_done = sweep_done.clone();
+            let startup_gate = Arc::clone(&startup_gate);
             Box::pin(async move {
                 wait_sweep_done(&mut sweep_done).await;
-                let key_for_task = key.clone();
-                let res = tokio::task::spawn_blocking(move || store.load(&key_for_task))
-                    .await
-                    .map_err(|_| {
-                        ReceiveError::new(
-                            AccountDetailCode::CredentialUnavailable,
-                            "凭据读取阻塞任务异常中止",
-                        )
-                    })?;
+                let res = cred_worker.load_async(key.clone()).await;
+                startup_gate.mark_settled(&account_id);
                 AccountManager::record_credential_presence(
                     &presence,
                     &key,
@@ -1237,10 +1537,23 @@ impl AccountManager {
                 );
                 // 凭据库的报错是我们自己的文字，不作为 `server_detail` 透出（ADR-0048 L6）。
                 res.map_err(|error| {
-                    ReceiveError::new(
-                        AccountDetailCode::CredentialUnavailable,
-                        format!("凭据读取失败: {error}"),
-                    )
+                    if error.requires_user_action() {
+                        ReceiveError::new(
+                            AccountDetailCode::CredentialLocked,
+                            format!("凭据读取失败: {error}"),
+                        )
+                        .with_halt_until_manual_retry()
+                    } else if error.kind() == CredentialErrorKind::Unavailable {
+                        ReceiveError::new(
+                            AccountDetailCode::CredentialLocked,
+                            format!("凭据读取失败: {error}"),
+                        )
+                    } else {
+                        ReceiveError::new(
+                            AccountDetailCode::CredentialUnavailable,
+                            format!("凭据读取失败: {error}"),
+                        )
+                    }
                 })
             })
         }))
@@ -1276,8 +1589,15 @@ impl AccountManager {
                     .await
                     .map(|token| SecretBuffer::new(token.as_bytes().to_vec()))
                     .map_err(|error| {
-                        ReceiveError::new(error.to_detail_code(), error.fixed_message())
-                            .with_retry_after(error.retry_after_secs.map(std::time::Duration::from_secs))
+                        let mut recv_err =
+                            ReceiveError::new(error.to_detail_code(), error.fixed_message())
+                                .with_retry_after(
+                                    error.retry_after_secs.map(std::time::Duration::from_secs),
+                                );
+                        if error.requires_user_action() {
+                            recv_err = recv_err.with_halt_until_manual_retry();
+                        }
+                        recv_err
                     })
             })
         }))
@@ -1300,14 +1620,20 @@ impl AccountManager {
                 };
                 if profile.incoming.auth() == Some(AuthMethod::OAuth2) {
                     let fetcher = self.incoming_oauth_fetcher(profile)?;
-                    spawn_managed_receive_async(
+                    let (receive, task) = spawn_managed_receive_async(
                         &self.ctx,
                         realm,
                         Self::build_receive_config(profile),
                         fetcher,
                         scheduler,
                     )
-                    .map_err(ManagerError::Internal)?
+                    .map_err(ManagerError::Internal)?;
+                    let oauth = Arc::clone(&self.oauth);
+                    let account_id = profile.id.clone();
+                    receive.set_on_manual_retry(Arc::new(move || {
+                        oauth.clear_credential_halt(&account_id);
+                    }));
+                    (receive, task)
                 } else {
                     let fetcher = self.incoming_fetcher(profile)?;
                     spawn_managed_receive_async(
@@ -1379,11 +1705,14 @@ impl AccountManager {
         tasks.push(handle);
     }
 
-    /// 关停全部受管 runtime（先拒绝新写请求并关闭所有 OAuth 临时监听/句柄，再按插入序逆序释放，
-    /// 并有界等待在途 detached OAuth 刷新与后台发信落盘）。
+    /// 关停全部受管 runtime（先拒绝新写请求、放行启动协调门闩、取消未开始的普通凭据读取并关闭
+    /// OAuth 临时监听，再按插入序逆序释放，有界等待在途 detached OAuth 刷新高优写盘后彻底停用工作器）。
     pub async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.startup_gate.release_all();
         self.oauth_flows.shutdown();
+        // 阶段 1：取消并拒绝未开始的普通读/删任务，但短暂允许高优已轮换 OAuth RT 完成写盘。
+        self.cred_worker.begin_drain_reads();
         let runtimes: Vec<ManagedRuntime> = {
             let mut state = self.state.lock().unwrap();
             state
@@ -1418,14 +1747,18 @@ impl AccountManager {
                 }
             }
         }
-        // 有界等待在途 detached OAuth 刷新完成 Keychain 写盘（P0-3）。
+        // 有界等待在途 detached OAuth 刷新完成高优 Keychain 写盘（P0-3）。
         self.oauth
             .wait_for_inflight_refreshes(OAUTH_REFRESH_SHUTDOWN_TIMEOUT)
             .await;
+        // 阶段 2：彻底关闭专用凭据工作器并丢弃所有残余未开始任务，绝不无限挂起退出。
+        self.cred_worker.shutdown();
         let sweep_task = self.sweep_task.lock().unwrap().take();
         if let Some(sweep_task) = sweep_task {
             let _ = tokio::time::timeout(RUNTIME_STOP_TIMEOUT, sweep_task).await;
         }
+        // 收尾释放常驻目录排他锁，确保同进程重启测试可立即重新接管。
+        let _ = self.catalog_lock.lock().unwrap().take();
     }
 
     fn reject_if_shutting_down(&self) -> Result<(), ManagerError> {
@@ -1465,8 +1798,25 @@ impl AccountManager {
 
     // —— 目录发布 ——
 
+    fn save_catalog_inner(
+        catalog_path: &std::path::Path,
+        catalog: &AccountCatalog,
+        oauth_registry: &OAuth2ProviderRegistry,
+        holds_process_lock: bool,
+    ) -> Result<(), CatalogError> {
+        if holds_process_lock {
+            account_catalog::save_catalog_with_lock_held(catalog_path, catalog, oauth_registry)
+        } else {
+            account_catalog::save_catalog_with_oauth_registry(catalog_path, catalog, oauth_registry)
+        }
+    }
+
     /// 在锁内修改目录并原子发布；返回发布前的目录快照用于回滚。
-    async fn publish_with<F>(&self, mutate: F) -> Result<AccountCatalog, ManagerError>
+    ///
+    /// 严格区分 `rename` 前失败（安全回滚内存并允许删除 staged 凭据）与
+    /// `rename` 后 `sync_dir` / 任务中止失败（磁盘 `accounts.toml` 可能已经引用新凭据，
+    /// 严禁删除 staged 凭据）。
+    async fn publish_with<F>(&self, mutate: F) -> Result<AccountCatalog, PublishError>
     where
         F: FnOnce(&mut AccountCatalog),
     {
@@ -1478,33 +1828,77 @@ impl AccountManager {
         };
         let catalog_path = self.catalog_path.clone();
         let oauth_registry = Arc::clone(self.oauth.registry());
+        let holds_process_lock = self.catalog_lock.lock().unwrap().is_some();
         let save_res = tokio::task::spawn_blocking(move || {
-            account_catalog::save_catalog_with_oauth_registry(&catalog_path, &next, &oauth_registry)
+            Self::save_catalog_inner(&catalog_path, &next, &oauth_registry, holds_process_lock)
         })
         .await;
         match save_res {
             Ok(Ok(())) => Ok(previous),
             Ok(Err(error)) => {
-                // 文件发布失败：回滚内存目录到发布前状态。
-                self.state.lock().unwrap().catalog = previous;
-                Err(error.into())
+                if error.is_definitely_pre_rename() {
+                    // rename 尚未发生：安全回滚内存目录，并允许调用方删除 staged 凭据。
+                    self.state.lock().unwrap().catalog = previous;
+                    Err(PublishError {
+                        error: error.into(),
+                        disk_may_reference_staged: false,
+                    })
+                } else {
+                    // rename 已成功替换磁盘 accounts.toml，仅后续 sync_dir 失败：
+                    // 磁盘已指向新目录与新凭据，绝不可回滚删除 staged 凭据。
+                    eprintln!(
+                        "[maild/accounts] accounts.toml rename 后同步父目录失败，保留 staged 凭据以防磁盘引用悬空: {error}"
+                    );
+                    Err(PublishError {
+                        error: error.into(),
+                        disk_may_reference_staged: true,
+                    })
+                }
             }
             Err(_) => {
-                self.state.lock().unwrap().catalog = previous;
-                Err(ManagerError::Internal("目录持久化阻塞任务异常中止".into()))
+                // 阻塞任务异常中止时无法证明 rename 未发生，保守保留 staged 凭据。
+                Err(PublishError {
+                    error: ManagerError::Internal("目录持久化阻塞任务异常中止".into()),
+                    disk_may_reference_staged: true,
+                })
             }
         }
     }
 
-    fn restore_catalog(&self, previous: AccountCatalog) -> Result<(), ManagerError> {
-        account_catalog::save_catalog_with_oauth_registry(
-            &self.catalog_path,
-            &previous,
-            self.oauth.registry(),
-        )
-        .map_err(ManagerError::from)?;
-        self.state.lock().unwrap().catalog = previous;
-        Ok(())
+    /// 尝试将磁盘与内存目录回滚到 `previous`；仅在磁盘恢复明确成功时返回 `true`。
+    /// 返回 `false` 时调用方**绝不可**删除 staged 凭据（磁盘仍可能引用它们）。
+    async fn restore_catalog_confirmed(&self, previous: &AccountCatalog) -> bool {
+        let catalog_path = self.catalog_path.clone();
+        let oauth_registry = Arc::clone(self.oauth.registry());
+        let holds_process_lock = self.catalog_lock.lock().unwrap().is_some();
+        let previous_clone = previous.clone();
+        let save_res = tokio::task::spawn_blocking(move || {
+            Self::save_catalog_inner(
+                &catalog_path,
+                &previous_clone,
+                &oauth_registry,
+                holds_process_lock,
+            )
+        })
+        .await;
+        match save_res {
+            Ok(Ok(())) => {
+                self.state.lock().unwrap().catalog = previous.clone();
+                true
+            }
+            Ok(Err(error)) => {
+                eprintln!(
+                    "[maild/accounts] 回滚 accounts.toml 失败，保留 staged 凭据以防磁盘引用悬空: {error}"
+                );
+                false
+            }
+            Err(_) => {
+                eprintln!(
+                    "[maild/accounts] 回滚 accounts.toml 阻塞任务异常中止，保留 staged 凭据以防磁盘引用悬空"
+                );
+                false
+            }
+        }
     }
 
     // —— 视图 ——
@@ -1570,55 +1964,153 @@ impl AccountManager {
         (incoming_key, outgoing_key)
     }
 
-    /// 非秘密 profile 视图（含凭据状态与运行状态），秘密绝不出现。
+    /// 调度带 epoch/rev 护栏的后台元数据存在性刷新（`store.contains`，绝不进入串行秘密工作器，
+    /// 绝不阻塞单线程 Tokio reactor）。
+    fn schedule_background_presence_refresh(&self, missing_keys: Vec<CredentialKey>) {
+        if missing_keys.is_empty() || self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.store.is_supported() {
+            let mut cache = self.credential_presence.lock().unwrap();
+            for key in missing_keys {
+                let attr = key.attr_account();
+                if cache.get(&attr).is_none() {
+                    cache.record_authoritative(attr, CredentialPresence::Unknown);
+                }
+            }
+            return;
+        }
+        let Some(handle) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime_handle.clone())
+        else {
+            return;
+        };
+        let claimed = self
+            .credential_presence
+            .lock()
+            .unwrap()
+            .claim_background_refresh(missing_keys);
+        if claimed.is_empty() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let presence = Arc::clone(&self.credential_presence);
+        let shutting_down = Arc::clone(&self.shutting_down);
+        handle.spawn_blocking(move || {
+            for (key, captured_epoch, captured_rev, token) in claimed {
+                let attr = key.attr_account();
+                if shutting_down.load(Ordering::Acquire) {
+                    presence.lock().unwrap().complete_background_refresh(
+                        &attr,
+                        captured_epoch,
+                        captured_rev,
+                        token,
+                        None,
+                    );
+                    continue;
+                }
+                let state = Self::presence_from_contains_result(&store.contains(&key));
+                presence.lock().unwrap().complete_background_refresh(
+                    &attr,
+                    captured_epoch,
+                    captured_rev,
+                    token,
+                    Some(state),
+                );
+            }
+        });
+    }
+
+    /// 非秘密 profile 视图（严格只读内存缓存，绝不触发同步 Keychain IPC）。
     ///
-    /// 先释放 `self.state` 锁再查内存凭据存在性位缓存；正常路径零 Keychain FFI 调用，
-    /// 仅在缓存未命中（例如显式失效或启动阶段 `list_attrs` 失败）时无锁回源 `store.contains`。
+    /// 缓存未命中时立即返回 `"unknown"` 并异步调度带 epoch/rev 护栏的后台元数据 `contains()`
+    /// 刷新，确保 `getBootstrapSnapshot` / `listAccountProfiles` / `createAccount` 在单线程
+    /// Tokio reactor 上永不阻塞。
     pub fn profiles_view(&self, include_archived: bool) -> Vec<ProfileView> {
         let (managed, legacy) = self.snapshot_profiles_for_view(include_archived);
+        let mut missing_keys: Vec<CredentialKey> = Vec::new();
+        let mut seen_attrs: HashSet<String> = HashSet::new();
         let mut views = Vec::with_capacity(managed.len() + legacy.len());
-        for (profile, runtime) in &managed {
-            let (incoming_key, outgoing_key) = Self::profile_credential_keys(profile);
-            let incoming_state = self.credential_state_cached_or_sync(incoming_key.as_ref());
-            let outgoing_state = outgoing_key
-                .as_ref()
-                .map(|key| self.credential_state_cached_or_sync(Some(key)));
-            views.push(self.build_managed_view(
-                profile,
-                runtime.clone(),
-                incoming_state,
-                outgoing_state,
-            ));
+        {
+            let cache = self.credential_presence.lock().unwrap();
+            for (profile, runtime) in &managed {
+                let (incoming_key, outgoing_key) = Self::profile_credential_keys(profile);
+                let incoming_state = match incoming_key.as_ref() {
+                    None => "missing".to_string(),
+                    Some(key) => match cache.get(&key.attr_account()) {
+                        Some(state) => state.as_str().to_string(),
+                        None => {
+                            let attr = key.attr_account();
+                            if seen_attrs.insert(attr) {
+                                missing_keys.push(key.clone());
+                            }
+                            CredentialPresence::Unknown.as_str().to_string()
+                        }
+                    },
+                };
+                let outgoing_state = outgoing_key.as_ref().map(|key| {
+                    match cache.get(&key.attr_account()) {
+                        Some(state) => state.as_str().to_string(),
+                        None => {
+                            let attr = key.attr_account();
+                            if seen_attrs.insert(attr) {
+                                missing_keys.push(key.clone());
+                            }
+                            CredentialPresence::Unknown.as_str().to_string()
+                        }
+                    }
+                });
+                views.push(self.build_managed_view(
+                    profile,
+                    runtime.clone(),
+                    incoming_state,
+                    outgoing_state,
+                ));
+            }
         }
+        self.schedule_background_presence_refresh(missing_keys);
         views.extend(legacy);
         views
     }
 
     /// 异步版非秘密 profile 视图：先释放 `self.state` 锁，若存在缓存未命中的凭据键则将
-    /// `store.contains` 批量迁至 `spawn_blocking`，即使冷缓存未命中也绝不阻塞 Tokio reactor。
+    /// 元数据 `store.contains`（不走串行秘密工作器）批量迁至 `spawn_blocking`，并带
+    /// epoch/rev 护栏回写缓存。
     pub async fn profiles_view_async(&self, include_archived: bool) -> Vec<ProfileView> {
         let (managed, legacy) = self.snapshot_profiles_for_view(include_archived);
 
         let mut missing_keys: Vec<CredentialKey> = Vec::new();
         let mut seen_attrs: HashSet<String> = HashSet::new();
-        {
+        let (captured_epoch, captured_revs) = {
             let cache = self.credential_presence.lock().unwrap();
+            let mut revs = HashMap::new();
             for (profile, _) in &managed {
                 let (incoming_key, outgoing_key) = Self::profile_credential_keys(profile);
                 for key in incoming_key.into_iter().chain(outgoing_key) {
                     let attr = key.attr_account();
-                    if !cache.contains_key(&attr) && seen_attrs.insert(attr) {
+                    if cache.get(&attr).is_none() && seen_attrs.insert(attr.clone()) {
+                        let rev = cache.entries.get(&attr).map_or(0, |entry| entry.rev);
+                        revs.insert(attr, rev);
                         missing_keys.push(key);
                     }
                 }
             }
-        }
+            (cache.global_epoch, revs)
+        };
 
         if !missing_keys.is_empty() {
             if !self.store.is_supported() {
                 let mut cache = self.credential_presence.lock().unwrap();
                 for key in missing_keys {
-                    cache.insert(key.attr_account(), CredentialPresence::Unknown);
+                    let attr = key.attr_account();
+                    let rev = captured_revs.get(&attr).copied().unwrap_or(0);
+                    let _ = cache.apply_if_fresh(
+                        captured_epoch,
+                        rev,
+                        &attr,
+                        CredentialPresence::Unknown,
+                    );
                 }
             } else {
                 let store = self.store.clone();
@@ -1636,7 +2128,9 @@ impl AccountManager {
                 if let Ok(probed) = probed {
                     let mut cache = self.credential_presence.lock().unwrap();
                     for (key, state) in probed {
-                        cache.insert(key.attr_account(), state);
+                        let attr = key.attr_account();
+                        let rev = captured_revs.get(&attr).copied().unwrap_or(0);
+                        let _ = cache.apply_if_fresh(captured_epoch, rev, &attr, state);
                     }
                 }
             }
@@ -1667,33 +2161,9 @@ impl AccountManager {
         let cache = self.credential_presence.lock().unwrap();
         cache
             .get(&key.attr_account())
-            .copied()
             .unwrap_or(CredentialPresence::Unknown)
             .as_str()
             .to_string()
-    }
-
-    fn credential_state_cached_or_sync(&self, key: Option<&CredentialKey>) -> String {
-        let Some(key) = key else {
-            return "missing".into();
-        };
-        let attr = key.attr_account();
-        if let Some(cached) = self.credential_presence.lock().unwrap().get(&attr).copied() {
-            return cached.as_str().to_string();
-        }
-        if !self.store.is_supported() {
-            self.credential_presence
-                .lock()
-                .unwrap()
-                .insert(attr, CredentialPresence::Unknown);
-            return "unknown".into();
-        }
-        let state = Self::presence_from_contains_result(&self.store.contains(key));
-        self.credential_presence
-            .lock()
-            .unwrap()
-            .insert(attr, state);
-        state.as_str().to_string()
     }
 
     /// 组装受管 profile 视图（不持有 `self.state` 锁，也不执行任何网络或 Keychain IO）。
@@ -1801,7 +2271,7 @@ impl AccountManager {
                 crate::events::AccountStateKind::Reconnecting => RuntimeState::Reconnecting,
                 crate::events::AccountStateKind::Offline => {
                     if info.detail_code == Some(AccountDetailCode::OAuthReauthRequired)
-                        || (!delegated_incoming && credentials.incoming != "saved")
+                        || (!delegated_incoming && credentials.incoming == "missing")
                     {
                         RuntimeState::NeedsCredentials
                     } else {
@@ -2460,18 +2930,21 @@ impl AccountManager {
             }
         }
 
-        // 3. 原子发布 accounts.toml v3。
-        let previous_catalog = {
-            let result = self
-                .publish_with(|catalog| catalog.profiles.push(profile.clone()))
-                .await;
-            if result.is_err() {
-                self.delete_credentials_best_effort(&staged).await;
+        // 3. 原子发布 accounts.toml v3（仅在确认 rename 未发生时清理 staged 凭据）。
+        let previous_catalog = match self
+            .publish_with(|catalog| catalog.profiles.push(profile.clone()))
+            .await
+        {
+            Ok(previous) => previous,
+            Err(pub_err) => {
+                if !pub_err.disk_may_reference_staged {
+                    self.delete_credentials_best_effort(&staged).await;
+                }
+                return Err(pub_err.error);
             }
-            result?
         };
 
-        // 4. 预热内存短期 access_token 并挂载 runtime；失败则完整回滚目录与凭据。
+        // 4. 预热内存短期 access_token 并挂载 runtime；失败时仅在目录恢复明确成功后清理 staged 凭据。
         let account_lock = self.oauth.account_lock(&id);
         let _account_guard = account_lock.lock().await;
         self.oauth.seed_access_token_locked(
@@ -2483,8 +2956,9 @@ impl AccountManager {
         );
         if let Err(error) = self.mount_runtime(&profile) {
             self.oauth.clear_account_cache_locked(&id);
-            let _ = self.restore_catalog(previous_catalog);
-            self.delete_credentials_best_effort(&staged).await;
+            if self.restore_catalog_confirmed(&previous_catalog).await {
+                self.delete_credentials_best_effort(&staged).await;
+            }
             return Err(error);
         }
 
@@ -2691,19 +3165,22 @@ impl AccountManager {
 
         next.revision = current.revision + 1;
 
-        // 3. 原子发布 accounts.toml v3；失败则删除 staged 项。
-        let previous_catalog = {
-            let result = self
-                .publish_with(|catalog| {
-                    if let Some(slot) = catalog.profile_mut(id) {
-                        *slot = next.clone();
-                    }
-                })
-                .await;
-            if result.is_err() {
-                let _ = self.delete_credential_blocking(staged_key.clone()).await;
+        // 3. 原子发布 accounts.toml v3；仅在确认 rename 未发生时删除 staged 项。
+        let previous_catalog = match self
+            .publish_with(|catalog| {
+                if let Some(slot) = catalog.profile_mut(id) {
+                    *slot = next.clone();
+                }
+            })
+            .await
+        {
+            Ok(previous) => previous,
+            Err(pub_err) => {
+                if !pub_err.disk_may_reference_staged {
+                    let _ = self.delete_credential_blocking(staged_key.clone()).await;
+                }
+                return Err(pub_err.error);
             }
-            result?
         };
 
         // 4. 清空旧缓存与撤权标记、预热新 access_token 并重挂载 runtime。
@@ -2722,9 +3199,10 @@ impl AccountManager {
             }
             if let Err(error) = self.mount_runtime(&next) {
                 self.oauth.clear_account_cache_locked(id);
-                let _ = self.restore_catalog(previous_catalog);
-                let _ = self.delete_credential_blocking(staged_key).await;
-                let _ = self.mount_runtime(&current);
+                if self.restore_catalog_confirmed(&previous_catalog).await {
+                    let _ = self.delete_credential_blocking(staged_key).await;
+                    let _ = self.mount_runtime(&current);
+                }
                 return Err(error);
             }
         }
@@ -2906,21 +3384,25 @@ impl AccountManager {
             }
         }
 
-        // 3. 原子发布目录。
-        let previous_catalog = {
-            let result = self
-                .publish_with(|catalog| catalog.profiles.push(profile.clone()))
-                .await;
-            if result.is_err() {
-                self.delete_credentials_best_effort(&staged).await;
+        // 3. 原子发布目录；仅在确认 rename 未发生时清理 staged 凭据。
+        let previous_catalog = match self
+            .publish_with(|catalog| catalog.profiles.push(profile.clone()))
+            .await
+        {
+            Ok(previous) => previous,
+            Err(pub_err) => {
+                if !pub_err.disk_may_reference_staged {
+                    self.delete_credentials_best_effort(&staged).await;
+                }
+                return Err(pub_err.error);
             }
-            result?
         };
 
-        // 4. 启动 runtime；内部失败则恢复上一版文件与凭据引用。
+        // 4. 启动 runtime；内部失败时仅在目录恢复明确成功后清理 staged 凭据。
         if let Err(error) = self.mount_runtime(&profile) {
-            let _ = self.restore_catalog(previous_catalog);
-            self.delete_credentials_best_effort(&staged).await;
+            if self.restore_catalog_confirmed(&previous_catalog).await {
+                self.delete_credentials_best_effort(&staged).await;
+            }
             return Err(error);
         }
         emit_mailbox_changed(&self.ctx, "all", None, None);
@@ -3140,18 +3622,22 @@ impl AccountManager {
 
         next.revision = current.revision + 1;
 
-        // 发布目录；失败则清理 staged 并保持旧文件/旧运行时。
-        let previous_catalog = {
-            let result = self.publish_with(|catalog| {
+        // 发布目录；仅在确认 rename 未发生时清理 staged 并保持旧文件/旧运行时。
+        let previous_catalog = match self
+            .publish_with(|catalog| {
                 if let Some(slot) = catalog.profile_mut(id) {
                     *slot = next.clone();
                 }
             })
-            .await;
-            if result.is_err() {
-                self.delete_credentials_best_effort(&staged).await;
+            .await
+        {
+            Ok(previous) => previous,
+            Err(pub_err) => {
+                if !pub_err.disk_may_reference_staged {
+                    self.delete_credentials_best_effort(&staged).await;
+                }
+                return Err(pub_err.error);
             }
-            result?
         };
 
         // 重挂载 runtime：endpoint/username/secret 变化必须先停止旧 realm 再挂新 realm，
@@ -3162,11 +3648,12 @@ impl AccountManager {
                 self.accounts.remove(id);
             }
             if let Err(error) = self.mount_runtime(&next) {
-                // 运行时构造失败：恢复上一版文件和凭据引用，并按旧配置重启 runtime。
-                let _ = self.restore_catalog(previous_catalog);
-                self.delete_credentials_best_effort(&staged).await;
-                let restored = current.clone();
-                let _ = self.mount_runtime(&restored);
+                // 运行时构造失败：仅在磁盘目录明确恢复到 previous 后再清理 staged 凭据。
+                if self.restore_catalog_confirmed(&previous_catalog).await {
+                    self.delete_credentials_best_effort(&staged).await;
+                    let restored = current.clone();
+                    let _ = self.mount_runtime(&restored);
+                }
                 return Err(error);
             }
         }
@@ -3195,6 +3682,8 @@ impl AccountManager {
                     .oauth
                     .as_ref()
                     .ok_or_else(|| ManagerError::Invalid("OAuth2 账户缺少 oauth 凭据引用".into()))?;
+                // 显式探测是用户主动操作，清除此前的钥匙串取消/拒绝挂起位。
+                self.oauth.clear_credential_halt(&next.id);
                 self.oauth
                     .get_access_token(&next.id, oauth_ref, OAuthMailScope::Imap)
                     .await
@@ -3230,6 +3719,7 @@ impl AccountManager {
                     .oauth
                     .as_ref()
                     .ok_or_else(|| ManagerError::Invalid("OAuth2 账户缺少 oauth 凭据引用".into()))?;
+                self.oauth.clear_credential_halt(&next.id);
                 Some(
                     self.oauth
                         .get_access_token(&next.id, oauth_ref, OAuthMailScope::Smtp)
@@ -3326,16 +3816,21 @@ impl AccountManager {
                     *slot = next.clone();
                 }
             })
-            .await?;
+            .await
+            .map_err(|pub_err| pub_err.error)?;
 
         if enabled {
+            self.oauth.clear_credential_halt(id);
             if let Err(error) = self.mount_runtime(&next) {
-                let _ = self.restore_catalog(previous_catalog);
+                let _ = self.restore_catalog_confirmed(&previous_catalog).await;
                 return Err(error);
             }
-        } else if let Some(runtime) = self.take_runtime(id) {
-            Self::stop_runtime(runtime).await;
-            self.accounts.remove(id);
+        } else {
+            self.startup_gate.mark_settled(id);
+            if let Some(runtime) = self.take_runtime(id) {
+                Self::stop_runtime(runtime).await;
+                self.accounts.remove(id);
+            }
         }
 
         emit_mailbox_changed(&self.ctx, "all", None, None);
@@ -3401,19 +3896,22 @@ impl AccountManager {
         self.stage_credential(&staged_key, refresh_token, &[])
             .await?;
 
-        // 2. 原子发布目录；失败则清理 staged 项。
-        let previous_catalog = {
-            let result = self
-                .publish_with(|catalog| {
-                    if let Some(slot) = catalog.profile_mut(id) {
-                        *slot = next.clone();
-                    }
-                })
-                .await;
-            if result.is_err() {
-                let _ = self.delete_credential_blocking(staged_key.clone()).await;
+        // 2. 原子发布目录；仅在确认 rename 未发生时清理 staged 项。
+        let previous_catalog = match self
+            .publish_with(|catalog| {
+                if let Some(slot) = catalog.profile_mut(id) {
+                    *slot = next.clone();
+                }
+            })
+            .await
+        {
+            Ok(previous) => previous,
+            Err(pub_err) => {
+                if !pub_err.disk_may_reference_staged {
+                    let _ = self.delete_credential_blocking(staged_key.clone()).await;
+                }
+                return Err(pub_err.error);
             }
-            result?
         };
 
         // 3. 清除旧内存缓存与撤权状态，重挂载 runtime 恢复收信。
@@ -3424,9 +3922,10 @@ impl AccountManager {
                 self.accounts.remove(id);
             }
             if let Err(error) = self.mount_runtime(&next) {
-                let _ = self.restore_catalog(previous_catalog);
-                let _ = self.delete_credential_blocking(staged_key).await;
-                let _ = self.mount_runtime(&current);
+                if self.restore_catalog_confirmed(&previous_catalog).await {
+                    let _ = self.delete_credential_blocking(staged_key).await;
+                    let _ = self.mount_runtime(&current);
+                }
                 return Err(error);
             }
         }
@@ -3505,6 +4004,7 @@ impl AccountManager {
             )));
         }
 
+        self.startup_gate.mark_settled(id);
         if let Some(runtime) = self.take_runtime(id) {
             Self::stop_runtime(runtime).await;
             self.accounts.remove(id);
@@ -3561,7 +4061,8 @@ impl AccountManager {
                 *slot = next;
             }
         })
-        .await?;
+        .await
+        .map_err(|pub_err| pub_err.error)?;
 
         // 地址是账户的从属资源；邮件 recipient 只是历史文本，不随账户删除。
         // 目录发布后清理，避免发布失败时先丢地址。Store 未装配意味着本进程
@@ -3760,6 +4261,8 @@ impl AccountManager {
                 )
                 .map_err(ManagerError::Invalid)?;
                 self.wait_sweep_complete().await;
+                // 显式发信是用户主动动作，解除此前的钥匙串取消/拒绝自动重试挂起位。
+                self.oauth.clear_credential_halt(&profile.id);
                 let token = self
                     .oauth
                     .get_access_token(&profile.id, oauth_ref, OAuthMailScope::Smtp)
@@ -4341,6 +4844,17 @@ fn validate_secret(secret: &[u8]) -> Result<(), ManagerError> {
 
 fn oauth_error_to_manager_error(error: crate::oauth::OAuthError) -> ManagerError {
     use crate::oauth::OAuthErrorKind;
+    if let Some(cred_kind) = error.credential_error_kind {
+        match cred_kind {
+            CredentialErrorKind::UserCanceled => {
+                return ManagerError::Credential(CredentialError::user_canceled(error.os_status));
+            }
+            CredentialErrorKind::AuthDenied => {
+                return ManagerError::Credential(CredentialError::auth_denied(error.os_status));
+            }
+            _ => {}
+        }
+    }
     match error.kind {
         OAuthErrorKind::ReauthRequired
         | OAuthErrorKind::CredentialMissing
@@ -4592,19 +5106,28 @@ mod tests {
         let ctx = Context::new();
         let store: Arc<dyn CredentialStore> =
             Arc::new(crate::credential::MemoryCredentialStore::default());
-        let oauth = Arc::new(OAuthTokenService::new(
+        let cred_worker = CredentialWorker::new(store.clone());
+        let oauth = Arc::new(OAuthTokenService::new_with_worker(
             Arc::new(OAuth2ProviderRegistry::builtin()),
-            store.clone(),
+            Arc::clone(&cred_worker),
             None,
         ));
         let oauth_flows = Arc::new(OAuthFlowManager::new(oauth.clone()));
         ctx.provide(Arc::new(AccountManager {
             ctx: ctx.clone(),
             store,
-            credential_presence: Arc::new(Mutex::new(HashMap::new())),
+            cred_worker,
+            credential_presence: Arc::new(Mutex::new(PresenceCache::new())),
             oauth,
             oauth_flows,
             catalog_path: PathBuf::new(),
+            catalog_origin: CatalogLoadOrigin::Missing,
+            catalog_lock: Mutex::new(None),
+            startup_gate: StartupCredentialGate::new(
+                Vec::new(),
+                DEFAULT_STARTUP_CREDENTIAL_STAGGER_TIMEOUT,
+            ),
+            runtime_handle: tokio::runtime::Handle::try_current().ok(),
             mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             sweep_done: watch::channel(true).1,
             sweep_task: Mutex::new(None),
@@ -4617,7 +5140,7 @@ mod tests {
                 legacy: Vec::new(),
             }),
             accounts: Arc::new(Accounts::with_entries(Vec::new())),
-            shutting_down: AtomicBool::new(false),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }));
         ctx.provide(Arc::new(Store::open("").unwrap()));
         ctx.provide(Arc::new(Notifier::new("dev-log").unwrap()));
@@ -5246,5 +5769,628 @@ mod tests {
         ctx.dispose().await;
         imap_task.abort();
         oauth_task.abort();
+    }
+
+    fn make_secure_config_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        (dir, config_dir)
+    }
+
+    fn make_disabled_imap_profile(id: &str, name: &str, rev: u32) -> AccountProfile {
+        AccountProfile {
+            id: id.into(),
+            revision: 1,
+            display_name: name.into(),
+            address: format!("{name}@example.test"),
+            enabled: false,
+            archived_at: None,
+            incoming_credential_revision: Some(rev),
+            outgoing_credential_revision: None,
+            oauth: None,
+            incoming: IncomingSettings::Imap {
+                server: "imap.example.test".into(),
+                port: 993,
+                security: crate::account_catalog::SecurityMode::Implicit,
+                username: format!("{name}@example.test"),
+                mailbox: "INBOX".into(),
+                idle: true,
+                poll_secs: 60,
+                auth: AuthMethod::Password,
+            },
+            outgoing: None,
+        }
+    }
+
+    /// Deliverable 1:
+    /// - Missing `accounts.toml` (`CatalogLoadOrigin::Missing`) deletes **0** items even with existing credentials;
+    /// - Empty existing `accounts.toml` deletes **0** items;
+    /// - Incomplete enumeration (`complete == false`) deletes **0** items and never marks absent keys `missing`;
+    /// - Non-canonical keys (`.../01`, `.../+1`, unknown future role, unrelated attr) are NEVER deleted
+    ///   (and `.../01` NEVER deletes the live `.../1` key!);
+    /// - `list_attrs` warms 3+ accounts cleanly with 0 `contains()` calls.
+    #[tokio::test(flavor = "current_thread")]
+    async fn safe_orphan_gc_guards_missing_empty_incomplete_noncanonical_and_warms_multi_account() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TrackingStore {
+            inner: crate::credential::MemoryCredentialStore,
+            complete: AtomicBool,
+            deleted_attrs: Mutex<Vec<String>>,
+            contains_calls: AtomicUsize,
+        }
+
+        impl CredentialStore for TrackingStore {
+            fn save(&self, key: &CredentialKey, secret: &[u8]) -> Result<(), CredentialError> {
+                self.inner.save(key, secret)
+            }
+
+            fn load(&self, key: &CredentialKey) -> Result<SecretBuffer, CredentialError> {
+                self.inner.load(key)
+            }
+
+            fn delete(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
+                self.deleted_attrs.lock().unwrap().push(key.attr_account());
+                self.inner.delete(key)
+            }
+
+            fn list_attrs(&self) -> Result<Vec<String>, CredentialError> {
+                self.inner.list_attrs()
+            }
+
+            fn list_attrs_with_completeness(
+                &self,
+            ) -> Result<crate::credential::CredentialAttrListing, CredentialError> {
+                Ok(crate::credential::CredentialAttrListing {
+                    attrs: self.inner.list_attrs()?,
+                    complete: self.complete.load(Ordering::Acquire),
+                })
+            }
+
+            fn contains(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
+                self.contains_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.contains(key)
+            }
+        }
+
+        // Case A: Missing accounts.toml deletes 0 items even with valid existing credentials.
+        {
+            let (_dir, config_dir) = make_secure_config_dir();
+            let store = Arc::new(TrackingStore {
+                inner: crate::credential::MemoryCredentialStore::new(),
+                complete: AtomicBool::new(true),
+                deleted_attrs: Mutex::new(Vec::new()),
+                contains_calls: AtomicUsize::new(0),
+            });
+            let k1 = CredentialKey::new(account_catalog::generate_account_id(), CredentialRole::Incoming, 1);
+            let k2 = CredentialKey::new(account_catalog::generate_account_id(), CredentialRole::OAuthRefresh, 2);
+            store.inner.save(&k1, b"keep-1").unwrap();
+            store.inner.save(&k2, b"keep-2").unwrap();
+
+            let ctx = Context::new();
+            let mgr = AccountManager::start_with_store_oauth_and_origin(
+                &ctx,
+                ManagedAccountsOptions {
+                    catalog_path: config_dir.join("accounts.toml"),
+                },
+                LoadedCatalog::missing_empty(),
+                Arc::new(Accounts::empty()),
+                Vec::new(),
+                store.clone(),
+                Arc::new(OAuth2ProviderRegistry::builtin()),
+                false,
+            )
+            .unwrap();
+            assert!(store.deleted_attrs.lock().unwrap().is_empty());
+            assert!(store.inner.contains(&k1).unwrap());
+            assert!(store.inner.contains(&k2).unwrap());
+            mgr.shutdown_all().await;
+        }
+
+        // Case B: Existing empty accounts.toml deletes 0 items.
+        {
+            let (_dir, config_dir) = make_secure_config_dir();
+            let store = Arc::new(TrackingStore {
+                inner: crate::credential::MemoryCredentialStore::new(),
+                complete: AtomicBool::new(true),
+                deleted_attrs: Mutex::new(Vec::new()),
+                contains_calls: AtomicUsize::new(0),
+            });
+            let k1 = CredentialKey::new(account_catalog::generate_account_id(), CredentialRole::Incoming, 1);
+            store.inner.save(&k1, b"keep-empty").unwrap();
+
+            let ctx = Context::new();
+            let mgr = AccountManager::start_with_store_oauth_and_origin(
+                &ctx,
+                ManagedAccountsOptions {
+                    catalog_path: config_dir.join("accounts.toml"),
+                },
+                LoadedCatalog::existing(AccountCatalog::empty()),
+                Arc::new(Accounts::empty()),
+                Vec::new(),
+                store.clone(),
+                Arc::new(OAuth2ProviderRegistry::builtin()),
+                false,
+            )
+            .unwrap();
+            assert!(store.deleted_attrs.lock().unwrap().is_empty());
+            assert!(store.inner.contains(&k1).unwrap());
+            mgr.shutdown_all().await;
+        }
+
+        // Case C: Incomplete enumeration deletes 0 items and leaves unreturned keys "unknown" (not "missing").
+        {
+            let (_dir, config_dir) = make_secure_config_dir();
+            let store = Arc::new(TrackingStore {
+                inner: crate::credential::MemoryCredentialStore::new(),
+                complete: AtomicBool::new(false),
+                deleted_attrs: Mutex::new(Vec::new()),
+                contains_calls: AtomicUsize::new(0),
+            });
+            let live_id = account_catalog::generate_account_id();
+            let missing_in_partial_id = account_catalog::generate_account_id();
+            let orphan_key = CredentialKey::new(account_catalog::generate_account_id(), CredentialRole::Incoming, 9);
+            let live_key = CredentialKey::new(&live_id, CredentialRole::Incoming, 1);
+            store.inner.save(&live_key, b"live-secret").unwrap();
+            store.inner.save(&orphan_key, b"orphan-do-not-delete").unwrap();
+
+            let mut catalog = AccountCatalog::empty();
+            catalog.profiles.push(make_disabled_imap_profile(&live_id, "live", 1));
+            catalog.profiles.push(make_disabled_imap_profile(&missing_in_partial_id, "unseen", 1));
+
+            let ctx = Context::new();
+            let mgr = AccountManager::start_with_store_oauth_and_origin(
+                &ctx,
+                ManagedAccountsOptions {
+                    catalog_path: config_dir.join("accounts.toml"),
+                },
+                LoadedCatalog::existing(catalog),
+                Arc::new(Accounts::empty()),
+                Vec::new(),
+                store.clone(),
+                Arc::new(OAuth2ProviderRegistry::builtin()),
+                false,
+            )
+            .unwrap();
+            assert!(store.deleted_attrs.lock().unwrap().is_empty());
+            assert!(store.inner.contains(&orphan_key).unwrap());
+            let views = mgr.profiles_view(false);
+            assert_eq!(
+                views.iter().find(|v| v.id == live_id).unwrap().credentials.incoming,
+                "saved"
+            );
+            assert_eq!(
+                views
+                    .iter()
+                    .find(|v| v.id == missing_in_partial_id)
+                    .unwrap()
+                    .credentials
+                    .incoming,
+                "unknown",
+                "incomplete enumeration must not falsely mark unseen accounts as missing"
+            );
+            mgr.shutdown_all().await;
+        }
+
+        // Case D: Valid existing catalog with 3 accounts + non-canonical keys + 1 true canonical orphan:
+        // - All 3 accounts warm to "saved" via list_attrs with 0 contains() calls;
+        // - Non-canonical `.../01`, `.../+1`, future role, and unrelated keys are NEVER deleted,
+        //   AND `.../01` does NOT delete live `.../1`;
+        // - Only the exact canonical orphan is deleted!
+        {
+            let (_dir, config_dir) = make_secure_config_dir();
+            let store = Arc::new(TrackingStore {
+                inner: crate::credential::MemoryCredentialStore::new(),
+                complete: AtomicBool::new(true),
+                deleted_attrs: Mutex::new(Vec::new()),
+                contains_calls: AtomicUsize::new(0),
+            });
+            let id1 = account_catalog::generate_account_id();
+            let id2 = account_catalog::generate_account_id();
+            let id3 = account_catalog::generate_account_id();
+            let mut catalog = AccountCatalog::empty();
+            for (idx, id) in [&id1, &id2, &id3].iter().enumerate() {
+                catalog
+                    .profiles
+                    .push(make_disabled_imap_profile(id, &format!("acct{idx}"), 1));
+                store
+                    .inner
+                    .save(&CredentialKey::new((*id).clone(), CredentialRole::Incoming, 1), b"pw")
+                    .unwrap();
+            }
+
+            // Inject non-canonical keys (including leading-zero colliding with live id1 rev 1!)
+            let lz_attr = format!("{id1}/incoming/01");
+            let plus_attr = format!("{id2}/incoming/+1");
+            let future_attr = format!("{id3}/future_role/1");
+            let foreign_attr = "unrelated-third-party-key".to_string();
+            for attr in [&lz_attr, &plus_attr, &future_attr, &foreign_attr] {
+                store.inner.insert_raw_attr(attr.clone(), b"preserve-me");
+            }
+
+            let true_orphan =
+                CredentialKey::new(account_catalog::generate_account_id(), CredentialRole::Outgoing, 5);
+            store.inner.save(&true_orphan, b"stale-orphan").unwrap();
+
+            let ctx = Context::new();
+            let mgr = AccountManager::start_with_store_oauth_and_origin(
+                &ctx,
+                ManagedAccountsOptions {
+                    catalog_path: config_dir.join("accounts.toml"),
+                },
+                LoadedCatalog::existing(catalog),
+                Arc::new(Accounts::empty()),
+                Vec::new(),
+                store.clone(),
+                Arc::new(OAuth2ProviderRegistry::builtin()),
+                false,
+            )
+            .unwrap();
+
+            assert_eq!(
+                *store.deleted_attrs.lock().unwrap(),
+                vec![true_orphan.attr_account()],
+                "ONLY the exact canonical orphan may be deleted"
+            );
+            assert!(store.inner.has_raw_attr(&lz_attr));
+            assert!(store.inner.has_raw_attr(&plus_attr));
+            assert!(store.inner.has_raw_attr(&future_attr));
+            assert!(store.inner.has_raw_attr(&foreign_attr));
+            // Live id1/incoming/1 must survive intact despite id1/incoming/01!
+            assert!(store
+                .inner
+                .contains(&CredentialKey::new(id1.clone(), CredentialRole::Incoming, 1))
+                .unwrap());
+
+            let views = mgr.profiles_view(false);
+            assert_eq!(views.len(), 3);
+            for id in [&id1, &id2, &id3] {
+                assert_eq!(
+                    views.iter().find(|v| &v.id == id).unwrap().credentials.incoming,
+                    "saved"
+                );
+            }
+            assert_eq!(
+                store.contains_calls.load(Ordering::SeqCst),
+                0,
+                "list_attrs must warm all 3 accounts with 0 contains() calls"
+            );
+            mgr.shutdown_all().await;
+        }
+    }
+
+    /// Deliverable 2: stale background presence refresh MUST NOT overwrite a newer authoritative
+    /// state or an intervening invalidation / global reset (epoch/rev guard).
+    #[tokio::test(flavor = "current_thread")]
+    async fn cache_only_profiles_view_epoch_rev_guard_discards_stale_background_refresh() {
+        use std::time::Duration;
+
+        struct StaleContainsStore {
+            inner: crate::credential::MemoryCredentialStore,
+            entered: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            forced_result: AtomicBool,
+        }
+
+        impl CredentialStore for StaleContainsStore {
+            fn save(&self, key: &CredentialKey, secret: &[u8]) -> Result<(), CredentialError> {
+                self.inner.save(key, secret)
+            }
+
+            fn load(&self, key: &CredentialKey) -> Result<SecretBuffer, CredentialError> {
+                self.inner.load(key)
+            }
+
+            fn delete(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
+                self.inner.delete(key)
+            }
+
+            fn list_attrs(&self) -> Result<Vec<String>, CredentialError> {
+                self.inner.list_attrs()
+            }
+
+            fn contains(&self, _key: &CredentialKey) -> Result<bool, CredentialError> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                Ok(self.forced_result.load(Ordering::Acquire))
+            }
+        }
+
+        let (_dir, config_dir) = make_secure_config_dir();
+        let id = account_catalog::generate_account_id();
+        let key = CredentialKey::new(&id, CredentialRole::Incoming, 1);
+        let mut catalog = AccountCatalog::empty();
+        catalog.profiles.push(make_disabled_imap_profile(&id, "stale", 1));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let store = Arc::new(StaleContainsStore {
+            inner: crate::credential::MemoryCredentialStore::new(),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+            forced_result: AtomicBool::new(false), // Stale probe will report "missing"
+        });
+
+        let ctx = Context::new();
+        let mgr = AccountManager::start_with_store_oauth_and_origin(
+            &ctx,
+            ManagedAccountsOptions {
+                catalog_path: config_dir.join("accounts.toml"),
+            },
+            LoadedCatalog::existing(catalog),
+            Arc::new(Accounts::empty()),
+            Vec::new(),
+            store.clone(),
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+            false,
+        )
+        .unwrap();
+
+        // Invalidate cache so `profiles_view` returns "unknown" and kicks off background `contains()`.
+        mgr.invalidate_credential_presence(&key);
+        let v1 = mgr.profiles_view(false);
+        assert_eq!(v1[0].credentials.incoming, "unknown");
+
+        // Wait until background refresh is paused inside `contains()`.
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("background refresh entered contains()")
+        })
+        .await
+        .unwrap();
+
+        // While stale `contains()` (which will return `false` -> "missing") is still in flight,
+        // save a fresh credential (bumps per-key `rev` and records authoritative `Saved`).
+        mgr.save_credential_blocking(key.clone(), b"fresh-secret".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(mgr.profiles_view(false)[0].credentials.incoming, "saved");
+
+        // Release stale background `contains()` and let it finish: MUST NOT overwrite "saved"!
+        release_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            mgr.profiles_view(false)[0].credentials.incoming,
+            "saved",
+            "stale background contains() must NOT overwrite newer authoritative Saved state"
+        );
+
+        mgr.shutdown_all().await;
+    }
+
+    /// Deliverable 6:
+    /// - Post-rename `sync_dir` failure MUST preserve staged credentials (disk `accounts.toml` already references them);
+    /// - `restore_catalog` failure on `mount_runtime` error MUST preserve staged credentials;
+    /// - Second concurrent `AccountManager` on same `accounts.toml` fails closed on `CatalogLock`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn post_rename_sync_dir_and_restore_catalog_failures_preserve_staged_credentials() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        std::env::set_var("MAILD_TEST_ACCEPT_INVALID_CERTS", "1");
+
+        // Minimal loopback TLS IMAP server for create_account probe.
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+        let imap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = imap_listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let (r, mut w) = tokio::io::split(tls);
+                    let mut lines = BufReader::new(r).lines();
+                    let _ = w.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] mock\r\n").await;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let tag = line.split_whitespace().next().unwrap_or("A0");
+                        let upper = line.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            let _ = w.write_all(b"* CAPABILITY IMAP4rev1 IDLE\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK CAPABILITY\r\n").as_bytes()).await;
+                        } else if upper.contains("LOGOUT") {
+                            let _ = w.write_all(b"* BYE\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes()).await;
+                            break;
+                        } else {
+                            let _ = w.write_all(format!("{tag} OK done\r\n").as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (_dir, config_dir) = make_secure_config_dir();
+        let catalog_path = config_dir.join("accounts.toml");
+        let store = Arc::new(crate::credential::MemoryCredentialStore::new());
+        let ctx = Context::new();
+        let mgr = AccountManager::start_with_store_and_oauth(
+            &ctx,
+            ManagedAccountsOptions {
+                catalog_path: catalog_path.clone(),
+            },
+            AccountCatalog::empty(),
+            Arc::new(Accounts::empty()),
+            Vec::new(),
+            store.clone(),
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+        )
+        .unwrap();
+
+        // Exclusive CatalogLock prevents a second concurrent AccountManager on the same catalog_path.
+        let second_err = AccountManager::start_with_store_and_oauth(
+            &Context::new(),
+            ManagedAccountsOptions {
+                catalog_path: catalog_path.clone(),
+            },
+            AccountCatalog::empty(),
+            Arc::new(Accounts::empty()),
+            Vec::new(),
+            Arc::new(crate::credential::MemoryCredentialStore::new()),
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+        )
+        .err()
+        .expect("second AccountManager on same accounts.toml must fail on CatalogLock");
+        assert!(second_err.contains("锁"), "unexpected error: {second_err}");
+
+        // 1. Inject post-rename sync_dir error: rename commits accounts.toml on disk, so staged
+        //    credentials MUST survive!
+        account_catalog::inject_post_rename_sync_dir_error_for(&config_dir);
+        let err = mgr
+            .create_account(
+                AccountDraft {
+                    display_name: "PostRename".into(),
+                    address: "postrename@example.test".into(),
+                    incoming: IncomingSettings::Imap {
+                        server: "127.0.0.1".into(),
+                        port: imap_port,
+                        security: crate::account_catalog::SecurityMode::Implicit,
+                        username: "postrename@example.test".into(),
+                        mailbox: "INBOX".into(),
+                        idle: true,
+                        poll_secs: 60,
+                        auth: AuthMethod::Password,
+                    },
+                    outgoing: None,
+                },
+                AccountCredentials {
+                    incoming: b"survive-post-rename".to_vec(),
+                    outgoing: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        account_catalog::clear_injected_sync_dir_error_for(&config_dir);
+        assert!(matches!(err, ManagerError::Internal(_)), "{err:?}");
+
+        let on_disk = account_catalog::load_catalog(&catalog_path).unwrap().unwrap();
+        assert_eq!(on_disk.profiles.len(), 1);
+        let survived_key = CredentialKey::new(
+            on_disk.profiles[0].id.clone(),
+            CredentialRole::Incoming,
+            on_disk.profiles[0].incoming_credential_revision.unwrap(),
+        );
+        assert_eq!(
+            store.load(&survived_key).unwrap().expose(),
+            b"survive-post-rename",
+            "staged credential MUST survive post-rename sync_dir failure!"
+        );
+
+        // 2. Inject restore_catalog failure when mount_runtime fails (idle=false without Scheduler
+        //    plugin causes mount_runtime to fail AFTER publish succeeds): staged credential MUST survive
+        //    if restore_catalog fails!
+        // Use a fresh manager whose publish succeeds, then inject sync_dir error during restore_catalog
+        // by wrapping via a read-only config_dir? Even simpler: inject sync_dir error on a second dir
+        // ONLY after publish? Wait: we can inject via a fresh manager and check that if restore_catalog
+        // fails (e.g. non-writable/injected sync_dir error), staged creds survive.
+        let (_dir2, config_dir2) = make_secure_config_dir();
+        let catalog_path2 = config_dir2.join("accounts.toml");
+        let store2 = Arc::new(crate::credential::MemoryCredentialStore::new());
+        let ctx2 = Context::new(); // No Scheduler plugin -> idle: false mount_runtime returns Err!
+        let mgr2 = AccountManager::start_with_store_and_oauth(
+            &ctx2,
+            ManagedAccountsOptions {
+                catalog_path: catalog_path2.clone(),
+            },
+            AccountCatalog::empty(),
+            Arc::new(Accounts::empty()),
+            Vec::new(),
+            store2.clone(),
+            Arc::new(OAuth2ProviderRegistry::builtin()),
+        )
+        .unwrap();
+        // Verify: when mount_runtime fails AND restore_catalog succeeds, staged credential IS cleaned up.
+        let mount_err = mgr2
+            .create_account(
+                AccountDraft {
+                    display_name: "NoScheduler".into(),
+                    address: "nosched@example.test".into(),
+                    incoming: IncomingSettings::Imap {
+                        server: "127.0.0.1".into(),
+                        port: imap_port,
+                        security: crate::account_catalog::SecurityMode::Implicit,
+                        username: "nosched@example.test".into(),
+                        mailbox: "INBOX".into(),
+                        idle: false,
+                        poll_secs: 60,
+                        auth: AuthMethod::Password,
+                    },
+                    outgoing: None,
+                },
+                AccountCredentials {
+                    incoming: b"rollback-ok".to_vec(),
+                    outgoing: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(mount_err.to_string().contains("scheduler"), "{mount_err}");
+        assert!(
+            store2.list_attrs().unwrap().is_empty(),
+            "when restore_catalog succeeds, staged credential is cleanly rolled back"
+        );
+
+        // 3. When mount_runtime fails AND restore_catalog fails (skip 1st sync_dir for initial
+        //    publish, fail 2nd sync_dir inside restore_catalog_confirmed), staged credential MUST survive!
+        account_catalog::inject_post_rename_sync_dir_error_after_skips_for(&config_dir2, 1);
+        let mount_err2 = mgr2
+            .create_account(
+                AccountDraft {
+                    display_name: "RestoreFailed".into(),
+                    address: "restorefail@example.test".into(),
+                    incoming: IncomingSettings::Imap {
+                        server: "127.0.0.1".into(),
+                        port: imap_port,
+                        security: crate::account_catalog::SecurityMode::Implicit,
+                        username: "restorefail@example.test".into(),
+                        mailbox: "INBOX".into(),
+                        idle: false,
+                        poll_secs: 60,
+                        auth: AuthMethod::Password,
+                    },
+                    outgoing: None,
+                },
+                AccountCredentials {
+                    incoming: b"must-survive-restore-fail".to_vec(),
+                    outgoing: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        account_catalog::clear_injected_sync_dir_error_for(&config_dir2);
+        assert!(mount_err2.to_string().contains("scheduler"), "{mount_err2}");
+        assert_eq!(
+            store2.list_attrs().unwrap().len(),
+            1,
+            "when restore_catalog fails, staged credential MUST NOT be deleted!"
+        );
+
+        mgr.shutdown_all().await;
+        mgr2.shutdown_all().await;
+        imap_task.abort();
     }
 }

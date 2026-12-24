@@ -2209,6 +2209,7 @@ async fn get_bootstrap_snapshot_typed(
     };
     let accounts_view = can_read_messages.then(|| account_states_typed(ctx));
     let profiles = if can_manage_accounts && include_profiles {
+        // 严格只读内存缓存（未命中返回 "unknown" 并后台刷新），绝不在单线程 reactor 触发同步 Keychain IPC。
         ctx.get::<crate::accounts::AccountManager>()
             .map(|manager| manager.profiles_view(include_archived_profiles))
     } else {
@@ -5604,6 +5605,7 @@ async fn list_account_profiles(ctx: &Context, params: &Value) -> HandlerResult {
     let params: ListAccountProfilesParams = serde_json::from_value(params.clone())
         .map_err(|_| invalid_params("参数只允许 include_archived 布尔值"))?;
     let manager = require_manager(ctx)?;
+    // 严格只读内存缓存（未命中返回 "unknown" 并后台刷新），绝不在单线程 reactor 触发同步 Keychain IPC。
     Ok(json!({
         "profiles": manager.profiles_view(params.include_archived.unwrap_or(false)),
     }))
@@ -5843,6 +5845,7 @@ async fn create_account_rpc(
             .await
     }
     .map_err(account_error)?;
+    // 严格只读内存缓存（createAccount 刚写入凭据已预热缓存位，绝不触发同步 Keychain IPC）。
     let view = manager
         .profiles_view(true)
         .into_iter()
@@ -9241,7 +9244,7 @@ mod tests {
             crate::accounts::ManagedAccountsOptions {
                 catalog_path: catalog_path.clone(),
             },
-            crate::account_catalog::AccountCatalog::empty(),
+            crate::account_catalog::LoadedCatalog::missing_empty(),
             accounts,
             Vec::new(),
         )
@@ -9282,6 +9285,163 @@ mod tests {
         .result
         .unwrap();
         assert_eq!(archived["profiles"], json!([]));
+    }
+
+    /// Deliverable 2: `getBootstrapSnapshot` and `listAccountProfiles` MUST use non-blocking
+    /// cache-only `profiles_view()`, returning `"unknown"` immediately on cache miss even when
+    /// `store.contains()` is stalled, then converging once the background refresh completes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bootstrap_snapshot_and_list_profiles_never_block_reactor_on_cold_contains() {
+        use crate::credential::CredentialStore as _;
+        use std::sync::Mutex as StdMutex;
+        use std::time::{Duration, Instant};
+
+        struct PausedContainsStore {
+            inner: crate::credential::MemoryCredentialStore,
+            entered: StdMutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl crate::credential::CredentialStore for PausedContainsStore {
+            fn save(
+                &self,
+                key: &crate::account_catalog::CredentialKey,
+                secret: &[u8],
+            ) -> Result<(), crate::credential::CredentialError> {
+                self.inner.save(key, secret)
+            }
+            fn load(
+                &self,
+                key: &crate::account_catalog::CredentialKey,
+            ) -> Result<crate::credential::SecretBuffer, crate::credential::CredentialError>
+            {
+                self.inner.load(key)
+            }
+            fn delete(
+                &self,
+                key: &crate::account_catalog::CredentialKey,
+            ) -> Result<bool, crate::credential::CredentialError> {
+                self.inner.delete(key)
+            }
+            fn list_attrs(&self) -> Result<Vec<String>, crate::credential::CredentialError> {
+                self.inner.list_attrs()
+            }
+            fn contains(
+                &self,
+                key: &crate::account_catalog::CredentialKey,
+            ) -> Result<bool, crate::credential::CredentialError> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                self.inner.contains(key)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog_path = dir.path().join("accounts.toml");
+        let id = crate::account_catalog::generate_account_id();
+        let key = crate::account_catalog::CredentialKey::new(
+            &id,
+            crate::account_catalog::CredentialRole::Incoming,
+            1,
+        );
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let store = Arc::new(PausedContainsStore {
+            inner: crate::credential::MemoryCredentialStore::new(),
+            entered: StdMutex::new(Some(entered_tx)),
+            release: StdMutex::new(Some(release_rx)),
+        });
+        store.inner.save(&key, b"secret-pw").unwrap();
+
+        let mut catalog = crate::account_catalog::AccountCatalog::empty();
+        catalog.profiles.push(crate::account_catalog::AccountProfile {
+            id: id.clone(),
+            revision: 1,
+            display_name: "NonBlocking".into(),
+            address: "nb@example.test".into(),
+            enabled: false,
+            archived_at: None,
+            incoming_credential_revision: Some(1),
+            outgoing_credential_revision: None,
+            oauth: None,
+            incoming: crate::account_catalog::IncomingSettings::Imap {
+                server: "imap.example.test".into(),
+                port: 993,
+                security: crate::account_catalog::SecurityMode::Implicit,
+                username: "nb@example.test".into(),
+                mailbox: "INBOX".into(),
+                idle: true,
+                poll_secs: 60,
+                auth: crate::account_catalog::AuthMethod::Password,
+            },
+            outgoing: None,
+        });
+
+        let ctx = Context::new();
+        let accounts = Arc::new(crate::accounts::Accounts::empty());
+        let manager = crate::accounts::AccountManager::start_with_store_and_oauth(
+            &ctx,
+            crate::accounts::ManagedAccountsOptions { catalog_path },
+            catalog,
+            accounts,
+            Vec::new(),
+            store,
+            Arc::new(crate::oauth::OAuth2ProviderRegistry::builtin()),
+        )
+        .unwrap();
+        manager.invalidate_credential_presence(&key);
+        ctx.provide::<crate::accounts::AccountManager>(Arc::clone(&manager));
+
+        // 1. `getBootstrapSnapshot` returns immediately with "unknown" (NEVER blocks on `contains()`).
+        let t0 = Instant::now();
+        let snap = dispatch(
+            &ctx,
+            &request("getBootstrapSnapshot", json!({ "includeProfiles": true }), json!(10)),
+        )
+        .await
+        .result
+        .unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert_eq!(snap["profiles"][0]["credentials"]["incoming"], "unknown");
+
+        // Wait until background refresh enters `contains()`.
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("background presence refresh entered contains()")
+        })
+        .await
+        .unwrap();
+
+        // 2. While `contains()` is stalled in background, `listAccountProfiles` ALSO returns immediately!
+        let t1 = Instant::now();
+        let list = dispatch(&ctx, &request("listAccountProfiles", json!({}), json!(11)))
+            .await
+            .result
+            .unwrap();
+        assert!(t1.elapsed() < Duration::from_millis(50));
+        assert_eq!(list["profiles"][0]["credentials"]["incoming"], "unknown");
+
+        // 3. Release background `contains()` -> cache converges cleanly to "saved".
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let list = dispatch(&ctx, &request("listAccountProfiles", json!({}), json!(12)))
+                .await
+                .result
+                .unwrap();
+            if list["profiles"][0]["credentials"]["incoming"] == "saved" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "did not converge to saved");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        manager.shutdown_all().await;
     }
 
     #[tokio::test(flavor = "current_thread")]

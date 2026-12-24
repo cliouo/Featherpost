@@ -16,7 +16,7 @@
 //!   （同代号原位更新，绝不先删后写），`access_token` 仅存有界内存缓存（`Zeroizing`）；
 //!   遇 `invalid_grant` / `interaction_required` / `consent_required` 立即锁死该代号并转 `NeedsCredentials`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::pin::Pin;
@@ -47,7 +47,9 @@ use crate::account_catalog::{
     AuthMethod, CredentialKey, CredentialRole, IncomingSettings, OAuthAccountRef,
     OutgoingSettings, SecurityMode, MAX_OAUTH_SECRET_BYTES,
 };
-use crate::credential::{CredentialError, CredentialErrorKind, CredentialStore};
+use crate::credential::{
+    CredentialError, CredentialErrorKind, CredentialOpPriority, CredentialStore, CredentialWorker,
+};
 use crate::events::AccountDetailCode;
 use crate::proxy_preference::ProxyService;
 
@@ -211,6 +213,9 @@ pub struct OAuthError {
     pub os_status: Option<i32>,
     /// HTTP 429 `Retry-After` 解析后的等待秒数（已封顶 [`MAX_RETRY_AFTER_SECS`]）。
     pub retry_after_secs: Option<u64>,
+    /// 保留底层凭据错误细分类型（例如 `UserCanceled` `-128` / `AuthDenied` `-25293`），
+    /// 供调用方决定是否终止自动重试，同时保持 `OAuthErrorKind` 稳定兼容。
+    pub credential_error_kind: Option<CredentialErrorKind>,
 }
 
 impl OAuthError {
@@ -221,6 +226,7 @@ impl OAuthError {
             http_status: None,
             os_status: None,
             retry_after_secs: None,
+            credential_error_kind: None,
         }
     }
 
@@ -231,6 +237,7 @@ impl OAuthError {
             http_status: Some(status),
             os_status: None,
             retry_after_secs: None,
+            credential_error_kind: None,
         }
     }
 
@@ -246,6 +253,7 @@ impl OAuthError {
             http_status: Some(status),
             os_status: None,
             retry_after_secs,
+            credential_error_kind: None,
         }
     }
 
@@ -260,22 +268,49 @@ impl OAuthError {
             http_status: None,
             os_status,
             retry_after_secs: None,
+            credential_error_kind: None,
+        }
+    }
+
+    pub const fn with_credential_kind(
+        stage: OAuthStage,
+        kind: OAuthErrorKind,
+        credential_kind: CredentialErrorKind,
+        os_status: Option<i32>,
+    ) -> Self {
+        Self {
+            stage,
+            kind,
+            http_status: None,
+            os_status,
+            retry_after_secs: None,
+            credential_error_kind: Some(credential_kind),
         }
     }
 
     pub fn from_credential_error(error: &CredentialError) -> Self {
         let kind = match error.kind() {
             CredentialErrorKind::Unsupported => OAuthErrorKind::UnsupportedPlatform,
-            CredentialErrorKind::Unavailable => OAuthErrorKind::CredentialLocked,
+            CredentialErrorKind::Unavailable
+            | CredentialErrorKind::UserCanceled
+            | CredentialErrorKind::AuthDenied => OAuthErrorKind::CredentialLocked,
             CredentialErrorKind::NotFound => OAuthErrorKind::CredentialMissing,
             CredentialErrorKind::InvalidInput => OAuthErrorKind::CredentialOversize,
             CredentialErrorKind::Os => OAuthErrorKind::CredentialStoreFailed,
         };
-        Self::with_os_status(OAuthStage::CredentialStore, kind, error.status)
+        Self::with_credential_kind(OAuthStage::CredentialStore, kind, error.kind(), error.status)
     }
 
     pub const fn is_reauth_required(&self) -> bool {
         matches!(self.kind, OAuthErrorKind::ReauthRequired)
+    }
+
+    /// 用户取消或钥匙串拒绝访问：必须停止自动重试，直到用户显式手动重试或重连。
+    pub const fn requires_user_action(&self) -> bool {
+        matches!(
+            self.credential_error_kind,
+            Some(CredentialErrorKind::UserCanceled | CredentialErrorKind::AuthDenied)
+        )
     }
 
     /// 映射至账户状态稳定 `AccountDetailCode`。
@@ -309,6 +344,17 @@ impl OAuthError {
 
     /// 面向日志与用户展示的固定安全文案（绝不包含任何上游原文或秘密）。
     pub const fn fixed_message(&self) -> &'static str {
+        if let Some(cred_kind) = self.credential_error_kind {
+            match cred_kind {
+                CredentialErrorKind::UserCanceled => {
+                    return "已取消系统凭据库授权，请手动重试或重新连接账户";
+                }
+                CredentialErrorKind::AuthDenied => {
+                    return "系统凭据库拒绝了访问授权，请解锁或授权后手动重试";
+                }
+                _ => {}
+            }
+        }
         match self.kind {
             OAuthErrorKind::UnsupportedPlatform => "当前平台尚未支持安全凭据存储，无法使用 OAuth2 登录",
             OAuthErrorKind::InvalidClientId => "OAuth2 client_id 格式无效",
@@ -1818,30 +1864,104 @@ pub type ActiveGenerationChecker = Arc<dyn Fn(&str, u32) -> bool + Send + Sync>;
 /// 当任意路径（含发信）触发撤权时通知收信 runtime 立即进入 `NeedsCredentials` 的回调。
 pub type ReauthRequiredHook = Arc<dyn Fn(&str, AccountDetailCode) + Send + Sync>;
 
+/// 启动期初始凭据读取协调门闩的默认有界等待上限（避免另一账户长期悬停密码弹窗拖死 OAuth 账户）。
+pub const DEFAULT_STARTUP_CREDENTIAL_STAGGER_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 启动期多账户初始凭据加载协调门闩：
+/// 当启动时存在 2 个及以上已启用 IMAP 账户时，OAuth2 账户完成自身初始 RT 读取后会先短暂等待
+/// 其余账户完成初始凭据读取，再发起首次 HTTPS 换票与高优 RT 写回——既完整保留
+/// persist-before-publish 不变量，又防止已解锁 OAuth 账户在另一账户正弹窗期间发起 `SecItemUpdate`。
+///
+/// 一旦全部初始账户加载收敛（正常场景仅数毫秒）或有界超时/停机触发，门闩永久放行。
+pub struct StartupCredentialGate {
+    pending: Mutex<HashSet<String>>,
+    settled: tokio::sync::watch::Sender<bool>,
+    timeout: Duration,
+}
+
+impl StartupCredentialGate {
+    pub fn new(initial_accounts: Vec<String>, timeout: Duration) -> Arc<Self> {
+        let pending: HashSet<String> = initial_accounts.into_iter().collect();
+        let already_settled = pending.len() <= 1;
+        let (settled, _) = tokio::sync::watch::channel(already_settled);
+        Arc::new(Self {
+            pending: Mutex::new(pending),
+            settled,
+            timeout,
+        })
+    }
+
+    pub fn mark_settled(&self, account_id: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.remove(account_id);
+        if pending.is_empty() {
+            let _ = self.settled.send_replace(true);
+        }
+    }
+
+    pub fn release_all(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.clear();
+        let _ = self.settled.send_replace(true);
+    }
+
+    pub fn is_settled(&self) -> bool {
+        *self.settled.borrow()
+    }
+
+    pub async fn wait_settled(&self) {
+        if *self.settled.borrow() {
+            return;
+        }
+        let mut rx = self.settled.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = rx.wait_for(|done| *done) => {}
+            _ = tokio::time::sleep(self.timeout) => {
+                self.release_all();
+            }
+        }
+    }
+}
+
 /// 每账户共享的 OAuth2 令牌管理服务：
 /// - JWKS 有界缓存与 ID Token 校验；
 /// - 账户级异步互斥锁（刷新 / 重授权 / 删除共用），刷新通过 `lock_owned()` 将锁移入 detached
 ///   后台任务，确保调用方取消不会提前释放锁导致并发 `invalid_grant` 或删号后孤儿凭据（P0-3）；
 /// - 内存有界 `access_token` 缓存（120s 提前刷新，双检锁）；
-/// - 同代号 Keychain 原位 RT 轮换（不删旧再写，写失败保留原项、不发布缓存）；
-/// - 撤权代号锁死与停止重试；HTTP 429 遵循 `Retry-After` 退避窗口。
+/// - 同代号 Keychain 原位 RT 轮换（不删旧再写，字节未变跳过写盘，写失败保留原项、不发布缓存）；
+/// - 撤权代号锁死与停止重试；钥匙串取消/拒绝（`-128`/`-25293`）立即停止自动重试直至用户操作；
+/// - HTTP 429 遵循 `Retry-After` 退避窗口。
 pub struct OAuthTokenService {
     inner: Arc<OAuthTokenServiceInner>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CredentialHaltEntry {
+    credential_generation: u32,
+    kind: CredentialErrorKind,
+    os_status: Option<i32>,
 }
 
 struct OAuthTokenServiceInner {
     registry: Arc<OAuth2ProviderRegistry>,
     store: Arc<dyn CredentialStore>,
+    cred_worker: Arc<CredentialWorker>,
     proxy: Option<Arc<ProxyService>>,
     http_timeout: Duration,
     jwks_cache: Mutex<HashMap<String, CachedJwks>>,
     account_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     access_cache: Mutex<HashMap<String, CachedAccessToken>>,
     revoked_generations: Mutex<HashMap<String, RevokedEntry>>,
+    /// 钥匙串被用户取消或拒绝访问的代号记录：阻断后台自动重试风暴，直到显式用户操作清除。
+    credential_halted: Mutex<HashMap<String, CredentialHaltEntry>>,
     rate_limited_until: Mutex<HashMap<String, Instant>>,
     in_flight_refreshes: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     active_checker: Mutex<Option<ActiveGenerationChecker>>,
     reauth_hook: Mutex<Option<ReauthRequiredHook>>,
+    startup_gate: Mutex<Option<Arc<StartupCredentialGate>>>,
 }
 
 impl OAuthTokenService {
@@ -1850,20 +1970,34 @@ impl OAuthTokenService {
         store: Arc<dyn CredentialStore>,
         proxy: Option<Arc<ProxyService>>,
     ) -> Self {
+        let cred_worker = CredentialWorker::new(Arc::clone(&store));
+        Self::new_with_worker(registry, cred_worker, proxy)
+    }
+
+    /// 与 `AccountManager` 共享同一 [`CredentialWorker`]，确保所有进程内秘密 Keychain 访问严格串行。
+    pub fn new_with_worker(
+        registry: Arc<OAuth2ProviderRegistry>,
+        cred_worker: Arc<CredentialWorker>,
+        proxy: Option<Arc<ProxyService>>,
+    ) -> Self {
+        let store = Arc::clone(cred_worker.store());
         Self {
             inner: Arc::new(OAuthTokenServiceInner {
                 registry,
                 store,
+                cred_worker,
                 proxy,
                 http_timeout: DEFAULT_OAUTH_HTTP_TIMEOUT,
                 jwks_cache: Mutex::new(HashMap::new()),
                 account_locks: Mutex::new(HashMap::new()),
                 access_cache: Mutex::new(HashMap::new()),
                 revoked_generations: Mutex::new(HashMap::new()),
+                credential_halted: Mutex::new(HashMap::new()),
                 rate_limited_until: Mutex::new(HashMap::new()),
                 in_flight_refreshes: Mutex::new(Vec::new()),
                 active_checker: Mutex::new(None),
                 reauth_hook: Mutex::new(None),
+                startup_gate: Mutex::new(None),
             }),
         }
     }
@@ -1897,6 +2031,33 @@ impl OAuthTokenService {
 
     pub fn set_reauth_required_hook(&self, hook: ReauthRequiredHook) {
         *self.inner.reauth_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn set_startup_gate(&self, gate: Arc<StartupCredentialGate>) {
+        *self.inner.startup_gate.lock().unwrap() = Some(gate);
+    }
+
+    /// 清除因钥匙串用户取消/拒绝造成的自动刷新挂起标记（仅在显式用户触发重试/重连/发信时调用）。
+    pub fn clear_credential_halt(&self, account_id: &str) {
+        self.inner
+            .credential_halted
+            .lock()
+            .unwrap()
+            .remove(account_id);
+    }
+
+    pub fn credential_halt_kind(
+        &self,
+        account_id: &str,
+        credential_generation: u32,
+    ) -> Option<(CredentialErrorKind, Option<i32>)> {
+        self.inner
+            .credential_halted
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .filter(|entry| entry.credential_generation == credential_generation)
+            .map(|entry| (entry.kind, entry.os_status))
     }
 
     /// 账户级共享异步互斥锁：刷新、重授权与删除均须获取该锁，避免并发竞态。
@@ -1965,11 +2126,16 @@ impl OAuthTokenService {
         self.clear_account_cache_locked(account_id);
     }
 
-    /// 调用方已持有 `account_lock(account_id)` 时直接清空缓存、撤权与限流状态。
+    /// 调用方已持有 `account_lock(account_id)` 时直接清空缓存、撤权、凭据挂起与限流状态。
     pub fn clear_account_cache_locked(&self, account_id: &str) {
         self.inner.access_cache.lock().unwrap().remove(account_id);
         self.inner
             .revoked_generations
+            .lock()
+            .unwrap()
+            .remove(account_id);
+        self.inner
+            .credential_halted
             .lock()
             .unwrap()
             .remove(account_id);
@@ -2239,17 +2405,39 @@ impl OAuthTokenService {
             ));
         }
 
+        // 快速路径 4：钥匙串已被用户取消或拒绝访问，停止自动刷新直到显式用户操作清除。
+        if let Some((cred_kind, os_status)) =
+            self.credential_halt_kind(account_id, oauth_ref.credential_generation)
+        {
+            return Err(OAuthError::with_credential_kind(
+                OAuthStage::CredentialStore,
+                OAuthErrorKind::CredentialLocked,
+                cred_kind,
+                os_status,
+            ));
+        }
+
         // 账户级单飞互斥锁（P0-3）：使用 `lock_owned()` 获取 `OwnedMutexGuard`，并连同锁一起
         // move 进 detached 后台任务；即使调用方 future 在 HTTP 换票期间被取消，锁也不会提前释放，
         // 彻底阻断并发 `invalid_grant` 误报重授权及删号后孤儿凭据写盘。
         let lock = self.account_lock(account_id);
         let guard = lock.lock_owned().await;
 
-        // 锁内二次检查撤权、缓存、限流与活跃代号。
+        // 锁内二次检查撤权、凭据挂起、缓存、限流与活跃代号。
         if self.is_reauth_required(account_id, oauth_ref.credential_generation) {
             return Err(OAuthError::new(
                 OAuthStage::TokenRefresh,
                 OAuthErrorKind::ReauthRequired,
+            ));
+        }
+        if let Some((cred_kind, os_status)) =
+            self.credential_halt_kind(account_id, oauth_ref.credential_generation)
+        {
+            return Err(OAuthError::with_credential_kind(
+                OAuthStage::CredentialStore,
+                OAuthErrorKind::CredentialLocked,
+                cred_kind,
+                os_status,
             ));
         }
         if let Some(token) = self.inner.try_cached_token(
@@ -2371,8 +2559,39 @@ impl OAuthTokenServiceInner {
         }
     }
 
-    /// 已持有账户 `OwnedMutexGuard` 期间执行完整刷新链路：读 RT → HTTPS 换票 → 二次核对
-    /// generation → 原位写回新 RT → 发布内存缓存。
+    fn mark_startup_settled(&self, account_id: &str) {
+        if let Some(gate) = self.startup_gate.lock().unwrap().clone() {
+            gate.mark_settled(account_id);
+        }
+    }
+
+    async fn wait_startup_loads_settled(&self) {
+        let gate = self.startup_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.wait_settled().await;
+        }
+    }
+
+    fn record_credential_halt(
+        &self,
+        account_id: &str,
+        credential_generation: u32,
+        cred_kind: CredentialErrorKind,
+        os_status: Option<i32>,
+    ) {
+        self.credential_halted.lock().unwrap().insert(
+            account_id.to_string(),
+            CredentialHaltEntry {
+                credential_generation,
+                kind: cred_kind,
+                os_status,
+            },
+        );
+    }
+
+    /// 已持有账户 `OwnedMutexGuard` 期间执行完整刷新链路：经专用串行工作器读 RT →
+    /// 等待启动期其余账户初始凭据加载收敛 → HTTPS 换票 → 比较字节（无变化跳过写盘）→
+    /// 二次核对 generation → 高优原位写回新 RT → 发布内存缓存（严格保持 persist-before-publish）。
     async fn refresh_and_persist_locked(
         &self,
         account_id: &str,
@@ -2380,23 +2599,28 @@ impl OAuthTokenServiceInner {
         spec: &OAuth2ProviderSpec,
         required_scope_str: &str,
     ) -> Result<Zeroizing<String>, OAuthError> {
-        // 在阻塞线程池读取 Keychain 中的 refresh_token，避免阻塞 current_thread 运行时。
+        // 经专用单线程串行凭据工作器读取 Keychain 中的 refresh_token，避免阻塞 reactor 与并发竞态。
         let key = CredentialKey::new(
             account_id.to_string(),
             CredentialRole::OAuthRefresh,
             oauth_ref.credential_generation,
         );
-        let store_for_load = Arc::clone(&self.store);
-        let key_for_load = key.clone();
-        let loaded = tokio::task::spawn_blocking(move || store_for_load.load(&key_for_load))
-            .await
-            .map_err(|_| {
-                OAuthError::new(
-                    OAuthStage::CredentialStore,
-                    OAuthErrorKind::CredentialStoreFailed,
-                )
-            })?
-            .map_err(|err| OAuthError::from_credential_error(&err))?;
+        let loaded_res = self.cred_worker.load_async(key.clone()).await;
+        // 无论读取成功还是失败，标记本账户启动期初始凭据读取已收敛，放行同批协调门闩。
+        self.mark_startup_settled(account_id);
+
+        let loaded = loaded_res.map_err(|err| {
+            let oauth_err = OAuthError::from_credential_error(&err);
+            if oauth_err.requires_user_action() {
+                self.record_credential_halt(
+                    account_id,
+                    oauth_ref.credential_generation,
+                    err.kind(),
+                    err.status,
+                );
+            }
+            oauth_err
+        })?;
 
         let refresh_token = Zeroizing::new(
             std::str::from_utf8(loaded.expose())
@@ -2409,6 +2633,17 @@ impl OAuthTokenServiceInner {
                 .to_string(),
         );
         drop(loaded);
+
+        // 启动错峰协调：短暂等待其余已启用账户完成启动期初始凭据读取后再发起 HTTPS 换票，
+        // 避免本账户拿到轮换 RT 后与另一账户正在弹出的 Keychain 密码窗竞争。
+        self.wait_startup_loads_settled().await;
+
+        if !self.is_generation_active(account_id, oauth_ref.credential_generation) {
+            return Err(OAuthError::new(
+                OAuthStage::TokenRefresh,
+                OAuthErrorKind::AccountInactive,
+            ));
+        }
 
         let granted = match exchange_refresh_token(
             spec,
@@ -2434,7 +2669,6 @@ impl OAuthTokenServiceInner {
                 return Err(error);
             }
         };
-        drop(refresh_token);
 
         // 写回 Keychain 前再次核对账户仍活跃且仍处于同一 generation（防删除/重授权竞态）。
         if !self.is_generation_active(account_id, oauth_ref.credential_generation) {
@@ -2444,27 +2678,47 @@ impl OAuthTokenServiceInner {
             ));
         }
 
-        // 普通刷新：仅当上游返回新 RT 时在同 generation 原位覆盖写入（绝不先删后写）。
-        // 写失败时保留原 Keychain 条目、不发布新内存缓存、立即返回分类错误。
-        if let Some(new_rt) = granted.refresh_token {
+        // 在释放 `refresh_token` 前做常量时间字节比对：若上游返回的 RT 与现有 RT 逐字节一致，
+        // 直接跳过 Keychain 写盘（消除无意义的每小时 `SecItemUpdate`）。
+        let rotated_rt = match granted.refresh_token {
+            Some(new_rt) => {
+                let unchanged = new_rt.len() == refresh_token.len()
+                    && bool::from(new_rt.as_bytes().ct_eq(refresh_token.as_bytes()));
+                if unchanged {
+                    None
+                } else {
+                    Some(new_rt)
+                }
+            }
+            None => None,
+        };
+        drop(refresh_token);
+
+        // 普通刷新：仅当上游返回了不同的新 RT 时，以 High 优先级在同 generation 原位更新
+        // （update-only，绝不先删后写；写失败时保留原 Keychain 条目、不发布新内存缓存、立即返回分类错误）。
+        if let Some(new_rt) = rotated_rt {
             if new_rt.len() > MAX_OAUTH_SECRET_BYTES {
                 return Err(OAuthError::new(
                     OAuthStage::CredentialStore,
                     OAuthErrorKind::CredentialOversize,
                 ));
             }
-            let store_for_save = Arc::clone(&self.store);
-            let key_for_save = key;
             let bytes = Zeroizing::new(new_rt.as_bytes().to_vec());
-            tokio::task::spawn_blocking(move || store_for_save.save(&key_for_save, &bytes))
+            self.cred_worker
+                .update_existing_async(key, bytes, CredentialOpPriority::High)
                 .await
-                .map_err(|_| {
-                    OAuthError::new(
-                        OAuthStage::CredentialStore,
-                        OAuthErrorKind::CredentialStoreFailed,
-                    )
-                })?
-                .map_err(|err| OAuthError::from_credential_error(&err))?;
+                .map_err(|err| {
+                    let oauth_err = OAuthError::from_credential_error(&err);
+                    if oauth_err.requires_user_action() {
+                        self.record_credential_halt(
+                            account_id,
+                            oauth_ref.credential_generation,
+                            err.kind(),
+                            err.status,
+                        );
+                    }
+                    oauth_err
+                })?;
         }
 
         // 仅在持久化成功（或未返回新 RT）后发布到有界内存缓存，并清除任何旧限流记录。
@@ -2731,5 +2985,262 @@ mod tests {
                 io_error_kind: None,
             }
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn identical_rt_skips_keychain_write_while_changed_rt_persists_before_publish() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingStore {
+            inner: crate::credential::MemoryCredentialStore,
+            write_calls: AtomicUsize,
+            load_calls: AtomicUsize,
+        }
+
+        impl CredentialStore for CountingStore {
+            fn save(&self, key: &CredentialKey, secret: &[u8]) -> Result<(), CredentialError> {
+                self.write_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.save(key, secret)
+            }
+
+            fn update_existing(
+                &self,
+                key: &CredentialKey,
+                secret: &[u8],
+            ) -> Result<(), CredentialError> {
+                self.write_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.update_existing(key, secret)
+            }
+
+            fn load(&self, key: &CredentialKey) -> Result<crate::credential::SecretBuffer, CredentialError> {
+                self.load_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.load(key)
+            }
+
+            fn delete(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
+                self.inner.delete(key)
+            }
+
+            fn list_attrs(&self) -> Result<Vec<String>, CredentialError> {
+                self.inner.list_attrs()
+            }
+
+            fn contains(&self, key: &CredentialKey) -> Result<bool, CredentialError> {
+                self.inner.contains(key)
+            }
+        }
+
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let returned_rt = Arc::new(Mutex::new(String::from("rt-same-v1")));
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let returned_rt_srv = Arc::clone(&returned_rt);
+        let token_hits_srv = Arc::clone(&token_hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let returned_rt = Arc::clone(&returned_rt_srv);
+                let hits = Arc::clone(&token_hits_srv);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let rt = returned_rt.lock().unwrap().clone();
+                    let body = format!(
+                        r#"{{"access_token":"at-{n}","refresh_token":"{rt}","expires_in":3600,"token_type":"Bearer","scope":"imap"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.flush().await;
+                });
+            }
+        });
+
+        let mut spec = OAuth2ProviderSpec::microsoft();
+        spec.id = "test_rt_skip".into();
+        spec.token_endpoint = OAuthHttpsEndpoint::new("127.0.0.1", port, "/token");
+        spec.default_client_id = Some("client-rt".into());
+        spec.client_id_env_var = None;
+        spec.client_id_format = ClientIdFormat::NonEmptyAscii;
+        spec.scopes = vec!["imap".into()];
+        spec.required_imap_scope = "imap".into();
+        spec.required_smtp_scope = "imap".into();
+        spec.extra_root_ca_der = Some(cert.cert.der().to_vec());
+
+        let store = Arc::new(CountingStore {
+            inner: crate::credential::MemoryCredentialStore::new(),
+            write_calls: AtomicUsize::new(0),
+            load_calls: AtomicUsize::new(0),
+        });
+        let acct = crate::account_catalog::generate_account_id();
+        let key = CredentialKey::new(&acct, CredentialRole::OAuthRefresh, 1);
+        store.inner.save(&key, b"rt-same-v1").unwrap();
+
+        let service = OAuthTokenService::new(
+            Arc::new(OAuth2ProviderRegistry::from_specs([spec])),
+            store.clone(),
+            None,
+        );
+        let oauth_ref = OAuthAccountRef {
+            provider: "test_rt_skip".into(),
+            client_id: "client-rt".into(),
+            issuer: "https://login.microsoftonline.com/test/v2.0".into(),
+            subject: "sub-rt".into(),
+            credential_generation: 1,
+        };
+
+        // 1. Upstream returns identical RT bytes -> 0 Keychain write calls, AT is published.
+        let at1 = service
+            .get_access_token(&acct, &oauth_ref, OAuthMailScope::Imap)
+            .await
+            .unwrap();
+        assert_eq!(at1.as_str(), "at-1");
+        assert_eq!(
+            store.write_calls.load(Ordering::SeqCst),
+            0,
+            "byte-identical refresh_token MUST trigger 0 Keychain write calls"
+        );
+
+        // 2. Upstream returns a changed RT while save fails -> persist-before-publish MUST NOT cache AT!
+        service.purge_account(&acct).await;
+        *returned_rt.lock().unwrap() = "rt-rotated-v2".into();
+        store.inner.set_save_failure(true);
+        let err = service
+            .get_access_token(&acct, &oauth_ref, OAuthMailScope::Imap)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, OAuthErrorKind::CredentialLocked);
+        assert_eq!(store.write_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.inner.load(&key).unwrap().expose(),
+            b"rt-same-v1",
+            "old RT must remain intact on save failure"
+        );
+        assert!(
+            service
+                .inner
+                .try_cached_token(&acct, 1, "imap")
+                .unwrap()
+                .is_none(),
+            "AT MUST NOT be published before rotated RT persists"
+        );
+
+        // 3. Re-enable save -> changed RT persists cleanly BEFORE AT is published.
+        store.inner.set_save_failure(false);
+        let at3 = service
+            .get_access_token(&acct, &oauth_ref, OAuthMailScope::Imap)
+            .await
+            .unwrap();
+        assert_eq!(at3.as_str(), "at-3");
+        assert_eq!(store.write_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.inner.load(&key).unwrap().expose(), b"rt-rotated-v2");
+        assert_eq!(
+            service
+                .inner
+                .try_cached_token(&acct, 1, "imap")
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "at-3"
+        );
+
+        // 4. UserCanceled / AuthDenied halt automatic retries until explicitly cleared.
+        service.purge_account(&acct).await;
+        let loads_before = store.load_calls.load(Ordering::SeqCst);
+        store
+            .inner
+            .set_load_failure(Some(CredentialErrorKind::UserCanceled));
+        let err1 = service
+            .get_access_token(&acct, &oauth_ref, OAuthMailScope::Imap)
+            .await
+            .unwrap_err();
+        assert_eq!(err1.kind, OAuthErrorKind::CredentialLocked);
+        assert_eq!(
+            err1.credential_error_kind,
+            Some(CredentialErrorKind::UserCanceled)
+        );
+        assert!(err1.requires_user_action());
+        assert_eq!(store.load_calls.load(Ordering::SeqCst), loads_before + 1);
+        // Second call is short-circuited with 0 extra Keychain loads!
+        let err2 = service
+            .get_access_token(&acct, &oauth_ref, OAuthMailScope::Imap)
+            .await
+            .unwrap_err();
+        assert_eq!(err2.kind, OAuthErrorKind::CredentialLocked);
+        assert_eq!(
+            err2.credential_error_kind,
+            Some(CredentialErrorKind::UserCanceled)
+        );
+        assert_eq!(
+            store.load_calls.load(Ordering::SeqCst),
+            loads_before + 1,
+            "halted OAuth account must NOT re-prompt Keychain automatically"
+        );
+        // Clearing halt after explicit user action allows retry cleanly.
+        store.inner.set_load_failure(None);
+        service.clear_credential_halt(&acct);
+        let at4 = service
+            .get_access_token(&acct, &oauth_ref, OAuthMailScope::Imap)
+            .await
+            .unwrap();
+        assert_eq!(at4.as_str(), "at-4");
+
+        // 5. StartupCredentialGate defers OAuth HTTPS exchange until sibling startup load settles.
+        service.purge_account(&acct).await;
+        let gate = StartupCredentialGate::new(
+            vec![acct.clone(), "acct_sibling_prompting".into()],
+            Duration::from_secs(5),
+        );
+        service.set_startup_gate(Arc::clone(&gate));
+        let hits_before_gate = token_hits.load(Ordering::SeqCst);
+        let svc_arc = Arc::new(service);
+        let svc_c = Arc::clone(&svc_arc);
+        let acct_c = acct.clone();
+        let oref_c = oauth_ref.clone();
+        let staggered = tokio::spawn(async move {
+            svc_c
+                .get_access_token(&acct_c, &oref_c, OAuthMailScope::Imap)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !staggered.is_finished(),
+            "OAuth token exchange must wait while sibling account initial load is still pending"
+        );
+        assert_eq!(
+            token_hits.load(Ordering::SeqCst),
+            hits_before_gate,
+            "0 HTTPS token requests before sibling initial load settles"
+        );
+        gate.mark_settled("acct_sibling_prompting");
+        let at5 = tokio::time::timeout(Duration::from_secs(3), staggered)
+            .await
+            .expect("staggered refresh resumes immediately once gate settles")
+            .unwrap()
+            .unwrap();
+        assert_eq!(at5.as_str(), "at-5");
+
+        srv.abort();
     }
 }

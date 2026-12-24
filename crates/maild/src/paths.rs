@@ -46,13 +46,13 @@ pub fn assemble_with_paths_from(
     assemble_with_paths_parsed(ctx, &parsed, app_paths, legacy_cwd, config_path)
 }
 
-pub(crate) fn assemble_with_paths_parsed(
+pub(crate) fn assemble_plugins_with_paths_parsed(
     ctx: &Context,
     parsed: &ParsedConfig,
     app_paths: &AppPaths,
     legacy_cwd: Option<&Path>,
     config_path: &Path,
-) -> Result<Assembly, LoadError> {
+) -> Result<(Assembly, accounts::PendingAccounts), LoadError> {
     let account_configs = accounts::validate_accounts_parsed(parsed)?;
     let mut effective = ctx.clone();
 
@@ -194,7 +194,25 @@ pub(crate) fn assemble_with_paths_parsed(
         None
     };
 
-    crate::accounts::assemble_with_parsed(&effective, parsed, Some(account_configs), managed_accounts)
+    crate::accounts::assemble_global_plugins_parsed(
+        &effective,
+        parsed,
+        Some(account_configs),
+        managed_accounts,
+    )
+}
+
+pub(crate) fn assemble_with_paths_parsed(
+    ctx: &Context,
+    parsed: &ParsedConfig,
+    app_paths: &AppPaths,
+    legacy_cwd: Option<&Path>,
+    config_path: &Path,
+) -> Result<Assembly, LoadError> {
+    let (mut assembly, pending) =
+        assemble_plugins_with_paths_parsed(ctx, parsed, app_paths, legacy_cwd, config_path)?;
+    crate::accounts::mount_pending_accounts(&assembly.ctx.clone(), &mut assembly, pending)?;
+    Ok(assembly)
 }
 
 fn path_to_config_string(path: &Path) -> Result<String, LoadError> {

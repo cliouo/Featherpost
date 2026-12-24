@@ -297,21 +297,39 @@ async fn keychain_ffi_is_offloaded_off_reactor_and_never_holds_state_mutex() {
         monitor.max_jitter_ms()
     );
 
-    // 4. Prove `accounts.state` mutex is NOT held during `store.contains` even on a cold sync
-    //    `profiles_view` call: pause inside `contains()` and verify `has_account()` (which locks
-    //    `self.state`) succeeds immediately!
+    // 4. Prove `profiles_view` is strictly non-blocking cache-only: even on a cold invalidated key
+    //    when `store.contains()` is paused, `profiles_view` returns immediately with `"unknown"`,
+    //    schedules a background refresh off the reactor, and `has_account()` never stalls on `state`.
     let inc_key = CredentialKey::new(id.clone(), CredentialRole::Incoming, 1);
     manager.invalidate_credential_presence(&inc_key);
     let (entered_rx, release_tx) = slow_store.arm_contains_pause();
-    let mgr_for_thread = Arc::clone(&manager);
-    let bg = std::thread::spawn(move || mgr_for_thread.profiles_view(false));
-    entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("profiles_view should enter store.contains on invalidated key");
+    let call_started = Instant::now();
+    let cold_views = manager.profiles_view(false);
+    assert!(
+        call_started.elapsed() < Duration::from_millis(20),
+        "cache-only profiles_view must return immediately on cold miss (took {:?})",
+        call_started.elapsed()
+    );
+    assert_eq!(
+        cold_views
+            .iter()
+            .find(|v| v.id == id)
+            .unwrap()
+            .credentials
+            .incoming,
+        "unknown"
+    );
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background refresh should enter store.contains on invalidated key")
+    })
+    .await
+    .unwrap();
     let lock_started = Instant::now();
     assert!(
         manager.has_account(&id),
-        "has_account must acquire state mutex immediately while store.contains is in flight"
+        "has_account must acquire state mutex immediately while background store.contains is in flight"
     );
     assert!(
         lock_started.elapsed() < Duration::from_millis(20),
@@ -319,18 +337,25 @@ async fn keychain_ffi_is_offloaded_off_reactor_and_never_holds_state_mutex() {
         lock_started.elapsed()
     );
     let _ = release_tx.send(());
-    let bg_views = tokio::task::spawn_blocking(move || bg.join().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(
-        bg_views
+    let warm_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let views = manager.profiles_view(false);
+        if views
             .iter()
             .find(|v| v.id == id)
             .unwrap()
             .credentials
-            .incoming,
-        "saved"
-    );
+            .incoming
+            == "saved"
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < warm_deadline,
+            "background presence refresh did not converge to saved"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // 5. `send_from_account` (`outgoing_secret`) offloads Keychain `load` to `spawn_blocking`!
     monitor.reset_max();
