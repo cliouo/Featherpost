@@ -1,12 +1,24 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
 
 import type { Preferences } from '../preferences';
+
+let lastMirroredTheme: Preferences['theme'] | null = null;
 
 /** 主题落在 <html> 的 data 属性上；CSS 只认 token，组件不知道颜色。 */
 export function applyTheme(preferences: Preferences, root: HTMLElement = document.documentElement) {
   if (preferences.theme === 'system') delete root.dataset.theme;
   else root.dataset.theme = preferences.theme;
   root.dataset.density = preferences.density;
+  if (
+    typeof document !== 'undefined' &&
+    root === document.documentElement &&
+    isTauri() &&
+    lastMirroredTheme !== preferences.theme
+  ) {
+    lastMirroredTheme = preferences.theme;
+    void invoke('ui_sync_theme_preference', { theme: preferences.theme }).catch(() => {});
+  }
 }
 
 const DARK_QUERY = '(prefers-color-scheme: dark)';

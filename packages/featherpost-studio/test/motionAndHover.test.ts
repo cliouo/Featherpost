@@ -90,7 +90,7 @@ describe("shared motion tokens (#25)", () => {
     expect(incompatible).toEqual([]);
   });
 
-  it("forbids animation and opacity transition on .studio-mail-frame and .letter-view (WKWebView blanking guard)", () => {
+  it("forbids animation and opacity transition on .studio-mail-frame, .letter-view, and full-page view wrappers (WKWebView blanking & flash guard)", () => {
     const extractCssStyleRules = (css: string): Array<{ selector: string; body: string }> => {
       const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
       const rules: Array<{ selector: string; body: string }> = [];
@@ -170,7 +170,7 @@ describe("shared motion tokens (#25)", () => {
     };
 
     const guardedSelector =
-      /(?:^|[\s>+~])[^\s>+~]*\.(?:studio-mail-frame|letter-view)(?![\w-])[^\s>+~]*$/;
+      /(?:^|[\s>+~])[^\s>+~]*\.(?:studio-mail-frame|letter-view|mail-view|page|message-list-body|composer|studio-settings-section|studio-section-bare)(?![\w-])[^\s>+~]*$/;
 
     const findForbiddenMotion = (css: string): string[] => {
       const violations: string[] = [];
@@ -206,19 +206,22 @@ describe("shared motion tokens (#25)", () => {
       return violations;
     };
 
-    // Guard self-check: catches regressions on both selectors (direct, nested, animation, opacity transition)
+    // Guard self-check: catches regressions on iframe, letter-view, and page-level containers
     expect(
       findForbiddenMotion(`
         .studio-mail-frame { animation: fp-fade-in var(--motion-base) var(--ease-standard); }
         .letter-view { transition: opacity var(--motion-fast) var(--ease-standard); }
+        .mail-view { animation: fp-fade-in var(--motion-base) var(--ease-standard); }
         @media (prefers-reduced-motion: no-preference) {
           .letter-view { animation-name: fp-fade-in; }
         }
         .letter-heading { animation: fp-fade-in var(--motion-fast) var(--ease-standard); }
       `),
-    ).toHaveLength(3);
+    ).toHaveLength(4);
 
-    expect(findForbiddenMotion(stylesheets["studio.css"]!)).toEqual([]);
+    for (const file of ["studio.css", "settings/settings.css", "compose/compose.css"]) {
+      expect(findForbiddenMotion(stylesheets[file]!), file).toEqual([]);
+    }
   });
 
   it("uses @ui-sdk data-attribute transitions and portal-safe Settings variables without legacy dialog-positioner or Radix variables", () => {

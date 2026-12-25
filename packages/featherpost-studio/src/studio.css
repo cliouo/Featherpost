@@ -801,7 +801,8 @@ kbd {
   flex: 1;
   min-height: 0;
   min-width: 0;
-  animation: fp-fade-in var(--motion-base) var(--ease-standard);
+  /* Keep `.mail-view` un-animated: it wraps `.studio-mail-frame` (sandboxed iframe),
+     and opacity animation on any ancestor triggers WKWebView compositing blanking. */
 }
 .mail-columns {
   display: grid;
@@ -919,7 +920,7 @@ kbd {
   outline-offset: -2px;
 }
 .message-list-body {
-  animation: fp-fade-in var(--motion-fast) var(--ease-standard);
+  /* Instant scope swaps without opacity-0 dip/blink. */
 }
 .message-virtual-list {
   box-sizing: border-box;
@@ -2498,7 +2499,79 @@ kbd {
   min-height: 0;
   overflow: hidden;
   background: var(--studio-surface);
-  animation: fp-fade-in var(--motion-base) var(--ease-standard);
+}
+.fp-sk {
+  display: block;
+  border-radius: 6px;
+  background: var(--fp-sk-pill, var(--studio-tint));
+}
+.fp-sk-soft {
+  background: var(--fp-sk-pill-soft, var(--studio-selection));
+}
+.fp-view-skeleton {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 28px 36px;
+  background: var(--studio-canvas);
+}
+.fp-view-skeleton-head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--studio-border);
+}
+.fp-view-skeleton-body,
+.fp-section-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.fp-view-skeleton-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--studio-soft-border);
+}
+.fp-list-skeleton {
+  display: flex;
+  flex-direction: column;
+}
+.fp-list-skeleton-row {
+  height: var(--row-height);
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--studio-border);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+}
+.fp-popover-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  min-width: 280px;
+}
+.fp-load-error {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 36px 24px;
+  color: var(--studio-secondary);
+  font-size: 13px;
+}
+.fp-load-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 .page-scroll {
   overflow-y: scroll;

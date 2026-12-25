@@ -753,7 +753,10 @@ export function useVirtualSelectedRowScroll<
 
   useEffect(() => () => scrollerRef.current?.cancel(), []);
 
+  const prevScopeRef = useRef(scope);
   useEffect(() => {
+    if (prevScopeRef.current === scope) return;
+    prevScopeRef.current = scope;
     scrollerRef.current?.cancel();
     lastScrolledKeyRef.current = null;
   }, [scope]);
@@ -852,7 +855,10 @@ export function useSelectedRowScroll<
 
   useEffect(() => () => scrollerRef.current?.cancel(), []);
 
+  const prevScopeRef = useRef(scope);
   useEffect(() => {
+    if (prevScopeRef.current === scope) return;
+    prevScopeRef.current = scope;
     scrollerRef.current?.cancel();
     lastScrolledKeyRef.current = null;
   }, [scope]);

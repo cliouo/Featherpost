@@ -129,6 +129,7 @@ function sanitizeSettingsContext(raw: HostSettingsContext | null | undefined): R
 export interface HostState {
   activeViewId: string;
   snapshot: UiSnapshot;
+  bootstrapping: boolean;
   preferences: Preferences;
   toast: string | null;
   /** 注册失败等宿主诊断（「设置 → 扩展」展示）。邮箱照常启动。 */
@@ -174,6 +175,7 @@ export class Host {
   readonly state = new Store<HostState>({
     activeViewId: '',
     snapshot: initialSnapshot,
+    bootstrapping: false,
     preferences: readPreferences(preferenceStorage()),
     toast: null,
     diagnostics: [],
@@ -198,6 +200,8 @@ export class Host {
     (boot: UiBootstrapSnapshot, snapshot: UiSnapshot) => void
   >();
   private bootstrapping = false;
+  private initialBootstrapResolved = false;
+  private initialBootstrapWaiters: Array<() => void> = [];
   private pendingStateSnapshot: UiSnapshot | null = null;
   private hydratedEpoch = 0;
   private bootstrapSupported: boolean | null = null;
@@ -557,9 +561,45 @@ export class Host {
     return task;
   }
 
+  /**
+   * Waits for the initial startup snapshot/bootstrap to settle (online or offline)
+   * or until `timeoutMs` elapses, keeping the static HTML skeleton on screen until
+   * real data arrives on fast launches while never stalling offline/slow boots.
+   */
+  waitForInitialBootstrap(timeoutMs = 250): Promise<void> {
+    if (!this.bridge.available || this.initialBootstrapResolved) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      this.initialBootstrapWaiters.push(done);
+    });
+  }
+
+  private settleInitialBootstrap() {
+    if (this.state.getSnapshot().bootstrapping) {
+      this.state.patch({ bootstrapping: false });
+    }
+    if (this.initialBootstrapResolved) return;
+    this.initialBootstrapResolved = true;
+    const waiters = this.initialBootstrapWaiters.splice(0);
+    for (const resolve of waiters) resolve();
+  }
+
   async start() {
     const lifecycle = ++this.lifecycle;
-    if (!this.bridge.available) return;
+    if (!this.bridge.available) {
+      this.settleInitialBootstrap();
+      return;
+    }
+    this.state.patch({ bootstrapping: true });
     try {
       let pushed = false;
       const [stopState, stopIntent] = await Promise.all([
@@ -578,6 +618,7 @@ export class Host {
       if (lifecycle !== this.lifecycle) {
         stopState();
         stopIntent();
+        this.settleInitialBootstrap();
         return;
       }
       this.unsubscribe.push(stopState, stopIntent);
@@ -593,7 +634,10 @@ export class Host {
         } finally {
           this.bootstrapping = false;
         }
-        if (lifecycle !== this.lifecycle) return;
+        if (lifecycle !== this.lifecycle) {
+          this.settleInitialBootstrap();
+          return;
+        }
         if (boot) {
           this.applyBootstrapSnapshot(boot);
         } else {
@@ -603,21 +647,29 @@ export class Host {
             this.acceptSnapshot(buffered);
           } else {
             const initial = await this.bridge.snapshot();
-            if (lifecycle !== this.lifecycle) return;
+            if (lifecycle !== this.lifecycle) {
+              this.settleInitialBootstrap();
+              return;
+            }
             if (!pushed) this.acceptSnapshot(initial);
           }
         }
       } else {
         // 先订阅再读：若等待期间状态泵已推过帧，迟到的首读快照直接丢弃，避免覆盖同 revision 的握手补推。
         const initial = await this.bridge.snapshot();
-        if (lifecycle !== this.lifecycle) return;
+        if (lifecycle !== this.lifecycle) {
+          this.settleInitialBootstrap();
+          return;
+        }
         if (!pushed) {
           this.acceptSnapshot(initial);
         }
       }
+      this.settleInitialBootstrap();
       // 冷启动兜底：在注册完意图监听并接纳首帧快照后，主动排空 WKWebView 启动前已排队的意图。
       await this.drainIntents(lifecycle);
     } catch {
+      this.settleInitialBootstrap();
       this.diagnose(m.extensions_host_subscribe_failed());
     }
   }
@@ -625,6 +677,7 @@ export class Host {
   stop() {
     this.lifecycle++;
     this.bootstrapping = false;
+    this.settleInitialBootstrap();
     this.pendingStateSnapshot = null;
     this.intentDrainRerun = false;
     for (const stop of this.unsubscribe) stop();
@@ -802,7 +855,11 @@ export class Host {
     if (snapshot.connection_epoch !== current.connection_epoch) {
       this.frontendInfoEpoch = 0;
     }
-    this.state.patch({ snapshot });
+    if (this.state.getSnapshot().bootstrapping && !this.bootstrapping) {
+      this.state.patch({ snapshot, bootstrapping: false });
+    } else {
+      this.state.patch({ snapshot });
+    }
   }
 
   private async loadFrontendInfo(epoch: number) {

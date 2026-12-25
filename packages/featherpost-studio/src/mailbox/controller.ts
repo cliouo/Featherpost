@@ -135,6 +135,7 @@ interface LoadedPage {
   nextCursor: UiSummaryCursor | null;
 }
 interface Cached {
+  scope: Scope;
   pages: LoadedPage[];
   windowStart: number;
   rows: UiSummary[];
@@ -568,11 +569,13 @@ export class MailboxController {
         boot.inbox.has_more !== undefined
           ? boot.inbox.has_more
           : nextOffset < total;
-      const inboxScopeKey = scopeKey({ kind: "smart", name: "inbox" });
+      const inboxScope: Scope = { kind: "smart", name: "inbox" };
+      const inboxScopeKey = scopeKey(inboxScope);
       boundedSet(
         this.rows,
         inboxScopeKey,
         {
+          scope: inboxScope,
           pages: [{ ...inboxPage }],
           windowStart: 0,
           rows: flat,
@@ -755,8 +758,12 @@ export class MailboxController {
       return;
     }
     const activeKey = scopeKey(this.state.scope);
-    for (const cachedKey of [...this.rows.keys()]) {
-      if (cachedKey !== activeKey) this.rows.delete(cachedKey);
+    const activeAccounts = this.activeAccounts();
+    for (const [cachedKey, cached] of [...this.rows.entries()]) {
+      if (cachedKey === activeKey) continue;
+      if (isInvalidationRelevant(event, cached.scope, activeAccounts)) {
+        this.rows.delete(cachedKey);
+      }
     }
   }
   foldersOf(account: string) {
@@ -1432,6 +1439,7 @@ export class MailboxController {
         this.rows,
         key,
         {
+          scope,
           pages: nextPages.map((p) => ({ ...p })),
           windowStart,
           rows: flat,

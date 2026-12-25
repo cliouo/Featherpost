@@ -76,6 +76,8 @@ export interface ComposeState {
   senders: Sender[];
   drafts: DraftSummary[];
   draftTotal: number;
+  loadingDrafts: boolean;
+  draftsLoaded: boolean;
   uploads: Upload[];
   source: string | null;
   inline: boolean;
@@ -150,6 +152,8 @@ export class ComposeController {
     senders: [],
     drafts: [],
     draftTotal: 0,
+    loadingDrafts: false,
+    draftsLoaded: false,
     uploads: [],
     source: null,
     inline: false,
@@ -266,17 +270,21 @@ export class ComposeController {
     }
   }
   async refreshDrafts() {
+    this.store.patch({ loadingDrafts: true, error: null });
     try {
       const drafts = await this.bridge.drafts();
       this.store.patch({
         drafts: drafts.drafts,
         draftTotal: drafts.total,
+        loadingDrafts: false,
+        draftsLoaded: true,
       });
     } catch (e) {
-      this.store.patch({ error: failure(e) });
+      this.store.patch({ loadingDrafts: false, error: failure(e) });
     }
   }
   async refresh() {
+    this.store.patch({ loadingDrafts: true, error: null });
     try {
       const [senders, drafts] = await Promise.all([
         this.loadSenders(),
@@ -286,9 +294,11 @@ export class ComposeController {
         senders,
         drafts: drafts.drafts,
         draftTotal: drafts.total,
+        loadingDrafts: false,
+        draftsLoaded: true,
       });
     } catch (e) {
-      this.store.patch({ error: failure(e) });
+      this.store.patch({ loadingDrafts: false, error: failure(e) });
     }
   }
   async moreDrafts() {

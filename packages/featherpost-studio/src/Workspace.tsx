@@ -1,8 +1,6 @@
 import { m } from "@featherpost/i18n/messages";
 import {
   Fragment,
-  Suspense,
-  lazy,
   memo,
   useCallback,
   useEffect,
@@ -12,6 +10,7 @@ import {
   useState,
   type MouseEvent,
 } from "react";
+import { preloadable } from "./app/preloadable";
 import type { Host } from "./host/host";
 import { shallowEqual, useStore } from "./host/hooks";
 import { useUiLocale } from "./i18n";
@@ -71,10 +70,8 @@ import {
 } from "./shortcuts";
 import { isTraceEnabled, traceMilestone } from "./bridge/trace";
 
-const LazyRuleEditorDialog = lazy(() =>
-  import("./settings/RuleEditorDialog").then((mod) => ({
-    default: mod.RuleEditorDialog,
-  })),
+const PreloadableRuleEditorDialog = preloadable(() =>
+  import("./settings/RuleEditorDialog").then((mod) => mod.RuleEditorDialog),
 );
 
 export { isShortcutBlockedTarget } from "./shortcuts";
@@ -213,6 +210,7 @@ export const Workspace = memo(function Workspace({
     selectedLocalIndex >= 0 ? s.windowStart + selectedLocalIndex : -1;
 
   const [scrollTop, setScrollTop] = useState(0);
+  const savedScrollTopRef = useRef(0);
   const [focusedGlobalIndex, setFocusedGlobalIndex] = useState<number | null>(null);
   const focusedGlobalIndexRef = useRef<number | null>(null);
   const focusedControlRef = useRef<"open" | "check">("open");
@@ -256,6 +254,21 @@ export const Workspace = memo(function Workspace({
   );
 
   const density = useStore(host.state, (h) => h.preferences.density);
+  const bootstrapping = useStore(host.state, (h) => h.bootstrapping);
+  const listLoading =
+    s.loadingRows ||
+    (s.rows.length === 0 &&
+      !s.rowsError &&
+      (bootstrapping ||
+        s.snapshotPhase === "connecting" ||
+        s.snapshotPhase === "synchronizing"));
+  const listOffline =
+    !listLoading &&
+    s.rows.length === 0 &&
+    !s.rowsError &&
+    s.snapshotPhase !== "online";
+  const listEmpty =
+    !listLoading && !listOffline && !s.rowsError && s.rows.length === 0;
   const defaultRowHeight =
     density === "compact" ? COMPACT_ROW_HEIGHT : DEFAULT_ROW_HEIGHT;
   const metrics = useVirtualListMetrics(
@@ -353,7 +366,10 @@ export const Workspace = memo(function Workspace({
     rowHeight: metrics.rowHeight,
     groupHeight: metrics.groupHeight,
     shouldRealignOnGeometryChange,
-    onSyncScrollTop: (nextTop) => setScrollTop(nextTop),
+    onSyncScrollTop: (nextTop) => {
+      savedScrollTopRef.current = nextTop;
+      setScrollTop(nextTop);
+    },
   });
 
   // 共享同一个 DOM ref 给 ResizeObserver、焦点保活与虚拟滚动控制器。
@@ -423,6 +439,7 @@ export const Workspace = memo(function Workspace({
       bottomInset: metrics.bottomInset,
     });
     cancelScroll();
+    savedScrollTopRef.current = anchoredTop;
     if (container && container.scrollTop !== anchoredTop) {
       container.scrollTop = anchoredTop;
     }
@@ -446,8 +463,12 @@ export const Workspace = memo(function Workspace({
     selectedLocalIndex,
   ]);
 
-  // 切换作用域时复位滚动位置与焦点索引。
+  // 切换作用域时复位滚动位置与焦点索引（仅作用域真正变化时触发，兼容 <Activity> 隐藏/显示）。
+  const prevScopeKeyRef = useRef(scopeKey);
   useEffect(() => {
+    if (prevScopeKeyRef.current === scopeKey) return;
+    prevScopeKeyRef.current = scopeKey;
+    savedScrollTopRef.current = 0;
     setScrollTop(0);
     focusedGlobalIndexRef.current = null;
     setFocusedGlobalIndex(null);
@@ -455,6 +476,25 @@ export const Workspace = memo(function Workspace({
       scrollContainerRef.current.scrollTop = 0;
     }
   }, [scopeKey]);
+
+  // <Activity> 从 hidden 切回 visible 时浏览器可能将 display:none 容器的 scrollTop 归零，
+  // 同步恢复之前记录的滚动位置，并在隐藏/卸载时清除列表焦点标记避免切回后意外抢焦点。
+  useIsoLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (
+      container &&
+      savedScrollTopRef.current > 0 &&
+      container.scrollTop !== savedScrollTopRef.current
+    ) {
+      container.scrollTop = savedScrollTopRef.current;
+    }
+  }, []);
+  useEffect(
+    () => () => {
+      listHasFocusRef.current = false;
+    },
+    [],
+  );
 
   // 上报当前视口可见区间给控制器，供 `{scope, rev}` 失效刷新精准刷新可见窗口。
   useEffect(() => {
@@ -539,6 +579,7 @@ export const Workspace = memo(function Workspace({
         el.focus({ preventScroll: true });
       }
 
+      savedScrollTopRef.current = nextTop;
       setScrollTop(nextTop);
       controller.setVisibleRange(
         nextLayout.visibleGlobalStart,
@@ -891,7 +932,7 @@ export const Workspace = memo(function Workspace({
                 }
               }}
             >
-            <div className="message-list-body" key={scopeKey}>
+            <div className="message-list-body">
             {s.rowsError && (
               <div className="notice error" role="alert">
                 {s.rowsError}
@@ -908,12 +949,42 @@ export const Workspace = memo(function Workspace({
                 {s.folderError}
               </div>
             )}
-            {s.loadingRows && !s.rows.length && (
-              <div className="loading-mail" role="status">
-                {m.studio_list_loading()}
+            {listLoading && !s.rows.length && (
+              <div
+                className="fp-list-skeleton"
+                role="status"
+                aria-label={m.studio_list_loading()}
+              >
+                <div className="fp-list-skeleton-row">
+                  <span className="fp-sk" style={{ width: "48%", height: "12px" }} />
+                  <span className="fp-sk fp-sk-soft" style={{ width: "82%", height: "11px" }} />
+                </div>
+                <div className="fp-list-skeleton-row">
+                  <span className="fp-sk" style={{ width: "42%", height: "12px" }} />
+                  <span className="fp-sk fp-sk-soft" style={{ width: "76%", height: "11px" }} />
+                </div>
+                <div className="fp-list-skeleton-row">
+                  <span className="fp-sk" style={{ width: "54%", height: "12px" }} />
+                  <span className="fp-sk fp-sk-soft" style={{ width: "88%", height: "11px" }} />
+                </div>
+                <div className="fp-list-skeleton-row">
+                  <span className="fp-sk" style={{ width: "38%", height: "12px" }} />
+                  <span className="fp-sk fp-sk-soft" style={{ width: "70%", height: "11px" }} />
+                </div>
+                <div className="fp-list-skeleton-row">
+                  <span className="fp-sk" style={{ width: "46%", height: "12px" }} />
+                  <span className="fp-sk fp-sk-soft" style={{ width: "80%", height: "11px" }} />
+                </div>
               </div>
             )}
-            {!s.loadingRows && !s.rows.length && (
+            {listOffline && (
+              <div className="empty-list" role="status">
+                <Icon name="inbox" />
+                <h2>{m.studio_phase_offline()}</h2>
+                <p>{m.common_bridge_reason_offline()}</p>
+              </div>
+            )}
+            {listEmpty && (
               <div className="empty-list">
                 <Icon
                   name={
@@ -1113,33 +1184,31 @@ export const Workspace = memo(function Workspace({
         )}
       </div>
       {rulePreset && (
-        <Suspense fallback={null}>
-          <LazyRuleEditorDialog
-            host={host}
-            accounts={
-              s.profiles.length > 0
-                ? s.profiles.map((p) => ({
-                    id: p.id,
-                    label: controller.label(p.id),
-                  }))
-                : s.accounts.map((a) => ({
-                    id: a.account,
-                    label: controller.label(a.account),
-                  }))
-            }
-            preset={rulePreset}
-            foldersByAccount={
-              rulePreset.account
-                ? {
-                    [rulePreset.account]: controller.foldersOf(
-                      rulePreset.account,
-                    ),
-                  }
-                : undefined
-            }
-            onClose={() => setRulePreset(null)}
-          />
-        </Suspense>
+        <PreloadableRuleEditorDialog
+          host={host}
+          accounts={
+            s.profiles.length > 0
+              ? s.profiles.map((p) => ({
+                  id: p.id,
+                  label: controller.label(p.id),
+                }))
+              : s.accounts.map((a) => ({
+                  id: a.account,
+                  label: controller.label(a.account),
+                }))
+          }
+          preset={rulePreset}
+          foldersByAccount={
+            rulePreset.account
+              ? {
+                  [rulePreset.account]: controller.foldersOf(
+                    rulePreset.account,
+                  ),
+                }
+              : undefined
+          }
+          onClose={() => setRulePreset(null)}
+        />
       )}
     </section>
   );

@@ -1,6 +1,6 @@
 import { m } from "@featherpost/i18n/messages";
-import { Suspense, lazy } from "react";
 import { compatBlocksWrites, type UiSummary } from "./bridge/types";
+import { PageSkeleton, SectionSkeleton, preloadable } from "./app/preloadable";
 import type { Host } from "./host/host";
 import type { Bundle, HostScopeSummary } from "./host/types";
 import { bilingualKeywords } from "./i18n";
@@ -16,14 +16,25 @@ import { groupedBridge } from "./groupQuery";
 import { STUDIO_SHORTCUT_KEYS } from "./shortcuts";
 export { MAIL, ACTIVITY } from "./views";
 
-const LazyStudioActivity = lazy(() =>
-  import("./Activity").then((mod) => ({ default: mod.StudioActivity })),
+const PreloadableStudioActivity = preloadable(
+  () => import("./Activity").then((mod) => mod.StudioActivity),
+  { fallback: () => <PageSkeleton /> },
 );
-const LazyReadingPrivacySection = lazy(() =>
-  import("./mailbox/ReadingPrivacy").then((mod) => ({
-    default: mod.ReadingPrivacySection,
-  })),
+const PreloadableReadingPrivacySection = preloadable(
+  () =>
+    import("./mailbox/ReadingPrivacy").then(
+      (mod) => mod.ReadingPrivacySection,
+    ),
+  { fallback: () => <SectionSkeleton /> },
 );
+
+export function preloadActivityView(): Promise<unknown> {
+  return PreloadableStudioActivity.preload();
+}
+
+export function preloadReadingPrivacySection(): Promise<unknown> {
+  return PreloadableReadingPrivacySection.preload();
+}
 
 function summarizeScope(scope: Scope): HostScopeSummary {
   if (scope.kind === "unread") {
@@ -733,13 +744,11 @@ export function studioMailbox(
         },
         role: "activity",
         render: () => (
-          <Suspense fallback={null}>
-            <LazyStudioActivity
-              host={host}
-              mailbox={controller}
-              openMailbox={() => host.openView(MAIL)}
-            />
-          </Suspense>
+          <PreloadableStudioActivity
+            host={host}
+            mailbox={controller}
+            openMailbox={() => host.openView(MAIL)}
+          />
         ),
       },
     ],
@@ -751,12 +760,10 @@ export function studioMailbox(
         },
         order: 15,
         render: () => (
-          <Suspense fallback={null}>
-            <LazyReadingPrivacySection
-              host={host}
-              onChanged={() => controller.reloadSelected()}
-            />
-          </Suspense>
+          <PreloadableReadingPrivacySection
+            host={host}
+            onChanged={() => controller.reloadSelected()}
+          />
         ),
       },
     ],

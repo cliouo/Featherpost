@@ -100,6 +100,8 @@
     "allow-ui-set-inbox-rules",
     "allow-ui-preview-inbox-rule-backfill",
     "allow-ui-apply-inbox-rule-backfill",
-    "allow-ui-trace-milestone"
+    "allow-ui-trace-milestone",
+    "allow-ui-first-paint-ready",
+    "allow-ui-sync-theme-preference"
   ]
 }

@@ -1,6 +1,11 @@
 import { m } from "@featherpost/i18n/messages";
 import { useEffect, useState } from "react";
 
+import {
+  LoadErrorFallback,
+  PageSkeleton,
+  SectionSkeleton,
+} from "../app/preloadable";
 import type { Host } from "../host/host";
 import type { Bundle, ViewProps } from "../host/types";
 import { bilingualKeywords } from "../i18n";
@@ -9,6 +14,38 @@ import { SETTINGS_VIEW } from "../views";
 import type { SettingsController } from "./controller";
 import type { LanguageController } from "./language";
 import type { SettingsRuntimeInstance } from "./runtime";
+
+type SettingsRuntimeModule = typeof import("./runtime");
+
+let cachedSettingsRuntimeMod: SettingsRuntimeModule | null = null;
+let preloadingSettingsRuntime: Promise<SettingsRuntimeModule | null> | null =
+  null;
+
+/**
+ * Pure module preload for Settings runtime + default Accounts section.
+ * Never instantiates `SettingsController` or invokes any RPC.
+ */
+export function preloadSettingsRuntime(
+  sectionId = "maild.settings.accounts",
+): Promise<SettingsRuntimeModule | null> {
+  if (cachedSettingsRuntimeMod) {
+    void cachedSettingsRuntimeMod.preloadSettingsSection(sectionId);
+    return Promise.resolve(cachedSettingsRuntimeMod);
+  }
+  if (!preloadingSettingsRuntime) {
+    preloadingSettingsRuntime = import("./runtime")
+      .then((mod) => {
+        cachedSettingsRuntimeMod = mod;
+        void mod.preloadSettingsSection(sectionId);
+        return mod;
+      })
+      .catch(() => {
+        preloadingSettingsRuntime = null;
+        return null;
+      });
+  }
+  return preloadingSettingsRuntime;
+}
 
 const SETTINGS_SECTION_SPECS: ReadonlyArray<{
   id: string;
@@ -89,6 +126,28 @@ export class LazySettingsHandle {
     return this.instance;
   }
 
+  /**
+   * Synchronously instantiates the Settings runtime when its module chunk is already cached,
+   * eliminating any blank frame on first Settings navigation after preheating.
+   */
+  getOrCreateRuntimeSync(): SettingsRuntimeInstance | null {
+    if (this.disposed) return null;
+    if (this.instance) return this.instance;
+    if (!cachedSettingsRuntimeMod) return null;
+    const runtime = cachedSettingsRuntimeMod.createSettingsRuntime(
+      this.host,
+      this.language,
+      this.onChanged,
+    );
+    this.instance = runtime;
+    const queued = this.pendingAction;
+    this.pendingAction = null;
+    if (queued) {
+      queued(runtime.controller);
+    }
+    return runtime;
+  }
+
   getController(): SettingsController | null {
     return this.instance?.controller ?? null;
   }
@@ -114,10 +173,16 @@ export class LazySettingsHandle {
     if (this.disposed) return Promise.resolve(null);
     if (this.instance) return Promise.resolve(this.instance);
     if (this.loading) return this.loading;
-    this.loading = import("./runtime")
-      .then(({ createSettingsRuntime }) => {
+    this.loading = (
+      cachedSettingsRuntimeMod
+        ? Promise.resolve(cachedSettingsRuntimeMod)
+        : import("./runtime")
+    )
+      .then((mod) => {
+        cachedSettingsRuntimeMod = mod;
         if (this.disposed) return null;
-        const runtime = createSettingsRuntime(
+        if (this.instance) return this.instance;
+        const runtime = mod.createSettingsRuntime(
           this.host,
           this.language,
           this.onChanged,
@@ -232,40 +297,66 @@ export function lazySettingsModule(
 
   function LazySettingsPage(props: ViewProps) {
     const [runtime, setRuntime] = useState<SettingsRuntimeInstance | null>(() =>
-      handle.getRuntime(),
+      handle.getOrCreateRuntimeSync(),
     );
+    const [failed, setFailed] = useState(false);
+    const [attempt, setAttempt] = useState(0);
     useEffect(() => {
       if (runtime) return;
       let alive = true;
+      setFailed(false);
       void handle.ensureLoaded().then((loaded) => {
-        if (alive && loaded) setRuntime(loaded);
+        if (!alive) return;
+        if (loaded) setRuntime(loaded);
+        else setFailed(true);
       });
       return () => {
         alive = false;
       };
-    }, [runtime]);
-    if (!runtime) return null;
-    const Page = runtime.Page;
-    return <Page {...props} />;
+    }, [runtime, attempt]);
+    if (runtime) {
+      const Page = runtime.Page;
+      return <Page {...props} />;
+    }
+    if (failed) {
+      return (
+        <LoadErrorFallback
+          onRetry={() => setAttempt((n) => n + 1)}
+          onBack={() => host.openRole("mailbox")}
+        />
+      );
+    }
+    return <PageSkeleton fullscreen />;
   }
 
   const makeLazySection = (sectionId: string) =>
     function LazySettingsSection(props: ViewProps) {
       const [runtime, setRuntime] = useState<SettingsRuntimeInstance | null>(
-        () => handle.getRuntime(),
+        () => handle.getOrCreateRuntimeSync(),
       );
+      const [failed, setFailed] = useState(false);
+      const [attempt, setAttempt] = useState(0);
       useEffect(() => {
         if (runtime) return;
         let alive = true;
+        setFailed(false);
         void handle.ensureLoaded().then((loaded) => {
-          if (alive && loaded) setRuntime(loaded);
+          if (!alive) return;
+          if (loaded) setRuntime(loaded);
+          else setFailed(true);
         });
         return () => {
           alive = false;
         };
-      }, [runtime]);
-      const Section = runtime?.sections.get(sectionId);
-      return Section ? <Section {...props} /> : null;
+      }, [runtime, attempt]);
+      if (runtime) {
+        const Section = runtime.sections.get(sectionId);
+        return Section ? <Section {...props} /> : null;
+      }
+      if (failed) {
+        return <LoadErrorFallback onRetry={() => setAttempt((n) => n + 1)} />;
+      }
+      return <SectionSkeleton />;
     };
 
   return {

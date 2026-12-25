@@ -7,10 +7,12 @@ import {
   permissionLabel,
   useUiLocale,
 } from "../i18n";
-import { Suspense, lazy, useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { SettingsController } from "./controller";
 import { Dialog } from "../mailbox/Dialog";
 import { pluralRules } from "../mailbox/format";
+import { SectionSkeleton, preloadable } from "../app/preloadable";
+import { preloadReadingPrivacySection } from "../mailbox";
 
 import type { Host } from "../host/host";
 import { useExternal, useStore } from "../host/hooks";
@@ -28,27 +30,53 @@ import "./settings.css";
 
 export { SETTINGS_VIEW };
 
-const LazyAccounts = lazy(() =>
-  import("./Accounts").then((mod) => ({ default: mod.Accounts })),
+const useIsoLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+const PreloadableAccounts = preloadable(
+  () => import("./Accounts").then((mod) => mod.Accounts),
+  { fallback: () => <SectionSkeleton /> },
 );
-const LazyAddresses = lazy(() =>
-  import("./Addresses").then((mod) => ({ default: mod.Addresses })),
+const PreloadableAddresses = preloadable(
+  () => import("./Addresses").then((mod) => mod.Addresses),
+  { fallback: () => <SectionSkeleton /> },
 );
-const LazyNetworkProxy = lazy(() =>
-  import("./NetworkProxy").then((mod) => ({ default: mod.NetworkProxy })),
+const PreloadableNetworkProxy = preloadable(
+  () => import("./NetworkProxy").then((mod) => mod.NetworkProxy),
+  { fallback: () => <SectionSkeleton /> },
 );
-const LazyNotifications = lazy(() =>
-  import("./Notifications").then((mod) => ({ default: mod.Notifications })),
+const PreloadableNotifications = preloadable(
+  () => import("./Notifications").then((mod) => mod.Notifications),
+  { fallback: () => <SectionSkeleton /> },
 );
-const LazyDeclutter = lazy(() =>
-  import("./Declutter").then((mod) => ({ default: mod.Declutter })),
+const PreloadableDeclutter = preloadable(
+  () => import("./Declutter").then((mod) => mod.Declutter),
+  { fallback: () => <SectionSkeleton /> },
 );
-const LazyTranslation = lazy(() =>
-  import("./Translation.tsx").then((mod) => ({ default: mod.Translation })),
+const PreloadableTranslation = preloadable(
+  () => import("./Translation.tsx").then((mod) => mod.Translation),
+  { fallback: () => <SectionSkeleton /> },
 );
-const LazyManagedExtensions = lazy(() =>
-  import("./Extensions").then((mod) => ({ default: mod.Extensions })),
+const PreloadableManagedExtensions = preloadable(
+  () => import("./Extensions").then((mod) => mod.Extensions),
+  { fallback: () => <SectionSkeleton /> },
 );
+
+const SECTION_PRELOADERS: Readonly<Record<string, () => Promise<unknown>>> = {
+  "maild.settings.accounts": () => PreloadableAccounts.preload(),
+  "maild.mailbox.reading-privacy": () => preloadReadingPrivacySection(),
+  "maild.settings.notifications": () => PreloadableNotifications.preload(),
+  "maild.settings.declutter": () => PreloadableDeclutter.preload(),
+  "maild.settings.addresses": () => PreloadableAddresses.preload(),
+  "maild.settings.extensions": () => PreloadableManagedExtensions.preload(),
+  "maild.settings.network": () => PreloadableNetworkProxy.preload(),
+  "maild.settings.translation": () => PreloadableTranslation.preload(),
+};
+
+export function preloadSettingsSection(sectionId: string): Promise<unknown> {
+  const loader = SECTION_PRELOADERS[sectionId];
+  return loader ? loader() : Promise.resolve();
+}
 
 // i18n-lint-allow-cjk: 全角加号是按钮的装饰图标（aria-hidden），不是文案
 const PLUS = "＋";
@@ -304,10 +332,14 @@ export function settingsModule(
     const state = useStore(controller.store);
     const active =
       sections.find((section) => section.id === state.section) ?? sections[0];
-    useEffect(() => {
+    useIsoLayoutEffect(() => {
       document.body.dataset.studioSettings = "true";
+      return () => {
+        delete document.body.dataset.studioSettings;
+      };
+    }, []);
+    useEffect(() => {
       void controller.load();
-      return () => { delete document.body.dataset.studioSettings; };
     }, []);
     const navigate = (id: string) => {
       if (id === active?.id) return;
@@ -343,6 +375,8 @@ export function settingsModule(
                 {group.rows.map(section => (
                   <button key={section.id} type="button" className={section.id === active?.id ? "active" : ""}
                     disabled={state.closeLocked} aria-current={section.id === active?.id ? "page" : undefined}
+                    onPointerEnter={() => void preloadSettingsSection(section.id)}
+                    onFocus={() => void preloadSettingsSection(section.id)}
                     onClick={() => navigate(section.id)}>
                     <span>{section.title}</span>
                     {section.id === "maild.settings.accounts" && state.profiles !== null && <small>{state.profiles.length}</small>}
@@ -384,9 +418,7 @@ export function settingsModule(
               {state.notice && <p className="settings-alert settings-notice" role="status">{state.notice}</p>}
               {(state.loading || state.busy) && <p className="settings-progress" role="status">{state.busy ? m.studio_settings_busy() : m.studio_settings_loading()}</p>}
               <fieldset key={active?.id} disabled={state.closeLocked} className={accounts || active?.id === "maild.settings.appearance" ? "studio-section-bare" : "studio-settings-section"}>
-                <Suspense fallback={null}>
-                  {Section && <Section active />}
-                </Suspense>
+                {Section && <Section active />}
               </fieldset>
             </div>
           </div>
@@ -530,11 +562,7 @@ export function settingsModule(
           return m.studio_settings_section_accounts();
         },
         order: 0,
-        render: () => (
-          <Suspense fallback={null}>
-            <LazyAccounts controller={controller} />
-          </Suspense>
-        ),
+        render: () => <PreloadableAccounts controller={controller} />,
       },
       {
         id: "maild.settings.notifications",
@@ -542,11 +570,7 @@ export function settingsModule(
           return m.studio_settings_section_notifications();
         },
         order: 50,
-        render: () => (
-          <Suspense fallback={null}>
-            <LazyNotifications controller={controller} />
-          </Suspense>
-        ),
+        render: () => <PreloadableNotifications controller={controller} />,
       },
       {
         id: "maild.settings.declutter",
@@ -555,9 +579,7 @@ export function settingsModule(
         },
         order: 55,
         render: () => (
-          <Suspense fallback={null}>
-            <LazyDeclutter host={host} controller={controller} />
-          </Suspense>
+          <PreloadableDeclutter host={host} controller={controller} />
         ),
       },
       {
@@ -566,11 +588,7 @@ export function settingsModule(
           return m.studio_settings_section_addresses();
         },
         order: 60,
-        render: () => (
-          <Suspense fallback={null}>
-            <LazyAddresses controller={controller} />
-          </Suspense>
-        ),
+        render: () => <PreloadableAddresses controller={controller} />,
       },
       {
         id: "maild.settings.appearance",
@@ -586,11 +604,7 @@ export function settingsModule(
           return m.studio_settings_section_network();
         },
         order: 80,
-        render: () => (
-          <Suspense fallback={null}>
-            <LazyNetworkProxy controller={controller} />
-          </Suspense>
-        ),
+        render: () => <PreloadableNetworkProxy controller={controller} />,
       },
       {
         id: "maild.settings.translation",
@@ -598,11 +612,7 @@ export function settingsModule(
           return m.studio_settings_section_translation();
         },
         order: 85,
-        render: () => (
-          <Suspense fallback={null}>
-            <LazyTranslation controller={controller} />
-          </Suspense>
-        ),
+        render: () => <PreloadableTranslation controller={controller} />,
       },
       {
         id: "maild.settings.connection",
@@ -619,11 +629,9 @@ export function settingsModule(
         },
         order: 70,
         render: () => (
-          <Suspense fallback={null}>
-            <LazyManagedExtensions controller={controller}>
-              <Extensions active />
-            </LazyManagedExtensions>
-          </Suspense>
+          <PreloadableManagedExtensions controller={controller}>
+            <Extensions active />
+          </PreloadableManagedExtensions>
         ),
       },
     ],

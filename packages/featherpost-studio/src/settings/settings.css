@@ -116,7 +116,7 @@ body[data-studio-settings],
 .studio-settings .settings-notice { color: var(--studio-secondary); }
 .studio-settings .settings-progress { margin-bottom: 13px; color: var(--studio-muted); font-size: 12px; }
 .studio-settings .studio-section-bare,
-.studio-settings .studio-settings-section { margin: 0; padding: 0; min-width: 0; border: 0; animation: fp-fade-in var(--motion-fast) var(--ease-standard); }
+.studio-settings .studio-settings-section { margin: 0; padding: 0; min-width: 0; border: 0; }
 .studio-settings .studio-settings-section { padding: 24px; border: 1px solid var(--studio-border); border-radius: 12px; background: var(--studio-surface); }
 .studio-settings-section > h2:first-child,
 .studio-settings-section > .section-label:first-child { display: none; }

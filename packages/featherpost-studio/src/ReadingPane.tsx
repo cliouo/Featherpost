@@ -1,5 +1,6 @@
 import { m } from "@featherpost/i18n/messages";
-import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { preloadable } from "./app/preloadable";
 import {
   StudioDropdownMenu,
   StudioDropdownMenuItem,
@@ -47,6 +48,7 @@ import {
 import { Thread } from "./mailbox/Thread";
 import { detectOtpCode } from "./mailbox/otp";
 import {
+  preloadComposeRuntime,
   unwrapComposeController,
   type ComposeHandle,
 } from "./compose/lazyModule";
@@ -59,18 +61,14 @@ import { ShortcutKeys } from "./ShortcutKeys";
 import { formatAriaKeyShortcuts, STUDIO_SHORTCUT_KEYS } from "./shortcuts";
 import { StudioTooltip } from "./ui/Tooltip";
 
-const LazyEditor = lazy(() =>
-  import("./compose/Editor").then((mod) => ({ default: mod.Editor })),
+const PreloadableEditor = preloadable(() =>
+  import("./compose/Editor").then((mod) => mod.Editor),
 );
-const LazyRuleEditorDialog = lazy(() =>
-  import("./settings/RuleEditorDialog").then((mod) => ({
-    default: mod.RuleEditorDialog,
-  })),
+const PreloadableRuleEditorDialog = preloadable(() =>
+  import("./settings/RuleEditorDialog").then((mod) => mod.RuleEditorDialog),
 );
-const LazyTranslationBanner = lazy(() =>
-  import("./mailbox/TranslationBanner").then((mod) => ({
-    default: mod.TranslationBanner,
-  })),
+const PreloadableTranslationBanner = preloadable(() =>
+  import("./mailbox/TranslationBanner").then((mod) => mod.TranslationBanner),
 );
 
 const EMPTY_TRANSLATION_STORE = new Store<TranslationState>({
@@ -260,7 +258,7 @@ export const ReadingPane = memo(function ReadingPane({
   const previewTriggeredRef = useRef(false);
   useEffect(() => {
     if (detail && translation?.available) {
-      void import("./mailbox/TranslationBanner");
+      void PreloadableTranslationBanner.preload();
     }
   }, [detail !== null, translation?.available]);
   useEffect(() => {
@@ -678,13 +676,11 @@ export const ReadingPane = memo(function ReadingPane({
                 translation &&
                 t.available &&
                 (t.phase !== "idle" || t.detection !== null) && (
-                  <Suspense fallback={null}>
-                    <LazyTranslationBanner
-                      state={t}
-                      controller={translation}
-                      openTranslationSettings={openTranslationSettings}
-                    />
-                  </Suspense>
+                  <PreloadableTranslationBanner
+                    state={t}
+                    controller={translation}
+                    openTranslationSettings={openTranslationSettings}
+                  />
                 )}
             </header>
             {s.loadingDetail || body.mode === "loading" ? (
@@ -768,6 +764,14 @@ export const ReadingPane = memo(function ReadingPane({
                   <button
                     className="primary-button"
                     disabled={!writable}
+                    onPointerEnter={() => {
+                      void preloadComposeRuntime();
+                      void PreloadableEditor.preload();
+                    }}
+                    onFocus={() => {
+                      void preloadComposeRuntime();
+                      void PreloadableEditor.preload();
+                    }}
                     onClick={() => void composer.reply(row, "reply")}
                   >
                     <Icon name="reply" />
@@ -776,6 +780,14 @@ export const ReadingPane = memo(function ReadingPane({
                   <button
                     className="text-button"
                     disabled={!writable}
+                    onPointerEnter={() => {
+                      void preloadComposeRuntime();
+                      void PreloadableEditor.preload();
+                    }}
+                    onFocus={() => {
+                      void preloadComposeRuntime();
+                      void PreloadableEditor.preload();
+                    }}
                     onClick={() => void composer.reply(row, "reply_all")}
                   >
                     <Icon name="reply" />
@@ -784,6 +796,8 @@ export const ReadingPane = memo(function ReadingPane({
                   <button
                     className="text-button"
                     disabled={!writable}
+                    onPointerEnter={() => void preloadComposeRuntime()}
+                    onFocus={() => void preloadComposeRuntime()}
                     onClick={() => void composer.reply(row, "forward")}
                   >
                     <Icon name="forward" />
@@ -792,9 +806,7 @@ export const ReadingPane = memo(function ReadingPane({
                 </div>
               )}
               {inline && loadedComposer && (
-                <Suspense fallback={null}>
-                  <LazyEditor controller={loadedComposer} inline />
-                </Suspense>
+                <PreloadableEditor controller={loadedComposer} inline />
               )}
             </section>
           </div>
@@ -811,33 +823,31 @@ export const ReadingPane = memo(function ReadingPane({
         />
       )}
       {!onOpenRuleEditor && localRulePreset && (
-        <Suspense fallback={null}>
-          <LazyRuleEditorDialog
-            host={host}
-            accounts={
-              s.profiles.length > 0
-                ? s.profiles.map((p) => ({
-                    id: p.id,
-                    label: controller.label(p.id),
-                  }))
-                : s.accounts.map((a) => ({
-                    id: a.account,
-                    label: controller.label(a.account),
-                  }))
-            }
-            preset={localRulePreset}
-            foldersByAccount={
-              localRulePreset.account
-                ? {
-                    [localRulePreset.account]: controller.foldersOf(
-                      localRulePreset.account,
-                    ),
-                  }
-                : undefined
-            }
-            onClose={() => setLocalRulePreset(null)}
-          />
-        </Suspense>
+        <PreloadableRuleEditorDialog
+          host={host}
+          accounts={
+            s.profiles.length > 0
+              ? s.profiles.map((p) => ({
+                  id: p.id,
+                  label: controller.label(p.id),
+                }))
+              : s.accounts.map((a) => ({
+                  id: a.account,
+                  label: controller.label(a.account),
+                }))
+          }
+          preset={localRulePreset}
+          foldersByAccount={
+            localRulePreset.account
+              ? {
+                  [localRulePreset.account]: controller.foldersOf(
+                    localRulePreset.account,
+                  ),
+                }
+              : undefined
+          }
+          onClose={() => setLocalRulePreset(null)}
+        />
       )}
       {d.pendingLink && (
         <LinkSheet
