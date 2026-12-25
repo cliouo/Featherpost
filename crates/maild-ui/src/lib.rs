@@ -344,6 +344,8 @@ pub fn run_with_launch_options(
             commands::ui_preview_inbox_rule_backfill,
             commands::ui_apply_inbox_rule_backfill,
             commands::ui_trace_milestone,
+            commands::ui_first_paint_ready,
+            commands::ui_sync_theme_preference,
         ])
         .setup(move |app| {
             // ADR-0045：`LSUIElement` 包以 `Accessory` 起步；窗口可见期间是 `Regular`
@@ -633,6 +635,7 @@ fn handle_web_content_process_terminate(webview: &tauri::Webview) {
         });
     }
     let exiting = state.exiting.load(Ordering::SeqCst);
+    dismiss_startup_cover(&app, true);
     let action = state.crash_recovery.on_terminate(Instant::now(), exiting);
     let current_url = webview.url().ok();
     let dev_url = if cfg!(dev) {
@@ -832,10 +835,28 @@ pub(crate) fn initial_window_background_color(system_dark: bool) -> tauri::utils
     }
 }
 
+/// 原生 AppKit 启动封面层的最长兜底时间：即便 WebContent 或 JS 异常未上报首帧，到期后也必定撤除。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const STARTUP_COVER_FAILSAFE: Duration = Duration::from_millis(2_500);
+
+/// 撤掉原生 AppKit 启动封面层（幂等，任意线程可调，自动派发至主线程；非 macOS 为无操作）。
+pub(crate) fn dismiss_startup_cover(app: &tauri::AppHandle, instant: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            macos_window::dismiss_startup_cover_on_main_thread(instant);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, instant);
+    }
+}
+
 fn platform_prefers_dark() -> bool {
     #[cfg(target_os = "macos")]
     {
-        macos_window::system_prefers_dark()
+        macos_window::initial_prefers_dark()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -885,6 +906,22 @@ fn app_url_allower(app: &tauri::App) -> impl Fn(&Url) -> bool + Send + Sync + 's
     }
 }
 
+/// 在 HTML 首帧绘制前同步套用用户保存在 `localStorage` 中的手动主题偏好（`light`/`dark`），
+/// 避免静态骨架 `.fp-boot` 与用户手选主题相反时产生亮↔暗闪屏；读取异常或跟随系统时静默回退。
+pub(crate) fn startup_theme_init_script() -> &'static str {
+    concat!(
+        "(function(){try{",
+        "var raw=window.localStorage&&window.localStorage.getItem('maild.ui.preferences.v1');",
+        "if(!raw)return;",
+        "var prefs=JSON.parse(raw);",
+        "if(prefs&&(prefs.theme==='dark'||prefs.theme==='light')&&document.documentElement){",
+        "document.documentElement.dataset.theme=prefs.theme;",
+        "document.documentElement.dataset.studioTheme=prefs.theme;",
+        "}",
+        "}catch(_){}})();"
+    )
+}
+
 fn create_main_window(
     app: &tauri::App,
     documents: Arc<DocumentStore>,
@@ -900,8 +937,10 @@ fn create_main_window(
     };
     let locale_init_script =
         shell_locale::startup_init_script(initial_effective.as_deref(), trace::is_enabled());
-    tauri::WebviewWindowBuilder::from_config(app, &main_window_config())?
+    let initial_dark = platform_prefers_dark();
+    let window = tauri::WebviewWindowBuilder::from_config(app, &main_window_config())?
         .initialization_script(&locale_init_script)
+        .initialization_script(startup_theme_init_script())
         // ADR-0033 决策 2/6：wry 对每一个导航动作（含 iframe 子框架）回调。除应用自身与 `/doc/`
         // 之外一律取消；邮件链接翻译成事件，文档原地不动。
         .on_navigation(
@@ -930,6 +969,20 @@ fn create_main_window(
         // sandbox 已经挡了弹窗；这是第二道。
         .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
         .build()?;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window.with_webview(move |wv| {
+            macos_window::configure_webview_background(wv.inner(), initial_dark);
+        });
+        macos_window::install_startup_cover(&window, initial_dark);
+        let failsafe_handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(STARTUP_COVER_FAILSAFE).await;
+            dismiss_startup_cover(&failsafe_handle, false);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, initial_dark);
     trace::record("window_created");
     Ok(())
 }
@@ -1573,6 +1626,14 @@ mod intent_tests {
             ),
             CloseDecision::ExitNow
         );
+    }
+
+    #[test]
+    fn startup_theme_init_script_safely_syncs_explicit_preferences() {
+        let script = startup_theme_init_script();
+        assert!(script.contains("maild.ui.preferences.v1"));
+        assert!(script.contains("document.documentElement.dataset.theme"));
+        assert!(script.contains("try{") && script.contains("}catch(_){}"));
     }
 
     #[test]

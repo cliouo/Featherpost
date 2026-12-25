@@ -97,6 +97,8 @@ fn main() {
             "ui_preview_inbox_rule_backfill",
             "ui_apply_inbox_rule_backfill",
             "ui_trace_milestone",
+            "ui_first_paint_ready",
+            "ui_sync_theme_preference",
         ]),
     ))
     .expect("tauri-build：tauri.conf.json 或 capabilities 无效");

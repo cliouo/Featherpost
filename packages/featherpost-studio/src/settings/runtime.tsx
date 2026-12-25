@@ -4,9 +4,15 @@ import type { Host } from "../host/host";
 import type { ViewProps } from "../host/types";
 import { SettingsController } from "./controller";
 import type { LanguageController } from "./language";
-import { settingsModule, SETTINGS_VIEW } from "./module";
+import {
+  preloadSettingsSection,
+  settingsModule,
+  SETTINGS_VIEW,
+} from "./module";
 import "./forms.css";
 import "./settings.css";
+
+export { preloadSettingsSection };
 
 export interface SettingsRuntimeInstance {
   controller: SettingsController;

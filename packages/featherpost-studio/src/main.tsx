@@ -1,4 +1,6 @@
 import { m } from "@featherpost/i18n/messages";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { startupLocaleReady, tauriBridge } from "./bridge/tauri";
 import { initStartupTrace } from "./bridge/trace";
@@ -22,6 +24,43 @@ import "./tooltip.css";
 
 initStartupTrace();
 
+let firstPaintSignaled = false;
+function emitFirstPaintReady() {
+  if (firstPaintSignaled || !isTauri()) return;
+  firstPaintSignaled = true;
+  void invoke("ui_first_paint_ready").catch(() => {});
+}
+
+/**
+ * 挂载在真正首屏 React 树内：只有在 React 完成 DOM 提交且 WebKit 至少走完两帧合成后，
+ * 才通知原生端平滑淡出 AppKit 启动封面；350ms 定时器兜底窗口被遮挡时 rAF 节流的场景。
+ */
+function FirstPaintSignal() {
+  useEffect(() => {
+    if (firstPaintSignaled || !isTauri()) return;
+    let cancelled = false;
+    let raf2 = 0;
+    const fire = () => {
+      if (!cancelled) emitFirstPaintReady();
+    };
+    const raf1 =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => {
+            if (cancelled) return;
+            raf2 = requestAnimationFrame(fire);
+          })
+        : 0;
+    const timer = window.setTimeout(fire, 350);
+    return () => {
+      cancelled = true;
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      window.clearTimeout(timer);
+    };
+  }, []);
+  return null;
+}
+
 const webContentRecovery =
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("recovery") === "webcontent";
@@ -31,6 +70,7 @@ if (webContentRecovery) {
   void startupLocaleReady().then(() => {
     createRoot(document.getElementById("root")!).render(
       <div className="page error-boundary" role="alert">
+        <FirstPaintSignal />
         <div className="empty">
           <h2>{m.common_error_boundary_title()}</h2>
           <p>{m.common_error_boundary_body()}</p>
@@ -96,8 +136,12 @@ composer.store.subscribe(() => {
 host.finishAssembly();
 void host.start();
 
-// ADR-0048：首帧前等启动语言（最多几百毫秒），英文用户不会先看到一帧中文。
-void startupLocaleReady().then(() => {
+// ADR-0048：首帧前等启动语言与首次 bootstrap 结论（最多 250ms 兜底），
+// 让静态骨架直接过渡到已注水的真实列表，避免先闪空侧栏与「暂无邮件」。
+void Promise.all([
+  startupLocaleReady(),
+  host.waitForInitialBootstrap(250),
+]).then(() => {
   createRoot(document.getElementById("root")!).render(
     <ErrorBoundary
       onReset={() => {
@@ -118,6 +162,7 @@ void startupLocaleReady().then(() => {
         }}
         openSettingsSection={openSettingsSection}
       />
+      <FirstPaintSignal />
       </ChoiceRenderer.Provider>
     </ErrorBoundary>,
   );

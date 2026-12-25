@@ -29,10 +29,15 @@ export class ActivityController {
   constructor(private bridge: MailboxBridge) {}
   setConnection(online: boolean, epoch: number) {
     const changed = epoch !== this.epoch;
+    const epochReset = changed && this.epoch !== 0;
     this.epoch = epoch;
     if (changed || !online) {
       this.requests.invalidate();
-      this.store.patch({ loading: false });
+      this.store.patch(
+        epochReset
+          ? { loading: false, ops: [], more: false, error: null }
+          : { loading: false },
+      );
     }
     const before = this.store.getSnapshot().online;
     this.store.patch({ online });

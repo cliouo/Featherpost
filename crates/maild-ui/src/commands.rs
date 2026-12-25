@@ -1049,6 +1049,22 @@ pub(crate) fn ui_trace_milestone(stage: String, backdate_ms: Option<f64>) {
     crate::trace::record_webview(&stage, backdate_ms);
 }
 
+/// 前端首帧就绪信号：在 macOS 上平滑淡出并移除原生 AppKit 启动封面层（幂等，其他平台无操作）。
+#[tauri::command]
+pub(crate) fn ui_first_paint_ready(app: tauri::AppHandle) {
+    crate::dismiss_startup_cover(&app, false);
+}
+
+/// 把用户在 Studio 里选择的明暗主题偏好（`system` / `light` / `dark`）镜像到本 app 偏好域，
+/// 供下次冷启动建窗与原生封面层直接匹配，避免手动主题与系统主题相反时闪屏。
+#[tauri::command]
+pub(crate) fn ui_sync_theme_preference(theme: String) {
+    #[cfg(target_os = "macos")]
+    crate::macos_window::sync_theme_preference(&theme);
+    #[cfg(not(target_os = "macos"))]
+    let _ = theme;
+}
+
 #[cfg(test)]
 mod tests {
     use super::{package_folder_title, save_attachment_to_path};

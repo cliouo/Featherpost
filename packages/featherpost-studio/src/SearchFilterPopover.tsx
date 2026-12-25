@@ -1,7 +1,7 @@
 import { m } from "@featherpost/i18n/messages";
-import { Suspense, lazy } from "react";
 
 import { Icon } from "./app/Icon";
+import { PopoverSkeleton, preloadable } from "./app/preloadable";
 import { useUiLocale } from "./i18n";
 import type { MailboxQuery } from "./mailbox/types";
 import type {
@@ -13,11 +13,14 @@ import type {
 import { StudioPopover } from "./ui/Popover";
 import { StudioTooltip } from "./ui/Tooltip";
 
-const LazySearchFilterForm = lazy(() =>
-  import("./SearchFilterForm").then((mod) => ({
-    default: mod.SearchFilterForm,
-  })),
+const PreloadableSearchFilterForm = preloadable(
+  () => import("./SearchFilterForm").then((mod) => mod.SearchFilterForm),
+  { fallback: () => <PopoverSkeleton /> },
 );
+
+export function preloadSearchFilterForm(): Promise<unknown> {
+  return PreloadableSearchFilterForm.preload();
+}
 
 export interface SearchFilterPopoverProps {
   open: boolean;
@@ -84,6 +87,8 @@ export function SearchFilterPopover({
             className={`search-filter-trigger${activeCount > 0 ? " is-active" : ""}`}
             data-tauri-drag-region="false"
             aria-label={triggerLabel}
+            onPointerEnter={() => void PreloadableSearchFilterForm.preload()}
+            onFocus={() => void PreloadableSearchFilterForm.preload()}
           >
             <Icon name="sliders" />
             {activeCount > 0 && (
@@ -96,17 +101,15 @@ export function SearchFilterPopover({
       }
     >
       {open ? (
-        <Suspense fallback={null}>
-          <LazySearchFilterForm
-            onOpenChange={onOpenChange}
-            appliedQuery={appliedQuery}
-            appliedMeta={appliedMeta}
-            scopeTier={scopeTier}
-            scopeContext={scopeContext}
-            scopeHints={scopeHints}
-            onApply={onApply}
-          />
-        </Suspense>
+        <PreloadableSearchFilterForm
+          onOpenChange={onOpenChange}
+          appliedQuery={appliedQuery}
+          appliedMeta={appliedMeta}
+          scopeTier={scopeTier}
+          scopeContext={scopeContext}
+          scopeHints={scopeHints}
+          onApply={onApply}
+        />
       ) : null}
     </StudioPopover>
   );

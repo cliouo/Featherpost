@@ -1,6 +1,7 @@
 import { m } from "@featherpost/i18n/messages";
 import { useEffect, useState } from "react";
 
+import { LoadErrorFallback, PageSkeleton } from "../app/preloadable";
 import { compatBlocksWrites, type MessageIdentity } from "../bridge/types";
 import type { Host } from "../host/host";
 import { Store } from "../host/store";
@@ -86,6 +87,8 @@ function initialComposeState(): ComposeState {
     senders: [],
     drafts: [],
     draftTotal: 0,
+    loadingDrafts: false,
+    draftsLoaded: false,
     uploads: [],
     source: null,
     inline: false,
@@ -94,6 +97,31 @@ function initialComposeState(): ComposeState {
 }
 
 type ComposeRuntimeModule = typeof import("./runtime");
+
+let cachedComposeRuntimeMod: ComposeRuntimeModule | null = null;
+let preloadingComposeRuntime: Promise<ComposeRuntimeModule | null> | null = null;
+
+/**
+ * Pure module preload for Compose & Drafts runtime.
+ * Never instantiates `ComposeController` or triggers `senders()` / `drafts()` RPCs.
+ */
+export function preloadComposeRuntime(): Promise<ComposeRuntimeModule | null> {
+  if (cachedComposeRuntimeMod) {
+    return Promise.resolve(cachedComposeRuntimeMod);
+  }
+  if (!preloadingComposeRuntime) {
+    preloadingComposeRuntime = import("./runtime")
+      .then((mod) => {
+        cachedComposeRuntimeMod = mod;
+        return mod;
+      })
+      .catch(() => {
+        preloadingComposeRuntime = null;
+        return null;
+      });
+  }
+  return preloadingComposeRuntime;
+}
 
 /**
  * Lightweight entry proxy for Compose & Drafts.
@@ -108,6 +136,7 @@ export class LazyComposeHandle implements ComposeHandle {
 
   private loaded: ComposeController | null = null;
   private runtimeMod: ComposeRuntimeModule | null = null;
+  private startTask: Promise<void> | null = null;
   private loading: Promise<{
     mod: ComposeRuntimeModule;
     controller: ComposeController;
@@ -187,12 +216,79 @@ export class LazyComposeHandle implements ComposeHandle {
     this.loaded?.setDropScope(check);
   }
 
+  private instantiateSync(
+    mod: ComposeRuntimeModule,
+    wantDrafts: boolean,
+  ): { mod: ComposeRuntimeModule; controller: ComposeController } {
+    if (this.loaded && this.runtimeMod) {
+      if (wantDrafts && !this.draftsLoaded) {
+        this.draftsLoaded = true;
+        void this.loaded.refresh();
+      }
+      return { mod: this.runtimeMod, controller: this.loaded };
+    }
+    const controller = new mod.ComposeController(
+      this.bridge,
+      this.navigate,
+      this.notify,
+    );
+    if (this.hydratedDraftCount !== null) {
+      controller.hydrateDraftCount(this.hydratedDraftCount);
+    }
+    controller.setContactSource(this.contactSource);
+    controller.setBeforeClose(this.beforeCloseGuard);
+    controller.setBeforeNavigate(this.leaveGuard);
+    controller.setDropScope(this.dropScopeCheck);
+    this.draftsLoaded = wantDrafts;
+    this.runtimeMod = mod;
+    this.loaded = controller;
+    this.stopMirror = controller.store.subscribe(() => {
+      this.store.set(controller.store.getSnapshot());
+    });
+    controller.setOnline(this.online, { deferDrafts: !wantDrafts });
+    this.store.set(controller.store.getSnapshot());
+    this.startTask = controller
+      .start({ attachWindowListeners: false })
+      .then(() => {
+        if (this.disposed) {
+          controller.stop();
+        }
+      })
+      .catch(() => {});
+    return { mod, controller };
+  }
+
+  /**
+   * Synchronously instantiates Compose/Drafts when the runtime chunk is already preloaded,
+   * avoiding any null/blank render frame on first navigation.
+   */
+  getOrCreateSync(options?: { loadDrafts?: boolean }): {
+    mod: ComposeRuntimeModule;
+    controller: ComposeController;
+  } | null {
+    if (this.disposed) return null;
+    if (this.loaded && this.runtimeMod) {
+      if (options?.loadDrafts && !this.draftsLoaded) {
+        this.draftsLoaded = true;
+        void this.loaded.refresh();
+      }
+      return { mod: this.runtimeMod, controller: this.loaded };
+    }
+    if (!cachedComposeRuntimeMod) return null;
+    return this.instantiateSync(
+      cachedComposeRuntimeMod,
+      Boolean(options?.loadDrafts),
+    );
+  }
+
   async ensureLoaded(options?: { loadDrafts?: boolean }): Promise<{
     mod: ComposeRuntimeModule;
     controller: ComposeController;
   } | null> {
     if (this.disposed) return null;
     if (this.loaded && this.runtimeMod) {
+      if (this.startTask) await this.startTask;
+      if (this.disposed) return null;
       if (options?.loadDrafts && !this.draftsLoaded) {
         this.draftsLoaded = true;
         void this.loaded.refresh();
@@ -208,39 +304,23 @@ export class LazyComposeHandle implements ComposeHandle {
       return result;
     }
     const wantDrafts = Boolean(options?.loadDrafts);
-    this.loading = import("./runtime")
+    this.loading = (
+      cachedComposeRuntimeMod
+        ? Promise.resolve(cachedComposeRuntimeMod)
+        : import("./runtime")
+    )
       .then(async (mod) => {
+        cachedComposeRuntimeMod = mod;
         if (this.disposed) return null;
-        const controller = new mod.ComposeController(
-          this.bridge,
-          this.navigate,
-          this.notify,
-        );
-        if (this.hydratedDraftCount !== null) {
-          controller.hydrateDraftCount(this.hydratedDraftCount);
-        }
-        controller.setContactSource(this.contactSource);
-        controller.setBeforeClose(this.beforeCloseGuard);
-        controller.setBeforeNavigate(this.leaveGuard);
-        controller.setDropScope(this.dropScopeCheck);
-        await controller.start({ attachWindowListeners: false });
-        if (this.disposed) {
-          controller.stop();
-          return null;
-        }
-        controller.setContactSource(this.contactSource);
-        controller.setBeforeClose(this.beforeCloseGuard);
-        controller.setBeforeNavigate(this.leaveGuard);
-        controller.setDropScope(this.dropScopeCheck);
-        this.draftsLoaded = wantDrafts;
-        controller.setOnline(this.online, { deferDrafts: !wantDrafts });
-        this.runtimeMod = mod;
-        this.loaded = controller;
-        this.stopMirror = controller.store.subscribe(() => {
-          this.store.set(controller.store.getSnapshot());
-        });
-        this.store.set(controller.store.getSnapshot());
-        return { mod, controller };
+        const result = this.instantiateSync(mod, wantDrafts);
+        if (this.startTask) await this.startTask;
+        if (this.disposed) return null;
+        result.controller.setContactSource(this.contactSource);
+        result.controller.setBeforeClose(this.beforeCloseGuard);
+        result.controller.setBeforeNavigate(this.leaveGuard);
+        result.controller.setDropScope(this.dropScopeCheck);
+        this.store.set(result.controller.store.getSnapshot());
+        return result;
       })
       .catch(() => {
         this.loading = null;
@@ -423,47 +503,70 @@ export function lazyComposeModule(
     const [ready, setReady] = useState<{
       mod: ComposeRuntimeModule;
       controller: ComposeController;
-    } | null>(() => {
-      const mod = handle.getRuntimeModule();
-      const ctrl = handle.resolveController();
-      return mod && ctrl ? { mod, controller: ctrl } : null;
-    });
+    } | null>(() => handle.getOrCreateSync());
+    const [failed, setFailed] = useState(false);
+    const [attempt, setAttempt] = useState(0);
     useEffect(() => {
       if (ready) return;
       let alive = true;
+      setFailed(false);
       void handle.ensureLoaded().then((res) => {
-        if (alive && res) setReady(res);
+        if (!alive) return;
+        if (res) setReady(res);
+        else setFailed(true);
       });
       return () => {
         alive = false;
       };
-    }, [ready]);
-    if (!ready) return null;
-    const { Editor } = ready.mod;
-    return <Editor controller={ready.controller} />;
+    }, [ready, attempt]);
+    if (ready) {
+      const { Editor } = ready.mod;
+      return <Editor controller={ready.controller} />;
+    }
+    if (failed) {
+      return (
+        <LoadErrorFallback
+          onRetry={() => setAttempt((n) => n + 1)}
+          onBack={() => host.openView(MAIL)}
+        />
+      );
+    }
+    return <PageSkeleton />;
   }
 
   function LazyDraftsWorkspace() {
     const [ready, setReady] = useState<{
       mod: ComposeRuntimeModule;
       controller: ComposeController;
-    } | null>(() => {
-      const mod = handle.getRuntimeModule();
-      const ctrl = handle.resolveController();
-      return mod && ctrl ? { mod, controller: ctrl } : null;
-    });
+    } | null>(() => handle.getOrCreateSync({ loadDrafts: true }));
+    const [failed, setFailed] = useState(false);
+    const [attempt, setAttempt] = useState(0);
     useEffect(() => {
+      if (ready) return;
       let alive = true;
+      setFailed(false);
       void handle.ensureLoaded({ loadDrafts: true }).then((res) => {
-        if (alive && res) setReady(res);
+        if (!alive) return;
+        if (res) setReady(res);
+        else setFailed(true);
       });
       return () => {
         alive = false;
       };
-    }, []);
-    if (!ready) return null;
-    const { DraftsView } = ready.mod;
-    return <DraftsView controller={ready.controller} />;
+    }, [ready, attempt]);
+    if (ready) {
+      const { DraftsView } = ready.mod;
+      return <DraftsView controller={ready.controller} />;
+    }
+    if (failed) {
+      return (
+        <LoadErrorFallback
+          onRetry={() => setAttempt((n) => n + 1)}
+          onBack={() => host.openView(MAIL)}
+        />
+      );
+    }
+    return <PageSkeleton />;
   }
 
   const onKey = (e: KeyboardEvent) => {

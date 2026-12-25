@@ -1,8 +1,7 @@
 import { m } from "@featherpost/i18n/messages";
 import { useUiLocale } from "./i18n";
 import {
-  Suspense,
-  lazy,
+  Activity as ReactActivity,
   memo,
   useCallback,
   useEffect,
@@ -13,12 +12,19 @@ import {
   type CSSProperties,
   type Ref,
 } from "react";
+import { preloadable } from "./app/preloadable";
 import type { Host } from "./host/host";
 import { shallowEqual, useExternal, useStore } from "./host/hooks";
 import { Icon } from "./app/Icon";
 import { applyTheme, useDarkShell } from "./app/theme";
 import type { MailboxController } from "./mailbox/controller";
-import type { ComposeHandle } from "./compose/lazyModule";
+import {
+  preloadComposeRuntime,
+  type ComposeHandle,
+} from "./compose/lazyModule";
+import { preloadSettingsRuntime } from "./settings/lazyModule";
+import { preloadActivityView } from "./mailbox";
+import { preloadSearchFilterForm } from "./SearchFilterPopover";
 import { MAIL, ACTIVITY, DRAFTS_VIEW } from "./views";
 import { MailboxNavigation, type NavigationHandle } from "./MailboxNavigation";
 import { readStudioView, saveStudioView, type StudioView } from "./layout";
@@ -57,14 +63,14 @@ import {
   type FolderNode,
 } from "./navigation";
 
-const LazyCommandPalette = lazy(() =>
-  import("./CommandPalette").then((mod) => ({ default: mod.CommandPalette })),
+const PreloadableCommandPalette = preloadable(() =>
+  import("./CommandPalette").then((mod) => mod.CommandPalette),
 );
-const LazyShortcutHelpDialog = lazy(() =>
-  import("./ShortcutHelpDialog").then((mod) => ({
-    default: mod.ShortcutHelpDialog,
-  })),
+const PreloadableShortcutHelpDialog = preloadable(() =>
+  import("./ShortcutHelpDialog").then((mod) => mod.ShortcutHelpDialog),
 );
+
+const IDLE_PREHEAT_DELAY_MS = 300;
 
 // i18n-lint-allow-cjk: 全角加号是按钮的装饰图标（aria-hidden），不是文案
 const PLUS = "＋";
@@ -138,6 +144,8 @@ function DraftsShortcutButton({
             ? m.studio_drafts_label_count({ count: draftTotal })
             : m.studio_drafts_label()
         }
+        onPointerEnter={() => void preloadComposeRuntime()}
+        onFocus={() => void preloadComposeRuntime()}
         onClick={() => host.openView(DRAFTS_VIEW)}
       >
         <Icon name="drafts" />
@@ -260,10 +268,12 @@ const SidebarNavigation = memo(function SidebarNavigation({
 
 const ActiveViewHost = memo(function ActiveViewHost({
   View,
+  active = true,
 }: {
   View: React.ComponentType<{ active: boolean }> | undefined;
+  active?: boolean;
 }) {
-  return View ? <View active /> : null;
+  return View ? <View active={active} /> : null;
 });
 
 export function Studio({
@@ -304,7 +314,14 @@ export function Studio({
   const active = registry.views.find(
     (v) => v.value.id === shellState.activeViewId,
   )?.value;
+  const mailView = registry.views.find((v) => v.value.id === MAIL)?.value;
   const View = active?.render;
+  const MailView = mailView?.render;
+  const isMailActive = shellState.activeViewId === MAIL;
+  const [mailMounted, setMailMounted] = useState(isMailActive);
+  if (isMailActive && !mailMounted) {
+    setMailMounted(true);
+  }
   const dark = useDarkShell(shellState.preferences.theme);
   const online = shellState.online;
   const [view, setView] = useState(readStudioView);
@@ -331,6 +348,57 @@ export function Studio({
     document.title = "Featherpost Studio";
     void host.bridge.compose.ready().catch(() => {});
   }, [host]);
+
+  // Post-first-paint sequential pure-module preheating (zero controller instantiation, zero RPCs).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let cancelled = false;
+    let idleId: number | null = null;
+    const tasks: Array<() => Promise<unknown>> = [
+      () => preloadSettingsRuntime(),
+      () => preloadComposeRuntime(),
+      () => preloadActivityView(),
+      () => PreloadableCommandPalette.preload(),
+      () => PreloadableShortcutHelpDialog.preload(),
+      () => preloadSearchFilterForm(),
+    ];
+    const scheduleStep = (fn: () => void) => {
+      const ric = (
+        window as unknown as {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        }
+      ).requestIdleCallback;
+      if (typeof ric === "function") {
+        idleId = ric(fn, { timeout: 1000 });
+      } else {
+        idleId = window.setTimeout(fn, 60);
+      }
+    };
+    const runNext = (index: number) => {
+      if (cancelled || index >= tasks.length) return;
+      void tasks[index]!()
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled && index + 1 < tasks.length) {
+            scheduleStep(() => runNext(index + 1));
+          }
+        });
+    };
+    const timer = window.setTimeout(() => {
+      scheduleStep(() => runNext(0));
+    }, IDLE_PREHEAT_DELAY_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (idleId !== null) {
+        const cic = (
+          window as unknown as { cancelIdleCallback?: (id: number) => void }
+        ).cancelIdleCallback;
+        if (typeof cic === "function") cic(idleId);
+        else window.clearTimeout(idleId);
+      }
+    };
+  }, []);
 
   const openMailbox = useCallback(
     (action: () => void): Promise<boolean> => {
@@ -611,6 +679,8 @@ export function Studio({
                     aria-keyshortcuts={formatAriaKeyShortcuts(
                       STUDIO_SHORTCUT_KEYS.openPalette,
                     )}
+                    onPointerEnter={() => void PreloadableCommandPalette.preload()}
+                    onFocus={() => void PreloadableCommandPalette.preload()}
                     onClick={(e) =>
                       paletteOpen
                         ? setPaletteOpen(false)
@@ -657,6 +727,8 @@ export function Studio({
                 >
                   <button
                     className="compose-button"
+                    onPointerEnter={() => void preloadComposeRuntime()}
+                    onFocus={() => void preloadComposeRuntime()}
                     onClick={() => void composer.create()}
                   >
                     <span aria-hidden="true">{PLUS}</span> {m.studio_compose()}
@@ -683,7 +755,13 @@ export function Studio({
                 />
               </div>
               <footer className="sidebar-footer">
-                <button type="button" className="add-account" onClick={setup}>
+                <button
+                  type="button"
+                  className="add-account"
+                  onPointerEnter={() => void preloadSettingsRuntime()}
+                  onFocus={() => void preloadSettingsRuntime()}
+                  onClick={setup}
+                >
                   <span aria-hidden="true">{PLUS}</span>
                   <span className="add-account-label">
                     {m.studio_account_add()}
@@ -701,6 +779,8 @@ export function Studio({
                     type="button"
                     className="icon-button"
                     aria-label={m.studio_shortcuts_open()}
+                    onPointerEnter={() => void PreloadableShortcutHelpDialog.preload()}
+                    onFocus={() => void PreloadableShortcutHelpDialog.preload()}
                     onClick={(e) => openShortcutsHelp(e.currentTarget)}
                   >
                     <Icon name="keyboard" />
@@ -714,6 +794,8 @@ export function Studio({
                   <button
                     className={`icon-button${shellState.activeViewId === ACTIVITY ? " active" : ""}`}
                     aria-label={m.studio_view_activity()}
+                    onPointerEnter={() => void preloadActivityView()}
+                    onFocus={() => void preloadActivityView()}
                     onClick={() => host.openView(ACTIVITY)}
                   >
                     <Icon name="activity" />
@@ -728,6 +810,8 @@ export function Studio({
                   <button
                     className="icon-button"
                     aria-label={m.studio_sidebar_settings()}
+                    onPointerEnter={() => void preloadSettingsRuntime()}
+                    onFocus={() => void preloadSettingsRuntime()}
                     onClick={() => host.openRole("settings")}
                   >
                     <Icon name="settings" />
@@ -747,37 +831,40 @@ export function Studio({
                   {m.studio_notice_version_mismatch()}
                 </div>
               )}
-              <ActiveViewHost View={View} />
+              {MailView && mailMounted && (
+                <ReactActivity mode={isMailActive ? "visible" : "hidden"}>
+                  <ActiveViewHost View={MailView} active={isMailActive} />
+                </ReactActivity>
+              )}
+              {(!isMailActive || !MailView) && (
+                <ActiveViewHost View={View} active />
+              )}
             </main>
             {paletteMounted && (
-              <Suspense fallback={null}>
-                <LazyCommandPalette
-                  open={paletteOpen}
-                  onOpenChange={setPaletteOpen}
-                  host={host}
-                  mailbox={mailbox}
-                  composer={composer}
-                  view={view}
-                  language={language}
-                  focusSearch={focusSearch}
-                  openSearchFilters={openSearchFilters}
-                  focusSidebarFilter={focusSidebarFilter}
-                  changeView={changeView}
-                  openMailbox={openMailbox}
-                  openSettingsSection={navigateSettingsSection}
-                  runMailSearch={runPaletteMailSearch}
-                />
-              </Suspense>
+              <PreloadableCommandPalette
+                open={paletteOpen}
+                onOpenChange={setPaletteOpen}
+                host={host}
+                mailbox={mailbox}
+                composer={composer}
+                view={view}
+                language={language}
+                focusSearch={focusSearch}
+                openSearchFilters={openSearchFilters}
+                focusSidebarFilter={focusSidebarFilter}
+                changeView={changeView}
+                openMailbox={openMailbox}
+                openSettingsSection={navigateSettingsSection}
+                runMailSearch={runPaletteMailSearch}
+              />
             )}
             {shortcutsMounted && (
-              <Suspense fallback={null}>
-                <LazyShortcutHelpDialog
-                  open={shortcutsOpen}
-                  onOpenChange={setShortcutsOpen}
-                  host={host}
-                  finalFocus={resolveShortcutsFinalFocus}
-                />
-              </Suspense>
+              <PreloadableShortcutHelpDialog
+                open={shortcutsOpen}
+                onOpenChange={setShortcutsOpen}
+                host={host}
+                finalFocus={resolveShortcutsFinalFocus}
+              />
             )}
             <StudioToast host={host} />
           </div>

@@ -1,5 +1,6 @@
 import { m } from "@featherpost/i18n/messages";
-import { Suspense, lazy, useEffect } from "react";
+import { useEffect } from "react";
+import { PageSkeleton, preloadable } from "../app/preloadable";
 import { compatBlocksWrites } from "../bridge/types";
 import type { Host } from "../host/host";
 import { useStore } from "../host/hooks";
@@ -15,8 +16,9 @@ import {
 import { MAIL } from "../views";
 import "./compose.css";
 
-const LazyEditor = lazy(() =>
-  import("./Editor").then((mod) => ({ default: mod.Editor })),
+const PreloadableEditor = preloadable(
+  () => import("./Editor").then((mod) => mod.Editor),
+  { fallback: () => <PageSkeleton /> },
 );
 
 const REPLY_TITLE = {
@@ -103,11 +105,7 @@ export function composeModule(
   };
   void controller.start();
   function Workspace() {
-    return (
-      <Suspense fallback={null}>
-        <LazyEditor controller={controller} />
-      </Suspense>
-    );
+    return <PreloadableEditor controller={controller} />;
   }
   function Drafts() {
     useUiLocale();

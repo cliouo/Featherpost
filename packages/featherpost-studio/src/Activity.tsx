@@ -1,6 +1,6 @@
 import { m } from "@featherpost/i18n/messages";
 import { Choice } from "./settings/Choice";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Icon } from "./app/Icon";
 import { BRAND } from "./brand";
 import type { Host } from "./host/host";
@@ -64,9 +64,24 @@ function plural(count: number, one: () => string, other: () => string) {
   return pluralRules().select(count) === "one" ? one() : other();
 }
 
+const activityControllers = new WeakMap<Host, ActivityController>();
+
+function getOrCreateActivityController(host: Host): ActivityController {
+  let controller = activityControllers.get(host);
+  if (!controller) {
+    controller = new ActivityController(host.bridge.mailbox);
+    activityControllers.set(host, controller);
+  }
+  const snap = host.state.getSnapshot().snapshot;
+  controller.setConnection(snap.phase === "online", snap.connection_epoch);
+  return controller;
+}
+
 /**
  * Self-contained lazy Activity route wrapper that instantiates `ActivityController`
- * only when the user actually navigates to Background & Storage Activity.
+ * only when the user actually navigates to Background & Storage Activity, and caches
+ * it per `Host` so returning to Activity renders the previous snapshot immediately
+ * while refreshing in the background.
  */
 export function StudioActivity({
   host,
@@ -77,14 +92,7 @@ export function StudioActivity({
   mailbox: MailboxController;
   openMailbox: () => void;
 }) {
-  const controllerRef = useRef<ActivityController | null>(null);
-  if (!controllerRef.current) {
-    const controller = new ActivityController(host.bridge.mailbox);
-    const snap = host.state.getSnapshot().snapshot;
-    controller.setConnection(snap.phase === "online", snap.connection_epoch);
-    controllerRef.current = controller;
-  }
-  const controller = controllerRef.current;
+  const controller = getOrCreateActivityController(host);
 
   useEffect(() => {
     const sync = () => {

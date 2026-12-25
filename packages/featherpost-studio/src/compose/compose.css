@@ -6,7 +6,6 @@
   display: flex;
   flex-direction: column;
   background: var(--surface);
-  animation: fp-fade-in var(--motion-base) var(--ease-standard);
 }
 .compose-heading {
   display: flex;
