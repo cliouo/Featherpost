@@ -86,6 +86,28 @@ function plural(count: number, one: () => string, other: () => string) {
 }
 
 /** 各设置分区的说明；存消息函数，渲染时按当前语言取值。 */
+function sectionHasCachedData(
+  sectionId: string | undefined,
+  state: ReturnType<SettingsController["store"]["getSnapshot"]>,
+): boolean {
+  switch (sectionId) {
+    case "maild.settings.accounts":
+      return state.profiles !== null;
+    case "maild.settings.notifications":
+      return state.rules !== null;
+    case "maild.settings.addresses":
+      return state.addresses !== null;
+    case "maild.settings.extensions":
+      return state.packages !== null;
+    case "maild.settings.network":
+      return state.proxyDraft !== null || state.proxyUnsupported;
+    case "maild.settings.translation":
+      return state.translationDraft !== null;
+    default:
+      return true;
+  }
+}
+
 const descriptions: Record<string, () => string> = {
   "maild.settings.accounts": m.studio_settings_description_accounts,
   "maild.settings.appearance": m.studio_settings_description_appearance,
@@ -341,6 +363,49 @@ export function settingsModule(
     useEffect(() => {
       void controller.load();
     }, []);
+    // 进入设置页后按空闲顺序预热所有子分区 JS chunk（零 RPC），避免快速点击「翻译」等重分区时闪骨架。
+    useEffect(() => {
+      if (typeof window === "undefined") return;
+      let cancelled = false;
+      let idleId: number | null = null;
+      const loaders = Object.values(SECTION_PRELOADERS);
+      const schedule = (fn: () => void) => {
+        const ric = (
+          window as unknown as {
+            requestIdleCallback?: (
+              cb: () => void,
+              opts?: { timeout: number },
+            ) => number;
+          }
+        ).requestIdleCallback;
+        if (typeof ric === "function") {
+          idleId = ric(fn, { timeout: 600 });
+        } else {
+          idleId = window.setTimeout(fn, 40);
+        }
+      };
+      const runNext = (index: number) => {
+        if (cancelled || index >= loaders.length) return;
+        void loaders[index]!()
+          .catch(() => {})
+          .finally(() => {
+            if (!cancelled && index + 1 < loaders.length) {
+              schedule(() => runNext(index + 1));
+            }
+          });
+      };
+      schedule(() => runNext(0));
+      return () => {
+        cancelled = true;
+        if (idleId !== null) {
+          const cic = (
+            window as unknown as { cancelIdleCallback?: (id: number) => void }
+          ).cancelIdleCallback;
+          if (typeof cic === "function") cic(idleId);
+          else window.clearTimeout(idleId);
+        }
+      };
+    }, []);
     const navigate = (id: string) => {
       if (id === active?.id) return;
       controller.selectSection(id);
@@ -349,6 +414,13 @@ export function settingsModule(
     const accounts = active?.id === "maild.settings.accounts";
     const refreshDisabled = state.busy || state.loading || state.closeLocked || (!state.online && active?.id !== "maild.settings.translation") || controller.dirty;
     const refresh = () => void (state.section === "maild.settings.extensions" ? controller.reconcilePackages() : controller.load());
+    const showProgress =
+      state.busy || (state.loading && !sectionHasCachedData(active?.id, state));
+    const progressBadge = showProgress ? (
+      <span className="settings-progress" role="status">
+        {state.busy ? m.studio_settings_busy() : m.studio_settings_loading()}
+      </span>
+    ) : null;
     return (
       <div className="page settings-page studio-settings">
         <header className="studio-settings-topbar" data-tauri-drag-region>
@@ -399,24 +471,29 @@ export function settingsModule(
                   {active && Object.prototype.hasOwnProperty.call(descriptions, active.id) && <p>{descriptions[active.id]()}</p>}
                 </div>
                 {accounts ? (
-                  <button type="button" className="primary" disabled={!state.online || state.busy || state.loading || state.closeLocked || state.profiles === null}
-                    onClick={() => { controller.runAfterLeave(() => controller.beginAccount()); }}>
-                    <span aria-hidden="true">{PLUS}</span> {m.studio_account_add_mailbox()}
-                  </button>
+                  <div className="studio-heading-actions">
+                    {progressBadge}
+                    <button type="button" className="primary" disabled={!state.online || state.busy || state.loading || state.closeLocked || state.profiles === null}
+                      onClick={() => { controller.runAfterLeave(() => controller.beginAccount()); }}>
+                      <span aria-hidden="true">{PLUS}</span> {m.studio_account_add_mailbox()}
+                    </button>
+                  </div>
                 ) : active?.id === "maild.settings.appearance" ? (
-                  <div className="studio-heading-actions"><span className="studio-instant">✓ {m.studio_settings_instant()}</span>
+                  <div className="studio-heading-actions">{progressBadge}<span className="studio-instant">✓ {m.studio_settings_instant()}</span>
                     <StudioTooltip label={m.studio_settings_refresh_label()} roleType="label" side="bottom">
                       <button type="button" className="text-button" aria-label={m.studio_settings_refresh_label()} disabled={refreshDisabled} onClick={refresh}><Icon name="refresh" /></button>
                     </StudioTooltip>
                   </div>
                 ) : (
-                  <button type="button" className="text-button" disabled={refreshDisabled} onClick={refresh}><Icon name="refresh" />{m.studio_settings_refresh()}</button>
+                  <div className="studio-heading-actions">
+                    {progressBadge}
+                    <button type="button" className="text-button" disabled={refreshDisabled} onClick={refresh}><Icon name="refresh" />{m.studio_settings_refresh()}</button>
+                  </div>
                 )}
               </div>
               {!state.online && <p className="settings-alert" role="status">{m.studio_settings_offline()}</p>}
               {state.error && <p className="settings-alert" role="alert">{state.error}</p>}
               {state.notice && <p className="settings-alert settings-notice" role="status">{state.notice}</p>}
-              {(state.loading || state.busy) && <p className="settings-progress" role="status">{state.busy ? m.studio_settings_busy() : m.studio_settings_loading()}</p>}
               <fieldset key={active?.id} disabled={state.closeLocked} className={accounts || active?.id === "maild.settings.appearance" ? "studio-section-bare" : "studio-settings-section"}>
                 {Section && <Section active />}
               </fieldset>

@@ -52,12 +52,12 @@ export function PageSkeleton({
   );
 }
 
-export function SectionSkeleton() {
+export function SectionSkeleton({ label }: { label?: string } = {}) {
   return (
     <div
       className="fp-section-skeleton"
       role="status"
-      aria-label={m.studio_settings_loading()}
+      aria-label={label ?? m.studio_settings_loading()}
     >
       <div className="fp-view-skeleton-row">
         <span className="fp-sk" style={{ width: "34%", height: "13px" }} />

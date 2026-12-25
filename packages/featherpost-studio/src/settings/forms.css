@@ -599,7 +599,6 @@ body[data-studio-settings] .mail-dialog .setting-copy {
 }
 .proxy-mode-panel {
   margin: 16px 0 0;
-  animation: fp-reveal-down var(--motion-base) var(--ease-standard);
 }
 .proxy-mode-note {
   padding-top: 0;
@@ -656,7 +655,6 @@ body[data-studio-settings] .mail-dialog .setting-copy {
   padding: 0 0 4px 16px;
   margin: 12px 0 16px;
   border-left: 2px solid var(--line);
-  animation: fp-reveal-down var(--motion-base) var(--ease-standard);
 }
 .proxy-password-actions {
   display: flex;

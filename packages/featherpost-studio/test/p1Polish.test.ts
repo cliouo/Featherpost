@@ -10,6 +10,7 @@ import { Host } from "../src/host/host";
 import { studioMailbox } from "../src/mailbox";
 import { MailboxController } from "../src/mailbox/controller";
 import type { Operation } from "../src/mailbox/types";
+import { SettingsController } from "../src/settings/controller";
 import { Studio } from "../src/Shell";
 import { MAIL, SETTINGS_VIEW } from "../src/views";
 import { FakeBridge, deferred, flush, folder, online, summary } from "./fakeBridge";
@@ -323,6 +324,49 @@ describe("P1 polish regressions", () => {
         composer.stop();
         host.stop();
       });
+    }
+  });
+
+  it("populates Translation settings draft immediately without blocking on slow cache stats or provider IPC", async () => {
+    const bridge = new FakeBridge();
+    const cacheGate = deferred<import("../src/bridge/translation").TranslationCacheStats>();
+    const providersGate = deferred<import("../src/bridge/translation").UiTranslationProvidersResponse>();
+    bridge.settings.translation.getTranslationCacheStats = () => cacheGate.promise;
+    bridge.settings.translation.listTranslationProviders = () => providersGate.promise;
+
+    const controller = new SettingsController(bridge.settings);
+    try {
+      controller.connection(online);
+      controller.activate("maild.settings.translation");
+      await flush();
+
+      // Local preference resolved immediately -> draft is already populated while cache & providers are still pending!
+      expect(controller.store.getSnapshot().translationDraft).not.toBeNull();
+      expect(controller.store.getSnapshot().translationCacheStats).toBeNull();
+      expect(controller.store.getSnapshot().loading).toBe(true);
+
+      cacheGate.resolve({
+        entry_count: 7,
+        max_entries: 2000,
+        logical_bytes: 1024,
+        max_logical_bytes: 32 * 1024 * 1024,
+        physical_db_bytes: 4096,
+        physical_wal_bytes: 0,
+        physical_shm_bytes: 0,
+        ttl_days: 30,
+        clear_epoch: 0,
+      });
+      providersGate.resolve({
+        providers: [],
+        external_supported: true,
+        catalog_generation: 1,
+      });
+      await flush();
+
+      expect(controller.store.getSnapshot().translationCacheStats?.entry_count).toBe(7);
+      expect(controller.store.getSnapshot().loading).toBe(false);
+    } finally {
+      controller.dispose();
     }
   });
 });
