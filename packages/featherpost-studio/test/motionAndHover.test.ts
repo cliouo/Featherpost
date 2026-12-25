@@ -170,7 +170,7 @@ describe("shared motion tokens (#25)", () => {
     };
 
     const guardedSelector =
-      /(?:^|[\s>+~])[^\s>+~]*\.(?:studio-mail-frame|letter-view|mail-view|page|message-list-body|composer|studio-settings-section|studio-section-bare)(?![\w-])[^\s>+~]*$/;
+      /(?:^|[\s>+~])[^\s>+~]*\.(?:studio-mail-frame|letter-view|mail-view|page|message-list-body|composer|studio-settings-section|studio-section-bare|proxy-mode-panel|proxy-auth-fields)(?![\w-])[^\s>+~]*$/;
 
     const findForbiddenMotion = (css: string): string[] => {
       const violations: string[] = [];

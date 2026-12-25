@@ -2,6 +2,7 @@ import { m } from "@featherpost/i18n/messages";
 import { useState } from "react";
 
 import { useStore } from "../host/hooks";
+import { SectionSkeleton } from "../app/preloadable";
 import { lifecycleLabel, packageText, useUiLocale } from "../i18n";
 import { Choice } from "./Choice";
 import { Field } from "./Field";
@@ -179,7 +180,7 @@ export function Translation({
       )}
 
       {!draft ? (
-        <p className="group-note">{m.settings_translation_loading()}</p>
+        <SectionSkeleton label={m.settings_translation_loading()} />
       ) : (
         <form
           onSubmit={(e) => {

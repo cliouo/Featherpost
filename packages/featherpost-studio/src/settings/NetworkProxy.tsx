@@ -2,6 +2,7 @@ import { m } from "@featherpost/i18n/messages";
 import { useState } from "react";
 
 import { useStore } from "../host/hooks";
+import { SectionSkeleton } from "../app/preloadable";
 import { useUiLocale } from "../i18n";
 import { Field } from "./Field";
 import { Choice } from "./Choice";
@@ -85,7 +86,7 @@ export function NetworkProxy({
           )}
 
           {!draft ? (
-            <p className="group-note">{m.settings_proxy_loading()}</p>
+            <SectionSkeleton label={m.settings_proxy_loading()} />
           ) : (
             <form
               onSubmit={(e) => {

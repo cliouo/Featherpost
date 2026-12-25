@@ -1622,35 +1622,39 @@ export class SettingsController {
     if (!tr) return;
     const query = ++this.query;
     const generation = this.generation;
+    const isCurrent = () =>
+      !this.disposed && query === this.query && generation === this.generation;
     this.store.patch({ loading: true, error: null });
     try {
-      // 1. Local translation preference & cache stats load independently from daemon status.
-      const [prefResult, cacheResult, providersResult] =
-        await Promise.allSettled([
-          tr.getTranslationPreferences(),
-          tr.getTranslationCacheStats(),
-          tr.listTranslationProviders(),
-        ]);
-      if (query !== this.query || generation !== this.generation) return;
-
-      if (prefResult.status === "fulfilled") {
-        this.applyTranslationPreferenceSnapshot(prefResult.value);
-      } else {
-        this.store.patch({ error: failure(prefResult.reason) });
-      }
-
-      if (cacheResult.status === "fulfilled") {
-        this.store.patch({ translationCacheStats: cacheResult.value });
-      }
-
-      if (providersResult.status === "fulfilled") {
-        this.applyTranslationProvidersSnapshot(providersResult.value);
-      } else {
-        this.store.patch({
-          translationProvidersLoaded: true,
-          translationProvidersError: failure(providersResult.reason),
-        });
-      }
+      // 独立落地三路结果：本地偏好（~1ms）优先填充表单，不被懒加载 SQLite 缓存统计或 daemon 扩展查询阻塞。
+      const prefTask = tr.getTranslationPreferences().then(
+        (pref) => {
+          if (isCurrent()) this.applyTranslationPreferenceSnapshot(pref);
+        },
+        (reason) => {
+          if (isCurrent()) this.store.patch({ error: failure(reason) });
+        },
+      );
+      const cacheTask = tr.getTranslationCacheStats().then(
+        (stats) => {
+          if (isCurrent()) this.store.patch({ translationCacheStats: stats });
+        },
+        () => {},
+      );
+      const providersTask = tr.listTranslationProviders().then(
+        (providers) => {
+          if (isCurrent()) this.applyTranslationProvidersSnapshot(providers);
+        },
+        (reason) => {
+          if (isCurrent()) {
+            this.store.patch({
+              translationProvidersLoaded: true,
+              translationProvidersError: failure(reason),
+            });
+          }
+        },
+      );
+      await Promise.all([prefTask, cacheTask, providersTask]);
     } finally {
       if (query === this.query && generation === this.generation) {
         this.store.patch({ loading: false });
